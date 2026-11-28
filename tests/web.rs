@@ -1418,6 +1418,9 @@ async fn a_failed_save_keeps_the_legs_retry_and_balance_guards() {
             s.place_retry_at.insert(id.into(), later);
             s.place_failures.insert(id.into(), 3);
             s.pair_retry_at.insert(id.into(), later);
+            s.place_outage.insert(id.into(), 2);
+            s.pair_pulls.insert(id.into(), 4);
+            s.pair_alone_since.insert(id.into(), alone_clock());
         }
         // A directory where the file should be: every save fails.
         std::fs::create_dir_all(markets_file.with_extension("dir")).unwrap();
@@ -1439,7 +1442,16 @@ async fn a_failed_save_keeps_the_legs_retry_and_balance_guards() {
         assert_eq!(s.place_retry_at.get(id), Some(&later), "{id}: retry back-off kept");
         assert_eq!(s.place_failures.get(id), Some(&3), "{id}: failure count kept");
         assert_eq!(s.pair_retry_at.get(id), Some(&later), "{id}: pair back-off kept");
+        assert_eq!(s.place_outage.get(id), Some(&2), "{id}: outage count kept");
+        assert_eq!(s.pair_pulls.get(id), Some(&4), "{id}: pull count kept");
+        assert!(s.pair_alone_since.contains_key(id), "{id}: alone clock kept");
     }
+}
+
+/// A running pair-grace clock, to seed a leg's guards.
+fn alone_clock() -> polyfarmer::engine::pairing::AloneClock {
+    let now = tokio::time::Instant::now();
+    polyfarmer::engine::pairing::AloneClock { since: now, last: now, pending: false }
 }
 
 /// A saved pause replaces the "No balance" hold; a saved resume starts afresh,
@@ -1456,6 +1468,9 @@ async fn a_saved_pause_or_resume_clears_the_guards_it_replaces() {
         s.place_retry_at.insert("mar_leg".into(), later);
         s.place_failures.insert("mar_leg".into(), 3);
         s.pair_retry_at.insert("mar_leg".into(), later);
+        s.place_outage.insert("mar_leg".into(), 2);
+        s.pair_pulls.insert("mar_leg".into(), 4);
+        s.pair_alone_since.insert("mar_leg".into(), alone_clock());
     }
     let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
     post_form(&app, &cookie, "/markets/mar_leg/pause", format!("csrf={csrf}")).await;
@@ -1468,6 +1483,7 @@ async fn a_saved_pause_or_resume_clears_the_guards_it_replaces() {
     let s = engine.read().await;
     assert!(!s.configs[0].paused);
     assert!(s.place_retry_at.is_empty() && s.place_failures.is_empty() && s.pair_retry_at.is_empty());
+    assert!(s.place_outage.is_empty() && s.pair_pulls.is_empty() && s.pair_alone_since.is_empty());
 }
 
 /// The safeguards use one set of names: Depth ahead, Auto-pause, Expires.
@@ -2133,6 +2149,63 @@ async fn a_failed_save_changes_neither_leg_of_a_group() {
     let (_, body) = post_form(&app, &cookie, "/markets/group/0xabc/resume", format!("csrf={csrf}")).await;
     assert!(body.contains("Failed to save"), "{body}");
     assert!(engine.read().await.configs.iter().all(|c| c.paused), "neither resumed");
+}
+
+/// Two legs of a market sharing an id (ids are random, so a clash is rare but
+/// not ruled out) are listed twice: a failed save of Resume both still leaves
+/// every leg with that id paused.
+#[tokio::test]
+async fn a_failed_save_undoes_a_group_resume_of_a_repeated_id() {
+    use polyfarmer::types::OrderStatus;
+    let (app, pw, engine, markets_file) = app_with_leg(OrderStatus::Idle);
+    {
+        let mut s = engine.write().await;
+        s.configs[0].paused = true;
+        let mut twin = s.configs[0].clone();
+        twin.token_id = "456".into();
+        s.configs.push(twin);
+        // A directory where the file should be: every save fails.
+        std::fs::create_dir_all(markets_file.with_extension("dir")).unwrap();
+        s.markets_file = markets_file.with_extension("dir");
+    }
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    let (_, body) = post_form(&app, &cookie, "/markets/group/0xabc/resume", format!("csrf={csrf}")).await;
+    assert!(body.contains("Failed to save"), "{body}");
+    let s = engine.read().await;
+    assert_eq!(s.configs.len(), 2);
+    assert!(s.configs.iter().all(|c| c.id == "mar_leg" && c.paused), "every leg still paused: {:?}", s.configs);
+}
+
+/// Pause both settles what each leg holds, even a leg that was already paused:
+/// its live order is claimed for cancelling, and a placement still in flight
+/// on the other leg is freed with nothing to cancel.
+#[tokio::test]
+async fn pause_both_claims_a_paused_legs_order_and_frees_a_placement() {
+    use polyfarmer::types::OrderStatus;
+    use rust_decimal_macros::dec;
+    let (app, pw, engine, _) = app_with_leg(OrderStatus::Live { order_id: "ord-yes".into(), price: dec!(0.3) });
+    {
+        let mut s = engine.write().await;
+        s.configs[0].paused = true;
+        let mut no = s.configs[0].clone();
+        no.id = "mar_no".into();
+        no.token_id = "456".into();
+        no.paused = false;
+        s.configs.push(no);
+        s.order_status.insert("mar_no".into(), OrderStatus::Placing { price: dec!(0.3) });
+    }
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    let (status, body) = post_form(&app, &cookie, "/markets/group/0xabc/pause", format!("csrf={csrf}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!body.contains("Failed to save"), "{body}");
+    let s = engine.read().await;
+    assert!(s.configs.iter().all(|c| c.paused), "both paused");
+    assert!(
+        matches!(s.order_status.get("mar_leg"), Some(OrderStatus::Cancelling { order_id, .. }) if order_id == "ord-yes"),
+        "already-paused leg's order claimed: {:?}",
+        s.order_status.get("mar_leg")
+    );
+    assert_eq!(s.order_status.get("mar_no"), Some(&OrderStatus::Idle), "placement freed, nothing claimed");
 }
 
 /// A dashboard pause and an engine auto-pause of another leg at the same
