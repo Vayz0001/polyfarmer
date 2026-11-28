@@ -1307,6 +1307,41 @@ async fn remove_before_the_startup_check_is_refused_and_keeps_the_token_checked(
     }
 }
 
+/// A hand-edited leg whose token id isn't one Polymarket could have (the
+/// startup check can't list it, so every start fails on it) can still be
+/// removed before the check: it can't hold an order, and removing it is the
+/// way out. A token the check can list, in any form it accepts, is refused.
+#[tokio::test]
+async fn a_leg_whose_token_the_startup_check_cannot_list_can_be_removed_before_it() {
+    use polyfarmer::types::{EnginePhase, OrderStatus};
+    for phase in [EnginePhase::AwaitingWallet, EnginePhase::Error] {
+        for (token, removable) in [("not-a-token", true), ("", true), ("0x7b", false)] {
+            let (app, pw, engine, markets_file, state) = app_state_with_leg(OrderStatus::Idle);
+            state
+                .store
+                .set_wallet(&format!("0x{}", "11".repeat(32)), "0x0000000000000000000000000000000000000001")
+                .unwrap();
+            {
+                let mut s = engine.write().await;
+                s.engine_phase = phase.clone();
+                s.configs[0].token_id = token.into();
+            }
+            let (body, trigger) = post_remove(&app, &pw).await;
+            let s = engine.read().await;
+            if removable {
+                assert!(s.configs.is_empty() && !s.order_status.contains_key("mar_leg"), "{phase:?} {token:?}");
+                let saved = std::fs::read_to_string(&markets_file).unwrap();
+                assert!(!saved.contains("mar_leg"), "{phase:?} {token:?}: {saved}");
+                assert!(!body.contains("still checking"), "{phase:?} {token:?}: {body}");
+                assert_eq!(trigger, None, "{phase:?} {token:?}: no error toast");
+            } else {
+                assert_eq!(s.farmed_tokens(), vec![token.to_string()], "{phase:?} {token:?}: still swept");
+                assert!(body.contains("still checking"), "{phase:?} {token:?}: {body}");
+            }
+        }
+    }
+}
+
 /// Once the startup check has run, Remove of a leg with no order removes it
 /// in one go, as it always has.
 #[tokio::test]
