@@ -1277,6 +1277,36 @@ async fn a_leg_whose_order_cannot_be_cancelled_is_kept_paused_not_removed() {
     assert!(saved.contains("\"paused\": true"), "{saved}");
 }
 
+/// A wallet is configured but this run's startup check for orders left by the
+/// last run hasn't finished: every saved leg reads Idle only because nothing
+/// has been checked yet. Removing the leg would drop its token from that
+/// check, so an order left resting there would never be found. Refused, and
+/// nothing changes.
+#[tokio::test]
+async fn remove_before_the_startup_check_is_refused_and_keeps_the_token_checked() {
+    use polyfarmer::types::{EnginePhase, OrderStatus};
+    // AwaitingWallet with a wallet saved: the moment before the boot task reads it.
+    for phase in [EnginePhase::AwaitingWallet, EnginePhase::Starting, EnginePhase::Error] {
+        let (app, pw, engine, markets_file, state) = app_state_with_leg(OrderStatus::Idle);
+        state
+            .store
+            .set_wallet(&format!("0x{}", "11".repeat(32)), "0x0000000000000000000000000000000000000001")
+            .unwrap();
+        engine.write().await.engine_phase = phase.clone();
+        let (body, trigger) = post_remove(&app, &pw).await;
+        assert!(
+            body.contains("The bot is still checking for orders left from its last run — try again in a moment."),
+            "{phase:?}: {body}"
+        );
+        assert!(trigger.is_some_and(|t| t.contains("still checking")), "{phase:?}: error toast");
+        let s = engine.read().await;
+        assert_eq!(s.farmed_tokens(), vec!["123".to_string()], "{phase:?}: token still swept at startup");
+        assert!(!leg_of(&s, "mar_leg").paused, "{phase:?}: not paused either");
+        assert!(matches!(s.order_status.get("mar_leg"), Some(OrderStatus::Idle)), "{phase:?}");
+        assert!(!markets_file.exists(), "{phase:?}: markets.json not written");
+    }
+}
+
 /// Resume after an auto-pause restarts the limit from today's best bid, so
 /// the leg quotes again instead of sitting over its old limit. A leg that
 /// wasn't paused, or has no limit, keeps its reference.
