@@ -73,6 +73,12 @@ anything may change between releases.
   setting is never overwritten).
 - **Legs that share an id in `markets.json` are kept apart.** They used to share one order status, and Remove deleted all
   of them. Each later copy now gets its own id and loads paused.
+- **Pause both and Resume both act on every leg at once.** Pause both used to pause one leg, wait for its cancel on
+  Polymarket, and only then pause the other, so the bot could place a new order for the second leg in between. Both legs
+  now pause in one step and their cancels are sent together.
+- **A failed save on Pause or Resume leaves the legs exactly as they were.** It used to drop a leg's retry delay and
+  "No balance" hold even though the pause or resume itself was undone, and a group failing part-way left earlier legs
+  changed.
 
 ## [0.1.1] - 2026-11-27
 

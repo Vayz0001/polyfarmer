@@ -1944,8 +1944,15 @@ async fn cancel_leg_order(state: &WebState, id: &str) {
     let Some(order_id) = crate::engine::placer::settle_unplaced(&mut *state.engine.write().await, id) else {
         return;
     };
+    cancel_claimed(state, id, &order_id).await;
+}
+
+/// Cancel `order_id`, which leg `id` holds as `Cancelling` (claimed by
+/// `placer::settle_unplaced`), and return the leg to Idle once confirmed off
+/// the book, if it still holds that cancel.
+async fn cancel_claimed(state: &WebState, id: &str, order_id: &str) {
     if let Some((executor, _)) = state.engine_handle.get().await {
-        let confirmed = executor.cancel_order_verified(&order_id).await.unwrap_or(false);
+        let confirmed = executor.cancel_order_verified(order_id).await.unwrap_or(false);
         if confirmed {
             let mut s = state.engine.write().await;
             if matches!(s.order_status.get(id), Some(OrderStatus::Cancelling { order_id: oid, .. }) if *oid == order_id)
@@ -2178,57 +2185,81 @@ async fn restart_price(state: &WebState, id: &str) -> Result<Option<Decimal>, St
     }
 }
 
-/// Pause/resume one leg (`pausing` picks the direction). Resuming a paused
-/// leg with an auto-pause limit restarts that limit from `restart_from` (the
-/// current best bid; see `restart_price`), whether it was auto-paused or
-/// paused by hand. Without this, a leg auto-paused after a move would stay
-/// over its limit and never quote again.
-async fn set_paused(state: &WebState, id: &str, pausing: bool, restart_from: Option<Decimal>) -> Result<(), String> {
-    let order_to_cancel = {
+/// Pause/resume legs as one step (`pausing` picks the direction): every leg
+/// changes under one lock and one save, or none does. Each leg is an
+/// `(id, restart_from)`: resuming a paused leg with an auto-pause limit
+/// restarts that limit from `restart_from` (the current best bid; see
+/// `restart_price`), whether it was auto-paused or paused by hand. Without
+/// this, a leg auto-paused after a move would stay over its limit and never
+/// quote again. Pausing claims every leg's order for cancelling under the same
+/// lock, so no leg is still quoting while another's cancel waits on Polymarket.
+async fn set_paused(state: &WebState, legs: &[(String, Option<Decimal>)], pausing: bool) -> Result<(), String> {
+    let orders_to_cancel = {
         let mut s = state.engine.write().await;
-        let Some(c) = s.configs.iter_mut().find(|c| c.id == id) else {
-            return Ok(()); // already gone
-        };
-        let old = (c.paused, c.benchmark_bid);
-        // Only a leg still paused with a limit now: a concurrent resume or edit may have got here first.
-        let restarted = restart_from.filter(|_| !pausing && c.paused && c.max_volatility.is_some());
-        if let Some(bb) = restarted {
-            c.benchmark_bid = Some(bb);
+        // Per leg changed: its id, its old (paused, benchmark), and whether the benchmark was restarted.
+        let mut changed = Vec::with_capacity(legs.len());
+        for (id, restart_from) in legs {
+            let Some(c) = s.configs.iter_mut().find(|c| c.id == *id) else {
+                continue; // already gone
+            };
+            let old = (c.paused, c.benchmark_bid);
+            // Only a leg still paused with a limit now: a concurrent resume or edit may have got here first.
+            let restarted = restart_from.filter(|_| !pausing && c.paused && c.max_volatility.is_some());
+            if let Some(bb) = restarted {
+                c.benchmark_bid = Some(bb);
+            }
+            c.paused = pausing;
+            changed.push((id.as_str(), old, restarted.is_some()));
         }
-        c.paused = pausing;
-        // A manual pause or resume replaces the "No balance" pause and its retry clock.
-        s.low_balance_paused.remove(id);
-        s.low_balance_since.remove(id);
-        if !pausing {
-            // Resuming is a fresh start: no leftover retry delay or failure count,
-            // nor the two-sided rule's back-off (engine::pairing).
-            s.place_retry_at.remove(id);
-            s.place_failures.remove(id);
-            s.place_outage.remove(id);
-            s.pair_retry_at.remove(id);
-            s.pair_pulls.remove(id);
-            s.pair_alone_since.remove(id);
+        if changed.is_empty() {
+            return Ok(());
         }
-        // Pausing settles whatever the leg holds once saved (cancel_leg_order):
-        // a live order, or a placement still in flight.
-        let order_to_cancel = pausing.then_some(());
         if let Err(e) = save_configs(&mut s) {
-            // Undo what this call changed to the leg (still under the lock, so
-            // nothing else has changed it since).
-            if let Some(c) = s.configs.iter_mut().find(|c| c.id == id) {
-                c.paused = old.0;
-                if restarted.is_some() {
-                    c.benchmark_bid = old.1;
+            // Undo what this call changed to the legs (still under the lock, so
+            // nothing else has changed them since). Newest first: an id listed
+            // twice recorded this call's own change the second time, so only
+            // undoing in reverse ends on the leg's original values.
+            for (id, old, restarted) in changed.iter().rev() {
+                if let Some(c) = s.configs.iter_mut().find(|c| c.id == *id) {
+                    c.paused = old.0;
+                    if *restarted {
+                        c.benchmark_bid = old.1;
+                    }
                 }
             }
             return Err(format!("Failed to save: {e}"));
         }
-        order_to_cancel
+        for (id, ..) in &changed {
+            // Only once saved: a failed save leaves the leg as it was, guards included.
+            // A manual pause or resume replaces the "No balance" pause and its retry clock.
+            s.low_balance_paused.remove(*id);
+            s.low_balance_since.remove(*id);
+            if !pausing {
+                // Resuming is a fresh start: no leftover retry delay or failure count,
+                // nor the two-sided rule's back-off (engine::pairing).
+                s.place_retry_at.remove(*id);
+                s.place_failures.remove(*id);
+                s.place_outage.remove(*id);
+                s.pair_retry_at.remove(*id);
+                s.pair_pulls.remove(*id);
+                s.pair_alone_since.remove(*id);
+            }
+        }
+        // Pausing settles whatever each leg holds once saved: a live order is
+        // claimed for cancelling, a placement still in flight is freed.
+        let mut orders = Vec::new();
+        if pausing {
+            for (id, ..) in &changed {
+                if let Some(order_id) = crate::engine::placer::settle_unplaced(&mut s, id) {
+                    orders.push((id.to_string(), order_id));
+                }
+            }
+        }
+        orders
     };
 
-    if order_to_cancel.is_some() {
-        cancel_leg_order(state, id).await;
-    }
+    futures_util::future::join_all(orders_to_cancel.iter().map(|(id, order_id)| cancel_claimed(state, id, order_id)))
+        .await;
     // On resume, poke the quote loop so it re-quotes right away.
     if !pausing {
         state.quote_nudge.notify_one();
@@ -2256,21 +2287,15 @@ async fn pause_resume(
     }
     // Read every restart price before resuming anything, so a failed lookup
     // resumes none of the group's legs (a lone leg would only wait on the
-    // two-sided rule). A save failure part-way still leaves earlier legs resumed.
-    let mut restart = Vec::with_capacity(ids.len());
-    for id in &ids {
-        match if pausing { Ok(None) } else { restart_price(&state, id).await } {
-            Ok(p) => restart.push(p),
+    // two-sided rule).
+    let mut legs = Vec::with_capacity(ids.len());
+    for id in ids {
+        match if pausing { Ok(None) } else { restart_price(&state, &id).await } {
+            Ok(p) => legs.push((id, p)),
             Err(e) => return reply(&state, &session, &form.view, Some(e)).await,
         }
     }
-    let mut flash = None;
-    for (id, restart_from) in ids.iter().zip(restart) {
-        if let Err(e) = set_paused(&state, id, pausing, restart_from).await {
-            flash = Some(e);
-            break;
-        }
-    }
+    let flash = set_paused(&state, &legs, pausing).await.err();
     reply(&state, &session, &form.view, flash).await
 }
 
