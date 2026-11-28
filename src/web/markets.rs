@@ -2996,4 +2996,84 @@ mod tests {
             assert!(saved(&e).contains("\"paused\": true"), "{}", saved(&e));
         }
     }
+
+    /// The feed's subscriptions follow the legs as Remove and Start change
+    /// them, in whatever order their commands reach the feed.
+    mod subscription {
+        use std::collections::HashSet;
+
+        use rust_decimal_macros::dec;
+        use tokio_tungstenite::tungstenite::Message;
+
+        use super::super::{add_legs, remove_leg, Removal};
+        use crate::engine::orderbook::TokenBook;
+        use crate::engine::test_support::{env, leg, Env, Fake, TOKEN};
+        use crate::engine::ws_manager::apply_command;
+        use crate::types::WsCommand;
+
+        /// Leg "a" on TOKEN with its book in, and the feed subscribed to its
+        /// token as on connect.
+        async fn farming_a() -> (Env, HashSet<String>) {
+            let e = env(vec![leg("a", dec!(0.01))]);
+            {
+                let mut s = e.state.write().await;
+                s.books.insert(TOKEN.into(), TokenBook::default());
+                s.snapshotted.insert(TOKEN.into());
+            }
+            let subscribed = e.state.read().await.farmed_tokens().into_iter().collect();
+            (e, subscribed)
+        }
+
+        /// The tokens a Remove of leg `id` (no order) asks the feed to drop.
+        async fn remove(e: &Env, id: &str) -> Vec<String> {
+            let fake = Fake::new(dec!(0.01), dec!(0.01));
+            match remove_leg(&e.state, Some(fake.as_ref()), id).await {
+                Removal::Removed { unsubscribe } => unsubscribe,
+                other => panic!("{other:?}"),
+            }
+        }
+
+        /// Delivers `cmds` to the feed in this order; returns what it sent to
+        /// Polymarket, as (operation, tokens).
+        async fn deliver(
+            e: &Env,
+            subscribed: &mut HashSet<String>,
+            cmds: Vec<WsCommand>,
+        ) -> Vec<(String, Vec<String>)> {
+            let mut feed: Vec<Message> = Vec::new();
+            for cmd in cmds {
+                apply_command(cmd, subscribed, &mut feed, &e.state).await.unwrap();
+            }
+            feed.iter()
+                .map(|m| {
+                    let v: serde_json::Value = serde_json::from_str(m.to_text().unwrap()).unwrap();
+                    (
+                        v["operation"].as_str().unwrap().to_string(),
+                        serde_json::from_value(v["assets_ids"].clone()).unwrap(),
+                    )
+                })
+                .collect()
+        }
+
+        /// Remove of the last leg on a token works out its Unsubscribe, then a
+        /// Start on that token gets its Subscribe to the feed first (a no-op:
+        /// the token is still subscribed). The late Unsubscribe must not drop
+        /// the token the new leg farms, or that leg never gets a book again.
+        #[tokio::test]
+        async fn a_start_on_a_token_being_removed_keeps_it_subscribed() {
+            let (e, mut subscribed) = farming_a().await;
+            let unsubscribe = remove(&e, "a").await;
+            assert_eq!(unsubscribe, vec![TOKEN.to_string()]);
+            let subscribe = add_legs(&e.state, &[leg("b", dec!(0.01))]).await.unwrap();
+            assert_eq!(subscribe, vec![TOKEN.to_string()], "no leg farmed it: Start subscribes");
+
+            let cmds = vec![WsCommand::Subscribe(subscribe), WsCommand::Unsubscribe(unsubscribe)];
+            let sent = deliver(&e, &mut subscribed, cmds).await;
+
+            assert_eq!(sent, vec![], "the token stays subscribed throughout");
+            assert!(subscribed.contains(TOKEN), "still subscribed");
+            let s = e.state.read().await;
+            assert!(s.books.contains_key(TOKEN) && s.snapshotted.contains(TOKEN), "leg b keeps its book");
+        }
+    }
 }
