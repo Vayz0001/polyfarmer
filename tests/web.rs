@@ -1294,16 +1294,16 @@ async fn remove_before_the_startup_check_is_refused_and_keeps_the_token_checked(
             .unwrap();
         engine.write().await.engine_phase = phase.clone();
         let (body, trigger) = post_remove(&app, &pw).await;
-        assert!(
-            body.contains("The bot is still checking for orders left from its last run — try again in a moment."),
-            "{phase:?}: {body}"
-        );
-        assert!(trigger.is_some_and(|t| t.contains("still checking")), "{phase:?}: error toast");
         let s = engine.read().await;
         assert_eq!(s.farmed_tokens(), vec!["123".to_string()], "{phase:?}: token still swept at startup");
         assert!(!leg_of(&s, "mar_leg").paused, "{phase:?}: not paused either");
         assert!(matches!(s.order_status.get("mar_leg"), Some(OrderStatus::Idle)), "{phase:?}");
         assert!(!markets_file.exists(), "{phase:?}: markets.json not written");
+        assert!(
+            body.contains("The bot is still checking for orders left from its last run — try again in a moment."),
+            "{phase:?}: {body}"
+        );
+        assert!(trigger.is_some_and(|t| t.contains("still checking")), "{phase:?}: error toast");
     }
 }
 
