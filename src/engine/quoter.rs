@@ -295,6 +295,32 @@ mod tests {
         assert!(matches!(action, QuoteAction::Replace { new_price, .. } if new_price == dec!(0.18)));
     }
 
+    /// Best bid 30¢ with $100 of others; our $100 order at 29¢ beside $500 of
+    /// others (same price, so not ahead of it); the leg needs $400 ahead, 2¢
+    /// below the best bid.
+    fn bid_moved_into_our_order(
+        others_at_best: Decimal,
+    ) -> (MarketConfig, TokenBook, OrderStatus, [(Decimal, Decimal); 1]) {
+        let mut book = TokenBook { best_bid: Some(dec!(0.30)), best_ask: Some(dec!(0.31)), ..Default::default() };
+        book.bids.insert(dec!(0.30), others_at_best / dec!(0.30));
+        book.bids.insert(dec!(0.29), (dec!(500) + dec!(100)) / dec!(0.29));
+        let live = OrderStatus::Live { order_id: "ord1".to_string(), price: dec!(0.29) };
+        (config(dec!(0.02), dec!(400)), book, live, [(dec!(0.29), dec!(100))])
+    }
+
+    /// The order itself has only $100 ahead: it is unprotected and is pulled
+    /// with a verified cancel. 28¢ would have $600 ahead, but a Replace can be
+    /// skipped (heartbeat lost, re-peg back-off, tick read failing) and would
+    /// leave the unprotected order on the book.
+    #[test]
+    fn an_unprotected_order_is_cancelled_even_when_the_next_price_is_protected() {
+        let (cfg, book, live, own) = bid_moved_into_our_order(dec!(100));
+        assert_eq!(
+            evaluate(&cfg, &book, &live, &own),
+            QuoteAction::Cancel { order_id: "ord1".to_string(), reason: CancelReason::DepthDropped }
+        );
+    }
+
     #[test]
     fn replaces_when_best_bid_moves_away() {
         // best_bid moved from 0.21 to 0.25 — our order at 0.19 is now too far out.
