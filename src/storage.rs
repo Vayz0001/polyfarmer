@@ -302,4 +302,28 @@ mod load_tests {
         let _ = fs::remove_file(&path);
         assert_eq!(serde_json::to_string(&loaded).unwrap(), serde_json::to_string(&legs).unwrap());
     }
+
+    /// Legs sharing an id would share one order status and attempt, and Remove
+    /// of one would remove them all. Each is kept: the first as it was, every
+    /// later one paused under a new id that no other leg has.
+    #[test]
+    fn legs_sharing_an_id_are_kept_apart_and_the_copies_paused() {
+        let path = std::env::temp_dir().join(format!("pf-markets-{}.json", uuid::Uuid::new_v4()));
+        let legs = [
+            leg("dup", "1", dec!(0.02)),
+            leg("dup", "2", dec!(0.02)),
+            leg("dup-dup2", "3", dec!(0.02)),
+            leg("dup", "4", dec!(0.02)),
+        ];
+        save_markets(&path, &legs).unwrap();
+        let loaded = load_markets(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        let got: Vec<(&str, &str, bool)> =
+            loaded.iter().map(|c| (c.id.as_str(), c.token_id.as_str(), c.paused)).collect();
+        assert_eq!(
+            got,
+            [("dup", "1", false), ("dup-dup3", "2", true), ("dup-dup2", "3", false), ("dup-dup4", "4", true)],
+            "all kept in file order, ids unique, copies paused"
+        );
+    }
 }
