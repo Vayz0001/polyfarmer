@@ -1397,6 +1397,51 @@ async fn a_failed_save_undoes_a_resume_exactly() {
     assert_eq!((other.paused, other.benchmark_bid), (false, Some(dec!(0.20))), "running leg left running");
 }
 
+/// If saving fails, a pause or resume leaves the engine's guards as they were:
+/// a running leg keeps its "No balance" hold and its retry back-off, and a
+/// paused leg keeps its retry back-off, failure count and pair back-off.
+#[tokio::test]
+async fn a_failed_save_keeps_the_legs_retry_and_balance_guards() {
+    use polyfarmer::types::OrderStatus;
+    let (app, pw, engine, markets_file) = app_with_leg(OrderStatus::Idle);
+    let later = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
+    {
+        let mut s = engine.write().await;
+        let mut paused = s.configs[0].clone();
+        paused.id = "mar_paused".into();
+        paused.token_id = "456".into();
+        paused.paused = true;
+        s.configs.push(paused);
+        s.low_balance_paused.insert("mar_leg".into());
+        s.low_balance_since.insert("mar_leg".into(), std::time::Instant::now());
+        for id in ["mar_leg", "mar_paused"] {
+            s.place_retry_at.insert(id.into(), later);
+            s.place_failures.insert(id.into(), 3);
+            s.pair_retry_at.insert(id.into(), later);
+        }
+        // A directory where the file should be: every save fails.
+        std::fs::create_dir_all(markets_file.with_extension("dir")).unwrap();
+        s.markets_file = markets_file.with_extension("dir");
+    }
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    for uri in ["/markets/mar_leg/pause", "/markets/mar_leg/resume", "/markets/mar_paused/resume"] {
+        let (status, body) = post_form(&app, &cookie, uri, format!("csrf={csrf}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("Failed to save"), "{uri}: {body}");
+    }
+    let s = engine.read().await;
+    assert!(!leg_of(&s, "mar_leg").paused && leg_of(&s, "mar_paused").paused, "nothing changed");
+    assert!(
+        s.low_balance_paused.contains("mar_leg") && s.low_balance_since.contains_key("mar_leg"),
+        "balance hold kept"
+    );
+    for id in ["mar_leg", "mar_paused"] {
+        assert_eq!(s.place_retry_at.get(id), Some(&later), "{id}: retry back-off kept");
+        assert_eq!(s.place_failures.get(id), Some(&3), "{id}: failure count kept");
+        assert_eq!(s.pair_retry_at.get(id), Some(&later), "{id}: pair back-off kept");
+    }
+}
+
 /// The safeguards use one set of names: Depth ahead, Auto-pause, Expires.
 #[tokio::test]
 async fn safeguards_use_the_same_names_everywhere() {
