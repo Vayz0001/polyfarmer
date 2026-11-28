@@ -198,20 +198,21 @@ mod tests {
         evaluate(c, b, s, &[])
     }
 
-    /// Best bid moves into our order, and the "depth" between the new target and
-    /// the best bid is mostly our own old order. It must not count as
-    /// protection — after the re-peg it is gone.
+    /// Best bid moves into our order. A re-peg needs enough of other people's
+    /// money ahead of the order itself; our own ~$500 rests at the order's
+    /// price, so it is never ahead of it (re-pegging to 0.18 would have counted
+    /// it). With $100 of others it is cancelled, with $500 it re-pegs.
     #[test]
-    fn our_own_order_is_not_depth_ahead() {
+    fn a_re_peg_needs_enough_other_peoples_money_ahead_of_the_order_itself() {
         let cfg = config(dec!(0.02), dec!(400)); // need $400 ahead
         let mut book = TokenBook { best_bid: Some(dec!(0.20)), best_ask: Some(dec!(0.21)), ..Default::default() };
         book.bids.insert(dec!(0.20), dec!(500)); // $100 of other people's bids
         book.bids.insert(dec!(0.19), dec!(2631.58)); // ~$500: our own resting order
         let live = OrderStatus::Live { order_id: "ord1".to_string(), price: dec!(0.19) };
-        // Counting our order ($600 ≥ $400) would re-peg to 0.18 with only $100 really ahead.
+        // Whether or not our own orders are passed in, only the $100 at 0.20 is ahead.
         assert!(
             matches!(ev(&cfg, &book, &live), QuoteAction::Cancel { reason: CancelReason::DepthDropped, .. }),
-            "old behaviour, for contrast"
+            "without our own orders listed"
         );
         let own = [(dec!(0.19), dec!(500))];
         assert!(matches!(
@@ -285,10 +286,10 @@ mod tests {
     }
 
     #[test]
-    fn replaces_when_best_bid_moves_into_order() {
-        // best_bid moved to 0.20 — gap = 0.20 - 0.19 = 0.01 < distance 0.02 → must move farther out
-        // book_with_depth places level at best_bid - distance/2 = 0.20 - 0.01 = 0.19
-        // others_depth_between(target=0.18, best_bid=0.20) includes the level at 0.19 → $500 depth
+    fn cancels_when_best_bid_moves_into_an_order_with_nothing_ahead() {
+        // best_bid moved to 0.20 — gap = 0.20 - 0.19 = 0.01 < distance 0.02 → can't stay here
+        // book_with_depth places level at best_bid - distance/2 = 0.20 - 0.01 = 0.19, the order's own price
+        // others_depth_between(0.19, best_bid=0.20) is $0: unprotected, so cancelled (0.18 would have had $500)
         let cfg = config(dec!(0.02), dec!(100));
         let book = book_with_depth(dec!(0.20), dec!(500), dec!(0.02));
         let status = OrderStatus::Live { order_id: "ord1".to_string(), price: dec!(0.19) };

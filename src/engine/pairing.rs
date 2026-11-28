@@ -1091,7 +1091,7 @@ mod tests {
     }
 
     #[test]
-    fn own_cancels_deactivations_and_re_pegs_pass_through() {
+    fn own_cancels_and_deactivations_pass_through() {
         let now = Instant::now();
         // Paused with a live order: deactivates, alone or not.
         let mut s = state(dec!(100), dec!(0));
@@ -1105,7 +1105,7 @@ mod tests {
             action_of(&all(&mut s, now), "y"),
             QuoteAction::Cancel { reason: CancelReason::DepthDropped, .. }
         ));
-        // Both live, best bid moved into our order: a normal re-peg.
+        // Both live, best bid moved onto our order (nothing ahead of it): its own cancel.
         let mut s = state(dec!(100), dec!(100));
         live(&mut s, "y", dec!(0.95));
         live(&mut s, "n", dec!(0.03));
