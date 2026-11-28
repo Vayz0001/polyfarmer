@@ -2061,6 +2061,45 @@ async fn add_other_leg(engine: &Engine) {
     s.order_status.insert("mar_other".into(), polyfarmer::types::OrderStatus::Idle);
 }
 
+/// Pause both is one step: by the time the engine can act again (here, right
+/// after the first save), every leg of the market is paused and the live order
+/// is already claimed for cancelling, so the engine can't place for the other
+/// leg while the first leg's cancel waits on Polymarket.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pause_both_stops_every_leg_before_the_engine_can_act() {
+    use polyfarmer::types::OrderStatus;
+    use rust_decimal_macros::dec;
+    let live = OrderStatus::Live { order_id: "ord-yes".into(), price: dec!(0.3) };
+    let (app, pw, engine, markets_file) = app_with_leg(live);
+    {
+        let mut s = engine.write().await;
+        let mut no = s.configs[0].clone();
+        no.id = "mar_no".into();
+        no.token_id = "456".into();
+        no.token_label = "No".into();
+        s.configs.push(no);
+        s.order_status.insert("mar_no".into(), OrderStatus::Idle);
+    }
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    let quote_pass: Race = {
+        let engine = Arc::clone(&engine);
+        Box::pin(async move {
+            let mut s = engine.write().await;
+            let claimed = matches!(s.order_status.get("mar_leg"), Some(OrderStatus::Cancelling { .. }));
+            let placed =
+                polyfarmer::engine::placer::begin_place(&mut s, "mar_no", dec!(0.3), tokio::time::Instant::now());
+            assert!(claimed && placed.is_none(), "claimed: {claimed}, placed for the other leg: {placed:?}");
+        })
+    };
+    let task = race_first_markets_write(&engine, quote_pass).await;
+
+    let (status, _) = post_form(&app, &cookie, "/markets/group/0xabc/pause", format!("csrf={csrf}")).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let saved = finish_race_and_check_disk(task, &engine, &markets_file).await;
+    assert!(saved.iter().all(|c| c.paused), "both legs paused: {saved:?}");
+}
+
 /// A dashboard pause and an engine auto-pause of another leg at the same
 /// moment: both pauses end up in markets.json, not just the dashboard's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
