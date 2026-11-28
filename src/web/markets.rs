@@ -2216,8 +2216,10 @@ async fn set_paused(state: &WebState, legs: &[(String, Option<Decimal>)], pausin
         }
         if let Err(e) = save_configs(&mut s) {
             // Undo what this call changed to the legs (still under the lock, so
-            // nothing else has changed them since).
-            for (id, old, restarted) in &changed {
+            // nothing else has changed them since). Newest first: an id listed
+            // twice recorded this call's own change the second time, so only
+            // undoing in reverse ends on the leg's original values.
+            for (id, old, restarted) in changed.iter().rev() {
                 if let Some(c) = s.configs.iter_mut().find(|c| c.id == *id) {
                     c.paused = old.0;
                     if *restarted {
