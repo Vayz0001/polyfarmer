@@ -83,6 +83,9 @@ anything may change between releases.
   leg on a token took that token out of the startup check, so an order the previous run left resting there was never
   found or cancelled. Remove now says the bot is still checking and changes nothing until it is Running. A leg whose
   token id isn't a valid Polymarket token can still be removed, since it can't hold an order.
+- **Removing and starting a market on the same token at once no longer cuts off its prices.** A late "stop watching this
+  token" from the Remove could arrive after the Start, leaving the new leg with no order book, so its order was never
+  repriced, depth-checked or pulled. The feed now keeps a token subscribed while any leg farms it.
 
 ## [0.1.1] - 2026-11-27
 
