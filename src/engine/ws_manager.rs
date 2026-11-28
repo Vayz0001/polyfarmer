@@ -496,7 +496,13 @@ pub(crate) async fn apply_command<S: Sink<Message> + Unpin>(
             }
         }
         WsCommand::Unsubscribe(tokens) => {
-            let to_remove: Vec<String> = tokens.into_iter().filter(|t| subscribed.contains(t)).collect();
+            // A Remove works out its tokens before it sends them, so a Start on
+            // the same token can reach us first (its Subscribe a no-op). Only a
+            // token no leg farms now is dropped. A Start after this read sends
+            // its Subscribe after it, which re-subscribes the token.
+            let farmed = state.read().await.farmed_tokens();
+            let to_remove: Vec<String> =
+                tokens.into_iter().filter(|t| subscribed.contains(t) && !farmed.contains(t)).collect();
             if !to_remove.is_empty() {
                 let msg = json!({ "assets_ids": to_remove, "operation": "unsubscribe" });
                 if write.send(Message::Text(msg.to_string().into())).await.is_err() {

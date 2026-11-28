@@ -3075,5 +3075,61 @@ mod tests {
             let s = e.state.read().await;
             assert!(s.books.contains_key(TOKEN) && s.snapshotted.contains(TOKEN), "leg b keeps its book");
         }
+
+        /// The same Remove and Start, with the Unsubscribe reaching the feed
+        /// after the Start saved its leg but before its Subscribe: nothing is
+        /// dropped, and the Subscribe finds the token still subscribed.
+        #[tokio::test]
+        async fn an_unsubscribe_after_the_start_saved_its_leg_drops_nothing() {
+            let (e, mut subscribed) = farming_a().await;
+            let unsubscribe = remove(&e, "a").await;
+            let subscribe = add_legs(&e.state, &[leg("b", dec!(0.01))]).await.unwrap();
+
+            let cmds = vec![WsCommand::Unsubscribe(unsubscribe), WsCommand::Subscribe(subscribe)];
+            assert_eq!(deliver(&e, &mut subscribed, cmds).await, vec![]);
+            assert!(subscribed.contains(TOKEN));
+            assert!(e.state.read().await.books.contains_key(TOKEN), "leg b keeps its book");
+        }
+
+        /// Unchanged: removing the last leg on a token unsubscribes it and frees
+        /// its book; a Start on it afterwards subscribes it again.
+        #[tokio::test]
+        async fn removing_the_last_leg_on_a_token_unsubscribes_it_and_a_later_start_resubscribes() {
+            let (e, mut subscribed) = farming_a().await;
+            let unsubscribe = remove(&e, "a").await;
+            let sent = deliver(&e, &mut subscribed, vec![WsCommand::Unsubscribe(unsubscribe)]).await;
+            assert_eq!(sent, vec![("unsubscribe".to_string(), vec![TOKEN.to_string()])]);
+            assert!(!subscribed.contains(TOKEN));
+            {
+                let s = e.state.read().await;
+                assert!(!s.books.contains_key(TOKEN) && !s.snapshotted.contains(TOKEN), "book freed");
+            }
+
+            let subscribe = add_legs(&e.state, &[leg("b", dec!(0.01))]).await.unwrap();
+            let sent = deliver(&e, &mut subscribed, vec![WsCommand::Subscribe(subscribe)]).await;
+            assert_eq!(sent, vec![("subscribe".to_string(), vec![TOKEN.to_string()])]);
+            assert!(subscribed.contains(TOKEN));
+        }
+
+        /// Unchanged: a Start on a new token subscribes it; one on a token a
+        /// leg already farms asks for nothing.
+        #[tokio::test]
+        async fn a_start_subscribes_only_a_token_no_leg_farms() {
+            let (e, mut subscribed) = farming_a().await;
+            let other = crate::types::MarketConfig { token_id: "999".into(), ..leg("c", dec!(0.01)) };
+            let subscribe = add_legs(&e.state, &[leg("b", dec!(0.01)), other]).await.unwrap();
+            assert_eq!(subscribe, vec!["999".to_string()]);
+            let sent = deliver(&e, &mut subscribed, vec![WsCommand::Subscribe(subscribe)]).await;
+            assert_eq!(sent, vec![("subscribe".to_string(), vec!["999".to_string()])]);
+            assert!(subscribed.contains("999") && subscribed.contains(TOKEN));
+        }
+
+        /// Unchanged: removing a leg whose token another leg still farms asks
+        /// the feed for nothing.
+        #[tokio::test]
+        async fn removing_a_leg_another_leg_shares_a_token_with_asks_for_nothing() {
+            let e = env(vec![leg("a", dec!(0.01)), leg("b", dec!(0.01))]);
+            assert_eq!(remove(&e, "a").await, Vec::<String>::new());
+        }
     }
 }
