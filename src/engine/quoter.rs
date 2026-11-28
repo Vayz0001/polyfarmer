@@ -147,15 +147,12 @@ pub fn evaluate(
 
             // ── Gap check: if best_bid moved into our order we MUST move ──
             // Still protected, but the position is invalid: we can't stay here.
+            // No depth check needed for the target: it is below our current
+            // price, so it has at least the depth ahead our order has (enough,
+            // checked above).
             let gap = best_bid - *current_price;
             if gap < config.distance {
-                let target_depth = book.others_depth_between(target, best_bid, own);
-                if target_depth >= config.min_depth_between {
-                    return QuoteAction::Replace { order_id: order_id.clone(), new_price: target };
-                } else {
-                    // Can't safely re-place either — cancel and wait.
-                    return QuoteAction::Cancel { order_id: order_id.clone(), reason: CancelReason::DepthDropped };
-                }
+                return QuoteAction::Replace { order_id: order_id.clone(), new_price: target };
             }
 
             // ── Should we move to follow best_bid? ────────────────────────
