@@ -285,4 +285,21 @@ mod load_tests {
         );
         assert_eq!(loaded[0].max_volatility, Some(dec!(0.03)), "kept as it was");
     }
+
+    /// Valid legs load exactly as saved: auto-pause with its benchmark, no
+    /// auto-pause, and a benchmark left over from a limit turned off in Edit.
+    #[test]
+    fn valid_legs_load_exactly_as_saved() {
+        let path = std::env::temp_dir().join(format!("pf-markets-{}.json", uuid::Uuid::new_v4()));
+        let mut with_limit = leg("a", "1", dec!(0.02));
+        with_limit.max_volatility = Some(dec!(0.03));
+        with_limit.benchmark_bid = Some(dec!(0.40));
+        let mut limit_off = leg("c", "3", dec!(0.02));
+        limit_off.benchmark_bid = Some(dec!(0.40));
+        let legs = [with_limit, leg("b", "2", dec!(0.02)), limit_off];
+        save_markets(&path, &legs).unwrap();
+        let loaded = load_markets(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        assert_eq!(serde_json::to_string(&loaded).unwrap(), serde_json::to_string(&legs).unwrap());
+    }
 }

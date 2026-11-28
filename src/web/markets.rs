@@ -1824,8 +1824,11 @@ pub async fn edit_submit(
             return fail(e).await;
         }
     }
-    // A new auto-pause threshold is measured from today's best bid.
-    let new_benchmark = if max_volatility.is_some() && max_volatility != leg.max_volatility {
+    // A new auto-pause threshold is measured from today's best bid, as is one
+    // that has no benchmark to measure from (a leg loaded paused for it).
+    let needs_benchmark =
+        max_volatility.is_some() && (max_volatility != leg.max_volatility || leg.benchmark_bid.is_none());
+    let new_benchmark = if needs_benchmark {
         match best_bid_now(&state, &leg.token_id).await {
             Some(bb) => Some(bb),
             None => {

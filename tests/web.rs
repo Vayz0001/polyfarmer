@@ -2212,6 +2212,27 @@ async fn an_auto_pause_limit_without_a_benchmark_resumes_only_after_edit() {
     assert_eq!((saved[0].paused, saved[0].benchmark_bid), (false, Some(dec!(0.40))), "{saved:?}");
 }
 
+/// An Edit that keeps a leg's limit keeps the benchmark it measures from.
+#[tokio::test]
+async fn an_edit_keeping_the_auto_pause_limit_keeps_its_benchmark() {
+    use polyfarmer::types::OrderStatus;
+    use rust_decimal_macros::dec;
+    let (app, pw, engine, _, state) = app_state_with_leg(OrderStatus::Idle);
+    seed_book_and_min(&state, "123", dec!(0.40), dec!(5)).await;
+    {
+        let mut s = engine.write().await;
+        s.configs[0].max_volatility = Some(dec!(0.05));
+        s.configs[0].benchmark_bid = Some(dec!(0.20));
+    }
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    let edit =
+        format!("csrf={csrf}&order_size=60&distance_cents=2&min_depth_usd=500&max_volatility_cents=5&expires_in=keep");
+    let (status, out) = post_form(&app, &cookie, "/markets/mar_leg/edit", edit).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    let leg = leg_of(&*engine.read().await, "mar_leg").clone();
+    assert_eq!((leg.order_size, leg.benchmark_bid), (dec!(60), Some(dec!(0.20))), "saved, benchmark kept");
+}
+
 // ── Edit and Polymarket's minimum order ─────────────────────────────────────
 
 /// An edit of a leg to `size` dollars, `distance` cents and `depth` dollars ahead.
