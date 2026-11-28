@@ -1,5 +1,6 @@
 use crate::types::{Alert, MarketConfig};
 use eyre::Result;
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -29,6 +30,7 @@ fn load_markets_inner(path: &Path) -> Result<Vec<MarketConfig>> {
         return Ok(Vec::new());
     }
     let mut configs: Vec<MarketConfig> = serde_json::from_str(&raw)?;
+    separate_duplicate_ids(&mut configs);
     // An invalid leg is kept, paused, never dropped: dropping it would delete it
     // from the file at the next save and lose track of any order it has resting.
     // The engine never quotes a paused leg; Resume refuses until it is fixed.
@@ -39,6 +41,32 @@ fn load_markets_inner(path: &Path) -> Result<Vec<MarketConfig>> {
         }
     }
     Ok(configs)
+}
+
+/// Gives every leg after the first with an id already used a new id
+/// (`<id>-dup<n>`, unused by any leg) and pauses it. Legs sharing an id would
+/// share one order status and place attempt, and Remove of one would remove
+/// them all. The copy is kept, not dropped, like any other leg with a problem.
+fn separate_duplicate_ids(configs: &mut [MarketConfig]) {
+    let mut taken: HashSet<String> = configs.iter().map(|c| c.id.clone()).collect();
+    let mut seen = HashSet::new();
+    for c in configs.iter_mut() {
+        if seen.insert(c.id.clone()) {
+            continue;
+        }
+        let mut n: u64 = 2;
+        let new_id = loop {
+            let candidate = format!("{}-dup{n}", c.id);
+            if !taken.contains(&candidate) {
+                break candidate;
+            }
+            n = n.saturating_add(1);
+        };
+        tracing::warn!("Duplicate market id {} ({}), loaded paused as {new_id}", c.id, c.label);
+        taken.insert(new_id.clone());
+        c.id = new_id;
+        c.paused = true;
+    }
 }
 
 /// Write market configs back to disk atomically (temp + rename).
