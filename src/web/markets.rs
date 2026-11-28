@@ -1851,9 +1851,7 @@ pub async fn edit_submit(
         cfg.distance = distance;
         cfg.min_depth_between = min_depth;
         cfg.max_volatility = max_volatility;
-        if let Some(bb) = new_benchmark {
-            cfg.benchmark_bid = Some(bb);
-        }
+        cfg.benchmark_bid = edited_benchmark(&old, &leg, max_volatility, new_benchmark);
         if let Some(t) = expires_at {
             cfg.expires_at = t;
         }
@@ -1884,6 +1882,25 @@ pub async fn edit_submit(
     let mut resp = Html(String::new()).into_response();
     resp.headers_mut().insert("HX-Trigger", axum::http::HeaderValue::from_static(r#"{"pf-saved":"Changes saved"}"#));
     resp
+}
+
+/// The benchmark an Edit commits, given the leg as it is now under the lock
+/// (`live`), the leg it read before the lock (`snapshot`), its new limit and the
+/// best bid it sampled then (if any). A new limit always takes its sample. A
+/// sample taken only because the kept limit had no benchmark applies only if the
+/// leg still has that limit and still no benchmark: another Edit or a Resume
+/// may have started the limit meanwhile, from a newer best bid.
+fn edited_benchmark(
+    live: &MarketConfig,
+    snapshot: &MarketConfig,
+    new_limit: Option<Decimal>,
+    sampled: Option<Decimal>,
+) -> Option<Decimal> {
+    let still_unset = live.max_volatility == snapshot.max_volatility && live.benchmark_bid.is_none();
+    match sampled {
+        Some(bb) if new_limit != snapshot.max_volatility || still_unset => Some(bb),
+        _ => live.benchmark_bid,
+    }
 }
 
 // ── Remove / pause / resume ─────────────────────────────────────────────────
@@ -2656,6 +2673,52 @@ mod tests {
     fn browse_says_ended_for_listed_markets_past_their_end_date() {
         assert_eq!(browse_ends(Utc::now() - chrono::Duration::hours(1)), "ended");
         assert_eq!(browse_ends(Utc::now() + chrono::Duration::days(3) + chrono::Duration::minutes(5)), "3d 0h");
+    }
+
+    mod edit_benchmark {
+        use rust_decimal::Decimal;
+        use rust_decimal_macros::dec;
+
+        use super::super::edited_benchmark;
+        use crate::engine::test_support::leg;
+        use crate::types::MarketConfig;
+
+        fn with(limit: Option<Decimal>, benchmark: Option<Decimal>) -> MarketConfig {
+            MarketConfig { max_volatility: limit, benchmark_bid: benchmark, ..leg("a", dec!(0.01)) }
+        }
+
+        /// Edit A reads a leg with a 5¢ limit and no benchmark and samples 32¢.
+        /// Before it takes the lock, another Edit or a Resume starts the limit
+        /// from 40¢: A's older bid must not replace it, or the leg could pause
+        /// at once on a move that already happened.
+        #[test]
+        fn a_repair_does_not_overwrite_a_benchmark_set_meanwhile() {
+            let snapshot = with(Some(dec!(0.05)), None);
+            let live = with(Some(dec!(0.05)), Some(dec!(0.40)));
+            assert_eq!(edited_benchmark(&live, &snapshot, Some(dec!(0.05)), Some(dec!(0.32))), Some(dec!(0.40)));
+            // Meanwhile set to another limit, from 40¢: kept too.
+            let live = with(Some(dec!(0.03)), Some(dec!(0.40)));
+            assert_eq!(edited_benchmark(&live, &snapshot, Some(dec!(0.05)), Some(dec!(0.32))), Some(dec!(0.40)));
+        }
+
+        /// The leg still has the limit and no benchmark: the repair applies.
+        #[test]
+        fn a_repair_applies_to_a_leg_still_without_a_benchmark() {
+            let snapshot = with(Some(dec!(0.05)), None);
+            assert_eq!(edited_benchmark(&snapshot, &snapshot, Some(dec!(0.05)), Some(dec!(0.32))), Some(dec!(0.32)));
+        }
+
+        /// A changed limit takes its sampled bid, as before; no sample keeps
+        /// the leg's benchmark.
+        #[test]
+        fn a_changed_limit_takes_its_sample_and_no_sample_keeps_the_benchmark() {
+            let snapshot = with(None, Some(dec!(0.20)));
+            let live = with(None, Some(dec!(0.25)));
+            assert_eq!(edited_benchmark(&live, &snapshot, Some(dec!(0.05)), Some(dec!(0.32))), Some(dec!(0.32)));
+            assert_eq!(edited_benchmark(&live, &snapshot, None, None), Some(dec!(0.25)));
+            let kept = with(Some(dec!(0.05)), Some(dec!(0.20)));
+            assert_eq!(edited_benchmark(&kept, &kept, Some(dec!(0.05)), None), Some(dec!(0.20)));
+        }
     }
 
     mod remove {

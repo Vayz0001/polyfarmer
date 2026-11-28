@@ -1,6 +1,6 @@
 use crate::types::{Alert, MarketConfig};
 use eyre::Result;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -49,18 +49,19 @@ fn load_markets_inner(path: &Path) -> Result<Vec<MarketConfig>> {
 /// them all. The copy is kept, not dropped, like any other leg with a problem.
 fn separate_duplicate_ids(configs: &mut [MarketConfig]) {
     let mut taken: HashSet<String> = configs.iter().map(|c| c.id.clone()).collect();
-    let mut seen = HashSet::new();
+    // Per id seen so far, the next suffix to try: each candidate is tried once.
+    let mut next_suffix: HashMap<String, u64> = HashMap::new();
     for c in configs.iter_mut() {
-        if seen.insert(c.id.clone()) {
+        let Some(n) = next_suffix.get_mut(&c.id) else {
+            next_suffix.insert(c.id.clone(), 2);
             continue;
-        }
-        let mut n: u64 = 2;
+        };
         let new_id = loop {
             let candidate = format!("{}-dup{n}", c.id);
+            *n = n.saturating_add(1);
             if !taken.contains(&candidate) {
                 break candidate;
             }
-            n = n.saturating_add(1);
         };
         tracing::warn!("Duplicate market id {} ({}), loaded paused as {new_id}", c.id, c.label);
         taken.insert(new_id.clone());
