@@ -6,7 +6,7 @@ use crate::engine::placer::{self, OrderApi};
 use crate::engine::quoter::QuoteAction;
 use crate::engine::runner;
 use crate::types::{MarketConfig, OrderStatus, WsCommand, WsPriceChangeEvent};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -363,42 +363,8 @@ pub fn spawn(
                     }
 
                     Some(cmd) = cmd_rx.recv() => {
-                        match cmd {
-                            WsCommand::Subscribe(tokens) => {
-                                let new: Vec<String> = tokens.into_iter()
-                                    .filter(|t| !subscribed.contains(t))
-                                    .collect();
-                                if !new.is_empty() {
-                                    let msg = json!({
-                                        "assets_ids": new,
-                                        "operation": "subscribe",
-                                        "custom_feature_enabled": true
-                                    });
-                                    if write.send(Message::Text(msg.to_string().into())).await.is_err() {
-                                        break "subscribe send failed".to_string();
-                                    }
-                                    new.iter().for_each(|t| { subscribed.insert(t.clone()); });
-                                    info!("WS subscribed {} new tokens", new.len());
-                                }
-                            }
-                            WsCommand::Unsubscribe(tokens) => {
-                                let to_remove: Vec<String> = tokens.into_iter()
-                                    .filter(|t| subscribed.contains(t))
-                                    .collect();
-                                if !to_remove.is_empty() {
-                                    let msg = json!({ "assets_ids": to_remove, "operation": "unsubscribe" });
-                                    if write.send(Message::Text(msg.to_string().into())).await.is_err() {
-                                        break "unsubscribe send failed".to_string();
-                                    }
-                                    to_remove.iter().for_each(|t| { subscribed.remove(t); });
-                                    // Free book memory and snapshot state for removed tokens
-                                    let mut s = state.write().await;
-                                    for token in &to_remove {
-                                        s.books.remove(token);
-                                        s.snapshotted.remove(token);
-                                    }
-                                }
-                            }
+                        if let Err(reason) = apply_command(cmd, &mut subscribed, &mut write, &state).await {
+                            break reason;
                         }
                     }
 
@@ -500,6 +466,61 @@ pub fn spawn(
             tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
         }
     });
+}
+
+/// Carry out one Subscribe/Unsubscribe from the dashboard on this connection.
+/// `subscribed` is what the connection has subscribed to so far. `Err` says why
+/// the connection is broken.
+pub(crate) async fn apply_command<S: Sink<Message> + Unpin>(
+    cmd: WsCommand,
+    subscribed: &mut HashSet<String>,
+    write: &mut S,
+    state: &RwLock<AppState>,
+) -> Result<(), String> {
+    match cmd {
+        WsCommand::Subscribe(tokens) => {
+            let new: Vec<String> = tokens.into_iter().filter(|t| !subscribed.contains(t)).collect();
+            if !new.is_empty() {
+                let msg = json!({
+                    "assets_ids": new,
+                    "operation": "subscribe",
+                    "custom_feature_enabled": true
+                });
+                if write.send(Message::Text(msg.to_string().into())).await.is_err() {
+                    return Err("subscribe send failed".to_string());
+                }
+                new.iter().for_each(|t| {
+                    subscribed.insert(t.clone());
+                });
+                info!("WS subscribed {} new tokens", new.len());
+            }
+        }
+        WsCommand::Unsubscribe(tokens) => {
+            // A Remove works out its tokens before it sends them, so a Start on
+            // the same token can reach us first (its Subscribe a no-op). Only a
+            // token no leg farms now is dropped. A Start after this read sends
+            // its Subscribe after it, which re-subscribes the token.
+            let farmed = state.read().await.farmed_tokens();
+            let to_remove: Vec<String> =
+                tokens.into_iter().filter(|t| subscribed.contains(t) && !farmed.contains(t)).collect();
+            if !to_remove.is_empty() {
+                let msg = json!({ "assets_ids": to_remove, "operation": "unsubscribe" });
+                if write.send(Message::Text(msg.to_string().into())).await.is_err() {
+                    return Err("unsubscribe send failed".to_string());
+                }
+                to_remove.iter().for_each(|t| {
+                    subscribed.remove(t);
+                });
+                // Free book memory and snapshot state for removed tokens
+                let mut s = state.write().await;
+                for token in &to_remove {
+                    s.books.remove(token);
+                    s.snapshotted.remove(token);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// After a reconnect's bulk cancel of `requested`, given the ones still open.
