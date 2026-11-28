@@ -2009,8 +2009,9 @@ pub async fn remove_market(
 /// token: this check isn't atomic with the delete, so two removes at once
 /// could each see the other's leg. It needn't be for the phase: Running is
 /// never left once reached. A leg whose token the check can't list waits for
-/// nothing: it can't hold an order, and it makes every start fail, so Remove
-/// is the way out. With no wallet saved there is no account to check.
+/// nothing: it can't hold an order, and an unparseable one makes every start
+/// fail, so Remove is the way out. With no wallet saved there is no account to
+/// check.
 async fn startup_check_pending(state: &WebState, id: &str) -> bool {
     let (running, listed) = {
         let s = state.engine.read().await;
