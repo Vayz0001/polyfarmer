@@ -79,6 +79,10 @@ anything may change between releases.
 - **A failed save on Pause or Resume leaves the legs exactly as they were.** It used to drop a leg's retry delay and
   "No balance" hold even though the pause or resume itself was undone, and a group failing part-way left earlier legs
   changed.
+- **Remove waits until the bot has checked for orders left from its last run.** Right after a restart, removing the last
+  leg on a token took that token out of the startup check, so an order the previous run left resting there was never
+  found or cancelled. Remove now says the bot is still checking and changes nothing until it is Running. A leg whose
+  token id isn't a valid Polymarket token can still be removed, since it can't hold an order.
 
 ## [0.1.1] - 2026-11-27
 

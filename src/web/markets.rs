@@ -1981,6 +1981,10 @@ pub async fn remove_market(
     if !verify_csrf(&session, &form.csrf).await {
         return reply(&state, &session, &form.view, Some("Invalid session — reload the page.".into())).await;
     }
+    if startup_check_pending(&state, &id).await {
+        let flash = "The bot is still checking for orders left from its last run — try again in a moment.";
+        return reply(&state, &session, &form.view, Some(flash.into())).await;
+    }
     // Set once at boot and never cleared, so one read serves the whole remove.
     let handle = state.engine_handle.get().await;
     match remove_leg(&state.engine, handle.as_ref().map(|(executor, _)| executor.as_ref()), &id).await {
@@ -1995,6 +1999,34 @@ pub async fn remove_market(
             reply(&state, &session, &form.view, None).await
         }
     }
+}
+
+/// Whether removing leg `id` must wait: a wallet is saved but this run's
+/// startup check for orders left by the last run hasn't succeeded yet. Until
+/// it has, a leg reads Idle only because nothing was checked, and the check
+/// lists open orders only on the tokens the legs farm: removing one could hide
+/// an order the last run left. Every such leg waits, not just the last on its
+/// token: this check isn't atomic with the delete, so two removes at once
+/// could each see the other's leg. It needn't be for the phase: Running is
+/// never left once reached. A leg whose token the check can't list waits for
+/// nothing: it can't hold an order, and an unparseable one makes every start
+/// fail, so Remove is the way out. With no wallet saved there is no account to
+/// check.
+async fn startup_check_pending(state: &WebState, id: &str) -> bool {
+    let (running, listed) = {
+        let s = state.engine.read().await;
+        let listed = s.configs.iter().any(|c| c.id == id && startup_check_lists(&c.token_id));
+        (s.engine_phase == EnginePhase::Running, listed)
+    };
+    !running && listed && state.store.has_wallet()
+}
+
+/// Whether the startup check lists open orders on `token_id`: it leaves out
+/// an empty id (`AppState::farmed_tokens`) and parses the rest as the order
+/// library's token number (`Executor::fetch_open_order_ids`), failing on any
+/// it can't.
+fn startup_check_lists(token_id: &str) -> bool {
+    !token_id.is_empty() && token_id.parse::<alloy::primitives::U256>().is_ok()
 }
 
 /// What a remove came to.
