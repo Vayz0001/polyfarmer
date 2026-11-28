@@ -101,6 +101,11 @@ impl MarketConfig {
         if self.min_depth_between < Decimal::ZERO {
             return Some(format!("min_depth_between must be >= 0, got {}", self.min_depth_between));
         }
+        // Auto-pause measures the best bid's move from the benchmark: without
+        // one the limit never trips, and the leg would trade unguarded.
+        if self.max_volatility.is_some() && self.benchmark_bid.is_none() {
+            return Some("auto-pause is set but has no starting best bid to measure from".into());
+        }
         None
     }
 }

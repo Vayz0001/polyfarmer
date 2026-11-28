@@ -1,5 +1,6 @@
 use crate::types::{Alert, MarketConfig};
 use eyre::Result;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -29,6 +30,7 @@ fn load_markets_inner(path: &Path) -> Result<Vec<MarketConfig>> {
         return Ok(Vec::new());
     }
     let mut configs: Vec<MarketConfig> = serde_json::from_str(&raw)?;
+    separate_duplicate_ids(&mut configs);
     // An invalid leg is kept, paused, never dropped: dropping it would delete it
     // from the file at the next save and lose track of any order it has resting.
     // The engine never quotes a paused leg; Resume refuses until it is fixed.
@@ -39,6 +41,33 @@ fn load_markets_inner(path: &Path) -> Result<Vec<MarketConfig>> {
         }
     }
     Ok(configs)
+}
+
+/// Gives every leg after the first with an id already used a new id
+/// (`<id>-dup<n>`, unused by any leg) and pauses it. Legs sharing an id would
+/// share one order status and place attempt, and Remove of one would remove
+/// them all. The copy is kept, not dropped, like any other leg with a problem.
+fn separate_duplicate_ids(configs: &mut [MarketConfig]) {
+    let mut taken: HashSet<String> = configs.iter().map(|c| c.id.clone()).collect();
+    // Per id seen so far, the next suffix to try: each candidate is tried once.
+    let mut next_suffix: HashMap<String, u64> = HashMap::new();
+    for c in configs.iter_mut() {
+        let Some(n) = next_suffix.get_mut(&c.id) else {
+            next_suffix.insert(c.id.clone(), 2);
+            continue;
+        };
+        let new_id = loop {
+            let candidate = format!("{}-dup{n}", c.id);
+            *n = n.saturating_add(1);
+            if !taken.contains(&candidate) {
+                break candidate;
+            }
+        };
+        tracing::warn!("Duplicate market id {} ({}), loaded paused as {new_id}", c.id, c.label);
+        taken.insert(new_id.clone());
+        c.id = new_id;
+        c.paused = true;
+    }
 }
 
 /// Write market configs back to disk atomically (temp + rename).
@@ -263,5 +292,67 @@ mod load_tests {
         assert!(!loaded[0].paused, "a valid leg is untouched");
         assert!(loaded[1].paused, "the invalid leg is paused");
         assert_eq!(loaded[1].distance, dec!(0), "its values are kept as they were, for Edit to fix");
+    }
+
+    /// Auto-pause trips on the best bid's move from the benchmark: a saved
+    /// limit without one would never trip, so the leg is loaded paused and says why.
+    #[test]
+    fn an_auto_pause_limit_without_a_benchmark_is_loaded_paused() {
+        let path = std::env::temp_dir().join(format!("pf-markets-{}.json", uuid::Uuid::new_v4()));
+        let mut no_benchmark = leg("vol", "123", dec!(0.02));
+        no_benchmark.max_volatility = Some(dec!(0.03));
+        save_markets(&path, &[no_benchmark]).unwrap();
+        let loaded = load_markets(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        assert!(loaded[0].paused, "a limit that can never trip doesn't trade");
+        assert_eq!(
+            loaded[0].describe_problem().as_deref(),
+            Some(
+                "Le Pen (YES): auto-pause is set but has no starting best bid to measure from. Fix it in Edit, or \
+                 remove it."
+            )
+        );
+        assert_eq!(loaded[0].max_volatility, Some(dec!(0.03)), "kept as it was");
+    }
+
+    /// Valid legs load exactly as saved: auto-pause with its benchmark, no
+    /// auto-pause, and a benchmark left over from a limit turned off in Edit.
+    #[test]
+    fn valid_legs_load_exactly_as_saved() {
+        let path = std::env::temp_dir().join(format!("pf-markets-{}.json", uuid::Uuid::new_v4()));
+        let mut with_limit = leg("a", "1", dec!(0.02));
+        with_limit.max_volatility = Some(dec!(0.03));
+        with_limit.benchmark_bid = Some(dec!(0.40));
+        let mut limit_off = leg("c", "3", dec!(0.02));
+        limit_off.benchmark_bid = Some(dec!(0.40));
+        let legs = [with_limit, leg("b", "2", dec!(0.02)), limit_off];
+        save_markets(&path, &legs).unwrap();
+        let loaded = load_markets(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        assert_eq!(serde_json::to_string(&loaded).unwrap(), serde_json::to_string(&legs).unwrap());
+    }
+
+    /// Legs sharing an id would share one order status and attempt, and Remove
+    /// of one would remove them all. Each is kept: the first as it was, every
+    /// later one paused under a new id that no other leg has.
+    #[test]
+    fn legs_sharing_an_id_are_kept_apart_and_the_copies_paused() {
+        let path = std::env::temp_dir().join(format!("pf-markets-{}.json", uuid::Uuid::new_v4()));
+        let legs = [
+            leg("dup", "1", dec!(0.02)),
+            leg("dup", "2", dec!(0.02)),
+            leg("dup-dup2", "3", dec!(0.02)),
+            leg("dup", "4", dec!(0.02)),
+        ];
+        save_markets(&path, &legs).unwrap();
+        let loaded = load_markets(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        let got: Vec<(&str, &str, bool)> =
+            loaded.iter().map(|c| (c.id.as_str(), c.token_id.as_str(), c.paused)).collect();
+        assert_eq!(
+            got,
+            [("dup", "1", false), ("dup-dup3", "2", true), ("dup-dup2", "3", false), ("dup-dup4", "4", true)],
+            "all kept in file order, ids unique, copies paused"
+        );
     }
 }

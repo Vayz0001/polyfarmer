@@ -67,6 +67,12 @@ anything may change between releases.
   SDK uses 0.13, so the bot builds both. No dependency changed.
 - **A Gamma lookup that never answers no longer freezes a market's dashboard data.** Market and event lookups now give
   up after 10 seconds. Before, a hung background refresh kept that market's zone and data stale until a restart.
+- **A saved leg whose auto-pause could never trigger now loads paused and says why.** A leg in `markets.json` with an
+  auto-pause limit but no starting best bid to measure from used to trade without that protection. It now loads paused;
+  Edit repairs it by starting the limit from today's best bid (and refuses if the leg changed meanwhile, so a newer
+  setting is never overwritten).
+- **Legs that share an id in `markets.json` are kept apart.** They used to share one order status, and Remove deleted all
+  of them. Each later copy now gets its own id and loads paused.
 
 ## [0.1.1] - 2026-11-27
 
