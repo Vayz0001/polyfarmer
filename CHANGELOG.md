@@ -86,6 +86,11 @@ anything may change between releases.
 - **Removing and starting a market on the same token at once no longer cuts off its prices.** A late "stop watching this
   token" from the Remove could arrive after the Start, leaving the new leg with no order book, so its order was never
   repriced, depth-checked or pulled. The feed now keeps a token subscribed while any leg farms it.
+- **An order with too little depth ahead is cancelled at once when the best bid moves into it.** The bot used to move
+  such an order lower whenever the new price had enough depth, without checking the order itself, and that move could
+  be put off (heartbeat lost, a tick-size lookup failing, a re-peg backing off), leaving an order with less than your
+  minimum of other people's bids ahead on the book. It is now cancelled straight away, and the bot quotes again as soon
+  as Polymarket confirms the cancel. Activity shows "Order cancelled" then "Order placed" for this, not "Order replaced".
 
 ## [0.1.1] - 2026-11-27
 
