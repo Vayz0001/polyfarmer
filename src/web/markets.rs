@@ -1981,6 +1981,10 @@ pub async fn remove_market(
     if !verify_csrf(&session, &form.csrf).await {
         return reply(&state, &session, &form.view, Some("Invalid session — reload the page.".into())).await;
     }
+    if startup_check_pending(&state).await {
+        let flash = "The bot is still checking for orders left from its last run — try again in a moment.";
+        return reply(&state, &session, &form.view, Some(flash.into())).await;
+    }
     // Set once at boot and never cleared, so one read serves the whole remove.
     let handle = state.engine_handle.get().await;
     match remove_leg(&state.engine, handle.as_ref().map(|(executor, _)| executor.as_ref()), &id).await {
@@ -1995,6 +1999,19 @@ pub async fn remove_market(
             reply(&state, &session, &form.view, None).await
         }
     }
+}
+
+/// Whether a wallet is saved but this run's startup check for orders left by
+/// the last run hasn't succeeded yet. Until it has, a leg reads Idle only
+/// because nothing was checked, and the check lists open orders only on the
+/// tokens the legs farm: removing one could hide an order the last run left.
+/// Every Remove is refused, not just the last leg on a token: this check isn't
+/// atomic with the delete, so two removes at once could each see the other's
+/// leg. It needn't be for the phase: Running is never left once reached. With
+/// no wallet saved there is no account to check, and Remove works as before.
+async fn startup_check_pending(state: &WebState) -> bool {
+    let running = state.engine.read().await.engine_phase == EnginePhase::Running;
+    !running && state.store.has_wallet()
 }
 
 /// What a remove came to.

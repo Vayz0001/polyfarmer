@@ -1307,6 +1307,23 @@ async fn remove_before_the_startup_check_is_refused_and_keeps_the_token_checked(
     }
 }
 
+/// Once the startup check has run, Remove of a leg with no order removes it
+/// in one go, as it always has.
+#[tokio::test]
+async fn remove_after_the_startup_check_removes_the_leg_as_before() {
+    use polyfarmer::types::{EnginePhase, OrderStatus};
+    let (app, pw, engine, markets_file, state) = app_state_with_leg(OrderStatus::Idle);
+    state.store.set_wallet(&format!("0x{}", "11".repeat(32)), "0x0000000000000000000000000000000000000001").unwrap();
+    engine.write().await.engine_phase = EnginePhase::Running;
+    let (body, trigger) = post_remove(&app, &pw).await;
+    assert!(!body.contains("Will the test pass?") && !body.contains("still checking"), "{body}");
+    assert_eq!(trigger, None, "no error toast on success");
+    let s = engine.read().await;
+    assert!(s.configs.is_empty() && !s.order_status.contains_key("mar_leg"));
+    let saved = std::fs::read_to_string(markets_file).unwrap();
+    assert!(!saved.contains("mar_leg"), "{saved}");
+}
+
 /// Resume after an auto-pause restarts the limit from today's best bid, so
 /// the leg quotes again instead of sitting over its old limit. A leg that
 /// wasn't paused, or has no limit, keeps its reference.
