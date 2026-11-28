@@ -2100,6 +2100,41 @@ async fn pause_both_stops_every_leg_before_the_engine_can_act() {
     assert!(saved.iter().all(|c| c.paused), "both legs paused: {saved:?}");
 }
 
+/// If saving fails, Pause both and Resume both change neither leg.
+#[tokio::test]
+async fn a_failed_save_changes_neither_leg_of_a_group() {
+    use polyfarmer::types::OrderStatus;
+    use rust_decimal_macros::dec;
+    let live = OrderStatus::Live { order_id: "ord-yes".into(), price: dec!(0.3) };
+    let (app, pw, engine, markets_file) = app_with_leg(live.clone());
+    {
+        let mut s = engine.write().await;
+        let mut no = s.configs[0].clone();
+        no.id = "mar_no".into();
+        no.token_id = "456".into();
+        s.configs.push(no);
+        s.order_status.insert("mar_no".into(), OrderStatus::Idle);
+        // A directory where the file should be: every save fails.
+        std::fs::create_dir_all(markets_file.with_extension("dir")).unwrap();
+        s.markets_file = markets_file.with_extension("dir");
+    }
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    let (_, body) = post_form(&app, &cookie, "/markets/group/0xabc/pause", format!("csrf={csrf}")).await;
+    assert!(body.contains("Failed to save"), "{body}");
+    {
+        let s = engine.read().await;
+        assert!(s.configs.iter().all(|c| !c.paused), "neither paused");
+        assert_eq!(s.order_status.get("mar_leg"), Some(&live), "its order not claimed");
+    }
+    {
+        let mut s = engine.write().await;
+        s.configs.iter_mut().for_each(|c| c.paused = true);
+    }
+    let (_, body) = post_form(&app, &cookie, "/markets/group/0xabc/resume", format!("csrf={csrf}")).await;
+    assert!(body.contains("Failed to save"), "{body}");
+    assert!(engine.read().await.configs.iter().all(|c| c.paused), "neither resumed");
+}
+
 /// A dashboard pause and an engine auto-pause of another leg at the same
 /// moment: both pauses end up in markets.json, not just the dashboard's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
