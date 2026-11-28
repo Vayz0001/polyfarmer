@@ -1274,25 +1274,9 @@ pub async fn start_farming(
         Err(e) => return render_start_error(&e),
     };
 
-    let new_token_ids: Vec<String> = new_configs.iter().map(|c| c.token_id.clone()).collect();
-    let newly_subscribed = {
-        let mut s = state.engine.write().await;
-        let newly_subscribed: Vec<String> =
-            new_token_ids.iter().filter(|t| !s.configs.iter().any(|c| &c.token_id == *t)).cloned().collect();
-        for cfg in &new_configs {
-            s.order_status.insert(cfg.id.clone(), OrderStatus::Idle);
-        }
-        s.configs.extend(new_configs.iter().cloned());
-        if let Err(e) = save_configs(&mut s) {
-            // Roll back so disk and memory never diverge.
-            let new_ids: Vec<&str> = new_configs.iter().map(|c| c.id.as_str()).collect();
-            s.configs.retain(|c| !new_ids.contains(&c.id.as_str()));
-            for cfg in &new_configs {
-                s.order_status.remove(&cfg.id);
-            }
-            return render_start_error(&format!("Failed to save markets.json: {e}"));
-        }
-        newly_subscribed
+    let newly_subscribed = match add_legs(&state.engine, &new_configs).await {
+        Ok(tokens) => tokens,
+        Err(e) => return render_start_error(&format!("Failed to save markets.json: {e}")),
     };
 
     if !newly_subscribed.is_empty() {
@@ -1306,6 +1290,32 @@ pub async fn start_farming(
     let mut resp = Html(String::new()).into_response();
     resp.headers_mut().insert("HX-Redirect", axum::http::HeaderValue::from_static("/markets"));
     resp
+}
+
+/// Add a Start's legs, Idle, and save them; if the save fails nothing is
+/// added, so disk and memory never diverge. Returns the legs' tokens that no
+/// leg farmed before: the ones the feed must subscribe to.
+async fn add_legs(engine: &RwLock<AppState>, new_configs: &[MarketConfig]) -> eyre::Result<Vec<String>> {
+    let mut s = engine.write().await;
+    let newly_subscribed: Vec<String> = new_configs
+        .iter()
+        .map(|c| &c.token_id)
+        .filter(|t| !s.configs.iter().any(|c| &c.token_id == *t))
+        .cloned()
+        .collect();
+    for cfg in new_configs {
+        s.order_status.insert(cfg.id.clone(), OrderStatus::Idle);
+    }
+    s.configs.extend(new_configs.iter().cloned());
+    if let Err(e) = save_configs(&mut s) {
+        let new_ids: Vec<&str> = new_configs.iter().map(|c| c.id.as_str()).collect();
+        s.configs.retain(|c| !new_ids.contains(&c.id.as_str()));
+        for cfg in new_configs {
+            s.order_status.remove(&cfg.id);
+        }
+        return Err(e);
+    }
+    Ok(newly_subscribed)
 }
 
 fn new_config_id() -> String {
