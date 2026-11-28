@@ -1442,6 +1442,34 @@ async fn a_failed_save_keeps_the_legs_retry_and_balance_guards() {
     }
 }
 
+/// A saved pause replaces the "No balance" hold; a saved resume starts afresh,
+/// with no retry back-off, failure count or pair back-off.
+#[tokio::test]
+async fn a_saved_pause_or_resume_clears_the_guards_it_replaces() {
+    use polyfarmer::types::OrderStatus;
+    let (app, pw, engine, _) = app_with_leg(OrderStatus::Idle);
+    let later = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
+    {
+        let mut s = engine.write().await;
+        s.low_balance_paused.insert("mar_leg".into());
+        s.low_balance_since.insert("mar_leg".into(), std::time::Instant::now());
+        s.place_retry_at.insert("mar_leg".into(), later);
+        s.place_failures.insert("mar_leg".into(), 3);
+        s.pair_retry_at.insert("mar_leg".into(), later);
+    }
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    post_form(&app, &cookie, "/markets/mar_leg/pause", format!("csrf={csrf}")).await;
+    {
+        let s = engine.read().await;
+        assert!(s.configs[0].paused && s.low_balance_paused.is_empty() && s.low_balance_since.is_empty());
+        assert!(s.place_retry_at.contains_key("mar_leg"), "a pause keeps the retry back-off");
+    }
+    post_form(&app, &cookie, "/markets/mar_leg/resume", format!("csrf={csrf}")).await;
+    let s = engine.read().await;
+    assert!(!s.configs[0].paused);
+    assert!(s.place_retry_at.is_empty() && s.place_failures.is_empty() && s.pair_retry_at.is_empty());
+}
+
 /// The safeguards use one set of names: Depth ahead, Auto-pause, Expires.
 #[tokio::test]
 async fn safeguards_use_the_same_names_everywhere() {

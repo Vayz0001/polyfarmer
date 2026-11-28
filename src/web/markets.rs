@@ -2196,19 +2196,6 @@ async fn set_paused(state: &WebState, id: &str, pausing: bool, restart_from: Opt
             c.benchmark_bid = Some(bb);
         }
         c.paused = pausing;
-        // A manual pause or resume replaces the "No balance" pause and its retry clock.
-        s.low_balance_paused.remove(id);
-        s.low_balance_since.remove(id);
-        if !pausing {
-            // Resuming is a fresh start: no leftover retry delay or failure count,
-            // nor the two-sided rule's back-off (engine::pairing).
-            s.place_retry_at.remove(id);
-            s.place_failures.remove(id);
-            s.place_outage.remove(id);
-            s.pair_retry_at.remove(id);
-            s.pair_pulls.remove(id);
-            s.pair_alone_since.remove(id);
-        }
         // Pausing settles whatever the leg holds once saved (cancel_leg_order):
         // a live order, or a placement still in flight.
         let order_to_cancel = pausing.then_some(());
@@ -2222,6 +2209,20 @@ async fn set_paused(state: &WebState, id: &str, pausing: bool, restart_from: Opt
                 }
             }
             return Err(format!("Failed to save: {e}"));
+        }
+        // Only once saved: a failed save leaves the leg as it was, guards included.
+        // A manual pause or resume replaces the "No balance" pause and its retry clock.
+        s.low_balance_paused.remove(id);
+        s.low_balance_since.remove(id);
+        if !pausing {
+            // Resuming is a fresh start: no leftover retry delay or failure count,
+            // nor the two-sided rule's back-off (engine::pairing).
+            s.place_retry_at.remove(id);
+            s.place_failures.remove(id);
+            s.place_outage.remove(id);
+            s.pair_retry_at.remove(id);
+            s.pair_pulls.remove(id);
+            s.pair_alone_since.remove(id);
         }
         order_to_cancel
     };
