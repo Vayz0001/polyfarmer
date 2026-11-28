@@ -1840,38 +1840,11 @@ pub async fn edit_submit(
         None
     };
 
-    let requote_order = {
-        let mut s = state.engine.write().await;
-        let Some(cfg) = s.configs.iter_mut().find(|c| c.id == id) else {
-            drop(s);
-            return fail("This market leg no longer exists.".into()).await;
-        };
-        let old = cfg.clone();
-        cfg.order_size = order_size;
-        cfg.distance = distance;
-        cfg.min_depth_between = min_depth;
-        cfg.max_volatility = max_volatility;
-        cfg.benchmark_bid = edited_benchmark(&old, &leg, max_volatility, new_benchmark);
-        if let Some(t) = expires_at {
-            cfg.expires_at = t;
-        }
-        if let Err(e) = cfg.validate() {
-            *cfg = old;
-            drop(s);
-            return fail(e).await;
-        }
-        let quote_changed = old.order_size != order_size || old.distance != distance;
-        // Size or distance changed: settle whatever the leg holds once saved — a
-        // live order, or one still being placed with the old settings.
-        let requote = quote_changed.then_some(());
-        if let Err(e) = save_configs(&mut s) {
-            if let Some(cfg) = s.configs.iter_mut().find(|c| c.id == id) {
-                *cfg = old;
-            }
-            drop(s);
-            return fail(format!("Failed to save markets.json: {e}")).await;
-        }
-        requote
+    let values = EditValues { order_size, distance, min_depth, max_volatility, expires_at, new_benchmark };
+    let committed = commit_edit(&mut *state.engine.write().await, &id, &leg, &values);
+    let requote_order = match committed {
+        Ok(requote) => requote,
+        Err(e) => return fail(e).await,
     };
 
     if requote_order.is_some() {
@@ -1884,23 +1857,60 @@ pub async fn edit_submit(
     resp
 }
 
-/// The benchmark an Edit commits, given the leg as it is now under the lock
-/// (`live`), the leg it read before the lock (`snapshot`), its new limit and the
-/// best bid it sampled then (if any). A new limit always takes its sample. A
-/// sample taken only because the kept limit had no benchmark applies only if the
-/// leg still has that limit and still no benchmark: another Edit or a Resume
-/// may have started the limit meanwhile, from a newer best bid.
-fn edited_benchmark(
-    live: &MarketConfig,
-    snapshot: &MarketConfig,
-    new_limit: Option<Decimal>,
-    sampled: Option<Decimal>,
-) -> Option<Decimal> {
-    let still_unset = live.max_volatility == snapshot.max_volatility && live.benchmark_bid.is_none();
-    match sampled {
-        Some(bb) if new_limit != snapshot.max_volatility || still_unset => Some(bb),
-        _ => live.benchmark_bid,
+/// What an Edit saves: the form's values, and the best bid it sampled for the
+/// auto-pause benchmark, if any.
+struct EditValues {
+    order_size: Decimal,
+    distance: Decimal,
+    min_depth: Decimal,
+    max_volatility: Option<Decimal>,
+    expires_at: Option<chrono::DateTime<Utc>>,
+    new_benchmark: Option<Decimal>,
+}
+
+const EDIT_STALE: &str = "This leg changed while you were editing — reload and try again.";
+
+/// The commit of an Edit, under the engine's write lock: apply `v` to leg `id`,
+/// validate and save, or change nothing and say why. `snapshot` is the leg as
+/// the Edit read it before the lock. `Some(())` when the order's size or
+/// distance changed, so the leg's order must be settled.
+fn commit_edit(s: &mut AppState, id: &str, snapshot: &MarketConfig, v: &EditValues) -> Result<Option<()>, String> {
+    let Some(cfg) = s.configs.iter_mut().find(|c| c.id == id) else {
+        return Err("This market leg no longer exists.".into());
+    };
+    // A best bid sampled only because the kept limit had no benchmark (a
+    // repair) belongs to the leg as it was read. If another tab has since
+    // changed the limit or set a benchmark, saving would undo that change.
+    let repair = v.new_benchmark.is_some() && v.max_volatility == snapshot.max_volatility;
+    if repair && (cfg.max_volatility != snapshot.max_volatility || cfg.benchmark_bid != snapshot.benchmark_bid) {
+        return Err(EDIT_STALE.into());
     }
+    let old = cfg.clone();
+    cfg.order_size = v.order_size;
+    cfg.distance = v.distance;
+    cfg.min_depth_between = v.min_depth;
+    cfg.max_volatility = v.max_volatility;
+    if let Some(bb) = v.new_benchmark {
+        cfg.benchmark_bid = Some(bb);
+    }
+    if let Some(t) = v.expires_at {
+        cfg.expires_at = t;
+    }
+    if let Err(e) = cfg.validate() {
+        *cfg = old;
+        return Err(e);
+    }
+    let quote_changed = old.order_size != v.order_size || old.distance != v.distance;
+    // Size or distance changed: settle whatever the leg holds once saved — a
+    // live order, or one still being placed with the old settings.
+    let requote = quote_changed.then_some(());
+    if let Err(e) = save_configs(s) {
+        if let Some(cfg) = s.configs.iter_mut().find(|c| c.id == id) {
+            *cfg = old;
+        }
+        return Err(format!("Failed to save markets.json: {e}"));
+    }
+    Ok(requote)
 }
 
 // ── Remove / pause / resume ─────────────────────────────────────────────────
@@ -2675,49 +2685,80 @@ mod tests {
         assert_eq!(browse_ends(Utc::now() + chrono::Duration::days(3) + chrono::Duration::minutes(5)), "3d 0h");
     }
 
-    mod edit_benchmark {
+    mod commit_edit {
         use rust_decimal::Decimal;
         use rust_decimal_macros::dec;
 
-        use super::super::edited_benchmark;
+        use super::super::{commit_edit, EditValues, EDIT_STALE};
         use crate::engine::test_support::leg;
+        use crate::engine::ws_manager::AppState;
         use crate::types::MarketConfig;
 
         fn with(limit: Option<Decimal>, benchmark: Option<Decimal>) -> MarketConfig {
             MarketConfig { max_volatility: limit, benchmark_bid: benchmark, ..leg("a", dec!(0.01)) }
         }
 
-        /// Edit A reads a leg with a 5¢ limit and no benchmark and samples 32¢.
-        /// Before it takes the lock, another Edit or a Resume starts the limit
-        /// from 40¢: A's older bid must not replace it, or the leg could pause
-        /// at once on a move that already happened.
-        #[test]
-        fn a_repair_does_not_overwrite_a_benchmark_set_meanwhile() {
-            let snapshot = with(Some(dec!(0.05)), None);
-            let live = with(Some(dec!(0.05)), Some(dec!(0.40)));
-            assert_eq!(edited_benchmark(&live, &snapshot, Some(dec!(0.05)), Some(dec!(0.32))), Some(dec!(0.40)));
-            // Meanwhile set to another limit, from 40¢: kept too.
-            let live = with(Some(dec!(0.03)), Some(dec!(0.40)));
-            assert_eq!(edited_benchmark(&live, &snapshot, Some(dec!(0.05)), Some(dec!(0.32))), Some(dec!(0.40)));
+        /// The engine with `live` as its only leg, saving to a fresh file.
+        fn engine_with(live: MarketConfig) -> AppState {
+            let file = std::env::temp_dir().join(format!("pf-edit-{}.json", uuid::Uuid::new_v4()));
+            let mut s = AppState::new(file);
+            s.configs.push(live);
+            s
         }
 
-        /// The leg still has the limit and no benchmark: the repair applies.
-        #[test]
-        fn a_repair_applies_to_a_leg_still_without_a_benchmark() {
-            let snapshot = with(Some(dec!(0.05)), None);
-            assert_eq!(edited_benchmark(&snapshot, &snapshot, Some(dec!(0.05)), Some(dec!(0.32))), Some(dec!(0.32)));
+        /// An Edit of `snapshot` that keeps its values, with limit `limit` and
+        /// the best bid `sampled` for its benchmark.
+        fn edit(snapshot: &MarketConfig, limit: Option<Decimal>, sampled: Option<Decimal>) -> EditValues {
+            EditValues {
+                order_size: snapshot.order_size,
+                distance: snapshot.distance,
+                min_depth: snapshot.min_depth_between,
+                max_volatility: limit,
+                expires_at: None,
+                new_benchmark: sampled,
+            }
         }
 
-        /// A changed limit takes its sampled bid, as before; no sample keeps
-        /// the leg's benchmark.
+        /// A repair Edit read a 5¢ limit with no benchmark and sampled 32¢.
+        /// Before its commit another tab tightened the limit to 3¢ from 40¢,
+        /// turned it off, or started it from 40¢: the repair would undo that,
+        /// so it changes nothing and says why.
         #[test]
-        fn a_changed_limit_takes_its_sample_and_no_sample_keeps_the_benchmark() {
+        fn a_repair_of_a_leg_changed_meanwhile_is_refused() {
+            let snapshot = with(Some(dec!(0.05)), None);
+            for live in
+                [with(Some(dec!(0.03)), Some(dec!(0.40))), with(None, None), with(Some(dec!(0.05)), Some(dec!(0.40)))]
+            {
+                let mut s = engine_with(live.clone());
+                let got = commit_edit(&mut s, "a", &snapshot, &edit(&snapshot, Some(dec!(0.05)), Some(dec!(0.32))));
+                assert_eq!(got, Err(EDIT_STALE.to_string()), "{live:?}");
+                let unchanged = serde_json::to_string(&s.configs).unwrap() == serde_json::to_string(&[live]).unwrap();
+                assert!(unchanged && !s.markets_file.exists(), "nothing changed or saved");
+            }
+        }
+
+        /// The leg is as the repair read it: the sampled bid becomes its benchmark.
+        #[test]
+        fn a_repair_of_an_unchanged_leg_is_saved() {
+            let snapshot = with(Some(dec!(0.05)), None);
+            let mut s = engine_with(snapshot.clone());
+            let got = commit_edit(&mut s, "a", &snapshot, &edit(&snapshot, Some(dec!(0.05)), Some(dec!(0.32))));
+            assert_eq!(got, Ok(None));
+            assert_eq!((s.configs[0].max_volatility, s.configs[0].benchmark_bid), (Some(dec!(0.05)), Some(dec!(0.32))));
+            let saved = crate::storage::load_markets(&s.markets_file).unwrap();
+            let _ = std::fs::remove_file(&s.markets_file);
+            assert_eq!(saved[0].benchmark_bid, Some(dec!(0.32)), "saved");
+        }
+
+        /// A changed limit saves with its sample, whatever changed meanwhile, as before.
+        #[test]
+        fn a_changed_limit_is_saved_as_before() {
             let snapshot = with(None, Some(dec!(0.20)));
-            let live = with(None, Some(dec!(0.25)));
-            assert_eq!(edited_benchmark(&live, &snapshot, Some(dec!(0.05)), Some(dec!(0.32))), Some(dec!(0.32)));
-            assert_eq!(edited_benchmark(&live, &snapshot, None, None), Some(dec!(0.25)));
-            let kept = with(Some(dec!(0.05)), Some(dec!(0.20)));
-            assert_eq!(edited_benchmark(&kept, &kept, Some(dec!(0.05)), None), Some(dec!(0.20)));
+            let mut s = engine_with(with(Some(dec!(0.03)), Some(dec!(0.40))));
+            let got = commit_edit(&mut s, "a", &snapshot, &edit(&snapshot, Some(dec!(0.05)), Some(dec!(0.32))));
+            let _ = std::fs::remove_file(&s.markets_file);
+            assert_eq!(got, Ok(None));
+            assert_eq!((s.configs[0].max_volatility, s.configs[0].benchmark_bid), (Some(dec!(0.05)), Some(dec!(0.32))));
         }
     }
 
