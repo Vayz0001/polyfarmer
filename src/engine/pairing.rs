@@ -935,7 +935,7 @@ mod tests {
             s.books.insert("YES".into(), b);
             assert!(!matches!(
                 action_of(&all(&mut s, t0 + Duration::from_secs(secs)), "y"),
-                QuoteAction::Cancel { .. }
+                QuoteAction::Cancel { reason: CancelReason::OtherSideDown | CancelReason::OneSidedNotRewarded, .. }
             ));
         }
         s.books.insert("YES".into(), out());
@@ -1109,7 +1109,10 @@ mod tests {
         let mut s = state(dec!(100), dec!(100));
         live(&mut s, "y", dec!(0.95));
         live(&mut s, "n", dec!(0.03));
-        assert!(matches!(action_of(&all(&mut s, now), "y"), QuoteAction::Replace { .. }));
+        assert!(matches!(
+            action_of(&all(&mut s, now), "y"),
+            QuoteAction::Cancel { reason: CancelReason::DepthDropped, .. }
+        ));
     }
 
     #[test]
