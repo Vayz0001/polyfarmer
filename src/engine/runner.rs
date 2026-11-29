@@ -280,9 +280,9 @@ async fn deactivate<A: OrderApi>(
 
     // Mark Cancelling now, so later book events hold instead of alerting again.
     // Claim the decided order if the leg still holds it; otherwise settle what
-    // it holds now: an in-flight placement is freed (it sends nothing, or
-    // cancels its own order if its POST was already out), one that landed
-    // meanwhile is cancelled — never left untracked.
+    // it holds now: an in-flight placement is freed (it sends nothing, or, if
+    // already past its last check before sending, cancels its own order), one
+    // that landed meanwhile is cancelled — never left untracked.
     let target = {
         let mut s = state.write().await;
         match &order_id {
@@ -315,6 +315,12 @@ mod tests {
     /// Let the spawned placement/cancel tasks finish.
     async fn settle() {
         tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    /// Wait until a placement's tick read reaches the fake's tick gate. Fails
+    /// the test, rather than hanging it, if none does (say, a refused claim).
+    async fn tick_read_started(api: &Fake) {
+        let started = tokio::time::timeout(Duration::from_secs(5), api.tick_entered.notified()).await;
+        assert!(started.is_ok(), "no tick read reached the gate within 5 s: the placement never started");
     }
     async fn run(e: &Env, api: &Arc<Fake>, nudge: &Arc<Notify>, decisions: Vec<Decision>) {
         execute(decisions, api, &e.state, &e.alerter, nudge).await;
@@ -686,7 +692,7 @@ mod tests {
         let tick = Arc::new(Notify::new());
         *api.tick_gate.lock().unwrap() = Some(Arc::clone(&tick));
         execute(vec![d("a", QuoteAction::Place { price: dec!(0.20) })], &api, &e.state, &e.alerter, &n).await;
-        api.tick_entered.notified().await; // the tick read has started
+        tick_read_started(&api).await;
         assert!(matches!(e.state.read().await.order_status.get("a"), Some(OrderStatus::Placing { .. })));
         {
             let mut s = e.state.write().await;
@@ -764,7 +770,7 @@ mod tests {
         let tick = Arc::new(Notify::new());
         *api.tick_gate.lock().unwrap() = Some(Arc::clone(&tick));
         execute(vec![d("b", QuoteAction::Place { price: dec!(0.20) })], &api, &e.state, &e.alerter, &n).await;
-        api.tick_entered.notified().await;
+        tick_read_started(&api).await;
         *api.tick_gate.lock().unwrap() = None; // a's tick read is quick
         api.script(Err("Internal: error sending request"));
         run(&e, &api, &n, vec![d("a", QuoteAction::Place { price: dec!(0.21) })]).await;
@@ -789,7 +795,7 @@ mod tests {
         let tick = Arc::new(Notify::new());
         *api.tick_gate.lock().unwrap() = Some(Arc::clone(&tick));
         execute(vec![d("a", QuoteAction::Place { price: dec!(0.20) })], &api, &e.state, &e.alerter, &n).await;
-        api.tick_entered.notified().await; // the tick read has started
+        tick_read_started(&api).await;
         e.state.write().await.configs[1].paused = true;
         tick.notify_one();
         settle().await;

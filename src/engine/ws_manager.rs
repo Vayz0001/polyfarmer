@@ -146,9 +146,9 @@ pub struct AppState {
     pub stopping: bool,
     /// Placement calls still out (`placer::run_place`), whether or not their
     /// leg still waits for them: one whose leg was released meanwhile (paused,
-    /// expired, removed) sends nothing if its POST isn't out yet, and otherwise
-    /// gets an order back and cancels it. Shutdown waits for them
-    /// (`app::settle_placements`). Kept by `placer::InFlight`.
+    /// expired, removed) sends nothing if that came before its last check before
+    /// sending, and otherwise gets an order back and cancels it. Shutdown waits
+    /// for them (`app::settle_placements`). Kept by `placer::InFlight`.
     pub placements_in_flight: Arc<std::sync::atomic::AtomicUsize>,
     /// Tokens whose open orders must be checked before any leg on them places
     /// again: a placement there failed in a way that leaves it unclear whether
@@ -532,7 +532,8 @@ pub(crate) async fn apply_command<S: Sink<Message> + Unpin>(
 ///   count is cleared: the order did get on the book);
 /// - order still open → kept `Cancelling` it, so nothing is placed beside it and
 ///   the 30 s timer keeps cancelling it;
-/// - a placement in flight is freed (it cancels its own order when it lands).
+/// - a placement in flight is freed (it sends nothing if this comes before its
+///   last check before sending, and otherwise cancels its order when it lands).
 ///
 /// Returns the labels of stuck cancels this confirmed that had already alerted.
 pub fn reset_after_bulk_cancel(s: &mut AppState, requested: &[String], still_open: &[String]) -> Vec<String> {

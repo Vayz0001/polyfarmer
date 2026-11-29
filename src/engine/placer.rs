@@ -474,8 +474,8 @@ pub fn begin_cancel(s: &mut AppState, config_id: &str, order_id: &str) -> bool {
 /// a placement finished in the meantime, its order is claimed for cancelling and
 /// returned instead (marking it Idle would leave it resting, untracked). A
 /// placement still in flight is set Idle; `run_place` then sees it no longer
-/// owns the leg: it sends nothing if its POST isn't out yet, and otherwise
-/// cancels what it gets back.
+/// owns the leg: if this comes before its last check before sending the order,
+/// it sends nothing, and otherwise it cancels what it gets back.
 pub fn settle_unplaced(s: &mut AppState, config_id: &str) -> Option<String> {
     match s.order_status.get(config_id) {
         Some(OrderStatus::Placing { .. }) => {
@@ -579,7 +579,8 @@ pub enum Outcome {
         tries: u32,
     },
     /// Something reset the slot while we were placing (pause, remove, reconnect),
-    /// or placing stopped for the leg before the POST was sent.
+    /// or the last check before sending found placing stopped for the leg or its
+    /// market waiting on an open-orders check.
     Superseded,
 }
 
@@ -660,20 +661,28 @@ pub async fn run_place<A: OrderApi>(
             return Outcome::Superseded;
         }
     };
-    // Still ours and still allowed, right before the POST: the tick read can
-    // be slow, and meanwhile the leg may have been paused, edited, removed or
-    // claimed again, or the bot lost the heartbeat or the feed, or began
-    // shutting down. Sent anyway, the order would be cancelled as an orphan or
-    // rest on a stopped leg. A placement on this market that went unclear
-    // meanwhile holds it, as at the claim, until its open orders are checked.
-    // Nothing is awaited between this and the call.
+    // The last check before the order is sent: still ours and still allowed.
+    // The tick read can be slow, and meanwhile the leg may have been paused,
+    // edited, removed or claimed again, or the bot lost the heartbeat or the
+    // feed, or began shutting down. Sent anyway, the order would be cancelled
+    // as an orphan or rest on a stopped leg. A placement on this market that
+    // went unclear meanwhile holds it, as at the claim, until its open orders
+    // are checked. Nothing is awaited between this and `place_buy`; a change
+    // after it (while the order library builds, signs and sends the order)
+    // takes the orphan path below.
     {
         let mut s = state.write().await;
-        if !owns(&s, &config_id, attempt)
-            || placeable(&s, &config_id).is_none()
-            || s.reconcile_tokens.contains(&token_id)
-        {
-            info!("Place at {price} for leg {config_id} not sent: the leg changed or placing stopped meanwhile");
+        let refused = if !owns(&s, &config_id, attempt) {
+            Some("it lost the slot (leg released or claimed again)")
+        } else if placeable(&s, &config_id).is_none() {
+            Some("placing stopped (paused, expired, removed, heartbeat, feed, shutting down or low balance)")
+        } else if s.reconcile_tokens.contains(&token_id) {
+            Some("its market waits on an open-orders check")
+        } else {
+            None
+        };
+        if let Some(why) = refused {
+            info!("Place at {price} for leg {config_id} not sent: {why}");
             release(&mut s, &config_id, attempt);
             return Outcome::Superseded;
         }
