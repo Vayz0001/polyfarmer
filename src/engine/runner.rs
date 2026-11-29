@@ -39,7 +39,19 @@ pub async fn execute<A: OrderApi>(
         let Decision { config_id, action, token_id, tick_size } = d;
         match action {
             QuoteAction::Hold => {}
-            QuoteAction::Place { price } => place(api, state, alerter, config_id, token_id, price, tick_size).await,
+            QuoteAction::Place { price } => {
+                if let Some((attempt, order_size, in_flight)) = claim_place(state, &config_id, price).await {
+                    let (api, state, alerter) = (Arc::clone(api), Arc::clone(state), Arc::clone(alerter));
+                    tokio::spawn(async move {
+                        // Counted until the call ends, even if the leg is released meanwhile.
+                        let _in_flight = in_flight;
+                        placer::run_place(
+                            api, state, alerter, config_id, attempt, token_id, order_size, price, tick_size,
+                        )
+                        .await
+                    });
+                }
+            }
             QuoteAction::Cancel { order_id, reason } => {
                 cancel(api, state, alerter, nudge, config_id, order_id, reason).await;
             }
@@ -54,41 +66,29 @@ pub async fn execute<A: OrderApi>(
 }
 
 /// Claim the slot (Idle, heartbeat healthy, no retry delay) so concurrent
-/// events never place twice, read the leg's size at that moment, and place.
+/// events never place twice, and read the leg's size at that moment.
 /// The decision was made under a lock released since: it is only claimed if,
 /// re-made from the book and settings as they are now, it still stands.
 /// Otherwise nothing is sent and the leg stays Idle for the next decision.
-async fn place<A: OrderApi>(
-    api: &Arc<A>,
-    state: &Arc<RwLock<AppState>>,
-    alerter: &Arc<Alerter>,
-    config_id: String,
-    token_id: String,
+/// Returns the attempt, the size and the placement call's in-flight count.
+async fn claim_place(
+    state: &RwLock<AppState>,
+    config_id: &str,
     price: rust_decimal::Decimal,
-    tick_size: rust_decimal::Decimal,
-) {
-    let claimed = {
-        let mut s = state.write().await;
-        let now = tokio::time::Instant::now();
-        if !pairing::place_stands(&s, &config_id, price, now) {
-            if s.order_status.get(&config_id).is_none_or(|st| *st == OrderStatus::Idle) {
-                info!("Place at {price} for leg {config_id} not sent: the book, settings or other side changed");
-            }
-            return;
+) -> Option<(u64, rust_decimal::Decimal, placer::InFlight)> {
+    let mut s = state.write().await;
+    let now = tokio::time::Instant::now();
+    if !pairing::place_stands(&s, config_id, price, now) {
+        if s.order_status.get(config_id).is_none_or(|st| *st == OrderStatus::Idle) {
+            info!("Place at {price} for leg {config_id} not sent: the book, settings or other side changed");
         }
-        let size = s.configs.iter().find(|c| c.id == config_id).map(|c| c.order_size);
-        match (size, placer::begin_place(&mut s, &config_id, price, now)) {
-            (Some(size), Some(attempt)) => Some((attempt, size, placer::InFlight::start(&s))),
-            _ => None,
-        }
-    };
-    let Some((attempt, order_size, in_flight)) = claimed else { return };
-    let (api, state, alerter) = (Arc::clone(api), Arc::clone(state), Arc::clone(alerter));
-    tokio::spawn(async move {
-        // Counted until the call ends, even if the leg is released meanwhile.
-        let _in_flight = in_flight;
-        placer::run_place(api, state, alerter, config_id, attempt, token_id, order_size, price, tick_size).await
-    });
+        return None;
+    }
+    let size = s.configs.iter().find(|c| c.id == config_id).map(|c| c.order_size);
+    match (size, placer::begin_place(&mut s, config_id, price, now)) {
+        (Some(size), Some(attempt)) => Some((attempt, size, placer::InFlight::start(&s))),
+        _ => None,
+    }
 }
 
 /// The leg's label and outcome, for alerts (`None` once it was removed).
