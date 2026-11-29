@@ -799,4 +799,124 @@ mod tests {
             }
         }
     }
+
+    /// What changes after a Place is decided and before the runner claims the
+    /// leg (the lock is free in between: a book update or an Edit gets it).
+    #[derive(Debug, Clone, Copy)]
+    enum Meanwhile {
+        /// Only $100 of others ahead now.
+        DepthGone,
+        /// Edit raises the minimum depth ahead to $600.
+        MinDepthRaised,
+        /// Edit widens the distance to 3¢: the leg now quotes at 27¢.
+        DistanceWidened,
+        /// Best bid 27¢, best ask 28¢: a BUY at 28¢ would take the ask.
+        BookDropped,
+    }
+
+    /// A book: best bid `bid` with `others_usd` of other people's bids, ask a cent above.
+    fn book_at(bid: rust_decimal::Decimal, others_usd: rust_decimal::Decimal) -> crate::engine::orderbook::TokenBook {
+        let mut b = crate::engine::orderbook::TokenBook {
+            best_bid: Some(bid),
+            best_ask: Some(bid + dec!(0.01)),
+            ..Default::default()
+        };
+        b.bids.insert(bid, others_usd / bid);
+        b
+    }
+
+    /// Through the real decision step: a Place at 28¢ ($500 ahead, $400
+    /// needed), then something changes before the claim. The old decision
+    /// sends nothing and the leg stays Idle; the next decision quotes from
+    /// what holds now.
+    async fn a_stale_place_sends_nothing(meanwhile: Meanwhile) {
+        let mut a = leg("a", dec!(0.01));
+        (a.distance, a.min_depth_between) = (dec!(0.02), dec!(400));
+        let (e, api, n) = setup(vec![a]);
+        e.state.write().await.books.insert(TOKEN.into(), book_at(dec!(0.30), dec!(500)));
+        let decide = |s: &mut AppState| crate::engine::pairing::decide(s, |_| true, tokio::time::Instant::now());
+        let decided = decide(&mut *e.state.write().await);
+        assert_eq!(decided[0].action, QuoteAction::Place { price: dec!(0.28) });
+        let next = {
+            let mut s = e.state.write().await;
+            match meanwhile {
+                Meanwhile::DepthGone => {
+                    s.books.insert(TOKEN.into(), book_at(dec!(0.30), dec!(100)));
+                    None
+                }
+                Meanwhile::MinDepthRaised => {
+                    s.configs[0].min_depth_between = dec!(600);
+                    None
+                }
+                Meanwhile::DistanceWidened => {
+                    s.configs[0].distance = dec!(0.03);
+                    Some(dec!(0.27))
+                }
+                Meanwhile::BookDropped => {
+                    s.books.insert(TOKEN.into(), book_at(dec!(0.27), dec!(500)));
+                    Some(dec!(0.25))
+                }
+            }
+        };
+        run(&e, &api, &n, decided).await;
+        let placed = api.placed.lock().unwrap().clone();
+        assert!(placed.is_empty(), "{meanwhile:?}: the old decision sent a BUY at {placed:?}");
+        let status = e.state.read().await.order_status.get("a").cloned().unwrap_or_default();
+        assert_eq!(status, OrderStatus::Idle, "{meanwhile:?}: left Idle");
+
+        let fresh = decide(&mut *e.state.write().await);
+        run(&e, &api, &n, fresh).await;
+        assert_eq!(*api.placed.lock().unwrap(), next.into_iter().collect::<Vec<_>>(), "{meanwhile:?}");
+    }
+
+    #[tokio::test]
+    async fn a_place_decided_before_the_depth_went_sends_nothing() {
+        a_stale_place_sends_nothing(Meanwhile::DepthGone).await;
+    }
+
+    #[tokio::test]
+    async fn a_place_decided_before_an_edit_raised_the_minimum_depth_sends_nothing() {
+        a_stale_place_sends_nothing(Meanwhile::MinDepthRaised).await;
+    }
+
+    #[tokio::test]
+    async fn a_place_decided_before_an_edit_widened_the_distance_sends_nothing() {
+        a_stale_place_sends_nothing(Meanwhile::DistanceWidened).await;
+    }
+
+    #[tokio::test]
+    async fn a_place_decided_before_the_book_dropped_onto_its_price_sends_nothing() {
+        a_stale_place_sends_nothing(Meanwhile::BookDropped).await;
+    }
+
+    /// Two legs on one market's two outcomes, Yes at 95–96¢ and No at 4–5¢.
+    fn pair() -> (Env, Arc<Fake>, Arc<Notify>) {
+        let side = |id: &str, token: &str| {
+            let mut c = leg(id, dec!(0.01));
+            (c.token_id, c.distance, c.min_depth_between) = (token.into(), dec!(0.01), dec!(10));
+            c
+        };
+        setup(vec![side("y", "YES"), side("n", "NO")])
+    }
+
+    /// Outside 10–90¢ the two-sided rule lets Yes place because No places in
+    /// the same pass. No is paused before Yes claims its leg: Yes must not go
+    /// up alone (it would earn nothing there and could still be filled).
+    #[tokio::test]
+    async fn a_place_the_other_side_no_longer_backs_sends_nothing() {
+        let (e, api, n) = pair();
+        {
+            let mut s = e.state.write().await;
+            s.books.insert("YES".into(), book_at(dec!(0.95), dec!(100)));
+            s.books.insert("NO".into(), book_at(dec!(0.04), dec!(100)));
+        }
+        let decided =
+            crate::engine::pairing::decide(&mut *e.state.write().await, |_| true, tokio::time::Instant::now());
+        let actions: Vec<_> = decided.iter().map(|d| d.action.clone()).collect();
+        assert_eq!(actions, vec![QuoteAction::Place { price: dec!(0.94) }, QuoteAction::Place { price: dec!(0.03) }]);
+        e.state.write().await.configs[1].paused = true; // No paused from the dashboard meanwhile
+        run(&e, &api, &n, decided).await;
+        let placed = api.placed.lock().unwrap().clone();
+        assert!(placed.is_empty(), "Yes went up alone: {placed:?}");
+    }
 }
