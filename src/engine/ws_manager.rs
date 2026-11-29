@@ -1060,6 +1060,56 @@ mod book_message_tests {
         assert_eq!(e.state.read().await.order_status.get("a").cloned().unwrap_or_default(), OrderStatus::Idle);
     }
 
+    /// The 30 s timer decides a Place at 28¢ ($600 ahead). Before it claims
+    /// the leg the feed drops (placing blocked, the books cleared) and comes
+    /// back (placing allowed) ahead of the token's new snapshot. The old
+    /// decision has no book to be checked against and must send nothing. The
+    /// snapshot that follows is what the leg quotes from: the best bid fell to
+    /// 25¢, where a BUY at 28¢ would take the 26¢ ask.
+    #[tokio::test]
+    async fn a_place_decided_before_a_feed_reconnect_sends_nothing_before_the_snapshot() {
+        let (e, api, n) = (env(vec![protected_leg()]), Fake::new(dec!(0.01), dec!(0.01)), Arc::new(Notify::new()));
+        {
+            let mut s = e.state.write().await;
+            s.snapshotted.insert(TOKEN.into());
+            let book = s.books.entry(TOKEN.into()).or_default();
+            book.bids.insert(dec!(0.30), dec!(2000));
+            book.asks.insert(dec!(0.31), dec!(500));
+            (book.best_bid, book.best_ask) = (Some(dec!(0.30)), Some(dec!(0.31)));
+        }
+        let timer = pairing::decide(&mut *e.state.write().await, |_| true, tokio::time::Instant::now());
+        assert_eq!(timer[0].action, QuoteAction::Place { price: dec!(0.28) });
+        // The disconnect, as `spawn` handles it, with nothing of ours to cancel.
+        {
+            let mut s = e.state.write().await;
+            s.feed_down = true;
+            s.books.clear();
+            s.snapshotted.clear();
+            assert!(reset_after_bulk_cancel(&mut s, &[], &[]).is_empty());
+            s.snapshotted.clear();
+            s.books.clear();
+        }
+        e.state.write().await.feed_down = false; // reconnected and subscribed, no snapshot yet
+
+        runner::execute(timer, &api, &e.state, &e.alerter, &n).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let placed = api.placed.lock().unwrap().clone();
+        assert!(placed.is_empty(), "the decision from before the disconnect sent a BUY at {placed:?} with no book");
+        assert_eq!(e.state.read().await.order_status.get("a").cloned().unwrap_or_default(), OrderStatus::Idle);
+
+        let snapshot = json!([{
+            "event_type": "book",
+            "asset_id": TOKEN,
+            "market": "0xabc",
+            "bids": [{"price": "0.25", "size": "2400"}],
+            "asks": [{"price": "0.26", "size": "500"}],
+            "timestamp": "1782753357257",
+            "hash": "x"
+        }]);
+        send(&e, &api, &n, snapshot).await; // $600 at 25¢
+        assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.23)], "quoted from the snapshot");
+    }
+
     /// A BUY at 28¢ reaches Polymarket and its reply is slow. Meanwhile a
     /// `book` takes the depth ahead away; the leg, still placing, can only
     /// hold. When the reply lands, the order rests with $30 ahead: the engine
