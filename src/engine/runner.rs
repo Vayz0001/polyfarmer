@@ -50,9 +50,10 @@ pub async fn execute<A: OrderApi>(
                             api, state, alerter, config_id, attempt, token_id, order_size, price, tick_size,
                         )
                         .await;
-                        // Every evaluation held while the leg was placing, and the
-                        // book may have moved under the new order: check it now,
-                        // not on the next book message or the 30 s timer.
+                        // While the leg was placing, its evaluations checked pause,
+                        // expiry and volatility but skipped the depth and price
+                        // checks, and the book may have moved under the new order:
+                        // check it now, not on the next book message or the 30 s timer.
                         if outcome == placer::Outcome::Placed {
                             nudge.notify_one();
                         }

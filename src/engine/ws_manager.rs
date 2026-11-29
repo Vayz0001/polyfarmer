@@ -1062,8 +1062,9 @@ mod book_message_tests {
     /// `book` takes the depth ahead away; the leg, still placing, can only
     /// hold. When the reply lands, the order rests with $30 ahead: the engine
     /// must be nudged to look at it at once, not leave it there until the
-    /// next book message or the 30 s timer.
-    #[tokio::test]
+    /// next book message or the 30 s timer. The clock is paused: each sleep
+    /// returns only once every spawned task is waiting, so no step races time.
+    #[tokio::test(start_paused = true)]
     async fn an_order_that_lands_after_the_depth_went_is_checked_at_once() {
         let (e, api, n) = (env(vec![protected_leg()]), Fake::new(dec!(0.01), dec!(0.01)), Arc::new(Notify::new()));
         let reply = Arc::new(Notify::new());
