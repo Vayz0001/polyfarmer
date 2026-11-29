@@ -35,7 +35,7 @@ use crate::engine::alerts::Alerter;
 use crate::engine::executor::Executor;
 use crate::engine::ws_manager::{AppState, PlacedOrder, MAX_PLACE_FAILURES};
 use crate::storage::save_markets;
-use crate::types::OrderStatus;
+use crate::types::{MarketConfig, OrderStatus};
 
 /// First retry delay after a failed placement; doubles per failure.
 const RETRY_BASE: Duration = Duration::from_secs(2);
@@ -395,17 +395,11 @@ pub fn aligned(price: Decimal, tick: Decimal) -> bool {
 /// and any retry delay over. Marks it `Placing` so concurrent events do not
 /// place twice, and returns the attempt id that now owns it.
 pub fn begin_place(s: &mut AppState, config_id: &str, price: Decimal, now: Instant) -> Option<u64> {
-    if s.heartbeat_paused || s.feed_down || s.stopping {
-        return None;
-    }
     // Re-check the leg itself at claim time: the decision may be a moment old,
     // and the leg paused (dashboard, auto-pause, "No balance"), expired or
     // removed since. Placing then would put an order on a stopped leg, and a
     // removed leg would be left with a "Placing" status nothing clears.
-    let c = s.configs.iter().find(|c| c.id == config_id)?;
-    if c.paused || c.expires_at <= chrono::Utc::now() || s.low_balance_paused.contains(config_id) {
-        return None;
-    }
+    let c = placeable(s, config_id)?;
     // A placement on this market went unclear: its open orders are checked first.
     if s.reconcile_tokens.contains(&c.token_id) {
         return None;
@@ -422,6 +416,18 @@ pub fn begin_place(s: &mut AppState, config_id: &str, price: Decimal, now: Insta
     let attempt = s.next_attempt;
     s.place_attempt.insert(config_id.to_string(), attempt);
     Some(attempt)
+}
+
+/// The leg, if nothing stops it placing now: the heartbeat and the market
+/// feed are up, the bot isn't shutting down, and the leg exists and isn't
+/// paused, expired or stopped for lack of funds.
+fn placeable<'a>(s: &'a AppState, config_id: &str) -> Option<&'a MarketConfig> {
+    if s.heartbeat_paused || s.feed_down || s.stopping {
+        return None;
+    }
+    let c = s.configs.iter().find(|c| c.id == config_id)?;
+    let stopped = c.paused || c.expires_at <= chrono::Utc::now() || s.low_balance_paused.contains(config_id);
+    (!stopped).then_some(c)
 }
 
 /// One placement call counted in `AppState::placements_in_flight` for as long
@@ -468,7 +474,8 @@ pub fn begin_cancel(s: &mut AppState, config_id: &str, order_id: &str) -> bool {
 /// a placement finished in the meantime, its order is claimed for cancelling and
 /// returned instead (marking it Idle would leave it resting, untracked). A
 /// placement still in flight is set Idle; `run_place` then sees it no longer
-/// owns the leg and cancels what it gets back.
+/// owns the leg: if this comes before its last check before sending the order,
+/// it sends nothing, and otherwise it cancels what it gets back.
 pub fn settle_unplaced(s: &mut AppState, config_id: &str) -> Option<String> {
     match s.order_status.get(config_id) {
         Some(OrderStatus::Placing { .. }) => {
@@ -571,7 +578,9 @@ pub enum Outcome {
     Outage {
         tries: u32,
     },
-    /// Something reset the slot while we were placing (pause, remove, reconnect).
+    /// Something reset the slot while we were placing (pause, remove, reconnect),
+    /// or the last check before sending found placing stopped for the leg or its
+    /// market waiting on an open-orders check.
     Superseded,
 }
 
@@ -652,6 +661,32 @@ pub async fn run_place<A: OrderApi>(
             return Outcome::Superseded;
         }
     };
+    // The last check before the order is sent: still ours and still allowed.
+    // The tick read can be slow, and meanwhile the leg may have been paused,
+    // edited, removed or claimed again, or the bot lost the heartbeat or the
+    // feed, or began shutting down. Sent anyway, the order would be cancelled
+    // as an orphan or rest on a stopped leg. A placement on this market that
+    // went unclear meanwhile holds it, as at the claim, until its open orders
+    // are checked. Nothing is awaited between this and `place_buy`; a change
+    // after it (while the order library builds, signs and sends the order)
+    // takes the orphan path below.
+    {
+        let mut s = state.write().await;
+        let refused = if !owns(&s, &config_id, attempt) {
+            Some("it lost the slot (leg released or claimed again)")
+        } else if placeable(&s, &config_id).is_none() {
+            Some("placing stopped (paused, expired, removed, heartbeat, feed, shutting down or low balance)")
+        } else if s.reconcile_tokens.contains(&token_id) {
+            Some("its market waits on an open-orders check")
+        } else {
+            None
+        };
+        if let Some(why) = refused {
+            info!("Place at {price} for leg {config_id} not sent: {why}");
+            release(&mut s, &config_id, attempt);
+            return Outcome::Superseded;
+        }
+    }
     match api.place_buy(&token_id, price, shares).await {
         Ok(order_id) => {
             let mut s = state.write().await;
@@ -1487,15 +1522,90 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_late_success_is_cancelled_as_an_orphan() {
+    async fn an_attempt_that_lost_its_slot_before_the_post_sends_nothing() {
         let e = env(vec![leg("a", dec!(0.01))]);
         let api = Fake::new(dec!(0.01), dec!(0.01));
         let old = begin_place(&mut *e.state.write().await, "a", dec!(0.21), Instant::now()).unwrap();
         e.state.write().await.order_status.insert("a".into(), OrderStatus::Idle);
         let _new = begin_place(&mut *e.state.write().await, "a", dec!(0.21), Instant::now()).unwrap();
         assert_eq!(run(&e, &api, "a", old, dec!(0.21), dec!(0.01)).await, Outcome::Superseded);
-        assert_eq!(*api.cancelled.lock().unwrap(), vec!["0xorder".to_string()], "the stray order is cancelled");
+        assert!(api.placed.lock().unwrap().is_empty(), "no POST for a slot it no longer holds");
+        assert!(api.cancelled.lock().unwrap().is_empty(), "so nothing to cancel");
         assert!(matches!(e.state.read().await.order_status.get("a"), Some(OrderStatus::Placing { .. })));
+    }
+
+    /// An attempt sends its POST at 21¢; while the answer is held, the leg is
+    /// reset and a newer attempt claims it; then the answer comes. Returns the
+    /// old attempt's outcome and the newer attempt.
+    async fn superseded_with_the_post_out(e: &Env, api: &Arc<Fake>) -> (Outcome, u64) {
+        let answer = Arc::new(tokio::sync::Notify::new());
+        *api.place_gate.lock().unwrap() = Some(Arc::clone(&answer));
+        let old = begin_place(&mut *e.state.write().await, "a", dec!(0.21), Instant::now()).unwrap();
+        let (state, alerter) = (Arc::clone(&e.state), Arc::clone(&e.alerter));
+        let call = tokio::spawn(run_place(
+            Arc::clone(api),
+            state,
+            alerter,
+            "a".into(),
+            old,
+            TOKEN.into(),
+            dec!(150),
+            dec!(0.21),
+            dec!(0.01),
+        ));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!call.is_finished(), "the POST is out, its answer held");
+        e.state.write().await.order_status.insert("a".into(), OrderStatus::Idle);
+        let new = begin_place(&mut *e.state.write().await, "a", dec!(0.21), Instant::now()).unwrap();
+        answer.notify_one();
+        (call.await.unwrap(), new)
+    }
+
+    /// Unchanged: the slot is lost while the POST is out. The order it gets
+    /// back is cancelled as an orphan, never tracked, and the newer claim kept.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_success_with_the_post_out_is_cancelled_as_an_orphan() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        let (outcome, new) = superseded_with_the_post_out(&e, &api).await;
+        assert_eq!(outcome, Outcome::Superseded);
+        assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.21)]);
+        assert_eq!(*api.cancelled.lock().unwrap(), vec!["0xorder".to_string()], "the stray order is cancelled");
+        let s = e.state.read().await;
+        assert_eq!(s.order_status.get("a"), Some(&OrderStatus::Placing { price: dec!(0.21) }), "newer claim kept");
+        assert_eq!(s.place_attempt.get("a"), Some(&new));
+        assert!(!s.placed_orders.contains_key("0xorder"));
+    }
+
+    /// Unchanged: the slot is lost while the POST is out, and the POST is then
+    /// rejected. No failure is charged and the newer claim is untouched.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_failure_with_the_post_out_does_not_touch_a_newer_attempt() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        api.script(Err("upstream error 500"));
+        let (outcome, new) = superseded_with_the_post_out(&e, &api).await;
+        assert_eq!(outcome, Outcome::Superseded);
+        assert!(api.scripted.lock().unwrap().is_empty(), "the POST reached Polymarket");
+        let s = e.state.read().await;
+        assert_eq!(s.order_status.get("a"), Some(&OrderStatus::Placing { price: dec!(0.21) }), "newer claim kept");
+        assert_eq!(s.place_attempt.get("a"), Some(&new));
+        assert!(s.place_failures.is_empty() && s.place_retry_at.is_empty(), "no failure charged to it");
+    }
+
+    /// Unchanged: the tick read before the POST finds the market moved to 1¢,
+    /// where 21.3¢ doesn't fit. Nothing is sent; the leg re-quotes at once on
+    /// the adopted tick, with no failure.
+    #[tokio::test]
+    async fn a_tick_change_found_before_the_post_requotes_without_sending() {
+        let e = env(vec![leg("a", dec!(0.001))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        assert_eq!(attempt(&e, &api, "a", dec!(0.213), Instant::now()).await, Some(Outcome::Requote));
+        assert!(api.placed.lock().unwrap().is_empty());
+        let s = e.state.read().await;
+        assert_eq!(s.order_status.get("a"), Some(&OrderStatus::Idle));
+        assert!(s.place_attempt.is_empty() && s.place_failures.is_empty() && s.place_retry_at.is_empty());
+        assert_eq!(s.configs[0].tick_size, dec!(0.01));
     }
 
     /// The tick couldn't be read because the network failed: nothing is placed

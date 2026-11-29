@@ -551,7 +551,8 @@ impl Shutdown {
 /// Give placements already in flight up to `limit` to land, so their orders
 /// are cancelled with the rest instead of left resting after exit. That is
 /// every placement call still out, including one whose leg was released
-/// meanwhile (paused, expired, removed): it cancels the order it gets back.
+/// meanwhile (paused, expired, removed): it sends nothing if that came before
+/// its last check before sending, and otherwise cancels the order it gets back.
 /// New ones are refused once `AppState.stopping` is set.
 async fn settle_placements(state: &RwLock<AppState>, limit: Duration) -> usize {
     let deadline = tokio::time::Instant::now() + limit;
@@ -766,6 +767,8 @@ mod tests {
             tick_size: dec!(0.01),
         };
         runner::execute(vec![place], &api, &e.state, &e.alerter, &Arc::new(tokio::sync::Notify::new())).await;
+        tokio::time::sleep(Duration::from_millis(10)).await; // the call reaches Polymarket; its answer is held
+        assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.2)], "the order is out");
         // Paused from the dashboard while the call is out: the leg is released.
         {
             let mut s = e.state.write().await;

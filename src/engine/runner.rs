@@ -280,8 +280,9 @@ async fn deactivate<A: OrderApi>(
 
     // Mark Cancelling now, so later book events hold instead of alerting again.
     // Claim the decided order if the leg still holds it; otherwise settle what
-    // it holds now: an in-flight placement is freed (it cancels its own order),
-    // one that landed meanwhile is cancelled — never left untracked.
+    // it holds now: an in-flight placement is freed (it sends nothing, or, if
+    // already past its last check before sending, cancels its own order), one
+    // that landed meanwhile is cancelled — never left untracked.
     let target = {
         let mut s = state.write().await;
         match &order_id {
@@ -314,6 +315,12 @@ mod tests {
     /// Let the spawned placement/cancel tasks finish.
     async fn settle() {
         tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    /// Wait until a placement's tick read reaches the fake's tick gate. Fails
+    /// the test, rather than hanging it, if none does (say, a refused claim).
+    async fn tick_read_started(api: &Fake) {
+        let started = tokio::time::timeout(Duration::from_secs(5), api.tick_entered.notified()).await;
+        assert!(started.is_ok(), "no tick read reached the gate within 5 s: the placement never started");
     }
     async fn run(e: &Env, api: &Arc<Fake>, nudge: &Arc<Notify>, decisions: Vec<Decision>) {
         execute(decisions, api, &e.state, &e.alerter, nudge).await;
@@ -658,6 +665,145 @@ mod tests {
         run(&e, &api, &n, decided).await;
         assert!(api.placed.lock().unwrap().is_empty());
         assert_eq!(e.state.read().await.order_status.get("a"), None);
+    }
+
+    /// What happens while a placement's tick read is slow.
+    #[derive(Debug, Clone, Copy)]
+    enum Stop {
+        /// Paused from the dashboard: saved paused, the placing slot freed.
+        Paused,
+        /// Edited: the placing slot freed, the leg not paused.
+        Edited,
+        /// Removed: paused, freed, then deleted with its status.
+        Removed,
+        /// Shutting down: new placements refused, the leg still Placing.
+        ShuttingDown,
+        HeartbeatLost,
+        FeedDown,
+        /// Its expiry passed, the leg still Placing.
+        Expired,
+    }
+
+    /// The claim is taken, then the tick read before the POST is slow and
+    /// `stop` happens meanwhile. Nothing may reach Polymarket, the slot ends
+    /// free and the call is over, with no failure charged.
+    async fn a_placement_stopped_during_its_tick_read_sends_nothing(stop: Stop) {
+        let (e, api, n) = setup(vec![leg("a", dec!(0.01))]);
+        let tick = Arc::new(Notify::new());
+        *api.tick_gate.lock().unwrap() = Some(Arc::clone(&tick));
+        execute(vec![d("a", QuoteAction::Place { price: dec!(0.20) })], &api, &e.state, &e.alerter, &n).await;
+        tick_read_started(&api).await;
+        assert!(matches!(e.state.read().await.order_status.get("a"), Some(OrderStatus::Placing { .. })));
+        {
+            let mut s = e.state.write().await;
+            match stop {
+                Stop::Paused => {
+                    s.configs[0].paused = true;
+                    assert_eq!(placer::settle_unplaced(&mut s, "a"), None);
+                }
+                Stop::Edited => assert_eq!(placer::settle_unplaced(&mut s, "a"), None),
+                Stop::Removed => {
+                    s.configs[0].paused = true;
+                    assert_eq!(placer::settle_unplaced(&mut s, "a"), None);
+                    s.configs.clear();
+                    s.order_status.remove("a");
+                    s.place_attempt.remove("a");
+                }
+                Stop::ShuttingDown => s.stopping = true,
+                Stop::HeartbeatLost => s.heartbeat_paused = true,
+                Stop::FeedDown => s.feed_down = true,
+                Stop::Expired => s.configs[0].expires_at = chrono::Utc::now() - chrono::Duration::seconds(1),
+            }
+        }
+        tick.notify_one();
+        settle().await;
+        let (placed, cancelled) = (api.placed.lock().unwrap().clone(), api.cancelled.lock().unwrap().clone());
+        assert!(placed.is_empty(), "{stop:?}: POST sent: placed {placed:?}, then cancelled {cancelled:?}");
+        let s = e.state.read().await;
+        let free = if matches!(stop, Stop::Removed) { None } else { Some(&OrderStatus::Idle) };
+        assert_eq!(s.order_status.get("a"), free, "{stop:?}");
+        assert_eq!(s.placements_in_flight.load(std::sync::atomic::Ordering::SeqCst), 0, "{stop:?}");
+        assert!(s.place_failures.is_empty() && s.place_retry_at.is_empty() && s.place_outage.is_empty(), "{stop:?}");
+    }
+
+    #[tokio::test]
+    async fn a_leg_paused_during_the_tick_read_sends_no_post() {
+        a_placement_stopped_during_its_tick_read_sends_nothing(Stop::Paused).await;
+    }
+
+    #[tokio::test]
+    async fn a_leg_edited_during_the_tick_read_sends_no_post() {
+        a_placement_stopped_during_its_tick_read_sends_nothing(Stop::Edited).await;
+    }
+
+    #[tokio::test]
+    async fn a_leg_removed_during_the_tick_read_sends_no_post() {
+        a_placement_stopped_during_its_tick_read_sends_nothing(Stop::Removed).await;
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_during_the_tick_read_sends_no_post() {
+        a_placement_stopped_during_its_tick_read_sends_nothing(Stop::ShuttingDown).await;
+    }
+
+    #[tokio::test]
+    async fn a_heartbeat_lost_during_the_tick_read_sends_no_post() {
+        a_placement_stopped_during_its_tick_read_sends_nothing(Stop::HeartbeatLost).await;
+    }
+
+    #[tokio::test]
+    async fn a_feed_lost_during_the_tick_read_sends_no_post() {
+        a_placement_stopped_during_its_tick_read_sends_nothing(Stop::FeedDown).await;
+    }
+
+    #[tokio::test]
+    async fn a_leg_expired_during_the_tick_read_sends_no_post() {
+        a_placement_stopped_during_its_tick_read_sends_nothing(Stop::Expired).await;
+    }
+
+    /// Legs a and b on one token both hold claims; b's tick read is slow. a's
+    /// POST comes back unclear (it may have reached Polymarket), which holds the
+    /// token until its open orders are checked. b must not send meanwhile.
+    #[tokio::test(start_paused = true)]
+    async fn a_placement_whose_token_went_unclear_during_its_tick_read_sends_nothing() {
+        let (e, api, n) = setup(vec![leg("a", dec!(0.01)), leg("b", dec!(0.01))]);
+        let tick = Arc::new(Notify::new());
+        *api.tick_gate.lock().unwrap() = Some(Arc::clone(&tick));
+        execute(vec![d("b", QuoteAction::Place { price: dec!(0.20) })], &api, &e.state, &e.alerter, &n).await;
+        tick_read_started(&api).await;
+        *api.tick_gate.lock().unwrap() = None; // a's tick read is quick
+        api.script(Err("Internal: error sending request"));
+        run(&e, &api, &n, vec![d("a", QuoteAction::Place { price: dec!(0.21) })]).await;
+        assert!(e.state.read().await.reconcile_tokens.contains(TOKEN), "a's placement went unclear");
+        tick.notify_one();
+        settle().await;
+        let placed = api.placed.lock().unwrap().clone();
+        assert!(placed.is_empty(), "b sent a POST before the token's open orders were checked: {placed:?}");
+        let s = e.state.read().await;
+        assert!(s.reconcile_tokens.contains(TOKEN), "still to be checked");
+        assert_eq!(s.order_status.get("b"), Some(&OrderStatus::Idle));
+        assert!(!s.place_failures.contains_key("b") && !s.place_retry_at.contains_key("b"), "no failure charged");
+        assert!(!s.place_outage.contains_key("b"));
+    }
+
+    /// Unchanged: a placement whose leg is still its own and allowed after a
+    /// slow tick read (another leg paused meanwhile) is sent as before, lands
+    /// Live and nudges the engine.
+    #[tokio::test]
+    async fn a_placement_still_allowed_after_a_slow_tick_read_is_sent_as_before() {
+        let (e, api, n) = setup(vec![leg("a", dec!(0.01)), leg("b", dec!(0.01))]);
+        let tick = Arc::new(Notify::new());
+        *api.tick_gate.lock().unwrap() = Some(Arc::clone(&tick));
+        execute(vec![d("a", QuoteAction::Place { price: dec!(0.20) })], &api, &e.state, &e.alerter, &n).await;
+        tick_read_started(&api).await;
+        e.state.write().await.configs[1].paused = true;
+        tick.notify_one();
+        settle().await;
+        assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.20)]);
+        assert_eq!(*api.placed_shares.lock().unwrap(), vec![dec!(750)]);
+        assert_eq!(e.state.read().await.order_status.get("a"), Some(&live("0xorder", dec!(0.20))));
+        assert!(alerts(&e).contains("Order placed · leg a"));
+        assert!(tokio::time::timeout(Duration::from_millis(50), n.notified()).await.is_ok(), "nudged on landing");
     }
 
     fn replace_to(price: rust_decimal::Decimal) -> QuoteAction {
@@ -1091,5 +1237,45 @@ mod tests {
         let placed = api.placed.lock().unwrap().clone();
         assert!(placed.is_empty(), "b counted a's cancelled order as other people's depth: placed {placed:?}");
         assert_eq!(b_action(&decide(&mut *e.state.write().await)), Some(QuoteAction::Hold), "as a fresh decision");
+    }
+
+    /// Pinned: two legs on one outcome decide Place in one pass. a (25¢) sits
+    /// between b's 20¢ and the 30¢ best bid, at a level with $200 of other
+    /// people's money that b needs as depth. At b's claim a is Placing, and its
+    /// $150 counts as ours there before the feed's book shows it: b waits. Once
+    /// the book shows a's order, b places. ($150 at 25¢ is exactly 600 shares.)
+    #[tokio::test]
+    async fn a_second_leg_on_a_token_waits_until_the_feed_shows_the_first_legs_order() {
+        let (mut a, mut b) = (leg("a", dec!(0.01)), leg("b", dec!(0.01)));
+        (a.distance, a.min_depth_between) = (dec!(0.05), dec!(300));
+        (b.distance, b.min_depth_between) = (dec!(0.10), dec!(400));
+        let (e, api, n) = setup(vec![a, b]);
+        let mut book = book_at(dec!(0.30), dec!(300));
+        book.bids.insert(dec!(0.25), dec!(800)); // $200 of others at a's price
+        e.state.write().await.books.insert(TOKEN.into(), book);
+        let accept = Arc::new(Notify::new());
+        *api.accept_gate.lock().unwrap() = Some(Arc::clone(&accept));
+        let decide = |s: &mut AppState| crate::engine::pairing::decide(s, |_| true, tokio::time::Instant::now());
+        let b_action = |d: &[Decision]| d.iter().find(|x| x.config_id == "b").map(|x| x.action.clone());
+        let decided = decide(&mut *e.state.write().await);
+        let actions: Vec<_> = decided.iter().map(|d| d.action.clone()).collect();
+        assert_eq!(actions, vec![QuoteAction::Place { price: dec!(0.25) }, QuoteAction::Place { price: dec!(0.20) }]);
+        run(&e, &api, &n, decided).await;
+        {
+            let s = e.state.read().await;
+            assert_eq!(s.order_status.get("a"), Some(&OrderStatus::Placing { price: dec!(0.25) }));
+            assert_eq!(s.order_status.get("b"), None, "b's claim refused: $350 ahead counting a's $150 as ours");
+        }
+        accept.notify_one(); // a's order lands; the feed hasn't shown it yet
+        settle().await;
+        *api.accept_gate.lock().unwrap() = None;
+        assert_eq!(*api.placed_shares.lock().unwrap(), vec![dec!(600)], "a sent exactly its $150");
+        assert_eq!(b_action(&decide(&mut *e.state.write().await)), Some(QuoteAction::Hold), "b still waits");
+
+        e.state.write().await.books.get_mut(TOKEN).unwrap().bids.insert(dec!(0.25), dec!(1400)); // + a's 600
+        let next = decide(&mut *e.state.write().await);
+        assert_eq!(b_action(&next), Some(QuoteAction::Place { price: dec!(0.20) }));
+        run(&e, &api, &n, next).await;
+        assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.25), dec!(0.20)]);
     }
 }

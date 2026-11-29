@@ -1948,7 +1948,8 @@ async fn reply(state: &WebState, session: &Session, view: &str, flash: Option<St
 /// caller saved `markets.json` in between, and the engine may have replaced the
 /// order meanwhile — that newer order is the one to cancel, and overwriting it
 /// would leave it resting untracked. A placement still in flight is freed (it
-/// cancels its own order when it lands). Unconfirmed cancels stay `Cancelling`;
+/// sends nothing, or, if already past its last check before sending, cancels
+/// its own order when it lands). Unconfirmed cancels stay `Cancelling`;
 /// the engine's 30s timer retries them (`placer::confirm_stuck_cancel`).
 async fn cancel_leg_order(state: &WebState, id: &str) {
     let Some(order_id) = crate::engine::placer::settle_unplaced(&mut *state.engine.write().await, id) else {
@@ -2071,8 +2072,10 @@ async fn remove_leg<A: OrderApi>(engine: &RwLock<AppState>, api: Option<&A>, id:
             (Some(OrderStatus::Live { order_id, .. }), None) => Some(order_id.clone()),
             // Claimed the way pause and edit do: a live order becomes Cancelling,
             // which stops the engine placing for this leg even if it is resumed
-            // meanwhile. An order still being placed is cancelled by the placing
-            // task when it sees the status has moved on (see run_place).
+            // meanwhile. An order still being placed is not sent if the placing
+            // task sees the status has moved on at its last check before sending;
+            // past that check, the task cancels the order when it comes back
+            // (see run_place).
             _ => crate::engine::placer::settle_unplaced(&mut s, id),
         }
     };

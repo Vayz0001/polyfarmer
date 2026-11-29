@@ -143,8 +143,10 @@ pub fn decide(s: &mut AppState, select: impl Fn(&MarketConfig) -> bool, now: Ins
                         OrderStatus::Cancelling { order_id: oid.clone(), since: std::time::Instant::now() },
                     );
                 }
-                // A placement in flight finds it no longer owns the leg and
-                // cancels the order it gets back (placer::run_place).
+                // A placement in flight finds it no longer owns the leg: if
+                // this comes before its last check before sending, it sends
+                // nothing, and otherwise it cancels the order it gets back
+                // (placer::run_place).
                 (OrderStatus::Placing { .. }, _) => {
                     s.order_status.insert(id.clone(), OrderStatus::Idle);
                 }
@@ -688,7 +690,8 @@ mod tests {
     }
 
     /// A trip while an order is being placed: the placement no longer owns the
-    /// leg (so it cancels what it gets back), and a racing evaluation holds
+    /// leg (so it sends nothing, or cancels what it gets back if it was already
+    /// past its last check before sending), and a racing evaluation holds
     /// rather than sending a second, "Paused", alert.
     #[test]
     fn an_auto_pause_during_a_placement_releases_it() {
