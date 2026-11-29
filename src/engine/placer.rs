@@ -579,8 +579,8 @@ pub enum Outcome {
         tries: u32,
     },
     /// Something reset the slot while we were placing (pause, remove, reconnect),
-    /// or the last check before sending found placing stopped for the leg or its
-    /// market waiting on an open-orders check.
+    /// or the last check before sending found placing stopped for the leg, its
+    /// market waiting on an open-orders check, or no book for its token.
     Superseded,
 }
 
@@ -673,9 +673,9 @@ pub async fn run_place<A: OrderApi>(
     // is awaited between this and `place_buy`. After it (while the order
     // library builds, signs and sends the order) only a lost slot counts: the
     // order that comes back is then cancelled as an orphan (below). A feed
-    // drop doesn't take the slot by itself; the reconnect's bulk cancel frees
-    // it only once Polymarket answers, so after one with no answer the order
-    // that comes back is tracked Live.
+    // drop doesn't take the slot by itself; the bulk cancel run at the
+    // disconnect, before reconnecting, frees it only once Polymarket answers,
+    // so after one with no answer the order that comes back is tracked Live.
     {
         let mut s = state.write().await;
         let refused = if !owns(&s, &config_id, attempt) {
