@@ -103,14 +103,7 @@ pub fn decide(s: &mut AppState, select: impl Fn(&MarketConfig) -> bool, now: Ins
     // whichever path let go of it, may still show in the feed's book: it is
     // kept until the book shows it gone, for RELEASED_ORDER_LIMIT at most, and
     // only while a leg farms its token.
-    let held: HashSet<&str> = s
-        .order_status
-        .values()
-        .filter_map(|st| match st {
-            OrderStatus::Live { order_id, .. } | OrderStatus::Cancelling { order_id, .. } => Some(order_id.as_str()),
-            _ => None,
-        })
-        .collect();
+    let held = held_orders(&s.order_status);
     let books = &s.books;
     s.placed_orders.retain(|order_id, o| {
         if held.contains(order_id.as_str()) {
@@ -161,6 +154,17 @@ pub fn decide(s: &mut AppState, select: impl Fn(&MarketConfig) -> bool, now: Ins
         out.push(Decision { config_id: id, action, token_id: token, tick_size: tick });
     }
     out
+}
+
+/// The ids of the orders a leg holds: live, or being cancelled.
+fn held_orders(statuses: &HashMap<String, OrderStatus>) -> HashSet<&str> {
+    statuses
+        .values()
+        .filter_map(|st| match st {
+            OrderStatus::Live { order_id, .. } | OrderStatus::Cancelling { order_id, .. } => Some(order_id.as_str()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Our own orders resting on `token` (price, USD): live ones, ones being
