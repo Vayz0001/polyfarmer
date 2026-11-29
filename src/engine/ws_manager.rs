@@ -1091,11 +1091,18 @@ mod book_message_tests {
         }
         e.state.write().await.feed_down = false; // reconnected and subscribed, no snapshot yet
 
+        let attempts_before = e.state.read().await.next_attempt;
         runner::execute(timer, &api, &e.state, &e.alerter, &n).await;
         tokio::time::sleep(Duration::from_millis(60)).await;
         let placed = api.placed.lock().unwrap().clone();
         assert!(placed.is_empty(), "the decision from before the disconnect sent a BUY at {placed:?} with no book");
-        assert_eq!(e.state.read().await.order_status.get("a").cloned().unwrap_or_default(), OrderStatus::Idle);
+        {
+            let s = e.state.read().await;
+            assert_eq!(s.order_status.get("a").cloned().unwrap_or_default(), OrderStatus::Idle);
+            // Refused at the claim, not later by the check before the POST.
+            assert_eq!(s.next_attempt, attempts_before, "the leg was claimed");
+            assert!(!s.place_attempt.contains_key("a"));
+        }
 
         let snapshot = json!([{
             "event_type": "book",
