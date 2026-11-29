@@ -35,7 +35,7 @@ use crate::engine::alerts::Alerter;
 use crate::engine::executor::Executor;
 use crate::engine::ws_manager::{AppState, PlacedOrder, MAX_PLACE_FAILURES};
 use crate::storage::save_markets;
-use crate::types::OrderStatus;
+use crate::types::{MarketConfig, OrderStatus};
 
 /// First retry delay after a failed placement; doubles per failure.
 const RETRY_BASE: Duration = Duration::from_secs(2);
@@ -395,17 +395,11 @@ pub fn aligned(price: Decimal, tick: Decimal) -> bool {
 /// and any retry delay over. Marks it `Placing` so concurrent events do not
 /// place twice, and returns the attempt id that now owns it.
 pub fn begin_place(s: &mut AppState, config_id: &str, price: Decimal, now: Instant) -> Option<u64> {
-    if s.heartbeat_paused || s.feed_down || s.stopping {
-        return None;
-    }
     // Re-check the leg itself at claim time: the decision may be a moment old,
     // and the leg paused (dashboard, auto-pause, "No balance"), expired or
     // removed since. Placing then would put an order on a stopped leg, and a
     // removed leg would be left with a "Placing" status nothing clears.
-    let c = s.configs.iter().find(|c| c.id == config_id)?;
-    if c.paused || c.expires_at <= chrono::Utc::now() || s.low_balance_paused.contains(config_id) {
-        return None;
-    }
+    let c = placeable(s, config_id)?;
     // A placement on this market went unclear: its open orders are checked first.
     if s.reconcile_tokens.contains(&c.token_id) {
         return None;
@@ -422,6 +416,18 @@ pub fn begin_place(s: &mut AppState, config_id: &str, price: Decimal, now: Insta
     let attempt = s.next_attempt;
     s.place_attempt.insert(config_id.to_string(), attempt);
     Some(attempt)
+}
+
+/// The leg, if nothing stops it placing now: the heartbeat and the market
+/// feed are up, the bot isn't shutting down, and the leg exists and isn't
+/// paused, expired or stopped for lack of funds.
+fn placeable<'a>(s: &'a AppState, config_id: &str) -> Option<&'a MarketConfig> {
+    if s.heartbeat_paused || s.feed_down || s.stopping {
+        return None;
+    }
+    let c = s.configs.iter().find(|c| c.id == config_id)?;
+    let stopped = c.paused || c.expires_at <= chrono::Utc::now() || s.low_balance_paused.contains(config_id);
+    (!stopped).then_some(c)
 }
 
 /// One placement call counted in `AppState::placements_in_flight` for as long
