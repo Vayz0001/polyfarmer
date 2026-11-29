@@ -415,14 +415,27 @@ pub fn begin_place(s: &mut AppState, config_id: &str, price: Decimal, now: Insta
     }
     *status = OrderStatus::Placing { price };
     // Counted as ours until it lands (`pairing::own_orders`). `run_place`
-    // sizes the order the same way, from the size the claim reads here, and
-    // sends nothing at a price no order can be sized at.
-    let sent = Executor::shares_from_usd(size, price).map_or(Decimal::ZERO, |shares| price * shares);
+    // sizes the order the same way, from the size the claim reads here. One
+    // that can't be sized is never sent (`run_place` frees the leg and logs
+    // why): it puts nothing in the book.
+    let sent = sized(size, price).map_or(Decimal::ZERO, |(_, usd)| usd);
     s.placing_usd.insert(config_id.to_string(), sent);
     s.next_attempt = s.next_attempt.wrapping_add(1);
     let attempt = s.next_attempt;
     s.place_attempt.insert(config_id.to_string(), attempt);
     Some(attempt)
+}
+
+/// What an order of `order_size` USD at `price` is sent as: its shares
+/// (`Executor::shares_from_usd`, two decimals) and the USD they come to.
+/// `Err` when that can't be worked out (a price of zero or less, or a size
+/// too large for the arithmetic): such an order is never sent.
+fn sized(order_size: Decimal, price: Decimal) -> Result<(Decimal, Decimal)> {
+    let shares = Executor::shares_from_usd(order_size, price)?;
+    let usd = price
+        .checked_mul(shares)
+        .ok_or_else(|| eyre::eyre!("Cannot size the order: {shares} shares at price {price} is too large"))?;
+    Ok((shares, usd))
 }
 
 /// The leg, if nothing stops it placing now: the heartbeat and the market
@@ -660,10 +673,10 @@ pub async fn run_place<A: OrderApi>(
     }
 
     // 2. Place.
-    let shares = match Executor::shares_from_usd(order_size, price) {
+    let (shares, sent_usd) = match sized(order_size, price) {
         Ok(s) => s,
         Err(e) => {
-            error!("Place: invalid price {price}: {e}");
+            error!("Place at {price} for leg {config_id} not sent: {e}");
             let mut s = state.write().await;
             release(&mut s, &config_id, attempt);
             return Outcome::Superseded;
@@ -715,8 +728,7 @@ pub async fn run_place<A: OrderApi>(
                 cancel_orphan(&*api, &alerter, &order_id).await;
                 return Outcome::Superseded;
             }
-            s.placed_orders
-                .insert(order_id.clone(), PlacedOrder { token_id, price, usd: price * shares, released_at: None });
+            s.placed_orders.insert(order_id.clone(), PlacedOrder { token_id, price, usd: sent_usd, released_at: None });
             s.order_status.insert(config_id.clone(), OrderStatus::Live { order_id, price });
             s.place_attempt.remove(&config_id);
             s.placing_usd.remove(&config_id);

@@ -117,12 +117,16 @@ impl Executor {
     }
 
     /// Compute share quantity from a USD order size and a price.
-    /// Returns an error if price is zero or negative to prevent division by zero / nonsensical orders.
+    /// Returns an error if price is zero or negative to prevent division by zero / nonsensical orders,
+    /// and if the size is too large to divide by the price (markets.json sets no upper limit on it).
     pub fn shares_from_usd(order_size_usd: Decimal, price: Decimal) -> Result<Decimal> {
         if price <= Decimal::ZERO {
             eyre::bail!("Cannot compute shares: price is {} (must be > 0)", price);
         }
-        Ok((order_size_usd / price).round_dp(2))
+        let Some(shares) = order_size_usd.checked_div(price) else {
+            eyre::bail!("Cannot compute shares: order size ${order_size_usd} is too large to size at price {price}");
+        };
+        Ok(shares.round_dp(2))
     }
 
     /// Tick size the order library validates prices against. The SDK caches it
