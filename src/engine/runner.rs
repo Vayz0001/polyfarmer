@@ -39,7 +39,27 @@ pub async fn execute<A: OrderApi>(
         let Decision { config_id, action, token_id, tick_size } = d;
         match action {
             QuoteAction::Hold => {}
-            QuoteAction::Place { price } => place(api, state, alerter, config_id, token_id, price, tick_size).await,
+            QuoteAction::Place { price } => {
+                if let Some((attempt, order_size, in_flight)) = claim_place(state, &config_id, price).await {
+                    let (api, state, alerter, nudge) =
+                        (Arc::clone(api), Arc::clone(state), Arc::clone(alerter), Arc::clone(nudge));
+                    tokio::spawn(async move {
+                        // Counted until the call ends, even if the leg is released meanwhile.
+                        let _in_flight = in_flight;
+                        let outcome = placer::run_place(
+                            api, state, alerter, config_id, attempt, token_id, order_size, price, tick_size,
+                        )
+                        .await;
+                        // While the leg was placing, its evaluations checked pause,
+                        // expiry and volatility but skipped the depth and price
+                        // checks, and the book may have moved under the new order:
+                        // check it now, not on the next book message or the 30 s timer.
+                        if outcome == placer::Outcome::Placed {
+                            nudge.notify_one();
+                        }
+                    });
+                }
+            }
             QuoteAction::Cancel { order_id, reason } => {
                 cancel(api, state, alerter, nudge, config_id, order_id, reason).await;
             }
@@ -54,41 +74,29 @@ pub async fn execute<A: OrderApi>(
 }
 
 /// Claim the slot (Idle, heartbeat healthy, no retry delay) so concurrent
-/// events never place twice, read the leg's size at that moment, and place.
+/// events never place twice, and read the leg's size at that moment.
 /// The decision was made under a lock released since: it is only claimed if,
 /// re-made from the book and settings as they are now, it still stands.
 /// Otherwise nothing is sent and the leg stays Idle for the next decision.
-async fn place<A: OrderApi>(
-    api: &Arc<A>,
-    state: &Arc<RwLock<AppState>>,
-    alerter: &Arc<Alerter>,
-    config_id: String,
-    token_id: String,
+/// Returns the attempt, the size and the placement call's in-flight count.
+async fn claim_place(
+    state: &RwLock<AppState>,
+    config_id: &str,
     price: rust_decimal::Decimal,
-    tick_size: rust_decimal::Decimal,
-) {
-    let claimed = {
-        let mut s = state.write().await;
-        let now = tokio::time::Instant::now();
-        if !pairing::place_stands(&s, &config_id, price, now) {
-            if s.order_status.get(&config_id).is_none_or(|st| *st == OrderStatus::Idle) {
-                info!("Place at {price} for leg {config_id} not sent: the book, settings or other side changed");
-            }
-            return;
+) -> Option<(u64, rust_decimal::Decimal, placer::InFlight)> {
+    let mut s = state.write().await;
+    let now = tokio::time::Instant::now();
+    if !pairing::place_stands(&s, config_id, price, now) {
+        if s.order_status.get(config_id).is_none_or(|st| *st == OrderStatus::Idle) {
+            info!("Place at {price} for leg {config_id} not sent: the book, settings or other side changed");
         }
-        let size = s.configs.iter().find(|c| c.id == config_id).map(|c| c.order_size);
-        match (size, placer::begin_place(&mut s, &config_id, price, now)) {
-            (Some(size), Some(attempt)) => Some((attempt, size, placer::InFlight::start(&s))),
-            _ => None,
-        }
-    };
-    let Some((attempt, order_size, in_flight)) = claimed else { return };
-    let (api, state, alerter) = (Arc::clone(api), Arc::clone(state), Arc::clone(alerter));
-    tokio::spawn(async move {
-        // Counted until the call ends, even if the leg is released meanwhile.
-        let _in_flight = in_flight;
-        placer::run_place(api, state, alerter, config_id, attempt, token_id, order_size, price, tick_size).await
-    });
+        return None;
+    }
+    let size = s.configs.iter().find(|c| c.id == config_id).map(|c| c.order_size);
+    match (size, placer::begin_place(&mut s, config_id, price, now)) {
+        (Some(size), Some(attempt)) => Some((attempt, size, placer::InFlight::start(&s))),
+        _ => None,
+    }
 }
 
 /// The leg's label and outcome, for alerts (`None` once it was removed).
@@ -350,6 +358,56 @@ mod tests {
         assert_eq!(s.place_failures.get("b"), Some(&1), "rejected");
         assert_eq!(s.place_outage.get("c"), Some(&1), "outage");
         assert_eq!(s.placements_in_flight.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// An order that lands nudges the engine; on a book that hasn't moved, the
+    /// pass that follows holds it: nothing else is placed, cancelled or nudged.
+    #[tokio::test]
+    async fn an_order_that_lands_on_an_unchanged_book_is_held() {
+        let mut a = leg("a", dec!(0.01));
+        (a.distance, a.min_depth_between) = (dec!(0.02), dec!(400));
+        let (e, api, n) = setup(vec![a]);
+        e.state.write().await.books.insert(TOKEN.into(), book_at(dec!(0.30), dec!(500)));
+        let decide = |s: &mut AppState| crate::engine::pairing::decide(s, |_| true, tokio::time::Instant::now());
+        let first = decide(&mut *e.state.write().await);
+        assert_eq!(first[0].action, QuoteAction::Place { price: dec!(0.28) });
+        run(&e, &api, &n, first).await;
+        assert_eq!(e.state.read().await.order_status.get("a"), Some(&live("0xorder", dec!(0.28))));
+        assert!(tokio::time::timeout(Duration::from_millis(50), n.notified()).await.is_ok(), "nudged on landing");
+
+        let next = decide(&mut *e.state.write().await);
+        assert_eq!(next[0].action, QuoteAction::Hold);
+        run(&e, &api, &n, next).await;
+        assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.28)]);
+        assert!(api.cancelled.lock().unwrap().is_empty());
+        assert!(tokio::time::timeout(Duration::from_millis(30), n.notified()).await.is_err(), "no further nudge");
+    }
+
+    /// Unchanged: a placement that doesn't land Live nudges nothing (refused,
+    /// an outage, not enough balance), nor does one that lands after its leg
+    /// was let go of (paused meanwhile): it is cancelled as an orphan.
+    #[tokio::test]
+    async fn placements_that_do_not_land_live_do_not_nudge_the_engine() {
+        for refusal in ["invalid order size", "Internal: error sending request", "not enough balance"] {
+            let (e, api, n) = setup(vec![leg("a", dec!(0.01))]);
+            api.script(Err(refusal));
+            run(&e, &api, &n, vec![d("a", QuoteAction::Place { price: dec!(0.20) })]).await;
+            assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle), "{refusal}");
+            assert!(tokio::time::timeout(Duration::from_millis(30), n.notified()).await.is_err(), "{refusal}");
+        }
+
+        let (e, api, n) = setup(vec![leg("a", dec!(0.01))]);
+        let reply = Arc::new(Notify::new());
+        *api.place_gate.lock().unwrap() = Some(Arc::clone(&reply));
+        run(&e, &api, &n, vec![d("a", QuoteAction::Place { price: dec!(0.20) })]).await;
+        e.state.write().await.configs[0].paused = true;
+        let off = QuoteAction::Deactivate { order_id: None, reason: DeactivateReason::Paused };
+        run(&e, &api, &n, vec![d("a", off)]).await; // frees the placing leg
+        reply.notify_one(); // the order lands for an attempt that no longer owns the leg
+        settle().await;
+        assert_eq!(*api.cancelled.lock().unwrap(), vec!["0xorder".to_string()], "the orphan is cancelled");
+        assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
+        assert!(tokio::time::timeout(Duration::from_millis(30), n.notified()).await.is_err(), "orphan");
     }
 
     #[tokio::test]
