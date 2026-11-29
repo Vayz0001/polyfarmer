@@ -998,4 +998,40 @@ mod tests {
         run(&e, &api, &n, decided).await;
         assert_eq!(rule_state(&*e.state.read().await), decided_state);
     }
+
+    /// Two legs on one outcome. Leg a is cancelling its $500 order at 25¢;
+    /// b (24¢) decides Place on the $100 of others at 30¢ ($50 needed). Before
+    /// b claims, a's cancel is confirmed (the feed still shows the order) and
+    /// an Edit raises b's minimum to $400. a's order is still ours, not depth:
+    /// the claim must see $100, as a fresh decision does, and send nothing.
+    #[tokio::test]
+    async fn a_claim_counts_an_order_whose_cancel_was_just_confirmed_as_ours() {
+        use crate::engine::ws_manager::PlacedOrder;
+        let mut b = leg("b", dec!(0.01));
+        (b.distance, b.min_depth_between) = (dec!(0.06), dec!(50));
+        let (e, api, n) = setup(vec![leg("a", dec!(0.01)), b]);
+        {
+            let mut s = e.state.write().await;
+            let mut book = book_at(dec!(0.30), dec!(100));
+            book.bids.insert(dec!(0.25), dec!(2000)); // a's $500, as the feed shows it
+            s.books.insert(TOKEN.into(), book);
+            let order = PlacedOrder { token_id: TOKEN.into(), price: dec!(0.25), usd: dec!(500), released_at: None };
+            s.placed_orders.insert("oa".into(), order);
+            let since = std::time::Instant::now();
+            s.order_status.insert("a".into(), OrderStatus::Cancelling { order_id: "oa".into(), since });
+        }
+        let decide = |s: &mut AppState| crate::engine::pairing::decide(s, |_| true, tokio::time::Instant::now());
+        let decided = decide(&mut *e.state.write().await);
+        let b_action = |d: &[Decision]| d.iter().find(|x| x.config_id == "b").map(|x| x.action.clone());
+        assert_eq!(b_action(&decided), Some(QuoteAction::Place { price: dec!(0.24) }));
+
+        let confirm = QuoteAction::Cancel { order_id: "oa".into(), reason: CancelReason::DepthDropped };
+        run(&e, &api, &n, vec![d("a", confirm)]).await;
+        assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle), "a's cancel confirmed");
+        e.state.write().await.configs[1].min_depth_between = dec!(400);
+        run(&e, &api, &n, decided).await;
+        let placed = api.placed.lock().unwrap().clone();
+        assert!(placed.is_empty(), "b counted a's cancelled order as other people's depth: placed {placed:?}");
+        assert_eq!(b_action(&decide(&mut *e.state.write().await)), Some(QuoteAction::Hold), "as a fresh decision");
+    }
 }
