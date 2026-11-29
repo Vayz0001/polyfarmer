@@ -260,24 +260,38 @@ fn pull(s: &mut AppState, id: &str, wait: PairWait, now: Instant) {
     s.pair_wait.insert(id.to_string(), wait);
 }
 
+/// The other outcome's legs, as the two-sided rule sees them.
+struct OtherSide {
+    /// A leg farms it.
+    farmed: bool,
+    /// One of them has a live order.
+    live: bool,
+    /// One of them is up or about to be: live, being placed, or would place now.
+    ready: bool,
+}
+
+fn other_side(s: &AppState, c: &MarketConfig, now: Instant) -> OtherSide {
+    let mut side = OtherSide { farmed: false, live: false, ready: false };
+    for p in partners(s, c) {
+        side.farmed = true;
+        match s.order_status.get(&p.id) {
+            Some(OrderStatus::Live { .. }) => {
+                side.live = true;
+                side.ready = true;
+            }
+            Some(OrderStatus::Placing { .. }) => side.ready = true,
+            _ => side.ready |= could_place(s, p, now),
+        }
+    }
+    side
+}
+
 fn gate(s: &mut AppState, i: usize, status: &OrderStatus, raw: QuoteAction, now: Instant) -> QuoteAction {
     let c = &s.configs[i];
     let id = c.id.clone();
     let mid = midpoint(s, c);
 
-    let mut has_partner = false;
-    let (mut partner_live, mut partner_ready) = (false, false);
-    for p in partners(s, c) {
-        has_partner = true;
-        match s.order_status.get(&p.id) {
-            Some(OrderStatus::Live { .. }) => {
-                partner_live = true;
-                partner_ready = true;
-            }
-            Some(OrderStatus::Placing { .. }) => partner_ready = true,
-            _ => partner_ready |= could_place(s, p, now),
-        }
-    }
+    let OtherSide { farmed: has_partner, live: partner_live, ready: partner_ready } = other_side(s, c, now);
     let wait = if has_partner { PairWait::OtherSide } else { PairWait::NoOtherSide };
 
     if mid.is_some_and(|m| m >= CLEARLY_INSIDE.0 && m <= CLEARLY_INSIDE.1) {
