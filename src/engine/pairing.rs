@@ -172,15 +172,23 @@ fn held_orders(statuses: &HashMap<String, OrderStatus>) -> HashSet<&str> {
 /// at the price and size they were placed with: a cancel can stay unconfirmed
 /// for 30 s and more, and the order rests in the book until it is confirmed.
 /// Also ones no leg holds any more (cancel confirmed) that the feed's book may
-/// still show, for whichever leg quotes on `token` (see [`decide`]).
+/// still show, for whichever leg quotes on `token` (see [`decide`]): those
+/// [`decide`] stamped released, and one let go of since the last pass, which
+/// the next pass stamps (a claim between the two must count it as ours too).
+/// Inside [`decide`], which stamps every one no leg holds first, both are the
+/// stamped ones.
 pub fn own_orders(s: &AppState, token: &str) -> Vec<(Decimal, Decimal)> {
     let held = s.configs.iter().filter(|c| c.token_id == token).filter_map(|c| match s.order_status.get(&c.id) {
         Some(OrderStatus::Live { price, .. } | OrderStatus::Placing { price }) => Some((*price, c.order_size)),
         Some(OrderStatus::Cancelling { order_id, .. }) => s.placed_orders.get(order_id).map(|o| (o.price, o.usd)),
         _ => None,
     });
-    let released =
-        s.placed_orders.values().filter(|o| o.released_at.is_some() && o.token_id == token).map(|o| (o.price, o.usd));
+    let held_ids = held_orders(&s.order_status);
+    let released = s
+        .placed_orders
+        .iter()
+        .filter(|(id, o)| (o.released_at.is_some() || !held_ids.contains(id.as_str())) && o.token_id == token)
+        .map(|(_, o)| (o.price, o.usd));
     held.chain(released).collect()
 }
 
