@@ -663,10 +663,15 @@ pub async fn run_place<A: OrderApi>(
     // be slow, and meanwhile the leg may have been paused, edited, removed or
     // claimed again, or the bot lost the heartbeat or the feed, or began
     // shutting down. Sent anyway, the order would be cancelled as an orphan or
-    // rest on a stopped leg. Nothing is awaited between this and the call.
+    // rest on a stopped leg. A placement on this market that went unclear
+    // meanwhile holds it, as at the claim, until its open orders are checked.
+    // Nothing is awaited between this and the call.
     {
         let mut s = state.write().await;
-        if !owns(&s, &config_id, attempt) || placeable(&s, &config_id).is_none() {
+        if !owns(&s, &config_id, attempt)
+            || placeable(&s, &config_id).is_none()
+            || s.reconcile_tokens.contains(&token_id)
+        {
             info!("Place at {price} for leg {config_id} not sent: the leg changed or placing stopped meanwhile");
             release(&mut s, &config_id, attempt);
             return Outcome::Superseded;
