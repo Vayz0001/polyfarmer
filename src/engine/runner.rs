@@ -1092,4 +1092,44 @@ mod tests {
         assert!(placed.is_empty(), "b counted a's cancelled order as other people's depth: placed {placed:?}");
         assert_eq!(b_action(&decide(&mut *e.state.write().await)), Some(QuoteAction::Hold), "as a fresh decision");
     }
+
+    /// Pinned: two legs on one outcome decide Place in one pass. a (25¢) sits
+    /// between b's 20¢ and the 30¢ best bid, at a level with $200 of other
+    /// people's money that b needs as depth. At b's claim a is Placing, and its
+    /// $150 counts as ours there before the feed's book shows it: b waits. Once
+    /// the book shows a's order, b places. ($150 at 25¢ is exactly 600 shares.)
+    #[tokio::test]
+    async fn a_second_leg_on_a_token_waits_until_the_feed_shows_the_first_legs_order() {
+        let (mut a, mut b) = (leg("a", dec!(0.01)), leg("b", dec!(0.01)));
+        (a.distance, a.min_depth_between) = (dec!(0.05), dec!(300));
+        (b.distance, b.min_depth_between) = (dec!(0.10), dec!(400));
+        let (e, api, n) = setup(vec![a, b]);
+        let mut book = book_at(dec!(0.30), dec!(300));
+        book.bids.insert(dec!(0.25), dec!(800)); // $200 of others at a's price
+        e.state.write().await.books.insert(TOKEN.into(), book);
+        let accept = Arc::new(Notify::new());
+        *api.accept_gate.lock().unwrap() = Some(Arc::clone(&accept));
+        let decide = |s: &mut AppState| crate::engine::pairing::decide(s, |_| true, tokio::time::Instant::now());
+        let b_action = |d: &[Decision]| d.iter().find(|x| x.config_id == "b").map(|x| x.action.clone());
+        let decided = decide(&mut *e.state.write().await);
+        let actions: Vec<_> = decided.iter().map(|d| d.action.clone()).collect();
+        assert_eq!(actions, vec![QuoteAction::Place { price: dec!(0.25) }, QuoteAction::Place { price: dec!(0.20) }]);
+        run(&e, &api, &n, decided).await;
+        {
+            let s = e.state.read().await;
+            assert_eq!(s.order_status.get("a"), Some(&OrderStatus::Placing { price: dec!(0.25) }));
+            assert_eq!(s.order_status.get("b"), None, "b's claim refused: $350 ahead counting a's $150 as ours");
+        }
+        accept.notify_one(); // a's order lands; the feed hasn't shown it yet
+        settle().await;
+        *api.accept_gate.lock().unwrap() = None;
+        assert_eq!(*api.placed_shares.lock().unwrap(), vec![dec!(600)], "a sent exactly its $150");
+        assert_eq!(b_action(&decide(&mut *e.state.write().await)), Some(QuoteAction::Hold), "b still waits");
+
+        e.state.write().await.books.get_mut(TOKEN).unwrap().bids.insert(dec!(0.25), dec!(1400)); // + a's 600
+        let next = decide(&mut *e.state.write().await);
+        assert_eq!(b_action(&next), Some(QuoteAction::Place { price: dec!(0.20) }));
+        run(&e, &api, &n, next).await;
+        assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.25), dec!(0.20)]);
+    }
 }
