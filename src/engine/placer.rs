@@ -393,7 +393,8 @@ pub fn aligned(price: Decimal, tick: Decimal) -> bool {
 
 /// Claim the placement slot for a leg: it must be Idle, the heartbeat healthy
 /// and any retry delay over. Marks it `Placing` so concurrent events do not
-/// place twice, and returns the attempt id that now owns it.
+/// place twice, records what it sends (`AppState::placing_usd`), and returns
+/// the attempt id that now owns it.
 pub fn begin_place(s: &mut AppState, config_id: &str, price: Decimal, now: Instant) -> Option<u64> {
     // Re-check the leg itself at claim time: the decision may be a moment old,
     // and the leg paused (dashboard, auto-pause, "No balance"), expired or
@@ -404,6 +405,7 @@ pub fn begin_place(s: &mut AppState, config_id: &str, price: Decimal, now: Insta
     if s.reconcile_tokens.contains(&c.token_id) {
         return None;
     }
+    let size = c.order_size;
     if s.place_retry_at.get(config_id).is_some_and(|at| now < *at) {
         return None;
     }
@@ -412,6 +414,11 @@ pub fn begin_place(s: &mut AppState, config_id: &str, price: Decimal, now: Insta
         return None;
     }
     *status = OrderStatus::Placing { price };
+    // Counted as ours until it lands (`pairing::own_orders`). `run_place`
+    // sizes the order the same way, from the size the claim reads here, and
+    // sends nothing at a price no order can be sized at.
+    let sent = Executor::shares_from_usd(size, price).map_or(Decimal::ZERO, |shares| price * shares);
+    s.placing_usd.insert(config_id.to_string(), sent);
     s.next_attempt = s.next_attempt.wrapping_add(1);
     let attempt = s.next_attempt;
     s.place_attempt.insert(config_id.to_string(), attempt);
@@ -503,6 +510,7 @@ fn release(s: &mut AppState, config_id: &str, attempt: u64) -> bool {
     }
     s.order_status.insert(config_id.to_string(), OrderStatus::Idle);
     s.place_attempt.remove(config_id);
+    s.placing_usd.remove(config_id);
     true
 }
 
@@ -708,9 +716,10 @@ pub async fn run_place<A: OrderApi>(
                 return Outcome::Superseded;
             }
             s.placed_orders
-                .insert(order_id.clone(), PlacedOrder { token_id, price, usd: order_size, released_at: None });
+                .insert(order_id.clone(), PlacedOrder { token_id, price, usd: price * shares, released_at: None });
             s.order_status.insert(config_id.clone(), OrderStatus::Live { order_id, price });
             s.place_attempt.remove(&config_id);
+            s.placing_usd.remove(&config_id);
             s.place_failures.remove(&config_id);
             s.place_retry_at.remove(&config_id);
             s.low_balance_since.remove(&config_id);

@@ -97,6 +97,7 @@ pub fn decide(s: &mut AppState, select: impl Fn(&MarketConfig) -> bool, now: Ins
     s.repegging.retain(|id| ids.contains(id));
     s.repeg_retry_at.retain(|id, _| ids.contains(id));
     s.place_outage.retain(|id, _| ids.contains(id));
+    s.placing_usd.retain(|id, _| ids.contains(id));
     let tokens: HashSet<String> = s.configs.iter().map(|c| c.token_id.clone()).collect();
     s.reconcile_tokens.retain(|t| tokens.contains(t));
     // An order no leg holds any more (cancel confirmed, filled, leg removed),
@@ -170,9 +171,14 @@ fn held_orders(statuses: &HashMap<String, OrderStatus>) -> HashSet<&str> {
 }
 
 /// Our own orders resting on `token` (price, USD): live ones, ones being
-/// placed (the order may already be on the book), and ones being cancelled,
-/// at the price and size they were placed with: a cancel can stay unconfirmed
-/// for 30 s and more, and the order rests in the book until it is confirmed.
+/// placed (the order may already be on the book), and ones being cancelled
+/// (a cancel can stay unconfirmed for 30 s and more, and the order rests in
+/// the book until it is confirmed). Each at the price it was placed at and
+/// the USD it was sent for, the price times the shares sent
+/// (`AppState::placing_usd`, then `AppState::placed_orders`), not the leg's
+/// size: an Edit saves a new size before it settles the order, and the
+/// exchange takes shares to two decimals. A leg holding an order with no such
+/// record (the engine records each with its status) counts it at its size.
 /// Also ones no leg holds any more (cancel confirmed) that the feed's book may
 /// still show, for whichever leg quotes on `token` (see [`decide`]): those
 /// [`decide`] stamped released, and one let go of since the last pass, which
@@ -181,7 +187,12 @@ fn held_orders(statuses: &HashMap<String, OrderStatus>) -> HashSet<&str> {
 /// stamped ones.
 pub fn own_orders(s: &AppState, token: &str) -> Vec<(Decimal, Decimal)> {
     let held = s.configs.iter().filter(|c| c.token_id == token).filter_map(|c| match s.order_status.get(&c.id) {
-        Some(OrderStatus::Live { price, .. } | OrderStatus::Placing { price }) => Some((*price, c.order_size)),
+        Some(OrderStatus::Placing { price }) => {
+            Some((*price, s.placing_usd.get(&c.id).copied().unwrap_or(c.order_size)))
+        }
+        Some(OrderStatus::Live { order_id, price }) => {
+            Some(s.placed_orders.get(order_id).map_or((*price, c.order_size), |o| (o.price, o.usd)))
+        }
         Some(OrderStatus::Cancelling { order_id, .. }) => s.placed_orders.get(order_id).map(|o| (o.price, o.usd)),
         _ => None,
     });
