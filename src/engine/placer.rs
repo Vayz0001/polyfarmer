@@ -667,9 +667,12 @@ pub async fn run_place<A: OrderApi>(
     // feed, or began shutting down. Sent anyway, the order would be cancelled
     // as an orphan or rest on a stopped leg. A placement on this market that
     // went unclear meanwhile holds it, as at the claim, until its open orders
-    // are checked. Nothing is awaited between this and `place_buy`; a change
-    // after it (while the order library builds, signs and sends the order)
-    // takes the orphan path below.
+    // are checked. So does a token with no book: the feed dropped and came
+    // back during the read (a bulk cancel with no answer keeps the slot), and
+    // the price was checked against the book from before the drop. Nothing
+    // is awaited between this and `place_buy`; a change after it (while the
+    // order library builds, signs and sends the order) takes the orphan path
+    // below.
     {
         let mut s = state.write().await;
         let refused = if !owns(&s, &config_id, attempt) {
@@ -678,6 +681,8 @@ pub async fn run_place<A: OrderApi>(
             Some("placing stopped (paused, expired, removed, heartbeat, feed, shutting down or low balance)")
         } else if s.reconcile_tokens.contains(&token_id) {
             Some("its market waits on an open-orders check")
+        } else if !s.books.contains_key(&token_id) {
+            Some("no book for its token")
         } else {
             None
         };
