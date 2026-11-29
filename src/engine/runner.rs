@@ -660,6 +660,99 @@ mod tests {
         assert_eq!(e.state.read().await.order_status.get("a"), None);
     }
 
+    /// What happens while a placement's tick read is slow.
+    #[derive(Debug, Clone, Copy)]
+    enum Stop {
+        /// Paused from the dashboard: saved paused, the placing slot freed.
+        Paused,
+        /// Edited: the placing slot freed, the leg not paused.
+        Edited,
+        /// Removed: paused, freed, then deleted with its status.
+        Removed,
+        /// Shutting down: new placements refused, the leg still Placing.
+        ShuttingDown,
+        HeartbeatLost,
+        FeedDown,
+        /// Its expiry passed, the leg still Placing.
+        Expired,
+    }
+
+    /// The claim is taken, then the tick read before the POST is slow and
+    /// `stop` happens meanwhile. Nothing may reach Polymarket, the slot ends
+    /// free and the call is over, with no failure charged.
+    async fn a_placement_stopped_during_its_tick_read_sends_nothing(stop: Stop) {
+        let (e, api, n) = setup(vec![leg("a", dec!(0.01))]);
+        let tick = Arc::new(Notify::new());
+        *api.tick_gate.lock().unwrap() = Some(Arc::clone(&tick));
+        run(&e, &api, &n, vec![d("a", QuoteAction::Place { price: dec!(0.20) })]).await;
+        assert!(matches!(e.state.read().await.order_status.get("a"), Some(OrderStatus::Placing { .. })));
+        {
+            let mut s = e.state.write().await;
+            match stop {
+                Stop::Paused => {
+                    s.configs[0].paused = true;
+                    assert_eq!(placer::settle_unplaced(&mut s, "a"), None);
+                }
+                Stop::Edited => assert_eq!(placer::settle_unplaced(&mut s, "a"), None),
+                Stop::Removed => {
+                    s.configs[0].paused = true;
+                    assert_eq!(placer::settle_unplaced(&mut s, "a"), None);
+                    s.configs.clear();
+                    s.order_status.remove("a");
+                    s.place_attempt.remove("a");
+                }
+                Stop::ShuttingDown => s.stopping = true,
+                Stop::HeartbeatLost => s.heartbeat_paused = true,
+                Stop::FeedDown => s.feed_down = true,
+                Stop::Expired => s.configs[0].expires_at = chrono::Utc::now() - chrono::Duration::seconds(1),
+            }
+        }
+        tick.notify_one();
+        settle().await;
+        let (placed, cancelled) = (api.placed.lock().unwrap().clone(), api.cancelled.lock().unwrap().clone());
+        assert!(placed.is_empty(), "{stop:?}: POST sent: placed {placed:?}, then cancelled {cancelled:?}");
+        let s = e.state.read().await;
+        let free = if matches!(stop, Stop::Removed) { None } else { Some(&OrderStatus::Idle) };
+        assert_eq!(s.order_status.get("a"), free, "{stop:?}");
+        assert_eq!(s.placements_in_flight.load(std::sync::atomic::Ordering::SeqCst), 0, "{stop:?}");
+        assert!(s.place_failures.is_empty() && s.place_retry_at.is_empty() && s.place_outage.is_empty(), "{stop:?}");
+    }
+
+    #[tokio::test]
+    async fn a_leg_paused_during_the_tick_read_sends_no_post() {
+        a_placement_stopped_during_its_tick_read_sends_nothing(Stop::Paused).await;
+    }
+
+    #[tokio::test]
+    async fn a_leg_edited_during_the_tick_read_sends_no_post() {
+        a_placement_stopped_during_its_tick_read_sends_nothing(Stop::Edited).await;
+    }
+
+    #[tokio::test]
+    async fn a_leg_removed_during_the_tick_read_sends_no_post() {
+        a_placement_stopped_during_its_tick_read_sends_nothing(Stop::Removed).await;
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_during_the_tick_read_sends_no_post() {
+        a_placement_stopped_during_its_tick_read_sends_nothing(Stop::ShuttingDown).await;
+    }
+
+    #[tokio::test]
+    async fn a_heartbeat_lost_during_the_tick_read_sends_no_post() {
+        a_placement_stopped_during_its_tick_read_sends_nothing(Stop::HeartbeatLost).await;
+    }
+
+    #[tokio::test]
+    async fn a_feed_lost_during_the_tick_read_sends_no_post() {
+        a_placement_stopped_during_its_tick_read_sends_nothing(Stop::FeedDown).await;
+    }
+
+    #[tokio::test]
+    async fn a_leg_expired_during_the_tick_read_sends_no_post() {
+        a_placement_stopped_during_its_tick_read_sends_nothing(Stop::Expired).await;
+    }
+
     fn replace_to(price: rust_decimal::Decimal) -> QuoteAction {
         QuoteAction::Replace { order_id: "o1".into(), new_price: price }
     }

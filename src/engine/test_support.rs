@@ -70,6 +70,8 @@ pub(crate) struct Fake {
     pub(crate) list_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// Orders cancelled through `cancel_many`.
     pub(crate) bulk_cancelled: Mutex<Vec<String>>,
+    /// When set, `sdk_tick` waits for this before it replies: a slow tick read.
+    pub(crate) tick_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 impl Fake {
@@ -93,6 +95,7 @@ impl Fake {
             list_fails: Mutex::new(false),
             list_gate: Mutex::new(None),
             bulk_cancelled: Mutex::new(Vec::new()),
+            tick_gate: Mutex::new(None),
         })
     }
     pub(crate) fn script(&self, r: std::result::Result<(), &str>) {
@@ -145,7 +148,13 @@ impl Fake {
 impl OrderApi for Fake {
     fn sdk_tick(&self, _t: &str) -> impl Future<Output = Result<Decimal>> + Send {
         let v = *self.sdk.lock().unwrap();
-        async move { Ok(v) }
+        let gate = self.tick_gate.lock().unwrap().clone();
+        async move {
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+            Ok(v)
+        }
     }
     fn refresh_tick(&self, _t: &str) -> impl Future<Output = Result<Decimal>> + Send {
         let fails = *self.refresh_fails.lock().unwrap();
