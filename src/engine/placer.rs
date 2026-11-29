@@ -1499,6 +1499,80 @@ mod tests {
         assert!(matches!(e.state.read().await.order_status.get("a"), Some(OrderStatus::Placing { .. })));
     }
 
+    /// An attempt sends its POST at 21¢; while the answer is held, the leg is
+    /// reset and a newer attempt claims it; then the answer comes. Returns the
+    /// old attempt's outcome and the newer attempt.
+    async fn superseded_with_the_post_out(e: &Env, api: &Arc<Fake>) -> (Outcome, u64) {
+        let answer = Arc::new(tokio::sync::Notify::new());
+        *api.place_gate.lock().unwrap() = Some(Arc::clone(&answer));
+        let old = begin_place(&mut *e.state.write().await, "a", dec!(0.21), Instant::now()).unwrap();
+        let (state, alerter) = (Arc::clone(&e.state), Arc::clone(&e.alerter));
+        let call = tokio::spawn(run_place(
+            Arc::clone(api),
+            state,
+            alerter,
+            "a".into(),
+            old,
+            TOKEN.into(),
+            dec!(150),
+            dec!(0.21),
+            dec!(0.01),
+        ));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!call.is_finished(), "the POST is out, its answer held");
+        e.state.write().await.order_status.insert("a".into(), OrderStatus::Idle);
+        let new = begin_place(&mut *e.state.write().await, "a", dec!(0.21), Instant::now()).unwrap();
+        answer.notify_one();
+        (call.await.unwrap(), new)
+    }
+
+    /// Unchanged: the slot is lost while the POST is out. The order it gets
+    /// back is cancelled as an orphan, never tracked, and the newer claim kept.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_success_with_the_post_out_is_cancelled_as_an_orphan() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        let (outcome, new) = superseded_with_the_post_out(&e, &api).await;
+        assert_eq!(outcome, Outcome::Superseded);
+        assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.21)]);
+        assert_eq!(*api.cancelled.lock().unwrap(), vec!["0xorder".to_string()], "the stray order is cancelled");
+        let s = e.state.read().await;
+        assert_eq!(s.order_status.get("a"), Some(&OrderStatus::Placing { price: dec!(0.21) }), "newer claim kept");
+        assert_eq!(s.place_attempt.get("a"), Some(&new));
+        assert!(!s.placed_orders.contains_key("0xorder"));
+    }
+
+    /// Unchanged: the slot is lost while the POST is out, and the POST is then
+    /// rejected. No failure is charged and the newer claim is untouched.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_failure_with_the_post_out_does_not_touch_a_newer_attempt() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        api.script(Err("upstream error 500"));
+        let (outcome, new) = superseded_with_the_post_out(&e, &api).await;
+        assert_eq!(outcome, Outcome::Superseded);
+        assert!(api.scripted.lock().unwrap().is_empty(), "the POST reached Polymarket");
+        let s = e.state.read().await;
+        assert_eq!(s.order_status.get("a"), Some(&OrderStatus::Placing { price: dec!(0.21) }), "newer claim kept");
+        assert_eq!(s.place_attempt.get("a"), Some(&new));
+        assert!(s.place_failures.is_empty() && s.place_retry_at.is_empty(), "no failure charged to it");
+    }
+
+    /// Unchanged: the tick read before the POST finds the market moved to 1¢,
+    /// where 21.3¢ doesn't fit. Nothing is sent; the leg re-quotes at once on
+    /// the adopted tick, with no failure.
+    #[tokio::test]
+    async fn a_tick_change_found_before_the_post_requotes_without_sending() {
+        let e = env(vec![leg("a", dec!(0.001))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        assert_eq!(attempt(&e, &api, "a", dec!(0.213), Instant::now()).await, Some(Outcome::Requote));
+        assert!(api.placed.lock().unwrap().is_empty());
+        let s = e.state.read().await;
+        assert_eq!(s.order_status.get("a"), Some(&OrderStatus::Idle));
+        assert!(s.place_attempt.is_empty() && s.place_failures.is_empty() && s.place_retry_at.is_empty());
+        assert_eq!(s.configs[0].tick_size, dec!(0.01));
+    }
+
     /// The tick couldn't be read because the network failed: nothing is placed
     /// on an unknown tick, and it's an outage (retried), not a rejection.
     #[tokio::test]

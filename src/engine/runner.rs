@@ -753,6 +753,25 @@ mod tests {
         a_placement_stopped_during_its_tick_read_sends_nothing(Stop::Expired).await;
     }
 
+    /// Unchanged: a placement whose leg is still its own and allowed after a
+    /// slow tick read (another leg paused meanwhile) is sent as before, lands
+    /// Live and nudges the engine.
+    #[tokio::test]
+    async fn a_placement_still_allowed_after_a_slow_tick_read_is_sent_as_before() {
+        let (e, api, n) = setup(vec![leg("a", dec!(0.01)), leg("b", dec!(0.01))]);
+        let tick = Arc::new(Notify::new());
+        *api.tick_gate.lock().unwrap() = Some(Arc::clone(&tick));
+        run(&e, &api, &n, vec![d("a", QuoteAction::Place { price: dec!(0.20) })]).await;
+        e.state.write().await.configs[1].paused = true;
+        tick.notify_one();
+        settle().await;
+        assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.20)]);
+        assert_eq!(*api.placed_shares.lock().unwrap(), vec![dec!(750)]);
+        assert_eq!(e.state.read().await.order_status.get("a"), Some(&live("0xorder", dec!(0.20))));
+        assert!(alerts(&e).contains("Order placed · leg a"));
+        assert!(tokio::time::timeout(Duration::from_millis(50), n.notified()).await.is_ok(), "nudged on landing");
+    }
+
     fn replace_to(price: rust_decimal::Decimal) -> QuoteAction {
         QuoteAction::Replace { order_id: "o1".into(), new_price: price }
     }
