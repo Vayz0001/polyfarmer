@@ -95,6 +95,10 @@ anything may change between releases.
   before the order goes out, the bot now re-checks the price, the depth ahead, your minimum depth and distance, and the
   two-sided rule against the current book and settings, and sends nothing if the decision changed. Before, a BUY could
   go out at the old price after the depth had gone or the book had moved onto it.
+- **A new order is checked as soon as it lands.** While an order is on its way, the bot skips its depth and price
+  checks; once it landed, it used to wait for the next book update or the 30 s timer. If the depth ahead went or the bid
+  moved onto it in the meantime, the order could rest unprotected for up to 30 s on a quiet market. It is now checked
+  straight away, and pulled or moved if it needs to be.
 
 ## [0.1.1] - 2026-11-27
 
