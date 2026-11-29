@@ -685,7 +685,8 @@ mod tests {
         let (e, api, n) = setup(vec![leg("a", dec!(0.01))]);
         let tick = Arc::new(Notify::new());
         *api.tick_gate.lock().unwrap() = Some(Arc::clone(&tick));
-        run(&e, &api, &n, vec![d("a", QuoteAction::Place { price: dec!(0.20) })]).await;
+        execute(vec![d("a", QuoteAction::Place { price: dec!(0.20) })], &api, &e.state, &e.alerter, &n).await;
+        api.tick_entered.notified().await; // the tick read has started
         assert!(matches!(e.state.read().await.order_status.get("a"), Some(OrderStatus::Placing { .. })));
         {
             let mut s = e.state.write().await;
@@ -787,7 +788,8 @@ mod tests {
         let (e, api, n) = setup(vec![leg("a", dec!(0.01)), leg("b", dec!(0.01))]);
         let tick = Arc::new(Notify::new());
         *api.tick_gate.lock().unwrap() = Some(Arc::clone(&tick));
-        run(&e, &api, &n, vec![d("a", QuoteAction::Place { price: dec!(0.20) })]).await;
+        execute(vec![d("a", QuoteAction::Place { price: dec!(0.20) })], &api, &e.state, &e.alerter, &n).await;
+        api.tick_entered.notified().await; // the tick read has started
         e.state.write().await.configs[1].paused = true;
         tick.notify_one();
         settle().await;
