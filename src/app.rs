@@ -766,6 +766,8 @@ mod tests {
             tick_size: dec!(0.01),
         };
         runner::execute(vec![place], &api, &e.state, &e.alerter, &Arc::new(tokio::sync::Notify::new())).await;
+        tokio::time::sleep(Duration::from_millis(10)).await; // the call reaches Polymarket; its answer is held
+        assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.2)], "the order is out");
         // Paused from the dashboard while the call is out: the leg is released.
         {
             let mut s = e.state.write().await;

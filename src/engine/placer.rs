@@ -1487,14 +1487,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_late_success_is_cancelled_as_an_orphan() {
+    async fn an_attempt_that_lost_its_slot_before_the_post_sends_nothing() {
         let e = env(vec![leg("a", dec!(0.01))]);
         let api = Fake::new(dec!(0.01), dec!(0.01));
         let old = begin_place(&mut *e.state.write().await, "a", dec!(0.21), Instant::now()).unwrap();
         e.state.write().await.order_status.insert("a".into(), OrderStatus::Idle);
         let _new = begin_place(&mut *e.state.write().await, "a", dec!(0.21), Instant::now()).unwrap();
         assert_eq!(run(&e, &api, "a", old, dec!(0.21), dec!(0.01)).await, Outcome::Superseded);
-        assert_eq!(*api.cancelled.lock().unwrap(), vec!["0xorder".to_string()], "the stray order is cancelled");
+        assert!(api.placed.lock().unwrap().is_empty(), "no POST for a slot it no longer holds");
+        assert!(api.cancelled.lock().unwrap().is_empty(), "so nothing to cancel");
         assert!(matches!(e.state.read().await.order_status.get("a"), Some(OrderStatus::Placing { .. })));
     }
 
