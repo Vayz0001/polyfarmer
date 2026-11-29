@@ -753,6 +753,31 @@ mod tests {
         a_placement_stopped_during_its_tick_read_sends_nothing(Stop::Expired).await;
     }
 
+    /// Legs a and b on one token both hold claims; b's tick read is slow. a's
+    /// POST comes back unclear (it may have reached Polymarket), which holds the
+    /// token until its open orders are checked. b must not send meanwhile.
+    #[tokio::test(start_paused = true)]
+    async fn a_placement_whose_token_went_unclear_during_its_tick_read_sends_nothing() {
+        let (e, api, n) = setup(vec![leg("a", dec!(0.01)), leg("b", dec!(0.01))]);
+        let tick = Arc::new(Notify::new());
+        *api.tick_gate.lock().unwrap() = Some(Arc::clone(&tick));
+        execute(vec![d("b", QuoteAction::Place { price: dec!(0.20) })], &api, &e.state, &e.alerter, &n).await;
+        api.tick_entered.notified().await;
+        *api.tick_gate.lock().unwrap() = None; // a's tick read is quick
+        api.script(Err("Internal: error sending request"));
+        run(&e, &api, &n, vec![d("a", QuoteAction::Place { price: dec!(0.21) })]).await;
+        assert!(e.state.read().await.reconcile_tokens.contains(TOKEN), "a's placement went unclear");
+        tick.notify_one();
+        settle().await;
+        let placed = api.placed.lock().unwrap().clone();
+        assert!(placed.is_empty(), "b sent a POST before the token's open orders were checked: {placed:?}");
+        let s = e.state.read().await;
+        assert!(s.reconcile_tokens.contains(TOKEN), "still to be checked");
+        assert_eq!(s.order_status.get("b"), Some(&OrderStatus::Idle));
+        assert!(!s.place_failures.contains_key("b") && !s.place_retry_at.contains_key("b"), "no failure charged");
+        assert!(!s.place_outage.contains_key("b"));
+    }
+
     /// Unchanged: a placement whose leg is still its own and allowed after a
     /// slow tick read (another leg paused meanwhile) is sent as before, lands
     /// Live and nudges the engine.

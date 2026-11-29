@@ -72,6 +72,8 @@ pub(crate) struct Fake {
     pub(crate) bulk_cancelled: Mutex<Vec<String>>,
     /// When set, `sdk_tick` waits for this before it replies: a slow tick read.
     pub(crate) tick_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// Notified each time a tick read reaches a set `tick_gate`: it has started.
+    pub(crate) tick_entered: Arc<tokio::sync::Notify>,
 }
 
 impl Fake {
@@ -96,6 +98,7 @@ impl Fake {
             list_gate: Mutex::new(None),
             bulk_cancelled: Mutex::new(Vec::new()),
             tick_gate: Mutex::new(None),
+            tick_entered: Arc::new(tokio::sync::Notify::new()),
         })
     }
     pub(crate) fn script(&self, r: std::result::Result<(), &str>) {
@@ -149,8 +152,10 @@ impl OrderApi for Fake {
     fn sdk_tick(&self, _t: &str) -> impl Future<Output = Result<Decimal>> + Send {
         let v = *self.sdk.lock().unwrap();
         let gate = self.tick_gate.lock().unwrap().clone();
+        let entered = Arc::clone(&self.tick_entered);
         async move {
             if let Some(gate) = gate {
+                entered.notify_one();
                 gate.notified().await;
             }
             Ok(v)
