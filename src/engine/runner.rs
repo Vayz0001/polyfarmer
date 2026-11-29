@@ -1465,4 +1465,23 @@ mod tests {
     async fn b_places_on_the_exact_depth_beside_our_rounded_order_just_cancelled() {
         b_places_on_the_exact_depth_beside_our_rounded_order(AOrder::Released).await;
     }
+
+    /// Unchanged: an order whose size buys a whole number of hundredths of a
+    /// share ($150 at 25¢ is 600 shares) counts at exactly its size, as it
+    /// always has, wherever it is, so every decision beside it is the same.
+    /// b (24¢) needs the $200 at 26¢ and the $100 others add at 25¢: it
+    /// places on exactly that, and holds a hundredth of a cent short of it.
+    #[tokio::test]
+    async fn an_order_sent_at_exactly_its_size_counts_as_before() {
+        for at in [AOrder::Placing, AOrder::Live, AOrder::Cancelling, AOrder::Released] {
+            let (e, api, n) = a_and_b(dec!(150), dec!(0.26), dec!(200), dec!(300));
+            assert_eq!(place_a(&e, &api, &n, at).await, dec!(600));
+            let mut s = e.state.write().await;
+            s.books.get_mut(TOKEN).unwrap().bids.insert(dec!(0.25), dec!(1000));
+            assert_eq!(pairing::own_orders(&s, TOKEN), vec![(dec!(0.25), dec!(150))], "{at:?}");
+            assert_eq!(decide_b(&mut s)[0].action, QuoteAction::Place { price: dec!(0.24) }, "{at:?}");
+            s.configs[1].min_depth_between = dec!(300.0001);
+            assert_eq!(decide_b(&mut s)[0].action, QuoteAction::Hold, "{at:?}");
+        }
+    }
 }
