@@ -1057,4 +1057,32 @@ mod book_message_tests {
         assert!(placed.is_empty(), "the timer's old decision sent a BUY at {placed:?}");
         assert_eq!(e.state.read().await.order_status.get("a").cloned().unwrap_or_default(), OrderStatus::Idle);
     }
+
+    /// A BUY at 28¢ reaches Polymarket and its reply is slow. Meanwhile a
+    /// `book` takes the depth ahead away; the leg, still placing, can only
+    /// hold. When the reply lands, the order rests with $30 ahead: the engine
+    /// must be nudged to look at it at once, not leave it there until the
+    /// next book message or the 30 s timer.
+    #[tokio::test]
+    async fn an_order_that_lands_after_the_depth_went_is_checked_at_once() {
+        let (e, api, n) = (env(vec![protected_leg()]), Fake::new(dec!(0.01), dec!(0.01)), Arc::new(Notify::new()));
+        let reply = Arc::new(Notify::new());
+        *api.place_gate.lock().unwrap() = Some(Arc::clone(&reply));
+        send(&e, &api, &n, book_msg(dec!(0.30), dec!(600))).await;
+        assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.28)], "taken by Polymarket, the reply held");
+        send(&e, &api, &n, book_msg(dec!(0.30), dec!(30))).await; // only $30 ahead now
+        assert!(api.cancelled.lock().unwrap().is_empty(), "the placing leg holds");
+
+        reply.notify_one(); // the reply lands
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let live = OrderStatus::Live { order_id: "0xorder".into(), price: dec!(0.28) };
+        assert_eq!(e.state.read().await.order_status.get("a"), Some(&live));
+        let nudged = tokio::time::timeout(Duration::from_millis(50), n.notified()).await.is_ok();
+        assert!(nudged, "the order that landed waits for the next book message or the 30 s timer");
+        // The pass a nudge runs (the quote loop's) pulls it.
+        let pass = pairing::decide(&mut *e.state.write().await, |_| true, tokio::time::Instant::now());
+        runner::execute(pass, &api, &e.state, &e.alerter, &n).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(*api.cancelled.lock().unwrap(), vec!["0xorder".to_string()]);
+    }
 }

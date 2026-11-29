@@ -892,4 +892,44 @@ mod quote_loop_tests {
         stop_tx.send(true).unwrap();
         tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
     }
+
+    /// The quote loop places at 28¢ ($600 ahead, $400 needed) and the reply is
+    /// slow. Meanwhile the depth ahead drops to $30 (the leg, still placing,
+    /// can only hold). When the reply lands the loop pulls the order at once:
+    /// before, it rested unprotected until the next 30 s tick.
+    #[tokio::test(start_paused = true)]
+    async fn an_order_that_lands_unprotected_is_pulled_at_once_not_on_the_next_tick() {
+        use crate::engine::orderbook::TokenBook;
+        let mut a = leg("a", dec!(0.01));
+        (a.distance, a.min_depth_between) = (dec!(0.02), dec!(400));
+        let e = env(vec![a]);
+        let book = |others_usd: Decimal| {
+            let mut b = TokenBook { best_bid: Some(dec!(0.30)), best_ask: Some(dec!(0.31)), ..Default::default() };
+            b.bids.insert(dec!(0.30), others_usd / dec!(0.30));
+            b
+        };
+        e.state.write().await.books.insert(TOKEN.into(), book(dec!(600)));
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        let reply = Arc::new(Notify::new());
+        *api.place_gate.lock().unwrap() = Some(Arc::clone(&reply));
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let task = tokio::spawn(super::quote_loop(
+            Arc::clone(&e.state),
+            Arc::clone(&api),
+            Arc::clone(&e.alerter),
+            Arc::new(Notify::new()),
+            stop_rx,
+        ));
+        tokio::time::sleep(Duration::from_secs(1)).await; // the first tick places
+        assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.28)], "taken by Polymarket, the reply held");
+        e.state.write().await.books.insert(TOKEN.into(), book(dec!(30)));
+
+        reply.notify_one(); // the reply lands
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let cancelled = api.cancelled.lock().unwrap().clone();
+        assert_eq!(cancelled, vec!["0xorder".to_string()], "not pulled within a second of landing");
+
+        stop_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
+    }
 }
