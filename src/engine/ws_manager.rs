@@ -1031,4 +1031,30 @@ mod book_message_tests {
         assert!(s.snapshotted.contains(TOKEN) && s.snapshotted.contains("123"));
         assert!(matches!(s.order_status.get("a"), Some(OrderStatus::Live { price, .. }) if *price == dec!(0.28)));
     }
+
+    /// The 30 s timer decides a Place at 28¢ ($600 ahead). Before it claims the
+    /// leg, a `book` update takes the depth away, and the feed's own decision
+    /// for the still-idle leg is to wait. The timer's old decision must send
+    /// nothing.
+    #[tokio::test]
+    async fn a_timer_place_decided_before_a_book_update_took_the_depth_sends_nothing() {
+        let (e, api, n) = (env(vec![protected_leg()]), Fake::new(dec!(0.01), dec!(0.01)), Arc::new(Notify::new()));
+        {
+            let mut s = e.state.write().await;
+            s.snapshotted.insert(TOKEN.into());
+            let book = s.books.entry(TOKEN.into()).or_default();
+            book.bids.insert(dec!(0.30), dec!(2000));
+            book.asks.insert(dec!(0.31), dec!(500));
+            (book.best_bid, book.best_ask) = (Some(dec!(0.30)), Some(dec!(0.31)));
+        }
+        let timer = pairing::decide(&mut *e.state.write().await, |_| true, tokio::time::Instant::now());
+        assert_eq!(timer[0].action, QuoteAction::Place { price: dec!(0.28) });
+        send(&e, &api, &n, book_msg(dec!(0.30), dec!(30))).await; // only $30 ahead now
+        assert!(api.placed.lock().unwrap().is_empty(), "the feed waits for depth");
+        runner::execute(timer, &api, &e.state, &e.alerter, &n).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let placed = api.placed.lock().unwrap().clone();
+        assert!(placed.is_empty(), "the timer's old decision sent a BUY at {placed:?}");
+        assert_eq!(e.state.read().await.order_status.get("a").cloned().unwrap_or_default(), OrderStatus::Idle);
+    }
 }

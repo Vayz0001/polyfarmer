@@ -4,9 +4,10 @@
 //! generic over [`OrderApi`] so it runs against the test fake too.
 //!
 //! Every state change here is a compare-and-set: a placement only claims an
-//! Idle leg (`placer::begin_place`), a cancel only claims the order the leg
-//! still holds (`placer::begin_cancel`). A decision made a moment ago that no
-//! longer matches the leg does nothing.
+//! Idle leg whose decision still stands (`pairing::place_stands`,
+//! `placer::begin_place`), a cancel only claims the order the leg still holds
+//! (`placer::begin_cancel`). A decision made a moment ago that no longer
+//! matches the leg does nothing.
 //!
 //! A re-peg (Replace) cancels the old order and, once Polymarket confirms it
 //! gone, hands the leg back to the normal decision path (Idle + a nudge), so the
@@ -16,13 +17,14 @@
 use std::sync::Arc;
 
 use tokio::sync::{Notify, RwLock};
-use tracing::{error, warn};
+use tracing::{error, info, warn};
 
 use crate::engine::alerts::Alerter;
-use crate::engine::pairing::Decision;
+use crate::engine::pairing::{self, Decision};
 use crate::engine::placer::{self, OrderApi};
 use crate::engine::quoter::{CancelReason, DeactivateReason, QuoteAction};
 use crate::engine::ws_manager::AppState;
+use crate::types::OrderStatus;
 
 /// Run one batch of decisions. Placements and cancels are spawned; the
 /// function returns once each decision has claimed (or skipped) its leg.
@@ -53,6 +55,9 @@ pub async fn execute<A: OrderApi>(
 
 /// Claim the slot (Idle, heartbeat healthy, no retry delay) so concurrent
 /// events never place twice, read the leg's size at that moment, and place.
+/// The decision was made under a lock released since: it is only claimed if,
+/// re-made from the book and settings as they are now, it still stands.
+/// Otherwise nothing is sent and the leg stays Idle for the next decision.
 async fn place<A: OrderApi>(
     api: &Arc<A>,
     state: &Arc<RwLock<AppState>>,
@@ -64,8 +69,15 @@ async fn place<A: OrderApi>(
 ) {
     let claimed = {
         let mut s = state.write().await;
+        let now = tokio::time::Instant::now();
+        if !pairing::place_stands(&s, &config_id, price, now) {
+            if s.order_status.get(&config_id).is_none_or(|st| *st == OrderStatus::Idle) {
+                info!("Place at {price} for leg {config_id} not sent: the book, settings or other side changed");
+            }
+            return;
+        }
         let size = s.configs.iter().find(|c| c.id == config_id).map(|c| c.order_size);
-        match (size, placer::begin_place(&mut s, &config_id, price, tokio::time::Instant::now())) {
+        match (size, placer::begin_place(&mut s, &config_id, price, now)) {
             (Some(size), Some(attempt)) => Some((attempt, size, placer::InFlight::start(&s))),
             _ => None,
         }
@@ -798,5 +810,228 @@ mod tests {
                 assert!(nudged);
             }
         }
+    }
+
+    /// What changes after a Place is decided and before the runner claims the
+    /// leg (the lock is free in between: a book update or an Edit gets it).
+    #[derive(Debug, Clone, Copy)]
+    enum Meanwhile {
+        /// Only $100 of others ahead now.
+        DepthGone,
+        /// Edit raises the minimum depth ahead to $600.
+        MinDepthRaised,
+        /// Edit widens the distance to 3¢: the leg now quotes at 27¢.
+        DistanceWidened,
+        /// Best bid 27¢, best ask 28¢: a BUY at 28¢ would take the ask.
+        BookDropped,
+    }
+
+    /// A book: best bid `bid` with `others_usd` of other people's bids, ask a cent above.
+    fn book_at(bid: rust_decimal::Decimal, others_usd: rust_decimal::Decimal) -> crate::engine::orderbook::TokenBook {
+        let mut b = crate::engine::orderbook::TokenBook {
+            best_bid: Some(bid),
+            best_ask: Some(bid + dec!(0.01)),
+            ..Default::default()
+        };
+        b.bids.insert(bid, others_usd / bid);
+        b
+    }
+
+    /// Through the real decision step: a Place at 28¢ ($500 ahead, $400
+    /// needed), then something changes before the claim. The old decision
+    /// sends nothing and the leg stays Idle; the next decision quotes from
+    /// what holds now.
+    async fn a_stale_place_sends_nothing(meanwhile: Meanwhile) {
+        let mut a = leg("a", dec!(0.01));
+        (a.distance, a.min_depth_between) = (dec!(0.02), dec!(400));
+        let (e, api, n) = setup(vec![a]);
+        e.state.write().await.books.insert(TOKEN.into(), book_at(dec!(0.30), dec!(500)));
+        let decide = |s: &mut AppState| crate::engine::pairing::decide(s, |_| true, tokio::time::Instant::now());
+        let decided = decide(&mut *e.state.write().await);
+        assert_eq!(decided[0].action, QuoteAction::Place { price: dec!(0.28) });
+        let next = {
+            let mut s = e.state.write().await;
+            match meanwhile {
+                Meanwhile::DepthGone => {
+                    s.books.insert(TOKEN.into(), book_at(dec!(0.30), dec!(100)));
+                    None
+                }
+                Meanwhile::MinDepthRaised => {
+                    s.configs[0].min_depth_between = dec!(600);
+                    None
+                }
+                Meanwhile::DistanceWidened => {
+                    s.configs[0].distance = dec!(0.03);
+                    Some(dec!(0.27))
+                }
+                Meanwhile::BookDropped => {
+                    s.books.insert(TOKEN.into(), book_at(dec!(0.27), dec!(500)));
+                    Some(dec!(0.25))
+                }
+            }
+        };
+        run(&e, &api, &n, decided).await;
+        let placed = api.placed.lock().unwrap().clone();
+        assert!(placed.is_empty(), "{meanwhile:?}: the old decision sent a BUY at {placed:?}");
+        let status = e.state.read().await.order_status.get("a").cloned().unwrap_or_default();
+        assert_eq!(status, OrderStatus::Idle, "{meanwhile:?}: left Idle");
+
+        let fresh = decide(&mut *e.state.write().await);
+        run(&e, &api, &n, fresh).await;
+        assert_eq!(*api.placed.lock().unwrap(), next.into_iter().collect::<Vec<_>>(), "{meanwhile:?}");
+    }
+
+    #[tokio::test]
+    async fn a_place_decided_before_the_depth_went_sends_nothing() {
+        a_stale_place_sends_nothing(Meanwhile::DepthGone).await;
+    }
+
+    #[tokio::test]
+    async fn a_place_decided_before_an_edit_raised_the_minimum_depth_sends_nothing() {
+        a_stale_place_sends_nothing(Meanwhile::MinDepthRaised).await;
+    }
+
+    #[tokio::test]
+    async fn a_place_decided_before_an_edit_widened_the_distance_sends_nothing() {
+        a_stale_place_sends_nothing(Meanwhile::DistanceWidened).await;
+    }
+
+    #[tokio::test]
+    async fn a_place_decided_before_the_book_dropped_onto_its_price_sends_nothing() {
+        a_stale_place_sends_nothing(Meanwhile::BookDropped).await;
+    }
+
+    /// Two legs on one market's two outcomes, Yes at 95–96¢ and No at 4–5¢.
+    fn pair() -> (Env, Arc<Fake>, Arc<Notify>) {
+        let side = |id: &str, token: &str| {
+            let mut c = leg(id, dec!(0.01));
+            (c.token_id, c.distance, c.min_depth_between) = (token.into(), dec!(0.01), dec!(10));
+            c
+        };
+        setup(vec![side("y", "YES"), side("n", "NO")])
+    }
+
+    /// Outside 10–90¢ the two-sided rule lets Yes place because No places in
+    /// the same pass. No is paused before Yes claims its leg: Yes must not go
+    /// up alone (it would earn nothing there and could still be filled).
+    #[tokio::test]
+    async fn a_place_the_other_side_no_longer_backs_sends_nothing() {
+        let (e, api, n) = pair();
+        {
+            let mut s = e.state.write().await;
+            s.books.insert("YES".into(), book_at(dec!(0.95), dec!(100)));
+            s.books.insert("NO".into(), book_at(dec!(0.04), dec!(100)));
+        }
+        let decided =
+            crate::engine::pairing::decide(&mut *e.state.write().await, |_| true, tokio::time::Instant::now());
+        let actions: Vec<_> = decided.iter().map(|d| d.action.clone()).collect();
+        assert_eq!(actions, vec![QuoteAction::Place { price: dec!(0.94) }, QuoteAction::Place { price: dec!(0.03) }]);
+        e.state.write().await.configs[1].paused = true; // No paused from the dashboard meanwhile
+        run(&e, &api, &n, decided).await;
+        let placed = api.placed.lock().unwrap().clone();
+        assert!(placed.is_empty(), "Yes went up alone: {placed:?}");
+    }
+
+    /// Unchanged: a Place that still holds when the runner claims the leg is
+    /// sent at the decided price, even after book updates that don't change it.
+    #[tokio::test]
+    async fn a_place_that_still_holds_at_the_claim_is_sent_at_its_price() {
+        let mut a = leg("a", dec!(0.01));
+        (a.distance, a.min_depth_between) = (dec!(0.02), dec!(400));
+        let (e, api, n) = setup(vec![a]);
+        e.state.write().await.books.insert(TOKEN.into(), book_at(dec!(0.30), dec!(500)));
+        let decided =
+            crate::engine::pairing::decide(&mut *e.state.write().await, |_| true, tokio::time::Instant::now());
+        let mut more = book_at(dec!(0.30), dec!(900)); // more depth ahead, the ask further away
+        more.best_ask = Some(dec!(0.33));
+        e.state.write().await.books.insert(TOKEN.into(), more);
+        run(&e, &api, &n, decided).await;
+        assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.28)]);
+        assert!(matches!(e.state.read().await.order_status.get("a"), Some(OrderStatus::Live { .. })));
+    }
+
+    /// The two-sided rule's clocks, back-offs and reasons, to compare.
+    fn rule_state(s: &AppState) -> Vec<String> {
+        let mut v: Vec<String> = (s.pair_alone_since.iter().map(|(id, c)| format!("{id} {c:?}")))
+            .chain(s.pair_pulls.iter().map(|(id, n)| format!("{id} pulls {n}")))
+            .chain(s.pair_retry_at.iter().map(|(id, t)| format!("{id} retry {t:?}")))
+            .chain(s.pair_wait.iter().map(|(id, w)| format!("{id} waits {w:?}")))
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// Unchanged: outside 10–90¢ both sides still go up together in one pass,
+    /// and the claims leave the two-sided rule's state as the decision set it.
+    #[tokio::test]
+    async fn both_sides_of_a_pair_still_go_up_together() {
+        let (e, api, n) = pair();
+        {
+            let mut s = e.state.write().await;
+            s.books.insert("YES".into(), book_at(dec!(0.95), dec!(100)));
+            s.books.insert("NO".into(), book_at(dec!(0.04), dec!(100)));
+        }
+        let decided =
+            crate::engine::pairing::decide(&mut *e.state.write().await, |_| true, tokio::time::Instant::now());
+        let decided_state = rule_state(&*e.state.read().await);
+        run(&e, &api, &n, decided).await;
+        assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.94), dec!(0.03)]);
+        assert_eq!(rule_state(&*e.state.read().await), decided_state);
+    }
+
+    /// A claim the two-sided rule no longer backs (No paused after the
+    /// decision) leaves the rule's grace clocks, back-offs and reasons exactly
+    /// as the decision set them: the check at the claim only reads them.
+    #[tokio::test]
+    async fn a_claim_changes_none_of_the_two_sided_rules_state() {
+        let (e, api, n) = pair();
+        {
+            let mut s = e.state.write().await;
+            s.books.insert("YES".into(), book_at(dec!(0.95), dec!(100)));
+            s.books.insert("NO".into(), book_at(dec!(0.04), dec!(100)));
+        }
+        let decided =
+            crate::engine::pairing::decide(&mut *e.state.write().await, |_| true, tokio::time::Instant::now());
+        let decided_state = rule_state(&*e.state.read().await);
+        assert!(decided_state.iter().any(|c| c.starts_with("y ")), "the decision started Yes's grace clock");
+        e.state.write().await.configs[1].paused = true;
+        run(&e, &api, &n, decided).await;
+        assert_eq!(rule_state(&*e.state.read().await), decided_state);
+    }
+
+    /// Two legs on one outcome. Leg a is cancelling its $500 order at 25¢;
+    /// b (24¢) decides Place on the $100 of others at 30¢ ($50 needed). Before
+    /// b claims, a's cancel is confirmed (the feed still shows the order) and
+    /// an Edit raises b's minimum to $400. a's order is still ours, not depth:
+    /// the claim must see $100, as a fresh decision does, and send nothing.
+    #[tokio::test]
+    async fn a_claim_counts_an_order_whose_cancel_was_just_confirmed_as_ours() {
+        use crate::engine::ws_manager::PlacedOrder;
+        let mut b = leg("b", dec!(0.01));
+        (b.distance, b.min_depth_between) = (dec!(0.06), dec!(50));
+        let (e, api, n) = setup(vec![leg("a", dec!(0.01)), b]);
+        {
+            let mut s = e.state.write().await;
+            let mut book = book_at(dec!(0.30), dec!(100));
+            book.bids.insert(dec!(0.25), dec!(2000)); // a's $500, as the feed shows it
+            s.books.insert(TOKEN.into(), book);
+            let order = PlacedOrder { token_id: TOKEN.into(), price: dec!(0.25), usd: dec!(500), released_at: None };
+            s.placed_orders.insert("oa".into(), order);
+            let since = std::time::Instant::now();
+            s.order_status.insert("a".into(), OrderStatus::Cancelling { order_id: "oa".into(), since });
+        }
+        let decide = |s: &mut AppState| crate::engine::pairing::decide(s, |_| true, tokio::time::Instant::now());
+        let decided = decide(&mut *e.state.write().await);
+        let b_action = |d: &[Decision]| d.iter().find(|x| x.config_id == "b").map(|x| x.action.clone());
+        assert_eq!(b_action(&decided), Some(QuoteAction::Place { price: dec!(0.24) }));
+
+        let confirm = QuoteAction::Cancel { order_id: "oa".into(), reason: CancelReason::DepthDropped };
+        run(&e, &api, &n, vec![d("a", confirm)]).await;
+        assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle), "a's cancel confirmed");
+        e.state.write().await.configs[1].min_depth_between = dec!(400);
+        run(&e, &api, &n, decided).await;
+        let placed = api.placed.lock().unwrap().clone();
+        assert!(placed.is_empty(), "b counted a's cancelled order as other people's depth: placed {placed:?}");
+        assert_eq!(b_action(&decide(&mut *e.state.write().await)), Some(QuoteAction::Hold), "as a fresh decision");
     }
 }

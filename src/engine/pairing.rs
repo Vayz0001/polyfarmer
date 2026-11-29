@@ -72,7 +72,8 @@ pub struct AloneClock {
 }
 
 /// One leg's decision, as the engine's runner (`engine::runner`) takes it. The
-/// order size is read when the placement claims the leg, not here.
+/// order size is read when the placement claims the leg, not here, and a Place
+/// is only claimed while it still stands ([`place_stands`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Decision {
     pub config_id: String,
@@ -102,14 +103,7 @@ pub fn decide(s: &mut AppState, select: impl Fn(&MarketConfig) -> bool, now: Ins
     // whichever path let go of it, may still show in the feed's book: it is
     // kept until the book shows it gone, for RELEASED_ORDER_LIMIT at most, and
     // only while a leg farms its token.
-    let held: HashSet<&str> = s
-        .order_status
-        .values()
-        .filter_map(|st| match st {
-            OrderStatus::Live { order_id, .. } | OrderStatus::Cancelling { order_id, .. } => Some(order_id.as_str()),
-            _ => None,
-        })
-        .collect();
+    let held = held_orders(&s.order_status);
     let books = &s.books;
     s.placed_orders.retain(|order_id, o| {
         if held.contains(order_id.as_str()) {
@@ -162,20 +156,39 @@ pub fn decide(s: &mut AppState, select: impl Fn(&MarketConfig) -> bool, now: Ins
     out
 }
 
+/// The ids of the orders a leg holds: live, or being cancelled.
+fn held_orders(statuses: &HashMap<String, OrderStatus>) -> HashSet<&str> {
+    statuses
+        .values()
+        .filter_map(|st| match st {
+            OrderStatus::Live { order_id, .. } | OrderStatus::Cancelling { order_id, .. } => Some(order_id.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Our own orders resting on `token` (price, USD): live ones, ones being
 /// placed (the order may already be on the book), and ones being cancelled,
 /// at the price and size they were placed with: a cancel can stay unconfirmed
 /// for 30 s and more, and the order rests in the book until it is confirmed.
 /// Also ones no leg holds any more (cancel confirmed) that the feed's book may
-/// still show, for whichever leg quotes on `token` (see [`decide`]).
+/// still show, for whichever leg quotes on `token` (see [`decide`]): those
+/// [`decide`] stamped released, and one let go of since the last pass, which
+/// the next pass stamps (a claim between the two must count it as ours too).
+/// Inside [`decide`], which stamps every one no leg holds first, both are the
+/// stamped ones.
 pub fn own_orders(s: &AppState, token: &str) -> Vec<(Decimal, Decimal)> {
     let held = s.configs.iter().filter(|c| c.token_id == token).filter_map(|c| match s.order_status.get(&c.id) {
         Some(OrderStatus::Live { price, .. } | OrderStatus::Placing { price }) => Some((*price, c.order_size)),
         Some(OrderStatus::Cancelling { order_id, .. }) => s.placed_orders.get(order_id).map(|o| (o.price, o.usd)),
         _ => None,
     });
-    let released =
-        s.placed_orders.values().filter(|o| o.released_at.is_some() && o.token_id == token).map(|o| (o.price, o.usd));
+    let held_ids = held_orders(&s.order_status);
+    let released = s
+        .placed_orders
+        .iter()
+        .filter(|(id, o)| (o.released_at.is_some() || !held_ids.contains(id.as_str())) && o.token_id == token)
+        .map(|(_, o)| (o.price, o.usd));
     held.chain(released).collect()
 }
 
@@ -260,24 +273,74 @@ fn pull(s: &mut AppState, id: &str, wait: PairWait, now: Instant) {
     s.pair_wait.insert(id.to_string(), wait);
 }
 
+/// The other outcome's legs, as the two-sided rule sees them.
+struct OtherSide {
+    /// A leg farms it.
+    farmed: bool,
+    /// One of them has a live order.
+    live: bool,
+    /// One of them is up or about to be: live, being placed, or would place now.
+    ready: bool,
+}
+
+fn other_side(s: &AppState, c: &MarketConfig, now: Instant) -> OtherSide {
+    let mut side = OtherSide { farmed: false, live: false, ready: false };
+    for p in partners(s, c) {
+        side.farmed = true;
+        match s.order_status.get(&p.id) {
+            Some(OrderStatus::Live { .. }) => {
+                side.live = true;
+                side.ready = true;
+            }
+            Some(OrderStatus::Placing { .. }) => side.ready = true,
+            _ => side.ready |= could_place(s, p, now),
+        }
+    }
+    side
+}
+
+/// Whether a Place decided a moment ago still stands, for the claim that sends
+/// it (`engine::runner`): re-made from the book, the leg's settings and our own
+/// orders as they are now, it places at `price`, and the two-sided rule still
+/// lets it go up. The decision step releases the state lock before the claim,
+/// so a book update or an Edit can come in between. Only reads the state: a
+/// refused claim leaves the rule's clocks and back-offs as the decision left
+/// them. A token with no book (just after a reconnect, before its snapshot)
+/// can't be re-checked; the claim's own checks (`placer::begin_place`) apply.
+pub fn place_stands(s: &AppState, config_id: &str, price: Decimal, now: Instant) -> bool {
+    let Some(c) = s.configs.iter().find(|c| c.id == config_id) else { return false };
+    let Some(book) = s.books.get(&c.token_id) else { return true };
+    let status = s.order_status.get(config_id).cloned().unwrap_or_default();
+    quoter::evaluate(c, book, &status, &own_orders(s, &c.token_id)) == QuoteAction::Place { price }
+        && admits_place(s, c, now)
+}
+
+/// What [`gate`] does with an Idle leg's Place, without recording anything:
+/// lets it go up (`true`) or holds it. A grace clock that `gate` drops first
+/// (stale, or only started by a decision) is never overdue, so reading it
+/// as it is gives the same answer.
+fn admits_place(s: &AppState, c: &MarketConfig, now: Instant) -> bool {
+    let mid = midpoint(s, c);
+    if mid.is_some_and(|m| m >= CLEARLY_INSIDE.0 && m <= CLEARLY_INSIDE.1) {
+        return true;
+    }
+    let other = other_side(s, c, now);
+    if other.live {
+        return true;
+    }
+    let held = held_back(s, &c.id, now);
+    if !mid.is_some_and(|m| !single_sided_allowed(m)) {
+        return !held;
+    }
+    other.ready && !held && !overdue(s, &c.id, now)
+}
+
 fn gate(s: &mut AppState, i: usize, status: &OrderStatus, raw: QuoteAction, now: Instant) -> QuoteAction {
     let c = &s.configs[i];
     let id = c.id.clone();
     let mid = midpoint(s, c);
 
-    let mut has_partner = false;
-    let (mut partner_live, mut partner_ready) = (false, false);
-    for p in partners(s, c) {
-        has_partner = true;
-        match s.order_status.get(&p.id) {
-            Some(OrderStatus::Live { .. }) => {
-                partner_live = true;
-                partner_ready = true;
-            }
-            Some(OrderStatus::Placing { .. }) => partner_ready = true,
-            _ => partner_ready |= could_place(s, p, now),
-        }
-    }
+    let OtherSide { farmed: has_partner, live: partner_live, ready: partner_ready } = other_side(s, c, now);
     let wait = if has_partner { PairWait::OtherSide } else { PairWait::NoOtherSide };
 
     if mid.is_some_and(|m| m >= CLEARLY_INSIDE.0 && m <= CLEARLY_INSIDE.1) {

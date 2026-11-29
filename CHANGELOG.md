@@ -91,6 +91,10 @@ anything may change between releases.
   be put off (heartbeat lost, a tick-size lookup failing, a re-peg backing off), leaving an order with less than your
   minimum of other people's bids ahead on the book. It is now cancelled straight away, and the bot quotes again as soon
   as Polymarket confirms the cancel. Activity shows "Order cancelled" then "Order placed" for this, not "Order replaced".
+- **A placement decided a moment before a book update or an Edit is no longer sent when it no longer holds.** Right
+  before the order goes out, the bot now re-checks the price, the depth ahead, your minimum depth and distance, and the
+  two-sided rule against the current book and settings, and sends nothing if the decision changed. Before, a BUY could
+  go out at the old price after the depth had gone or the book had moved onto it.
 
 ## [0.1.1] - 2026-11-27
 
