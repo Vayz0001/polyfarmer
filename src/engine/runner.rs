@@ -1484,4 +1484,30 @@ mod tests {
             assert_eq!(decide_b(&mut s)[0].action, QuoteAction::Hold, "{at:?}");
         }
     }
+
+    /// A hand-edited markets.json can hold any size: $1e28 is too large to
+    /// work out in shares at 10¢ (the quotient overflows). That placement
+    /// sends nothing and frees its leg, rather than panicking in the task that
+    /// runs the batch; a normal leg later in the same batch still places.
+    #[tokio::test]
+    async fn a_size_too_large_to_work_out_sends_nothing_and_the_batch_goes_on() {
+        let (mut huge, mut a) = (leg("huge", dec!(0.01)), leg("a", dec!(0.01)));
+        huge.order_size = rust_decimal::Decimal::from_i128_with_scale(10_i128.pow(28), 0);
+        for c in [&mut huge, &mut a] {
+            (c.distance, c.min_depth_between) = (dec!(0.01), dec!(100));
+        }
+        let (e, api, n) = setup(vec![huge, a]);
+        e.state.write().await.books.insert(TOKEN.into(), book_at(dec!(0.11), dec!(600)));
+        let decided =
+            crate::engine::pairing::decide(&mut *e.state.write().await, |_| true, tokio::time::Instant::now());
+        let ids: Vec<_> = decided.iter().map(|d| d.config_id.as_str()).collect();
+        assert_eq!(ids, vec!["huge", "a"]);
+        assert!(decided.iter().all(|d| d.action == QuoteAction::Place { price: dec!(0.10) }));
+        run(&e, &api, &n, decided).await;
+        assert_eq!(*api.placed_shares.lock().unwrap(), vec![dec!(1500)], "only a's $150 at 10¢ went out");
+        let s = e.state.read().await;
+        assert_eq!(s.order_status.get("huge"), Some(&OrderStatus::Idle), "freed, not left Placing");
+        assert!(!s.placing_usd.contains_key("huge"));
+        assert!(matches!(s.order_status.get("a"), Some(OrderStatus::Live { .. })));
+    }
 }

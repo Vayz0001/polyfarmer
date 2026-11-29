@@ -726,4 +726,16 @@ mod tests {
         let total: Decimal = merged.iter().flat_map(|e| &e.earnings).map(|a| a.earnings).sum();
         assert_eq!(total, dec!(0.50));
     }
+
+    /// Shares to two decimals; a price of zero or less, or a size too large
+    /// to divide by the price (markets.json has no upper limit on it), is an
+    /// error, never a panic.
+    #[test]
+    fn shares_are_worked_out_or_refused_never_a_panic() {
+        assert_eq!(Executor::shares_from_usd(dec!(50), dec!(0.29)).unwrap(), dec!(172.41));
+        assert!(Executor::shares_from_usd(dec!(50), dec!(0)).is_err());
+        let huge = Decimal::from_i128_with_scale(10_i128.pow(28), 0);
+        let err = Executor::shares_from_usd(huge, dec!(0.10)).unwrap_err().to_string();
+        assert!(err.contains("too large"), "{err}");
+    }
 }
