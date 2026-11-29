@@ -670,9 +670,12 @@ pub async fn run_place<A: OrderApi>(
     // are checked. So does a token with no book: the feed dropped and came
     // back during the read (a bulk cancel with no answer keeps the slot), and
     // the price was checked against the book from before the drop. Nothing
-    // is awaited between this and `place_buy`; a change after it (while the
-    // order library builds, signs and sends the order) takes the orphan path
-    // below.
+    // is awaited between this and `place_buy`. After it (while the order
+    // library builds, signs and sends the order) only a lost slot counts: the
+    // order that comes back is then cancelled as an orphan (below). A feed
+    // drop doesn't take the slot by itself; the reconnect's bulk cancel frees
+    // it only once Polymarket answers, so after one with no answer the order
+    // that comes back is tracked Live.
     {
         let mut s = state.write().await;
         let refused = if !owns(&s, &config_id, attempt) {
