@@ -133,28 +133,26 @@ pub fn evaluate(
         }
 
         OrderStatus::Live { order_id, price: current_price } => {
-            let gap = best_bid - *current_price;
-
-            // ── Gap check first: if best_bid moved into our order we MUST move ──
-            // This takes priority over the current_depth check because the order
-            // position is already invalid regardless of depth — we can't stay here.
-            if gap < config.distance {
-                let target_depth = book.others_depth_between(target, best_bid, own);
-                if target_depth >= config.min_depth_between {
-                    return QuoteAction::Replace { order_id: order_id.clone(), new_price: target };
-                } else {
-                    // Can't safely re-place either — cancel and wait.
-                    return QuoteAction::Cancel { order_id: order_id.clone(), reason: CancelReason::DepthDropped };
-                }
-            }
-
-            // ── Is our EXISTING order still protected? ─────────────────────
+            // ── Is our EXISTING order still protected? Checked first ───────
             // Check depth between the current order price and best_bid, not the
             // target: using the target would cancel a still-protected order just
-            // because depth is thin at a position we haven't moved to yet.
+            // because depth is thin at a position we haven't moved to yet. An
+            // unprotected order is pulled with a verified cancel whatever the
+            // target offers: a re-peg can be skipped (heartbeat lost, re-peg
+            // back-off, a failing tick read) and would leave it on the book.
             let current_depth = book.others_depth_between(*current_price, best_bid, own);
             if current_depth < config.min_depth_between {
                 return QuoteAction::Cancel { order_id: order_id.clone(), reason: CancelReason::DepthDropped };
+            }
+
+            // ── Gap check: if best_bid moved into our order we MUST move ──
+            // Still protected, but the position is invalid: we can't stay here.
+            // No depth check needed for the target: it is below our current
+            // price, so it has at least the depth ahead our order has (enough,
+            // checked above).
+            let gap = best_bid - *current_price;
+            if gap < config.distance {
+                return QuoteAction::Replace { order_id: order_id.clone(), new_price: target };
             }
 
             // ── Should we move to follow best_bid? ────────────────────────
@@ -200,18 +198,22 @@ mod tests {
         evaluate(c, b, s, &[])
     }
 
-    /// Best bid moves into our order, and the "depth" between the new target and
-    /// the best bid is mostly our own old order. It must not count as
-    /// protection — after the re-peg it is gone.
+    /// Best bid moves into our order. A re-peg needs enough of other people's
+    /// money ahead of the order itself; our own ~$500 rests at the order's
+    /// price, so it is never ahead of it (re-pegging to 0.18 would have counted
+    /// it). With $100 of others it is cancelled, with $500 it re-pegs.
     #[test]
-    fn our_own_order_is_not_depth_ahead() {
+    fn a_re_peg_needs_enough_other_peoples_money_ahead_of_the_order_itself() {
         let cfg = config(dec!(0.02), dec!(400)); // need $400 ahead
         let mut book = TokenBook { best_bid: Some(dec!(0.20)), best_ask: Some(dec!(0.21)), ..Default::default() };
         book.bids.insert(dec!(0.20), dec!(500)); // $100 of other people's bids
         book.bids.insert(dec!(0.19), dec!(2631.58)); // ~$500: our own resting order
         let live = OrderStatus::Live { order_id: "ord1".to_string(), price: dec!(0.19) };
-        // Counting our order ($600 ≥ $400) would re-peg to 0.18 with only $100 really ahead.
-        assert!(matches!(ev(&cfg, &book, &live), QuoteAction::Replace { .. }), "old behaviour, for contrast");
+        // Whether or not our own orders are passed in, only the $100 at 0.20 is ahead.
+        assert!(
+            matches!(ev(&cfg, &book, &live), QuoteAction::Cancel { reason: CancelReason::DepthDropped, .. }),
+            "without our own orders listed"
+        );
         let own = [(dec!(0.19), dec!(500))];
         assert!(matches!(
             evaluate(&cfg, &book, &live, &own),
@@ -284,15 +286,77 @@ mod tests {
     }
 
     #[test]
-    fn replaces_when_best_bid_moves_into_order() {
-        // best_bid moved to 0.20 — gap = 0.20 - 0.19 = 0.01 < distance 0.02 → must move farther out
-        // book_with_depth places level at best_bid - distance/2 = 0.20 - 0.01 = 0.19
-        // others_depth_between(target=0.18, best_bid=0.20) includes the level at 0.19 → $500 depth
+    fn cancels_when_best_bid_moves_into_an_order_with_nothing_ahead() {
+        // best_bid moved to 0.20 — gap = 0.20 - 0.19 = 0.01 < distance 0.02 → can't stay here
+        // book_with_depth places level at best_bid - distance/2 = 0.20 - 0.01 = 0.19, the order's own price
+        // others_depth_between(0.19, best_bid=0.20) is $0: unprotected, so cancelled (0.18 would have had $500)
         let cfg = config(dec!(0.02), dec!(100));
         let book = book_with_depth(dec!(0.20), dec!(500), dec!(0.02));
         let status = OrderStatus::Live { order_id: "ord1".to_string(), price: dec!(0.19) };
         let action = ev(&cfg, &book, &status);
-        assert!(matches!(action, QuoteAction::Replace { new_price, .. } if new_price == dec!(0.18)));
+        assert!(matches!(action, QuoteAction::Cancel { reason: CancelReason::DepthDropped, .. }));
+    }
+
+    /// Best bid 30¢ with `others_at_best` of other people's money; our $100
+    /// order at 29¢ beside $500 of others (same price, so not ahead of it); the
+    /// leg needs $400 ahead, 2¢ below the best bid.
+    fn bid_moved_into_our_order(
+        others_at_best: Decimal,
+    ) -> (MarketConfig, TokenBook, OrderStatus, [(Decimal, Decimal); 1]) {
+        let mut book = TokenBook { best_bid: Some(dec!(0.30)), best_ask: Some(dec!(0.31)), ..Default::default() };
+        book.bids.insert(dec!(0.30), others_at_best / dec!(0.30));
+        book.bids.insert(dec!(0.29), (dec!(500) + dec!(100)) / dec!(0.29));
+        let live = OrderStatus::Live { order_id: "ord1".to_string(), price: dec!(0.29) };
+        (config(dec!(0.02), dec!(400)), book, live, [(dec!(0.29), dec!(100))])
+    }
+
+    /// The order itself has only $100 ahead: it is unprotected and is pulled
+    /// with a verified cancel. 28¢ would have $600 ahead, but a Replace can be
+    /// skipped (heartbeat lost, re-peg back-off, tick read failing) and would
+    /// leave the unprotected order on the book.
+    #[test]
+    fn an_unprotected_order_is_cancelled_even_when_the_next_price_is_protected() {
+        let (cfg, book, live, own) = bid_moved_into_our_order(dec!(100));
+        assert_eq!(
+            evaluate(&cfg, &book, &live, &own),
+            QuoteAction::Cancel { order_id: "ord1".to_string(), reason: CancelReason::DepthDropped }
+        );
+    }
+
+    /// Unchanged next to it: a protected order the best bid moved into still
+    /// re-pegs, and so does any order of a leg with no minimum; a protected
+    /// order at the right distance holds, follows the bid up where the new
+    /// price is protected and holds where it isn't; an idle leg places where
+    /// depth allows.
+    #[test]
+    fn decisions_for_a_protected_order_or_an_idle_leg_are_unchanged() {
+        let replace = |p: Decimal| QuoteAction::Replace { order_id: "ord1".to_string(), new_price: p };
+        let (cfg, book, live, own) = bid_moved_into_our_order(dec!(500));
+        assert_eq!(evaluate(&cfg, &book, &live, &own), replace(dec!(0.28)), "$500 ahead: protected, 1¢ too close");
+        let (mut no_minimum, book, live, own) = bid_moved_into_our_order(dec!(100));
+        no_minimum.min_depth_between = dec!(0);
+        assert_eq!(evaluate(&no_minimum, &book, &live, &own), replace(dec!(0.28)));
+
+        // Our order 2¢ below a 30¢ best bid with $500 of others there.
+        let at_distance = OrderStatus::Live { order_id: "ord1".to_string(), price: dec!(0.28) };
+        let own = [(dec!(0.28), dec!(100))];
+        let mut book = TokenBook { best_bid: Some(dec!(0.30)), best_ask: Some(dec!(0.31)), ..Default::default() };
+        book.bids.insert(dec!(0.30), dec!(500) / dec!(0.30));
+        book.bids.insert(dec!(0.28), dec!(100) / dec!(0.28));
+        assert_eq!(evaluate(&cfg, &book, &at_distance, &own), QuoteAction::Hold);
+        // The bid moves up to 32¢: followed with $500 there, held with $100.
+        (book.best_bid, book.best_ask) = (Some(dec!(0.32)), Some(dec!(0.33)));
+        book.bids.insert(dec!(0.32), dec!(500) / dec!(0.32));
+        assert_eq!(evaluate(&cfg, &book, &at_distance, &own), replace(dec!(0.30)));
+        book.bids.insert(dec!(0.32), dec!(100) / dec!(0.32));
+        assert_eq!(evaluate(&cfg, &book, &at_distance, &own), QuoteAction::Hold);
+
+        // Idle: places 2¢ below the best bid with $400 ahead, else waits.
+        let mut book = TokenBook { best_bid: Some(dec!(0.30)), best_ask: Some(dec!(0.31)), ..Default::default() };
+        book.bids.insert(dec!(0.30), dec!(100) / dec!(0.30));
+        assert_eq!(evaluate(&cfg, &book, &OrderStatus::Idle, &[]), QuoteAction::Hold);
+        book.bids.insert(dec!(0.29), dec!(500) / dec!(0.29));
+        assert_eq!(evaluate(&cfg, &book, &OrderStatus::Idle, &[]), QuoteAction::Place { price: dec!(0.28) });
     }
 
     #[test]

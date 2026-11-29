@@ -21,7 +21,7 @@ use tracing::{error, warn};
 use crate::engine::alerts::Alerter;
 use crate::engine::pairing::Decision;
 use crate::engine::placer::{self, OrderApi};
-use crate::engine::quoter::{DeactivateReason, QuoteAction};
+use crate::engine::quoter::{CancelReason, DeactivateReason, QuoteAction};
 use crate::engine::ws_manager::AppState;
 
 /// Run one batch of decisions. Placements and cancels are spawned; the
@@ -39,7 +39,7 @@ pub async fn execute<A: OrderApi>(
             QuoteAction::Hold => {}
             QuoteAction::Place { price } => place(api, state, alerter, config_id, token_id, price, tick_size).await,
             QuoteAction::Cancel { order_id, reason } => {
-                cancel(api, state, alerter, config_id, order_id, reason.describe()).await;
+                cancel(api, state, alerter, nudge, config_id, order_id, reason).await;
             }
             QuoteAction::Replace { order_id, new_price } => {
                 replace(api, state, alerter, nudge, config_id, order_id, token_id, new_price, tick_size).await;
@@ -86,14 +86,18 @@ fn names(s: &AppState, config_id: &str) -> Option<(String, String, rust_decimal:
 
 /// Cancel the leg's order (only if it still holds it) and free the leg once
 /// Polymarket confirms it gone. Unconfirmed cancels stay `Cancelling`; the
-/// timer retries them (`placer::confirm_stuck_cancel`).
+/// timer retries them (`placer::confirm_stuck_cancel`). A leg freed after a
+/// cancel for lost depth gets a nudge, as after a re-peg, so it quotes again
+/// at once where depth allows (an order the best bid moved into is pulled
+/// this way, not re-pegged, when it is no longer protected).
 async fn cancel<A: OrderApi>(
     api: &Arc<A>,
     state: &Arc<RwLock<AppState>>,
     alerter: &Arc<Alerter>,
+    nudge: &Arc<Notify>,
     config_id: String,
     order_id: String,
-    why: &'static str,
+    reason: CancelReason,
 ) {
     let leg = {
         let mut s = state.write().await;
@@ -102,14 +106,18 @@ async fn cancel<A: OrderApi>(
         }
         names(&s, &config_id)
     };
-    let (api, state, alerter) = (Arc::clone(api), Arc::clone(state), Arc::clone(alerter));
+    let (api, state, alerter, nudge) = (Arc::clone(api), Arc::clone(state), Arc::clone(alerter), Arc::clone(nudge));
     tokio::spawn(async move {
         match api.cancel_verified(&order_id).await {
             Ok(true) => {
                 if let Some((label, token_label, size)) = leg {
+                    let why = reason.describe();
                     alerter.info(format!("Order cancelled · {label}\n${size} of {token_label} — {why}"));
                 }
-                placer::free_if_cancelling(&mut *state.write().await, &config_id, &order_id);
+                let freed = placer::free_if_cancelling(&mut *state.write().await, &config_id, &order_id);
+                if freed && reason == CancelReason::DepthDropped {
+                    nudge.notify_one();
+                }
             }
             Ok(false) => {
                 warn!("Order {order_id} still on the book after a verified cancel — the timer retries it");
@@ -644,5 +652,151 @@ mod tests {
         run(&e, &api, &n, vec![d("a", replace_to(dec!(0.18))), d("a", replace_to(dec!(0.18)))]).await;
         assert_eq!(*api.cancelled.lock().unwrap(), vec!["o1".to_string()]);
         assert!(e.state.read().await.repegging_now.is_empty(), "the slot is freed afterwards");
+    }
+
+    /// Why a re-peg of the leg would be skipped right now.
+    #[derive(Debug, Clone, Copy)]
+    enum RepegSkipped {
+        HeartbeatLost,
+        Backoff,
+        TickReadFails,
+    }
+
+    /// The best bid moved into a live order that has too little of other
+    /// people's money ahead of it. Through the real decision step it is pulled
+    /// at once, even where a re-peg would be skipped. Nothing is placed until
+    /// Polymarket confirms the cancel; then the engine is nudged to quote again.
+    async fn an_unprotected_order_is_pulled_at_once(why: RepegSkipped) {
+        use crate::engine::orderbook::TokenBook;
+        let mut a = leg("a", dec!(0.001));
+        (a.distance, a.min_depth_between, a.order_size) = (dec!(0.02), dec!(400), dec!(100));
+        let (e, _, n) = setup(vec![a]);
+        let api = Fake::new(dec!(0.001), dec!(0.001));
+        // Best bid 30¢ with $100 of others; at 29¢ our $100 beside $500 of
+        // others (not ahead of it). 28¢ would have $600 ahead.
+        let mut book = TokenBook { best_bid: Some(dec!(0.30)), best_ask: Some(dec!(0.31)), ..Default::default() };
+        book.bids.insert(dec!(0.30), dec!(100) / dec!(0.30));
+        book.bids.insert(dec!(0.29), dec!(600) / dec!(0.29));
+        {
+            let mut s = e.state.write().await;
+            s.books.insert(TOKEN.into(), book);
+            s.order_status.insert("a".into(), live("o1", dec!(0.29)));
+            match why {
+                RepegSkipped::HeartbeatLost => s.heartbeat_paused = true,
+                RepegSkipped::Backoff => {
+                    s.repeg_retry_at.insert("a".into(), tokio::time::Instant::now() + REPEG_TICK_RETRY);
+                }
+                RepegSkipped::TickReadFails => {
+                    *api.sdk.lock().unwrap() = dec!(0.01); // the order library's tick is stale
+                    *api.refresh_fails.lock().unwrap() = true; // and can't be re-read now
+                }
+            }
+        }
+        let confirm = Arc::new(Notify::new());
+        *api.verify_gate.lock().unwrap() = Some(Arc::clone(&confirm));
+        let decide = |s: &mut AppState| crate::engine::pairing::decide(s, |_| true, tokio::time::Instant::now());
+
+        let first = decide(&mut *e.state.write().await);
+        run(&e, &api, &n, first).await;
+        assert_eq!(*api.cancelled.lock().unwrap(), vec!["o1".to_string()], "{why:?}: pulled at once");
+        // Unconfirmed: the leg keeps the order as Cancelling and places nothing.
+        let again = decide(&mut *e.state.write().await);
+        run(&e, &api, &n, again).await;
+        let status = e.state.read().await.order_status.get("a").cloned();
+        assert!(matches!(&status, Some(OrderStatus::Cancelling { order_id, .. }) if order_id == "o1"), "{why:?}");
+        assert!(api.placed.lock().unwrap().is_empty(), "{why:?}: nothing placed beside it");
+        assert!(tokio::time::timeout(Duration::from_millis(20), n.notified()).await.is_err(), "{why:?}: no nudge yet");
+        // Confirmed: the leg is free and the engine quotes again at once.
+        confirm.notify_one();
+        settle().await;
+        assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle), "{why:?}");
+        assert!(tokio::time::timeout(Duration::from_millis(50), n.notified()).await.is_ok(), "{why:?}: nudged");
+    }
+
+    #[tokio::test]
+    async fn an_unprotected_order_is_pulled_at_once_with_the_heartbeat_lost() {
+        an_unprotected_order_is_pulled_at_once(RepegSkipped::HeartbeatLost).await;
+    }
+
+    #[tokio::test]
+    async fn an_unprotected_order_is_pulled_at_once_during_a_re_peg_back_off() {
+        an_unprotected_order_is_pulled_at_once(RepegSkipped::Backoff).await;
+    }
+
+    #[tokio::test]
+    async fn an_unprotected_order_is_pulled_at_once_while_tick_reads_fail() {
+        an_unprotected_order_is_pulled_at_once(RepegSkipped::TickReadFails).await;
+    }
+
+    /// A confirmed cancel for lost depth nudges the engine, as a re-peg does,
+    /// so the leg quotes again at once where depth allows.
+    #[tokio::test]
+    async fn a_confirmed_cancel_for_lost_depth_nudges_the_engine() {
+        let (e, api, n) = setup(vec![leg("a", dec!(0.01))]);
+        e.state.write().await.order_status.insert("a".into(), live("o1", dec!(0.2)));
+        let cancel = QuoteAction::Cancel { order_id: "o1".into(), reason: CancelReason::DepthDropped };
+        run(&e, &api, &n, vec![d("a", cancel)]).await;
+        assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
+        assert!(tokio::time::timeout(Duration::from_millis(50), n.notified()).await.is_ok(), "nudged");
+    }
+
+    /// Unchanged: an unconfirmed cancel nudges nothing (the leg stays
+    /// Cancelling), nor does a confirmed pull by the two-sided rule.
+    #[tokio::test]
+    async fn other_cancels_do_not_nudge_the_engine() {
+        let (e, api, n) = setup(vec![leg("a", dec!(0.01))]);
+        e.state.write().await.order_status.insert("a".into(), live("o1", dec!(0.2)));
+        api.verify.lock().unwrap().push_back(Ok(false)); // still on the book
+        let cancel = |reason| QuoteAction::Cancel { order_id: "o1".into(), reason };
+        run(&e, &api, &n, vec![d("a", cancel(CancelReason::DepthDropped))]).await;
+        assert!(matches!(e.state.read().await.order_status.get("a"), Some(OrderStatus::Cancelling { .. })));
+        assert!(tokio::time::timeout(Duration::from_millis(30), n.notified()).await.is_err(), "unconfirmed");
+
+        for reason in [CancelReason::OtherSideDown, CancelReason::OneSidedNotRewarded] {
+            let (e, api, n) = setup(vec![leg("a", dec!(0.01))]);
+            e.state.write().await.order_status.insert("a".into(), live("o1", dec!(0.2)));
+            run(&e, &api, &n, vec![d("a", cancel(reason.clone()))]).await;
+            assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle), "{reason:?}");
+            assert!(tokio::time::timeout(Duration::from_millis(30), n.notified()).await.is_err(), "{reason:?}");
+        }
+    }
+
+    /// Unchanged: a protected order whose best bid moved into it still re-pegs
+    /// through the decision step (cancel, then Idle marked as a re-peg, and a
+    /// nudge); with the heartbeat lost that re-peg is still skipped and the
+    /// protected order kept.
+    #[tokio::test]
+    async fn a_protected_order_whose_bid_moved_into_it_still_re_pegs() {
+        use crate::engine::orderbook::TokenBook;
+        for heartbeat_lost in [false, true] {
+            let mut a = leg("a", dec!(0.01));
+            (a.distance, a.min_depth_between, a.order_size) = (dec!(0.02), dec!(400), dec!(100));
+            let (e, api, n) = setup(vec![a]);
+            // Best bid 30¢ with $500 of others: our $100 at 29¢ is protected, 1¢ too close.
+            let mut book = TokenBook { best_bid: Some(dec!(0.30)), best_ask: Some(dec!(0.31)), ..Default::default() };
+            book.bids.insert(dec!(0.30), dec!(500) / dec!(0.30));
+            book.bids.insert(dec!(0.29), dec!(100) / dec!(0.29));
+            {
+                let mut s = e.state.write().await;
+                s.books.insert(TOKEN.into(), book);
+                s.order_status.insert("a".into(), live("o1", dec!(0.29)));
+                s.heartbeat_paused = heartbeat_lost;
+            }
+            let now = tokio::time::Instant::now();
+            let decided = crate::engine::pairing::decide(&mut *e.state.write().await, |_| true, now);
+            assert_eq!(decided[0].action, replace_to(dec!(0.28)), "heartbeat lost: {heartbeat_lost}");
+            run(&e, &api, &n, decided).await;
+            let nudged = tokio::time::timeout(Duration::from_millis(30), n.notified()).await.is_ok();
+            let s = e.state.read().await;
+            if heartbeat_lost {
+                assert_eq!(s.order_status.get("a"), Some(&live("o1", dec!(0.29))), "kept");
+                assert!(api.cancelled.lock().unwrap().is_empty() && !nudged);
+            } else {
+                assert_eq!(s.order_status.get("a"), Some(&OrderStatus::Idle));
+                assert!(s.repegging.contains("a"));
+                assert_eq!(*api.cancelled.lock().unwrap(), vec!["o1".to_string()]);
+                assert!(nudged);
+            }
+        }
     }
 }
