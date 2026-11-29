@@ -99,6 +99,11 @@ anything may change between releases.
   checks; once it landed, it used to wait for the next book update or the 30 s timer. If the depth ahead went or the bid
   moved onto it in the meantime, the order could rest unprotected for up to 30 s on a quiet market. It is now checked
   straight away, and pulled or moved if it needs to be.
+- **A placement stopped while its tick size was read no longer sends an order.** Before each order the bot reads the
+  market's tick size. If during that read the leg was paused, edited or removed, the bot lost its heartbeat or feed or
+  began shutting down, the leg expired, or another order on the same market came back unclear, the order was still
+  sent, then cancelled again or left resting on the stopped leg. The bot now checks again right before sending, and
+  sends nothing.
 
 ## [0.1.1] - 2026-11-27
 
