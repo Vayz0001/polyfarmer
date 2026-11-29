@@ -577,7 +577,8 @@ pub enum Outcome {
     Outage {
         tries: u32,
     },
-    /// Something reset the slot while we were placing (pause, remove, reconnect).
+    /// Something reset the slot while we were placing (pause, remove, reconnect),
+    /// or placing stopped for the leg before the POST was sent.
     Superseded,
 }
 
@@ -658,6 +659,19 @@ pub async fn run_place<A: OrderApi>(
             return Outcome::Superseded;
         }
     };
+    // Still ours and still allowed, right before the POST: the tick read can
+    // be slow, and meanwhile the leg may have been paused, edited, removed or
+    // claimed again, or the bot lost the heartbeat or the feed, or began
+    // shutting down. Sent anyway, the order would be cancelled as an orphan or
+    // rest on a stopped leg. Nothing is awaited between this and the call.
+    {
+        let mut s = state.write().await;
+        if !owns(&s, &config_id, attempt) || placeable(&s, &config_id).is_none() {
+            info!("Place at {price} for leg {config_id} not sent: the leg changed or placing stopped meanwhile");
+            release(&mut s, &config_id, attempt);
+            return Outcome::Superseded;
+        }
+    }
     match api.place_buy(&token_id, price, shares).await {
         Ok(order_id) => {
             let mut s = state.write().await;
