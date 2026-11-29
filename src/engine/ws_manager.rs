@@ -146,8 +146,9 @@ pub struct AppState {
     pub stopping: bool,
     /// Placement calls still out (`placer::run_place`), whether or not their
     /// leg still waits for them: one whose leg was released meanwhile (paused,
-    /// expired, removed) still gets an order back and cancels it. Shutdown
-    /// waits for them (`app::settle_placements`). Kept by `placer::InFlight`.
+    /// expired, removed) sends nothing if its POST isn't out yet, and otherwise
+    /// gets an order back and cancels it. Shutdown waits for them
+    /// (`app::settle_placements`). Kept by `placer::InFlight`.
     pub placements_in_flight: Arc<std::sync::atomic::AtomicUsize>,
     /// Tokens whose open orders must be checked before any leg on them places
     /// again: a placement there failed in a way that leaves it unclear whether

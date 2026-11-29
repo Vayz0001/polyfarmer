@@ -143,7 +143,8 @@ pub fn decide(s: &mut AppState, select: impl Fn(&MarketConfig) -> bool, now: Ins
                         OrderStatus::Cancelling { order_id: oid.clone(), since: std::time::Instant::now() },
                     );
                 }
-                // A placement in flight finds it no longer owns the leg and
+                // A placement in flight finds it no longer owns the leg: it
+                // sends nothing if its POST isn't out yet, and otherwise
                 // cancels the order it gets back (placer::run_place).
                 (OrderStatus::Placing { .. }, _) => {
                     s.order_status.insert(id.clone(), OrderStatus::Idle);

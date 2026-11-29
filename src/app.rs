@@ -551,7 +551,8 @@ impl Shutdown {
 /// Give placements already in flight up to `limit` to land, so their orders
 /// are cancelled with the rest instead of left resting after exit. That is
 /// every placement call still out, including one whose leg was released
-/// meanwhile (paused, expired, removed): it cancels the order it gets back.
+/// meanwhile (paused, expired, removed): it sends nothing if its POST isn't out
+/// yet, and otherwise cancels the order it gets back.
 /// New ones are refused once `AppState.stopping` is set.
 async fn settle_placements(state: &RwLock<AppState>, limit: Duration) -> usize {
     let deadline = tokio::time::Instant::now() + limit;

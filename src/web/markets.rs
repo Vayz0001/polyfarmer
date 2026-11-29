@@ -2071,8 +2071,9 @@ async fn remove_leg<A: OrderApi>(engine: &RwLock<AppState>, api: Option<&A>, id:
             (Some(OrderStatus::Live { order_id, .. }), None) => Some(order_id.clone()),
             // Claimed the way pause and edit do: a live order becomes Cancelling,
             // which stops the engine placing for this leg even if it is resumed
-            // meanwhile. An order still being placed is cancelled by the placing
-            // task when it sees the status has moved on (see run_place).
+            // meanwhile. An order still being placed is not sent once the placing
+            // task sees the status has moved on, or, if its POST was already out,
+            // is cancelled by that task when it comes back (see run_place).
             _ => crate::engine::placer::settle_unplaced(&mut s, id),
         }
     };

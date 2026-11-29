@@ -474,7 +474,8 @@ pub fn begin_cancel(s: &mut AppState, config_id: &str, order_id: &str) -> bool {
 /// a placement finished in the meantime, its order is claimed for cancelling and
 /// returned instead (marking it Idle would leave it resting, untracked). A
 /// placement still in flight is set Idle; `run_place` then sees it no longer
-/// owns the leg and cancels what it gets back.
+/// owns the leg: it sends nothing if its POST isn't out yet, and otherwise
+/// cancels what it gets back.
 pub fn settle_unplaced(s: &mut AppState, config_id: &str) -> Option<String> {
     match s.order_status.get(config_id) {
         Some(OrderStatus::Placing { .. }) => {

@@ -280,8 +280,9 @@ async fn deactivate<A: OrderApi>(
 
     // Mark Cancelling now, so later book events hold instead of alerting again.
     // Claim the decided order if the leg still holds it; otherwise settle what
-    // it holds now: an in-flight placement is freed (it cancels its own order),
-    // one that landed meanwhile is cancelled — never left untracked.
+    // it holds now: an in-flight placement is freed (it sends nothing, or
+    // cancels its own order if its POST was already out), one that landed
+    // meanwhile is cancelled — never left untracked.
     let target = {
         let mut s = state.write().await;
         match &order_id {
