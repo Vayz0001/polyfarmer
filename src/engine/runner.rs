@@ -672,6 +672,29 @@ mod tests {
         assert_eq!(e.state.read().await.order_status.get("a"), None);
     }
 
+    /// The same race through the real decision step, on a book that still
+    /// backs the Place: the pause alone stops it. Nothing reaches Polymarket
+    /// and the leg is never claimed; once resumed, it places as decided.
+    #[tokio::test]
+    async fn a_place_decided_before_a_pause_sends_nothing_while_its_book_still_backs_it() {
+        let mut a = leg("a", dec!(0.01));
+        (a.distance, a.min_depth_between) = (dec!(0.02), dec!(400));
+        let (e, api, n) = setup(vec![a]);
+        e.state.write().await.books.insert(TOKEN.into(), book_at(dec!(0.30), dec!(500)));
+        let decide = |s: &mut AppState| crate::engine::pairing::decide(s, |_| true, tokio::time::Instant::now());
+        let decided = decide(&mut *e.state.write().await);
+        assert_eq!(decided[0].action, QuoteAction::Place { price: dec!(0.28) });
+        e.state.write().await.configs[0].paused = true; // the pause lands in between
+        run(&e, &api, &n, decided).await;
+        assert!(api.placed.lock().unwrap().is_empty());
+        assert_eq!(e.state.read().await.order_status.get("a"), None);
+
+        e.state.write().await.configs[0].paused = false; // resumed, on the same book
+        let fresh = decide(&mut *e.state.write().await);
+        run(&e, &api, &n, fresh).await;
+        assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.28)]);
+    }
+
     /// What happens while a placement's tick read is slow.
     #[derive(Debug, Clone, Copy)]
     enum Stop {
