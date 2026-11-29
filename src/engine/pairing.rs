@@ -72,7 +72,8 @@ pub struct AloneClock {
 }
 
 /// One leg's decision, as the engine's runner (`engine::runner`) takes it. The
-/// order size is read when the placement claims the leg, not here.
+/// order size is read when the placement claims the leg, not here, and a Place
+/// is only claimed while it still stands ([`place_stands`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Decision {
     pub config_id: String,
@@ -284,6 +285,42 @@ fn other_side(s: &AppState, c: &MarketConfig, now: Instant) -> OtherSide {
         }
     }
     side
+}
+
+/// Whether a Place decided a moment ago still stands, for the claim that sends
+/// it (`engine::runner`): re-made from the book, the leg's settings and our own
+/// orders as they are now, it places at `price`, and the two-sided rule still
+/// lets it go up. The decision step releases the state lock before the claim,
+/// so a book update or an Edit can come in between. Only reads the state: a
+/// refused claim leaves the rule's clocks and back-offs as the decision left
+/// them. A token with no book (just after a reconnect, before its snapshot)
+/// can't be re-checked; the claim's own checks (`placer::begin_place`) apply.
+pub fn place_stands(s: &AppState, config_id: &str, price: Decimal, now: Instant) -> bool {
+    let Some(c) = s.configs.iter().find(|c| c.id == config_id) else { return false };
+    let Some(book) = s.books.get(&c.token_id) else { return true };
+    let status = s.order_status.get(config_id).cloned().unwrap_or_default();
+    quoter::evaluate(c, book, &status, &own_orders(s, &c.token_id)) == QuoteAction::Place { price }
+        && admits_place(s, c, now)
+}
+
+/// What [`gate`] does with an Idle leg's Place, without recording anything:
+/// lets it go up (`true`) or holds it. A grace clock that `gate` drops first
+/// (stale, or only started by a decision) is never overdue, so reading it
+/// as it is gives the same answer.
+fn admits_place(s: &AppState, c: &MarketConfig, now: Instant) -> bool {
+    let mid = midpoint(s, c);
+    if mid.is_some_and(|m| m >= CLEARLY_INSIDE.0 && m <= CLEARLY_INSIDE.1) {
+        return true;
+    }
+    let other = other_side(s, c, now);
+    if other.live {
+        return true;
+    }
+    let held = held_back(s, &c.id, now);
+    if !mid.is_some_and(|m| !single_sided_allowed(m)) {
+        return !held;
+    }
+    other.ready && !held && !overdue(s, &c.id, now)
 }
 
 fn gate(s: &mut AppState, i: usize, status: &OrderStatus, raw: QuoteAction, now: Instant) -> QuoteAction {
