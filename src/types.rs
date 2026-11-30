@@ -12,6 +12,19 @@ pub const MAX_ORDER_SIZE_USD: Decimal = dec!(1000000);
 /// least this, so its resting price is too: the 0.0001 in the bound above. A
 /// loaded leg with a finer tick fails validation and is loaded paused.
 const MIN_TICK_SIZE: Decimal = dec!(0.0001);
+/// Polymarket's coarsest tick size. A loaded leg with a coarser tick fails
+/// validation and is loaded paused.
+const MAX_TICK_SIZE: Decimal = dec!(0.1);
+/// The dashboard forms' bounds, which a loaded leg must also meet or be
+/// loaded paused. Cap on "depth ahead of me" (USD).
+pub const MAX_MIN_DEPTH_USD: Decimal = dec!(100000000);
+/// Largest distance below the best bid, in cents.
+pub const MAX_DISTANCE_CENTS: Decimal = dec!(50);
+/// Largest auto-pause threshold, in cents.
+pub const MAX_VOLATILITY_CENTS: Decimal = dec!(100);
+/// Valid bid prices, in cents (Polymarket's finest tick is 0.01¢ = 0.0001).
+pub const MIN_PRICE_CENTS: Decimal = dec!(0.01);
+pub const MAX_PRICE_CENTS: Decimal = dec!(99.99);
 
 // ── Market config ─────────────────────────────────────────────────────────────
 // Written by the dashboard, read by the LP engine.
@@ -86,8 +99,12 @@ impl MarketConfig {
         // tick size: a leg with either wrong can only be added again. Checked
         // on the fields, not the first problem, so Edit is never offered for a
         // leg it can't make valid.
-        let fix = if self.token_id.is_empty() || self.tick_size < MIN_TICK_SIZE {
+        let fix = if self.token_id.is_empty() || self.tick_size < MIN_TICK_SIZE || self.tick_size > MAX_TICK_SIZE {
             "Remove it and add the market again."
+        } else if self.bad_benchmark().is_some() {
+            // Edit samples a new starting bid only for a changed limit; one
+            // turned off no longer reads it.
+            "Change or turn off its auto-pause limit in Edit, or remove it."
         } else {
             "Fix it in Edit, or remove it."
         };
@@ -123,8 +140,47 @@ impl MarketConfig {
         if self.max_volatility.is_some() && self.benchmark_bid.is_none() {
             return Some("auto-pause is set but has no starting best bid to measure from".into());
         }
+        let max_distance = (MAX_DISTANCE_CENTS / dec!(100)).normalize();
+        if self.distance > max_distance {
+            return Some(format!("distance must be at most {max_distance}, got {}", self.distance));
+        }
+        if self.min_depth_between > MAX_MIN_DEPTH_USD {
+            return Some(format!(
+                "min_depth_between must be at most {MAX_MIN_DEPTH_USD}, got {}",
+                self.min_depth_between
+            ));
+        }
+        if let Some(limit) = self.max_volatility {
+            let max_limit = (MAX_VOLATILITY_CENTS / dec!(100)).normalize();
+            if limit <= Decimal::ZERO {
+                return Some(format!("max_volatility must be > 0, got {limit}"));
+            }
+            if limit > max_limit {
+                return Some(format!("max_volatility must be at most {max_limit}, got {limit}"));
+            }
+            if let Some(bid) = self.bad_benchmark() {
+                let (lo, hi) = benchmark_bounds();
+                return Some(format!("benchmark_bid must be between {lo} and {hi}, got {bid}"));
+            }
+        }
+        if self.tick_size > MAX_TICK_SIZE {
+            return Some(format!("tick_size must be at most {MAX_TICK_SIZE}, got {}", self.tick_size));
+        }
         None
     }
+
+    /// The starting best bid, if auto-pause is set and it is not a valid
+    /// price. Only read with a limit set: one left over with the limit off is
+    /// never used, and Edit could not clear it.
+    fn bad_benchmark(&self) -> Option<Decimal> {
+        let (lo, hi) = benchmark_bounds();
+        self.max_volatility.and(self.benchmark_bid).filter(|bid| !(lo..=hi).contains(bid))
+    }
+}
+
+/// The valid range of an auto-pause starting bid, in price units: the forms' bid prices.
+fn benchmark_bounds() -> (Decimal, Decimal) {
+    ((MIN_PRICE_CENTS / dec!(100)).normalize(), (MAX_PRICE_CENTS / dec!(100)).normalize())
 }
 
 // ── Runtime order status (in-memory only) ─────────────────────────────────────
