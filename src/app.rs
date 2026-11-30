@@ -3,7 +3,7 @@
 
 use crate::config::Config;
 use crate::engine::alerts::Alerter;
-use crate::engine::executor::Executor;
+use crate::engine::executor::{cancel_orders_for_tokens, Executor, PLACE_LIMIT};
 use crate::engine::placer::OrderApi;
 use crate::engine::ws_manager::AppState;
 use crate::engine::{heartbeat, pairing, placer, runner, ws_manager};
@@ -16,11 +16,23 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch, Notify, RwLock};
 use tracing::{error, info, warn};
 
-/// Shutdown: how long placements already in flight may take to land.
-const SHUTDOWN_SETTLE: Duration = Duration::from_secs(5);
-/// Shutdown: the limit for each of the two cancel steps. 5 + 20 + 20 stays
-/// inside the service's 60 s stop timeout (deploy/polyfarmer.service).
+/// Shutdown: how long placements already in flight may take to land. It covers
+/// the executor's `PLACE_LIMIT` for a POST, plus a second to handle the reply:
+/// an order Polymarket takes after the final sweep stays on the book.
+const SHUTDOWN_SETTLE: Duration = PLACE_LIMIT.saturating_add(Duration::from_secs(1));
+/// Shutdown: the limit for cancelling the orders tracked at the stop (while
+/// placements land) and for the final sweep.
 const SHUTDOWN_CANCEL_LIMIT: Duration = Duration::from_secs(20);
+/// Shutdown: the limit for cancelling the orders that landed during the wait,
+/// before the sweep lists anything. More than one cancel attempt (the executor
+/// gives each 10 s).
+const SHUTDOWN_LANDED_LIMIT: Duration = Duration::from_secs(15);
+// 20 + 15 + 20 stays inside the service's 60 s stop timeout
+// (deploy/polyfarmer.service): past it the process is killed before it has swept.
+const _: () = {
+    let (settle, cancel) = (SHUTDOWN_SETTLE.as_secs(), SHUTDOWN_CANCEL_LIMIT.as_secs());
+    assert!((if settle > cancel { settle } else { cancel }) + SHUTDOWN_LANDED_LIMIT.as_secs() + cancel < 60);
+};
 const QUOTE_TIMER_INTERVAL: Duration = Duration::from_secs(30);
 const HOURLY_SUMMARY_INTERVAL: Duration = Duration::from_secs(3600);
 /// How often the boot task re-checks for a newly-configured wallet (cheap,
@@ -221,7 +233,7 @@ pub async fn run() -> Result<()> {
 
         // ── Startup safety: cancel any open orders on tracked markets ─────────
         let startup_tokens: Vec<String> = state.read().await.farmed_tokens();
-        if let Err(e) = executor.cancel_orders_for_tokens(&startup_tokens).await {
+        if let Err(e) = cancel_orders_for_tokens(&*executor, &startup_tokens, &[]).await {
             error!("Startup cancel failed — refusing to trade with potentially open orders: {}", e);
             if !failure_alerted {
                 alerter.error(
@@ -308,59 +320,133 @@ pub async fn run() -> Result<()> {
     // ── Graceful shutdown: Ctrl+C, SIGTERM, or closing the window on Windows ──
     shutdown.wait().await;
     info!("Shutdown signal received — cancelling bot orders...");
-    alerter.warn("Bot shutting down — cancelling open orders");
+    shut_down(&state, &*executor, &alerter, &stop_tx).await;
+    info!("Shutdown complete");
+    Ok(())
+}
 
+/// The shutdown sequence once the signal is in: refuse new placements, stop
+/// the engine's tasks, cancel every order tracked while placements in flight
+/// land, cancel the ones that landed, sweep every farmed market for any order
+/// left, then report. Alerts are written to a file, synchronously, so they come
+/// last: a stalled write can hold up the report, never a cancel.
+async fn shut_down<A: OrderApi>(state: &RwLock<AppState>, api: &A, alerter: &Alerter, stop_tx: &watch::Sender<bool>) {
     // 1. Refuse new placements, then stop the engine's tasks.
     state.write().await.stopping = true;
     let _ = stop_tx.send(true);
-    // 2. Let placements already in flight land, so they're cancelled below.
-    let still_placing = settle_placements(&state, SHUTDOWN_SETTLE).await;
+
+    // 2. Cancel everything tracked at once: the feed and the quote loop have
+    //    stopped, so nothing checks these orders' depth any more. Meanwhile,
+    //    let placements already in flight land, so they're cancelled below.
+    let tracked = tracked_orders(&*state.read().await);
+    let mut problems = Vec::new();
+    let (mut gone, still_placing) = tokio::join!(
+        cancel_tracked(api, &tracked, SHUTDOWN_CANCEL_LIMIT, &mut problems),
+        settle_placements(state, SHUTDOWN_SETTLE),
+    );
     if still_placing > 0 {
-        warn!("Shutdown: {still_placing} placement(s) still in flight — the final sweep catches them if they land");
+        // The sweep below lists each market once: an order taken after that is left on the book.
+        error!(
+            "Shutdown: {still_placing} placement(s) still in flight after {}s — an order may land after the final sweep",
+            SHUTDOWN_SETTLE.as_secs()
+        );
+        problems.push(format!(
+            "Shutting down with {still_placing} order placement(s) still in progress — an order may land on \
+             Polymarket after the bot stops. Check your open orders on Polymarket."
+        ));
+    }
+    // A placement that came back unclear (a timeout, a network error) and wasn't
+    // checked clean before the stop: Polymarket may still take its order after
+    // the sweep. Once stopping, `placer::reconcile` keeps that mark.
+    let unclear = state.read().await.reconcile_tokens.len();
+    if unclear > 0 {
+        error!("Shutdown: {unclear} market(s) with an unclear placement — its order may land after the final sweep");
+        problems.push(format!(
+            "Shutting down with {unclear} market(s) where an order placement went unclear — an order may land on \
+             Polymarket after the bot stops. Check your open orders on Polymarket."
+        ));
     }
 
-    // 3. Cancel everything tracked. Include Cancelling — the in-flight cancel
-    //    may not have completed before shutdown.
-    let live_order_ids: Vec<String> = {
-        let s = state.read().await;
-        s.order_status
-            .values()
-            .filter_map(|status| match status {
-                OrderStatus::Live { order_id, .. } | OrderStatus::Cancelling { order_id, .. } => Some(order_id.clone()),
-                _ => None,
-            })
-            .collect()
-    };
-    match tokio::time::timeout(SHUTDOWN_CANCEL_LIMIT, executor.cancel_orders(&live_order_ids)).await {
-        Ok(Ok(open)) if open.is_empty() => {}
-        Ok(Ok(open)) => {
-            error!("Shutdown: {} order(s) could not be cancelled: {:?}", open.len(), open);
-            alerter.error(format!(
-                "Shutting down with {} order(s) not confirmed cancelled — check your open orders on Polymarket.",
-                open.len()
-            ));
-        }
-        Ok(Err(e)) => error!("Shutdown cancel failed: {}", e),
-        Err(_) => error!("Shutdown cancel got no answer within {}s", SHUTDOWN_CANCEL_LIMIT.as_secs()),
+    // 3. Cancel the orders that landed during the wait, by id, before the sweep
+    //    lists anything: a listing that stalls would use up the sweep's time.
+    let landed: Vec<String> =
+        tracked_orders(&*state.read().await).into_iter().filter(|id| !tracked.contains(id)).collect();
+    if !landed.is_empty() {
+        gone.extend(cancel_tracked(api, &landed, SHUTDOWN_LANDED_LIMIT, &mut problems).await);
     }
 
-    // 4. Sweep every farmed market for any open order the list above missed:
-    //    one that landed after it, or an orphan. Same check as at startup.
+    // 4. Sweep every farmed market for any open order missed so far: an orphan,
+    //    or one a cancel above didn't confirm. Same check as at startup, except
+    //    that an order confirmed gone above isn't cancelled again should a
+    //    listing that lags still show it (the answer to that second cancel can
+    //    be unclear, and read as an order not cancelled).
     let tokens: Vec<String> = state.read().await.farmed_tokens();
-    match tokio::time::timeout(SHUTDOWN_CANCEL_LIMIT, executor.cancel_orders_for_tokens(&tokens)).await {
-        Ok(Ok(())) => info!("Shutdown sweep: no open orders left on farmed markets"),
+    match tokio::time::timeout(SHUTDOWN_CANCEL_LIMIT, cancel_orders_for_tokens(api, &tokens, &gone)).await {
+        Ok(Ok(())) if still_placing == 0 && unclear == 0 => {
+            info!("Shutdown sweep: no open orders left on farmed markets")
+        }
+        Ok(Ok(())) => warn!(
+            "Shutdown sweep: no open orders found, but an order may land after it ({still_placing} placement(s) in \
+             flight, {unclear} market(s) unclear)"
+        ),
         Ok(Err(e)) => {
             error!("Shutdown sweep failed: {e}");
-            alerter.error(format!("Shutdown couldn't confirm all orders are gone ({e}) — check Polymarket."));
+            problems.push(format!("Shutdown couldn't confirm all orders are gone ({e}) — check Polymarket."));
         }
         Err(_) => {
             error!("Shutdown sweep got no answer within {}s", SHUTDOWN_CANCEL_LIMIT.as_secs());
-            alerter.error("Shutdown couldn't confirm all orders are gone (no answer) — check Polymarket.");
+            problems.push("Shutdown couldn't confirm all orders are gone (no answer) — check Polymarket.".to_string());
         }
     }
 
-    info!("Shutdown complete");
-    Ok(())
+    // 5. Report, once every cancel is out.
+    alerter.warn("Bot shutting down — cancelling open orders");
+    for problem in problems {
+        alerter.error(problem);
+    }
+}
+
+/// A shutdown cancel of the orders `ids`, given up after `limit`. Returns the
+/// ones confirmed gone. Orders left unconfirmed are logged and go in `problems`
+/// (the report written at the end); a failed or unanswered cancel is logged.
+async fn cancel_tracked<A: OrderApi>(
+    api: &A,
+    ids: &[String],
+    limit: Duration,
+    problems: &mut Vec<String>,
+) -> Vec<String> {
+    match tokio::time::timeout(limit, api.cancel_many(ids)).await {
+        Ok(Ok(open)) => {
+            if !open.is_empty() {
+                error!("Shutdown: {} order(s) could not be cancelled: {:?}", open.len(), open);
+                problems.push(format!(
+                    "Shutting down with {} order(s) not confirmed cancelled — check your open orders on Polymarket.",
+                    open.len()
+                ));
+            }
+            ids.iter().filter(|id| !open.contains(id)).cloned().collect()
+        }
+        Ok(Err(e)) => {
+            error!("Shutdown cancel failed: {}", e);
+            Vec::new()
+        }
+        Err(_) => {
+            error!("Shutdown cancel got no answer within {}s", limit.as_secs());
+            Vec::new()
+        }
+    }
+}
+
+/// The orders the legs hold: Live, or Cancelling (that cancel may not have
+/// completed).
+fn tracked_orders(s: &AppState) -> Vec<String> {
+    s.order_status
+        .values()
+        .filter_map(|status| match status {
+            OrderStatus::Live { order_id, .. } | OrderStatus::Cancelling { order_id, .. } => Some(order_id.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 // ── Boot helpers ────────────────────────────────────────────────────────────
@@ -944,5 +1030,408 @@ mod quote_loop_tests {
 
         stop_tx.send(true).unwrap();
         tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use crate::engine::orderbook::TokenBook;
+    use crate::engine::pairing::Decision;
+    use crate::engine::placer::OrderApi;
+    use crate::engine::quoter::QuoteAction;
+    use crate::engine::runner;
+    use crate::engine::test_support::{alerts, env, leg, Env, Fake, TOKEN};
+    use crate::types::OrderStatus;
+    use eyre::Result;
+    use rust_decimal::Decimal;
+    use rust_decimal_macros::dec;
+    use std::future::Future;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio::sync::{watch, Notify};
+    use tokio::task::JoinHandle;
+    use tokio::time::Instant;
+
+    /// What shutdown says when a placement may still land after it.
+    const STILL_OUT: &str = "order placement(s) still in progress";
+    /// What it says when a placement came back unclear and its order may still land.
+    const UNCLEAR: &str = "market(s) where an order placement went unclear";
+    const OTHER_TOKEN: &str = "other-token";
+
+    /// A fake exchange that keeps its book: an order is listed from the moment
+    /// it is taken until a cancel of it is confirmed.
+    fn exchange() -> Arc<Fake> {
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        *api.keeps_book.lock().unwrap() = true;
+        api
+    }
+
+    /// Leg "a" sends a BUY at 20¢ that Polymarket is slow to take: the order
+    /// is not on the book until the returned gate is notified.
+    async fn a_post_out(e: &Env) -> (Arc<Fake>, Arc<Notify>) {
+        // Best bid 23¢ with $690 of other bids: the leg quotes 20¢.
+        let mut book = TokenBook { best_bid: Some(dec!(0.23)), best_ask: Some(dec!(0.24)), ..Default::default() };
+        book.bids.insert(dec!(0.23), dec!(3000));
+        e.state.write().await.books.insert(TOKEN.into(), book);
+        let api = exchange();
+        let take = Arc::new(Notify::new());
+        *api.accept_gate.lock().unwrap() = Some(Arc::clone(&take));
+        let place = Decision {
+            config_id: "a".into(),
+            action: QuoteAction::Place { price: dec!(0.2) },
+            token_id: TOKEN.into(),
+            tick_size: dec!(0.01),
+        };
+        runner::execute(vec![place], &api, &e.state, &e.alerter, &Arc::new(Notify::new())).await;
+        tokio::time::sleep(Duration::from_millis(10)).await; // the POST is out
+        assert!(api.placed.lock().unwrap().is_empty(), "not taken yet");
+        (api, take)
+    }
+
+    /// The shutdown sequence, on its own task.
+    fn shut_down(e: &Env, api: &Arc<Fake>) -> JoinHandle<()> {
+        let (state, api, alerter) = (Arc::clone(&e.state), Arc::clone(api), Arc::clone(&e.alerter));
+        tokio::spawn(async move {
+            let (stop_tx, _stop_rx) = watch::channel(false);
+            super::shut_down(&state, &*api, &alerter, &stop_tx).await;
+        })
+    }
+
+    /// The executor gives a POST 15 s. Shutdown waited 5 s for one still out,
+    /// swept the market (nothing on it yet) and reported it clean; Polymarket
+    /// took the order at 10 s and it stayed on the book after the bot exited.
+    /// Shutdown now waits for the call, and the order it gets is cancelled.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_waits_for_a_post_out_past_5s_and_cancels_the_order_it_gets() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let (api, take) = a_post_out(&e).await;
+        let shutdown = shut_down(&e, &api);
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        take.notify_one(); // Polymarket takes the order, inside the 15 s limit
+        tokio::time::timeout(Duration::from_secs(60), shutdown).await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await; // anything the call still does
+        assert_eq!(api.open_orders(TOKEN).await.unwrap(), Vec::<String>::new(), "left on the book after shutdown");
+        assert_eq!(*api.bulk_cancelled.lock().unwrap(), vec!["0xorder-1".to_string()]);
+        assert!(!alerts(&e).contains(STILL_OUT));
+    }
+
+    /// A call still out when the wait ends (the fake's POST has no time limit
+    /// of its own) can put an order on the book after the final sweep.
+    /// Shutdown says so, after waiting at least the executor's 15 s limit,
+    /// instead of reporting a clean sweep.
+    #[tokio::test(start_paused = true)]
+    async fn a_placement_still_out_when_the_wait_ends_is_reported_not_swept_clean() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let (api, _take) = a_post_out(&e).await;
+        let started = Instant::now();
+        tokio::time::timeout(Duration::from_secs(60), shut_down(&e, &api)).await.expect("never waits forever").unwrap();
+        let (waited, alerts) = (started.elapsed(), alerts(&e));
+        assert!(alerts.contains(&format!("1 {STILL_OUT}")), "reported clean after {waited:?}, alerts: {alerts:?}");
+        assert!(waited >= Duration::from_secs(15), "gave up after {waited:?}");
+    }
+
+    /// Our side gives up on a POST during the wait (the executor's 15 s
+    /// limit): the call ends and the sweep finds nothing, but Polymarket may
+    /// still take the order after that listing. Shutdown says so instead of
+    /// reporting a clean sweep.
+    #[tokio::test(start_paused = true)]
+    async fn a_post_that_timed_out_during_the_wait_is_reported_not_swept_clean() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let (api, take) = a_post_out(&e).await;
+        api.script(Err("placing the order timed out after 15s"));
+        let shutdown = shut_down(&e, &api);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        take.notify_one(); // the call ends with the timeout, nothing on the book yet
+        tokio::time::timeout(Duration::from_secs(60), shutdown).await.unwrap().unwrap();
+        assert!(api.placed.lock().unwrap().is_empty());
+        let alerts = alerts(&e);
+        assert!(alerts.contains(&format!("1 {UNCLEAR}")), "reported clean, alerts: {alerts:?}");
+    }
+
+    /// A POST on one market comes back unclear (a network error) while a call
+    /// on another market keeps the wait going. The check of the first market's
+    /// open orders, 2 s later, lists nothing; that listing can't cover the
+    /// order landing after it, so shutdown still says it may land.
+    #[tokio::test(start_paused = true)]
+    async fn an_unclear_post_is_still_reported_after_its_market_was_checked_during_the_wait() {
+        let mut b = leg("b", dec!(0.01));
+        b.token_id = OTHER_TOKEN.into();
+        let e = env(vec![leg("a", dec!(0.01)), b]);
+        let (api, take) = a_post_out(&e).await;
+        // b quotes 20¢ on its own market, and Polymarket is as slow to take it.
+        let mut book = TokenBook { best_bid: Some(dec!(0.23)), best_ask: Some(dec!(0.24)), ..Default::default() };
+        book.bids.insert(dec!(0.23), dec!(3000));
+        e.state.write().await.books.insert(OTHER_TOKEN.into(), book);
+        let place_b = Decision {
+            config_id: "b".into(),
+            action: QuoteAction::Place { price: dec!(0.2) },
+            token_id: OTHER_TOKEN.into(),
+            tick_size: dec!(0.01),
+        };
+        runner::execute(vec![place_b], &api, &e.state, &e.alerter, &Arc::new(Notify::new())).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        api.script(Err("Internal: error sending request"));
+        let shutdown = shut_down(&e, &api);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        take.notify_one(); // the first call held ends unclear; its market is checked 2 s later
+        tokio::time::sleep(Duration::from_secs(9)).await;
+        take.notify_one(); // the other lands at 10 s
+        tokio::time::timeout(Duration::from_secs(60), shutdown).await.unwrap().unwrap();
+        assert_eq!(*api.bulk_cancelled.lock().unwrap(), vec!["0xorder-1".to_string()], "the order that landed");
+        let alerts = alerts(&e);
+        assert!(alerts.contains(&format!("1 {UNCLEAR}")), "reported clean, alerts: {alerts:?}");
+    }
+
+    /// Leg b's order rests on its market when the stop comes. The feed and
+    /// the quote loop stop with the engine, so nothing checks its depth any
+    /// more: its cancel goes out at once, not after leg a's slow placement.
+    #[tokio::test(start_paused = true)]
+    async fn a_resting_order_is_cancelled_at_once_not_after_a_slow_placement() {
+        let mut b = leg("b", dec!(0.01));
+        b.token_id = OTHER_TOKEN.into();
+        let e = env(vec![leg("a", dec!(0.01)), b]);
+        let (api, take) = a_post_out(&e).await;
+        api.open.lock().unwrap().insert(OTHER_TOKEN.into(), vec!["0xresting".into()]);
+        let resting = OrderStatus::Live { order_id: "0xresting".into(), price: dec!(0.2) };
+        e.state.write().await.order_status.insert("b".into(), resting);
+        let shutdown = shut_down(&e, &api);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let sent = api.bulk_cancelled.lock().unwrap().clone();
+        assert_eq!(sent, vec!["0xresting".to_string()], "while a's POST is out");
+        take.notify_one(); // a's order lands during the wait
+        shutdown.await.unwrap();
+        assert_eq!(*api.bulk_cancelled.lock().unwrap(), vec!["0xresting".to_string(), "0xorder-1".to_string()]);
+        assert!(
+            api.open_orders(TOKEN).await.unwrap().is_empty() && api.open_orders(OTHER_TOKEN).await.unwrap().is_empty()
+        );
+    }
+
+    /// The fake exchange, noting what the Activity feed held when each cancel
+    /// and each listing was sent.
+    struct Recording {
+        fake: Arc<Fake>,
+        alerts_file: std::path::PathBuf,
+        calls: Mutex<Vec<(String, String)>>,
+    }
+
+    impl Recording {
+        fn note(&self, call: String) {
+            let alerts = std::fs::read_to_string(&self.alerts_file).unwrap_or_default();
+            self.calls.lock().unwrap().push((call, alerts));
+        }
+    }
+
+    impl OrderApi for Recording {
+        fn sdk_tick(&self, t: &str) -> impl Future<Output = Result<Decimal>> + Send {
+            self.fake.sdk_tick(t)
+        }
+        fn refresh_tick(&self, t: &str) -> impl Future<Output = Result<Decimal>> + Send {
+            self.fake.refresh_tick(t)
+        }
+        fn place_buy(&self, t: &str, price: Decimal, shares: Decimal) -> impl Future<Output = Result<String>> + Send {
+            self.fake.place_buy(t, price, shares)
+        }
+        fn cancel(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
+            self.fake.cancel(o)
+        }
+        fn cancel_verified(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
+            self.fake.cancel_verified(o)
+        }
+        fn open_orders(&self, t: &str) -> impl Future<Output = Result<Vec<String>>> + Send {
+            self.note(format!("list {t}"));
+            self.fake.open_orders(t)
+        }
+        fn cancel_many(&self, ids: &[String]) -> impl Future<Output = Result<Vec<String>>> + Send {
+            self.note(format!("cancel {ids:?}"));
+            self.fake.cancel_many(ids)
+        }
+    }
+
+    /// Alerts are written to a file, synchronously: a stalled write blocks
+    /// whatever comes after it. Every cancel and listing of the shutdown goes
+    /// out before any of its alerts is written (a placement still out, a
+    /// market left unclear, "Bot shutting down"), so a stalled alerts file
+    /// can hold up the report, never a cancel.
+    #[tokio::test(start_paused = true)]
+    async fn every_cancel_goes_out_before_any_shutdown_alert_is_written() {
+        let mut b = leg("b", dec!(0.01));
+        b.token_id = OTHER_TOKEN.into();
+        let e = env(vec![leg("a", dec!(0.01)), b]);
+        let (fake, _take) = a_post_out(&e).await; // never answered: still out when the wait ends
+        fake.open.lock().unwrap().insert(OTHER_TOKEN.into(), vec!["0xresting".into(), "0xstray".into()]);
+        {
+            let mut s = e.state.write().await;
+            let resting = OrderStatus::Live { order_id: "0xresting".into(), price: dec!(0.2) };
+            s.order_status.insert("b".into(), resting);
+            s.reconcile_tokens.insert(OTHER_TOKEN.into()); // a placement there came back unclear
+        }
+        let api = Recording { fake, alerts_file: e.dir.join("alerts.json"), calls: Mutex::new(Vec::new()) };
+        let (stop_tx, _stop_rx) = watch::channel(false);
+        super::shut_down(&e.state, &api, &e.alerter, &stop_tx).await;
+
+        let calls = api.calls.lock().unwrap().clone();
+        assert!(calls.iter().any(|(call, _)| call.contains("0xstray")), "swept: {calls:?}");
+        for (call, written) in &calls {
+            assert!(written.is_empty(), "`{call}` sent after alerts were written: {written:?}");
+        }
+        let alerts = alerts(&e);
+        for report in [STILL_OUT, UNCLEAR, "Bot shutting down"] {
+            assert!(alerts.contains(report), "{report} not reported: {alerts:?}");
+        }
+    }
+
+    /// An order that lands during the wait is cancelled by id before the sweep
+    /// lists anything. A listing that never answers uses up the sweep's time:
+    /// cancelled only after the listings, the order would rest after exit.
+    #[tokio::test(start_paused = true)]
+    async fn an_order_that_lands_during_the_wait_is_cancelled_before_a_stalled_listing() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let (api, take) = a_post_out(&e).await;
+        *api.list_gate.lock().unwrap() = Some(Arc::new(Notify::new())); // listings never answer
+        let started = Instant::now();
+        let shutdown = shut_down(&e, &api);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        take.notify_one(); // a's order lands during the wait
+        tokio::time::timeout(Duration::from_secs(60), shutdown).await.expect("inside the stop timeout").unwrap();
+        assert!(started.elapsed() < Duration::from_secs(60), "took {:?}", started.elapsed());
+        assert_eq!(*api.bulk_cancelled.lock().unwrap(), vec!["0xorder-1".to_string()], "the order that landed rests");
+        assert!(api.open.lock().unwrap().get(TOKEN).is_none_or(|ids| ids.is_empty()));
+        assert!(alerts(&e).contains("Shutdown couldn't confirm all orders are gone (no answer)"));
+    }
+
+    /// The fake exchange with a listing that lags: an order cancelled through
+    /// `cancel_many` is still listed under its market, and a second cancel of
+    /// it gets an unclear answer (reported still open).
+    struct LaggingListing {
+        fake: Arc<Fake>,
+        /// (token, order) cancelled so far.
+        cancelled: Mutex<Vec<(String, String)>>,
+    }
+
+    impl OrderApi for LaggingListing {
+        fn sdk_tick(&self, t: &str) -> impl Future<Output = Result<Decimal>> + Send {
+            self.fake.sdk_tick(t)
+        }
+        fn refresh_tick(&self, t: &str) -> impl Future<Output = Result<Decimal>> + Send {
+            self.fake.refresh_tick(t)
+        }
+        fn place_buy(&self, t: &str, price: Decimal, shares: Decimal) -> impl Future<Output = Result<String>> + Send {
+            self.fake.place_buy(t, price, shares)
+        }
+        fn cancel(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
+            self.fake.cancel(o)
+        }
+        fn cancel_verified(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
+            self.fake.cancel_verified(o)
+        }
+        fn open_orders(&self, t: &str) -> impl Future<Output = Result<Vec<String>>> + Send {
+            let cancelled = self.cancelled.lock().unwrap();
+            let lagging: Vec<String> =
+                cancelled.iter().filter(|(token, _)| token == t).map(|(_, id)| id.clone()).collect();
+            let listing = self.fake.open_orders(t);
+            async move { Ok(listing.await?.into_iter().chain(lagging).collect()) }
+        }
+        fn cancel_many(&self, ids: &[String]) -> impl Future<Output = Result<Vec<String>>> + Send {
+            let again: Vec<String> = {
+                let open = self.fake.open.lock().unwrap();
+                let mut cancelled = self.cancelled.lock().unwrap();
+                let again = ids.iter().filter(|id| cancelled.iter().any(|(_, c)| c == *id)).cloned().collect();
+                for (token, listed) in open.iter() {
+                    cancelled.extend(listed.iter().filter(|id| ids.contains(id)).map(|id| (token.clone(), id.clone())));
+                }
+                again
+            };
+            let call = self.fake.cancel_many(ids);
+            async move {
+                call.await?;
+                Ok(again)
+            }
+        }
+    }
+
+    /// Polymarket's listing can lag a cancel: shutdown cancels an order, it is
+    /// confirmed gone, and the sweep's listing still shows it. Cancelled again,
+    /// the unclear answer made shutdown report it not confirmed gone. An order
+    /// confirmed cancelled is not cancelled again.
+    #[tokio::test(start_paused = true)]
+    async fn an_order_cancelled_once_is_not_cancelled_again_by_the_sweep() {
+        let mut b = leg("b", dec!(0.01));
+        b.token_id = OTHER_TOKEN.into();
+        let e = env(vec![leg("a", dec!(0.01)), b]);
+        let (fake, take) = a_post_out(&e).await;
+        fake.open.lock().unwrap().insert(OTHER_TOKEN.into(), vec!["0xresting".into()]);
+        let resting = OrderStatus::Live { order_id: "0xresting".into(), price: dec!(0.2) };
+        e.state.write().await.order_status.insert("b".into(), resting);
+        let api = Arc::new(LaggingListing { fake: Arc::clone(&fake), cancelled: Mutex::new(Vec::new()) });
+        let shutdown = tokio::spawn({
+            let (state, api, alerter) = (Arc::clone(&e.state), Arc::clone(&api), Arc::clone(&e.alerter));
+            async move {
+                let (stop_tx, _stop_rx) = watch::channel(false);
+                super::shut_down(&state, &*api, &alerter, &stop_tx).await;
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        take.notify_one(); // a's order lands during the wait
+        shutdown.await.unwrap();
+        let sent = fake.bulk_cancelled.lock().unwrap().clone();
+        assert_eq!(sent, vec!["0xresting".to_string(), "0xorder-1".to_string()], "a confirmed cancel sent again");
+        let alerts = alerts(&e);
+        assert!(!alerts.contains("couldn't confirm") && !alerts.contains("not confirmed"), "{alerts:?}");
+    }
+
+    /// Unchanged: with no placement call out shutdown doesn't wait, and one
+    /// that ends within 5 s is waited for as before. The orders tracked are
+    /// cancelled, then the sweep cancels any other order on the market, and
+    /// nothing more is reported.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_with_no_call_out_or_one_that_ends_within_5s_is_unchanged() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let api = exchange();
+        let id = api.place_buy(TOKEN, dec!(0.2), dec!(750)).await.unwrap();
+        e.state.write().await.order_status.insert("a".into(), OrderStatus::Live { order_id: id, price: dec!(0.2) });
+        api.open.lock().unwrap().entry(TOKEN.into()).or_default().push("0xstray".into()); // no leg tracks it
+        let started = Instant::now();
+        shut_down(&e, &api).await.unwrap();
+        assert!(started.elapsed() < Duration::from_millis(100), "waited {:?}", started.elapsed());
+        assert_eq!(*api.bulk_cancelled.lock().unwrap(), vec!["0xorder-1".to_string(), "0xstray".to_string()]);
+        assert!(api.open_orders(TOKEN).await.unwrap().is_empty());
+        assert!(!alerts(&e).contains(STILL_OUT));
+
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let (api, take) = a_post_out(&e).await;
+        let started = Instant::now();
+        let shutdown = shut_down(&e, &api);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        take.notify_one();
+        shutdown.await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2), "waited {:?}", started.elapsed());
+        assert_eq!(*api.bulk_cancelled.lock().unwrap(), vec!["0xorder-1".to_string()]);
+        assert!(api.open_orders(TOKEN).await.unwrap().is_empty());
+        assert!(!alerts(&e).contains(STILL_OUT));
+    }
+
+    /// Unchanged: a POST Polymarket rejects during the wait is a clear answer
+    /// (no order), and a market whose unclear placement was checked clean
+    /// before the stop is clear too. Neither makes shutdown report one.
+    #[tokio::test(start_paused = true)]
+    async fn a_rejected_post_or_a_market_checked_before_the_stop_keeps_shutdown_clean() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let (api, take) = a_post_out(&e).await;
+        api.script(Err("invalid order size"));
+        let shutdown = shut_down(&e, &api);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        take.notify_one(); // rejected
+        shutdown.await.unwrap();
+        let alerts_rejected = alerts(&e);
+        assert!(alerts_rejected.contains("Order placement failed: invalid order size"), "{alerts_rejected:?}");
+        assert!(!alerts_rejected.contains(UNCLEAR) && !alerts_rejected.contains(STILL_OUT), "{alerts_rejected:?}");
+
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let (api, take) = a_post_out(&e).await;
+        api.script(Err("Internal: error sending request"));
+        take.notify_one(); // unclear, before the stop
+        tokio::time::sleep(Duration::from_secs(3)).await; // its market is checked 2 s later: nothing there
+        shut_down(&e, &api).await.unwrap();
+        assert!(!alerts(&e).contains(UNCLEAR));
     }
 }

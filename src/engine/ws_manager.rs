@@ -164,7 +164,8 @@ pub struct AppState {
     pub placements_in_flight: Arc<std::sync::atomic::AtomicUsize>,
     /// Tokens whose open orders must be checked before any leg on them places
     /// again: a placement there failed in a way that leaves it unclear whether
-    /// the order reached Polymarket (`placer::reconcile`).
+    /// the order reached Polymarket (`placer::reconcile`). Shutdown reports any
+    /// left (`app::shut_down`).
     pub reconcile_tokens: HashSet<String>,
     /// Tokens being checked right now (one check per token at a time).
     pub reconciling: HashSet<String>,
