@@ -906,6 +906,79 @@ mod tests {
         assert_eq!(row.shares.as_deref(), Some("~10000000000000000000000000000 shares"));
     }
 
+    /// A paused leg with sensible values, a book (best bid 12c) and an
+    /// auto-pause limit, for the absurd-value tests to vary.
+    fn absurd_base() -> MarketConfig {
+        MarketConfig {
+            id: "y".into(),
+            url: String::new(),
+            label: String::new(),
+            condition_id: "0xabc".into(),
+            token_id: "yes".into(),
+            token_label: String::new(),
+            tick_size: dec!(0.01),
+            distance: dec!(0.02),
+            min_depth_between: dec!(0),
+            order_size: dec!(100),
+            expires_at: Utc::now() + chrono::Duration::days(1),
+            paused: true,
+            benchmark_bid: Some(dec!(0.5)),
+            max_volatility: Some(dec!(0.05)),
+        }
+    }
+
+    fn absurd_row(c: &MarketConfig) -> LegRow {
+        let top = (Some(dec!(0.12)), Some(dec!(0.14)));
+        leg_row(c, 0, None, Some(&top), Some(dec!(4)), &HashMap::new())
+    }
+
+    fn big(exp: u32) -> Decimal {
+        Decimal::from_i128_with_scale(10_i128.pow(exp), 0)
+    }
+
+    #[test]
+    fn a_leg_with_sensible_values_renders_peg_shares_and_auto_pause_as_before() {
+        let row = absurd_row(&absurd_base());
+        assert_eq!(row.peg, "2.0¢ below\u{a0}bid");
+        assert_eq!(row.shares.as_deref(), Some("~1000 shares"));
+        assert_eq!(
+            row.auto_pause,
+            Some(("5.0¢".to_string(), "Auto-pauses if the best bid reaches 45.0¢ or 55.0¢".to_string()))
+        );
+    }
+
+    /// Hand-edited values the forms never produce still render a row: what
+    /// can't be shown is a dash or left out, never a panic or a wrong number.
+    #[test]
+    fn a_leg_with_a_distance_too_large_to_show_renders_a_dash() {
+        for distance in [big(27), -big(27)] {
+            let row = absurd_row(&MarketConfig { distance, ..absurd_base() });
+            assert_eq!((row.status_label, row.peg.as_str()), ("Paused", "—"), "{distance}");
+        }
+    }
+
+    #[test]
+    fn a_leg_whose_next_bid_is_too_large_to_snap_shows_no_share_count() {
+        // (best bid - distance) / tick is past Decimal::MAX.
+        for (distance, tick_size) in [(-big(25), dec!(0.0001)), (dec!(-10), Decimal::new(1, 28))] {
+            let row = absurd_row(&MarketConfig { distance, tick_size, ..absurd_base() });
+            assert_eq!((row.status_label, row.shares), ("Paused", None), "{distance} / {tick_size}");
+        }
+    }
+
+    #[test]
+    fn an_auto_pause_limit_too_large_to_show_renders_a_dash_and_no_prices() {
+        let row = absurd_row(&MarketConfig { max_volatility: Some(big(27)), ..absurd_base() });
+        let (v, title) = row.auto_pause.unwrap_or_default();
+        assert_eq!(v, "—");
+        assert!(title.starts_with("Auto-pause") && !title.chars().any(|ch| ch.is_ascii_digit()), "{title}");
+        // A benchmark too large to show names no trigger prices either.
+        let row = absurd_row(&MarketConfig { benchmark_bid: Some(big(27)), ..absurd_base() });
+        let (v, title) = row.auto_pause.unwrap_or_default();
+        assert_eq!(v, "5.0¢");
+        assert!(title.starts_with("Auto-pause") && !title.chars().any(|ch| ch.is_ascii_digit()), "{title}");
+    }
+
     #[test]
     fn score_follows_the_two_sided_rule() {
         // Yes at mid 50¢, bid 49¢ (1¢ off, zone 4¢): alone ((4−1)/4)² = 56%.
