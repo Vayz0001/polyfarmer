@@ -14,7 +14,7 @@ use rust_decimal_macros::dec;
 use tokio::sync::RwLock;
 
 use crate::engine::alerts::Alerter;
-use crate::engine::placer::{aligned, Fate, OrderApi};
+use crate::engine::placer::{aligned, Bulk, Fate, OrderApi};
 use crate::engine::ws_manager::AppState;
 use crate::storage::save_markets;
 use crate::types::{MarketConfig, OrderStatus};
@@ -72,6 +72,12 @@ pub(crate) struct Fake {
     pub(crate) list_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// Orders cancelled through `cancel_many`.
     pub(crate) bulk_cancelled: Mutex<Vec<String>>,
+    /// Orders `cancel_many` leaves open (refused, or missing from
+    /// Polymarket's answer): answered still open, and still listed.
+    pub(crate) bulk_open: Mutex<Vec<String>>,
+    /// Scripted `cancel_many` calls, one per call while any are left:
+    /// `Err` fails the call (nothing cancelled), `Ok` answers as usual.
+    pub(crate) bulk_script: Mutex<VecDeque<std::result::Result<(), String>>>,
     /// When set, `sdk_tick` waits for this before it replies: a slow tick read.
     pub(crate) tick_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// Notified each time a tick read reaches a set `tick_gate`: it has started.
@@ -112,6 +118,8 @@ impl Fake {
             list_fails: Mutex::new(false),
             list_gate: Mutex::new(None),
             bulk_cancelled: Mutex::new(Vec::new()),
+            bulk_open: Mutex::new(Vec::new()),
+            bulk_script: Mutex::new(VecDeque::new()),
             tick_gate: Mutex::new(None),
             tick_entered: Arc::new(tokio::sync::Notify::new()),
             looked_up: Mutex::new(Vec::new()),
@@ -293,13 +301,20 @@ impl OrderApi for Fake {
             listing
         }
     }
-    async fn cancel_many(&self, order_ids: &[String]) -> Result<Vec<String>> {
+    async fn cancel_many(&self, order_ids: &[String]) -> Result<Bulk> {
+        if let Some(Err(e)) = self.bulk_script.lock().unwrap().pop_front() {
+            return Err(eyre::eyre!(e));
+        }
+        let refused = self.bulk_open.lock().unwrap().clone();
+        let still: Vec<String> = order_ids.iter().filter(|id| refused.contains(id)).cloned().collect();
+        // "order already matched"
+        let filled = order_ids.iter().filter(|id| !still.contains(id) && self.has_filled(id)).cloned().collect();
         let mut open = self.open.lock().unwrap();
         for ids in open.values_mut() {
-            ids.retain(|id| !order_ids.contains(id));
+            ids.retain(|id| !order_ids.contains(id) || still.contains(id));
         }
         self.bulk_cancelled.lock().unwrap().extend(order_ids.iter().cloned());
-        Ok(Vec::new())
+        Ok(Bulk { open: still, filled })
     }
 }
 

@@ -57,6 +57,23 @@ pub enum Fate {
     Filled,
 }
 
+/// A bulk cancel's answer: of the orders sent, those that may still rest and
+/// those that filled. Any other is confirmed off the book.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Bulk {
+    /// Not confirmed gone: refused, or missing from Polymarket's answer.
+    pub open: Vec<String>,
+    /// Off the book because they filled; never also in `open`.
+    pub filled: Vec<String>,
+}
+
+/// Still-open orders alone, none found filled.
+impl From<Vec<String>> for Bulk {
+    fn from(open: Vec<String>) -> Self {
+        Self { open, filled: Vec::new() }
+    }
+}
+
 /// The exchange calls placement needs. `Executor` is the real one; tests use a
 /// fake so the whole flow (tick refresh, backoff, pause after rejections) runs offline.
 pub trait OrderApi: Send + Sync + 'static {
@@ -77,8 +94,8 @@ pub trait OrderApi: Send + Sync + 'static {
     fn order_gone(&self, order_id: &str) -> impl Future<Output = Result<Fate>> + Send;
     /// IDs of our open orders on one token (all pages).
     fn open_orders(&self, token_id: &str) -> impl Future<Output = Result<Vec<String>>> + Send;
-    /// Cancel several orders; returns the IDs still open afterwards.
-    fn cancel_many(&self, order_ids: &[String]) -> impl Future<Output = Result<Vec<String>>> + Send;
+    /// Cancel several orders: which are still open afterwards, and which filled.
+    fn cancel_many(&self, order_ids: &[String]) -> impl Future<Output = Result<Bulk>> + Send;
 }
 
 impl OrderApi for Executor {
@@ -108,7 +125,7 @@ impl OrderApi for Executor {
     fn open_orders(&self, token_id: &str) -> impl Future<Output = Result<Vec<String>>> + Send {
         self.fetch_open_order_ids(token_id)
     }
-    fn cancel_many(&self, order_ids: &[String]) -> impl Future<Output = Result<Vec<String>>> + Send {
+    fn cancel_many(&self, order_ids: &[String]) -> impl Future<Output = Result<Bulk>> + Send {
         self.cancel_orders(order_ids)
     }
 }
@@ -350,6 +367,23 @@ pub async fn pause_for_fill(state: &RwLock<AppState>, alerter: &Alerter, config_
     }
 }
 
+/// [`pause_for_fill`] for each order of `filled` (a bulk cancel's fills), on
+/// the leg `owners` named when the cancel was sent. One no leg held then is
+/// only logged: there is no leg to pause.
+pub async fn pause_for_fills(
+    state: &RwLock<AppState>,
+    alerter: &Alerter,
+    filled: &[String],
+    owners: &std::collections::HashMap<String, String>,
+) {
+    for order_id in filled {
+        match owners.get(order_id) {
+            Some(config_id) => pause_for_fill(state, alerter, config_id, order_id).await,
+            None => warn!("Order {order_id} filled, and no leg held it"),
+        }
+    }
+}
+
 /// Cancel `stray`, the orders on `token`'s market (`label` in messages) that
 /// no leg tracks, and clear the market's mark once they are all confirmed
 /// gone (`checked_clean`). Returns how many it cancelled.
@@ -362,7 +396,11 @@ async fn cancel_strays<A: OrderApi>(
     label: &str,
 ) -> usize {
     match api.cancel_many(stray).await {
-        Ok(still_open) => {
+        Ok(Bulk { open: still_open, filled }) => {
+            if !filled.is_empty() {
+                // No leg holds these, so there is no leg to pause.
+                warn!("Order check on '{label}': untracked order(s) {filled:?} had filled");
+            }
             let n = stray.len() - still_open.len();
             if n > 0 {
                 alerter.warn(format!(
@@ -1505,6 +1543,21 @@ mod tests {
         assert!(alerts(&e).contains("Cancelled 2 order(s) on 'leg a' that no leg was tracking"));
         // Clean now: nothing more to do.
         assert_eq!(reconcile(&*api, &e.state, &e.alerter, TOKEN).await, 0);
+    }
+
+    /// An order no leg tracks fills between the order check's listing and
+    /// its cancel: no leg is paused (none holds it), and it is counted with
+    /// the cancelled ones, as before.
+    #[tokio::test]
+    async fn a_stray_order_that_filled_pauses_no_leg() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        api.open.lock().unwrap().insert(TOKEN.into(), vec!["stray".into()]);
+        api.filled.lock().unwrap().push("stray".into()); // listed still, filled by the cancel
+        assert_eq!(reconcile(&*api, &e.state, &e.alerter, TOKEN).await, 1);
+        assert!(!e.state.read().await.configs[0].paused);
+        let said = alerts(&e);
+        assert!(said.contains("Cancelled 1 order(s) on 'leg a'") && !said.contains("Order filled"), "{said}");
     }
 
     /// A market with a placement in flight is left alone (its order may be
