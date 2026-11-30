@@ -1993,7 +1993,8 @@ async fn cancel_claimed(state: &WebState, id: &str, order_id: &str) {
 /// cancel can't be confirmed the leg stays, paused and saved, so the order is
 /// still tracked (the engine's timer retries the cancel, and the next start
 /// cancels it) instead of being left on Polymarket with nothing watching it. A
-/// leg resumed while its cancel ran is kept too.
+/// leg resumed while its cancel ran is kept too, and so is the last leg on a
+/// market waiting on an order check (`keep_for_order_check`).
 pub async fn remove_market(
     State(state): State<WebState>,
     session: Session,
@@ -2094,6 +2095,9 @@ async fn remove_leg<A: OrderApi>(engine: &RwLock<AppState>, api: Option<&A>, id:
                 }
             });
         }
+        if let Some(kept) = keep_for_order_check(&mut s, id) {
+            return kept;
+        }
         match (s.order_status.get(id), api) {
             // Already being cancelled (say, by a pause whose cancel is unconfirmed).
             (Some(OrderStatus::Cancelling { order_id, .. }), _) => Some(order_id.clone()),
@@ -2144,6 +2148,11 @@ async fn remove_leg<A: OrderApi>(engine: &RwLock<AppState>, api: Option<&A>, id:
             leg.label
         ));
     }
+    // Again under this lock: the market's other legs may have been removed
+    // while the cancel ran.
+    if let Some(kept) = keep_for_order_check(&mut s, id) {
+        return kept;
+    }
     let removed: Vec<_> = s.configs.iter().filter(|c| c.id == id).cloned().collect();
     s.configs.retain(|c| c.id != id);
     s.order_status.remove(id);
@@ -2167,6 +2176,29 @@ async fn remove_leg<A: OrderApi>(engine: &RwLock<AppState>, api: Option<&A>, id:
         return Removal::Kept(format!("Its order was cancelled, but saving failed: {e}"));
     }
     Removal::Removed { unsubscribe }
+}
+
+/// Keeps leg `id` (already paused in memory), saved, when it is the last leg
+/// on a market waiting on an order check: a placement there came back
+/// unclear, so an order nobody tracks may rest there until the check finds
+/// and cancels it (`AppState::reconcile_tokens`). Deleted, the leg would take
+/// the market out of every later check (timer, shutdown, next start), and
+/// the mark with it. A leg with another on its market can go: the market
+/// stays checked. `None` when the leg may be removed.
+fn keep_for_order_check(s: &mut AppState, id: &str) -> Option<Removal> {
+    let leg = s.configs.iter().find(|c| c.id == id)?;
+    let token = &leg.token_id;
+    if !s.reconcile_tokens.contains(token) || s.configs.iter().any(|c| c.id != id && &c.token_id == token) {
+        return None;
+    }
+    let label = leg.label.clone();
+    Some(Removal::Kept(match save_configs(s) {
+        Ok(()) => format!(
+            "{label}'s market is waiting on an order check (a placement's answer was unclear), so it was kept, \
+             paused, until the check is done. Remove it again in a moment."
+        ),
+        Err(e) => format!("{label}'s market is waiting on an order check, so it was kept, but saving failed: {e}"),
+    }))
 }
 
 /// Write the current market list to markets.json.
