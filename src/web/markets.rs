@@ -2564,6 +2564,85 @@ mod tests {
         assert!(html.contains("no room below its best bid") && !html.contains("-1.0¢"), "{html}");
     }
 
+    fn market_view_page(default_price_cents: &str) -> String {
+        let sides = ["Yes", "No"]
+            .iter()
+            .enumerate()
+            .map(|(i, label)| SideView {
+                idx: i,
+                label: (*label).into(),
+                price_cents: "50".into(),
+                default_price_cents: default_price_cents.into(),
+                selected: i == 0,
+                token: i.to_string(),
+            })
+            .collect();
+        MarketViewTemplate {
+            shell: Shell { active: "markets", csrf: "t".into() },
+            csrf_token: "t".into(),
+            slug: "q".into(),
+            url: String::new(),
+            condition_id: "0xabc".into(),
+            question: "Q?".into(),
+            image: None,
+            group_item_title: None,
+            has_rewards: true,
+            reward_pool: "$100".into(),
+            reward_min: "50 shares".into(),
+            reward_max_spread: "±3¢".into(),
+            volume_24hr: None,
+            liquidity: None,
+            resolves: None,
+            countdown: None,
+            farming: true,
+            sides,
+            selected_idx: 0,
+            selected_label: "Yes".into(),
+            group_opts: group_options(dec!(0.001)),
+            sides_both: false,
+            ladder: empty_ladder(dec!(0.9)),
+            default_size: "100".into(),
+            d: super::super::defaults::FormDefaults::default(),
+            default_price_cents: default_price_cents.into(),
+            tick_cents: "0.1".into(),
+            price_max_cents: "99.9".into(),
+            reward_min_shares: "50".into(),
+            reward_max_spread_cents: "3".into(),
+            trade_filters: vec![],
+            default_trade_filter: market_flow::DEFAULT_TRADE_FILTER,
+        }
+        .render()
+        .unwrap()
+    }
+
+    /// The `<input ...>` tag with this id.
+    fn input_tag<'a>(html: &'a str, id: &str) -> &'a str {
+        let at = html.find(&format!("id=\"{id}\"")).unwrap();
+        let start = html[..at].rfind("<input").unwrap();
+        let end = at + html[at..].find('>').unwrap();
+        &html[start..=end]
+    }
+
+    /// No bid is picked when a market opens: "Your bid" is empty (so the book
+    /// shows no "YOUR BID"), with the suggested price as its placeholder.
+    #[test]
+    fn the_market_view_opens_with_no_bid_picked() {
+        let html = market_view_page("89.9");
+        let price = input_tag(&html, "price");
+        assert!(!price.contains("value="), "{price}");
+        assert!(price.contains("placeholder=\"89.9\""), "{price}");
+        assert!(price.contains("required"), "{price}");
+        // Each outcome still carries its own suggestion for the Yes/No switch.
+        assert_eq!(html.matches("data-default-price=\"89.9\"").count(), 2, "{html}");
+    }
+
+    /// The rest of the form keeps its prefilled values.
+    #[test]
+    fn the_market_view_still_prefills_the_size() {
+        let html = market_view_page("89.9");
+        assert!(input_tag(&html, "order_size").contains("value=\"100\""));
+    }
+
     fn two_outcome_market() -> MarketRef {
         MarketRef {
             condition_id: format!("0x{}", "ab".repeat(32)),
