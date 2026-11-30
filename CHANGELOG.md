@@ -139,6 +139,11 @@ anything may change between releases.
   about straight away, waits as long as a placement may take, cancels any order that landed meanwhile by its id, then
   sweeps; if a placement is still unanswered or came back unclear, it says so in Activity and asks you to check your
   open orders on Polymarket.
+- **More out-of-range saved values now load a leg paused.** Besides the size and tick fixed earlier, a hand-edited
+  distance over 50¢, minimum depth over $100,000,000, auto-pause limit that isn't above 0 or is over 100¢, auto-pause
+  starting bid outside the price range, or tick coarser than 0.1 used to load the leg active. Such a leg now loads paused
+  with the reason; Edit fixes the distance, depth or limit, changing or turning off the limit fixes a bad starting bid,
+  and a bad tick needs the market removed and added again.
 
 ## [0.1.1] - 2026-11-27
 
