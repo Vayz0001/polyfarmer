@@ -1341,6 +1341,74 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// Just after a feed reconnect one outcome's snapshot can come in before
+    /// the other's. A side whose token has no book yet can't be evaluated: a
+    /// placement there sends nothing (`placer::run_place`), and a live order
+    /// there may be coming down or already gone. Being placed or live, it
+    /// isn't up for the side that has its book to join, whichever leg comes
+    /// first.
+    #[test]
+    fn a_side_with_no_book_does_not_let_the_other_go_up() {
+        let mut wrong = Vec::new();
+        for order in [
+            OrderStatus::Placing { price: dec!(0.03) },
+            OrderStatus::Live { order_id: "ord-n".into(), price: dec!(0.03) },
+        ] {
+            for flip in [false, true] {
+                let mut s = state(dec!(100), dec!(100));
+                if flip {
+                    s.configs.reverse();
+                }
+                s.books.remove("NO");
+                s.order_status.insert("n".into(), order.clone());
+                let t0 = Instant::now();
+                let d = all(&mut s, t0);
+                claim(&mut s, &d, t0);
+                let y = status_of(&s, "y");
+                if y != OrderStatus::Idle
+                    || action_of(&d, "y") != QuoteAction::Hold
+                    || s.pair_wait.get("y") != Some(&PairWait::OtherSide)
+                {
+                    wrong.push(format!("{order:?}, flip {flip}: Yes decided {:?}, now {y:?}", action_of(&d, "y")));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A live side whose partner's token has no book is up alone as far as
+    /// the rule can tell, whichever leg comes first: its grace clock runs and
+    /// its back-off isn't cleared, so a book still missing after the grace
+    /// period gets it pulled (here its third pull: 30 s doubled twice).
+    #[test]
+    fn a_side_with_no_book_does_not_keep_the_other_up() {
+        let mut wrong = Vec::new();
+        for flip in [false, true] {
+            let mut s = state(dec!(100), dec!(100));
+            if flip {
+                s.configs.reverse();
+            }
+            live(&mut s, "y", dec!(0.94));
+            live(&mut s, "n", dec!(0.03));
+            s.pair_pulls.insert("y".into(), 2);
+            s.books.remove("NO");
+            let t0 = Instant::now();
+            let first = action_of(&all(&mut s, t0), "y");
+            let almost = action_of(&all(&mut s, t0 + PAIR_GRACE - Duration::from_millis(1)), "y");
+            let due = action_of(&all(&mut s, t0 + PAIR_GRACE), "y");
+            let retry = s.pair_retry_at.get("y").map(|at| at.saturating_duration_since(t0));
+            let pulled = QuoteAction::Cancel { order_id: "ord-y".into(), reason: CancelReason::OtherSideDown };
+            if first != QuoteAction::Hold
+                || almost != QuoteAction::Hold
+                || due != pulled
+                || retry != Some(PAIR_GRACE + Duration::from_secs(120))
+            {
+                wrong.push(format!("flip {flip}: Yes {first:?}, {almost:?} then {due:?}, retry after {retry:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// Unchanged: a healthy pair goes up together and stays up past the grace
     /// period with no clock, back-off or waiting reason, whichever leg comes
     /// first; a re-peg on one side (not a safety pull) still counts as up.
