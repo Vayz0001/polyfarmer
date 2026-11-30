@@ -912,6 +912,18 @@ mod tests {
         assert_eq!(*api.bulk_cancelled.lock().unwrap(), ids(&["old"]), "startup");
     }
 
+    /// Unchanged: an order the startup check finds that filled before its
+    /// cancel is off the book: the start goes on.
+    #[tokio::test]
+    async fn the_startup_check_counts_an_order_that_filled_as_gone() {
+        use crate::engine::test_support::{Fake, TOKEN};
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        api.open.lock().unwrap().insert(TOKEN.into(), vec!["old".into()]);
+        api.filled.lock().unwrap().push("old".into());
+        cancel_orders_for_tokens(&*api, &[TOKEN.to_string()]).await.unwrap();
+        assert_eq!(*api.bulk_cancelled.lock().unwrap(), vec!["old".to_string()]);
+    }
+
     #[test]
     fn order_pages_end_on_the_terminal_or_an_empty_cursor_and_are_capped() {
         assert_eq!(next_page("LTE=", 1).unwrap(), None);

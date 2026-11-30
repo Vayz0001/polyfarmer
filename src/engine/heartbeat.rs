@@ -135,7 +135,7 @@ async fn sweep_after_heartbeat_loss<A: OrderApi>(api: &A, state: &RwLock<AppStat
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::test_support::{alerts, env, leg, Fake};
+    use crate::engine::test_support::{alerts, assert_paused_for_fill, env, leg, Fake};
     use rust_decimal_macros::dec;
 
     fn live(order_id: &str) -> OrderStatus {
@@ -189,5 +189,33 @@ mod tests {
         assert_eq!((s.order_status.get("a"), s.heartbeat_paused), (Some(&live("o1")), true));
         drop(s);
         assert!(alerts(&e).contains("Heartbeat cancel failed — manual check required"));
+    }
+
+    /// The leg's live order filled before the heartbeat was lost: the sweep's
+    /// cancel is answered "order already matched". The leg is freed and
+    /// paused (saved) with an "Order filled" alert, so it doesn't quote again
+    /// once the heartbeat recovers.
+    #[tokio::test]
+    async fn a_live_order_the_sweep_finds_filled_pauses_its_leg() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        e.state.write().await.order_status.insert("a".into(), live("o1"));
+        api.fill("o1");
+        sweep_after_heartbeat_loss(&*api, &e.state, &e.alerter).await;
+        assert_paused_for_fill(&e, "a", OrderStatus::Idle, None).await;
+    }
+
+    /// The same for an order already being cancelled (its cancel unconfirmed)
+    /// that filled: the sweep's answer settles it now, paused, rather than
+    /// leaving it to the timer's retry.
+    #[tokio::test]
+    async fn a_cancelling_order_the_sweep_finds_filled_pauses_its_leg() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        let held = OrderStatus::Cancelling { order_id: "o1".into(), since: std::time::Instant::now() };
+        e.state.write().await.order_status.insert("a".into(), held);
+        api.fill("o1");
+        sweep_after_heartbeat_loss(&*api, &e.state, &e.alerter).await;
+        assert_paused_for_fill(&e, "a", OrderStatus::Idle, None).await;
     }
 }

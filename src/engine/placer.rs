@@ -1507,6 +1507,21 @@ mod tests {
         assert_eq!(reconcile(&*api, &e.state, &e.alerter, TOKEN).await, 0);
     }
 
+    /// An order no leg tracks fills between the order check's listing and
+    /// its cancel: no leg is paused (none holds it), and it is counted with
+    /// the cancelled ones, as before.
+    #[tokio::test]
+    async fn a_stray_order_that_filled_pauses_no_leg() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        api.open.lock().unwrap().insert(TOKEN.into(), vec!["stray".into()]);
+        api.filled.lock().unwrap().push("stray".into()); // listed still, filled by the cancel
+        assert_eq!(reconcile(&*api, &e.state, &e.alerter, TOKEN).await, 1);
+        assert!(!e.state.read().await.configs[0].paused);
+        let said = alerts(&e);
+        assert!(said.contains("Cancelled 1 order(s) on 'leg a'") && !said.contains("Order filled"), "{said}");
+    }
+
     /// A market with a placement in flight is left alone (its order may be
     /// landing and not tracked yet); a failed listing changes nothing.
     #[tokio::test]

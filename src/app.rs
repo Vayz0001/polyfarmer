@@ -1243,6 +1243,21 @@ mod shutdown_tests {
         saved.iter().any(|c| c.id == id && c.paused)
     }
 
+    /// Unchanged: an order shutdown cancels plainly leaves its leg as it was,
+    /// unpaused in markets.json, with no fill reported.
+    #[tokio::test(start_paused = true)]
+    async fn an_order_shutdown_cancels_plainly_pauses_nothing() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let api = exchange();
+        let order = api.place_buy(TOKEN, dec!(0.2), dec!(750)).await.unwrap();
+        let live = OrderStatus::Live { order_id: order.clone(), price: dec!(0.2) };
+        e.state.write().await.order_status.insert("a".into(), live.clone());
+        shut_down(&e, &api).await.unwrap();
+        assert_eq!(*api.bulk_cancelled.lock().unwrap(), vec![order]);
+        assert_eq!(e.state.read().await.order_status.get("a"), Some(&live));
+        assert!(!paused_on_disk(&e, "a") && !alerts(&e).contains("Order filled"));
+    }
+
     /// Leg a's order filled just before the stop, unseen by the order check:
     /// shutdown's cancel is answered "order already matched". The leg is
     /// paused in markets.json, with an "Order filled" alert, so the next start

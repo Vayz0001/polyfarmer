@@ -1470,6 +1470,25 @@ mod book_message_tests {
         assert!(matches!(&b, Some(OrderStatus::Cancelling { order_id, .. }) if order_id == "o2"), "{b:?}");
     }
 
+    /// The owner was told a's cancel can't be confirmed; the disconnect's
+    /// cancel then finds that order filled. The owner hears "Order filled",
+    /// not "Cancel confirmed" (the leg can't quote again until resumed).
+    #[tokio::test(start_paused = true)]
+    async fn a_stuck_cancel_the_disconnect_finds_filled_says_filled_not_confirmed() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        {
+            let mut s = e.state.write().await;
+            let held = OrderStatus::Cancelling { order_id: "o1".into(), since: std::time::Instant::now() };
+            s.order_status.insert("a".into(), held);
+            s.cancel_failures.insert("a".into(), ("o1".into(), placer::CANCEL_ALERT_AFTER));
+        }
+        api.fill("o1");
+        disconnect(&e, &*api).await;
+        assert_paused_for_fill(&e, "a", OrderStatus::Idle, None).await;
+        assert!(!alerts(&e).contains("Cancel confirmed"), "{}", alerts(&e));
+    }
+
     /// A `book` with no bids at all: nothing is ahead of the live order at 28¢,
     /// which needs $400 ahead, so it is pulled, not held for want of a best
     /// bid. Unchanged next to it: a `book` with the bids ahead ($600) and no
