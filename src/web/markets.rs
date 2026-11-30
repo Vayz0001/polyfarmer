@@ -223,8 +223,9 @@ pub struct SideView {
     pub idx: usize,
     pub label: String,
     pub price_cents: String,
-    /// Price (¢) prefilled when this outcome is selected — the "balanced"
+    /// Price (¢) suggested when this outcome is selected — the "balanced"
     /// reward-weight vs fill-risk starting point, "" if no reward program.
+    /// Shown as the bid box's placeholder: no bid is picked until you pick one.
     pub default_price_cents: String,
     pub selected: bool,
     /// This outcome's token id (to tell which outcomes you already farm).
@@ -258,7 +259,7 @@ fn group_options(tick: Decimal) -> Vec<GroupOpt> {
         .collect()
 }
 
-/// Sensible prefilled bid: the Balanced preset (≈50% reward weight), else the
+/// Sensible suggested bid: the Balanced preset (≈50% reward weight), else the
 /// first available one.
 fn default_price_cents(mid: Decimal, max_spread: Decimal, tick: Decimal, best_bid: Option<Decimal>) -> String {
     let presets = market_data::placement_presets(mid, max_spread, tick, best_bid);
@@ -300,7 +301,8 @@ struct MarketViewTemplate {
     default_size: String,
     /// The safeguards the form starts with (Settings → Defaults for new markets).
     d: super::defaults::FormDefaults,
-    /// Default price (¢) prefilled: the Balanced preset, else the first one.
+    /// Suggested price (¢), the bid box's placeholder: the Balanced preset,
+    /// else the first one.
     default_price_cents: String,
     /// Tick in cents (input step/min) and the highest valid price in cents.
     tick_cents: String,
@@ -939,6 +941,9 @@ fn pct(w: Decimal) -> String {
     super::dashboard::pct(w)
 }
 
+/// The preview while no bid is picked.
+const PICK_A_BID: &str = "<p class=\"help\">Pick a bid: type a price or click a bid in the book.</p>";
+
 /// POST /markets/view/preview — server-side placement feedback (fill risk,
 /// both-sides derivation, true reward weight), debounced as you type. Reads
 /// the hub's live book, so it costs no Polymarket calls once streaming.
@@ -949,6 +954,10 @@ pub async fn view_preview(
 ) -> Html<String> {
     if !verify_csrf(&session, &form.csrf).await {
         return render(&PlacementPreviewTemplate::message(true, Some("Session expired — reload the page.".into())));
+    }
+    // The bid box starts empty: nothing is wrong yet, there's just nothing to preview.
+    if form.price_cents.trim().is_empty() {
+        return Html(PICK_A_BID.to_string());
     }
     let price = match input::price_cents(&form.price_cents) {
         Ok(p) => p,
