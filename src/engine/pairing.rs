@@ -744,10 +744,10 @@ mod tests {
         }
     }
 
-    /// A trip while an order is being placed: the placement no longer owns the
-    /// leg (so it sends nothing, or cancels what it gets back if it was already
-    /// past its last check before sending), and a racing evaluation holds
-    /// rather than sending a second, "Paused", alert.
+    /// A trip while an order is being placed: the placement keeps the leg but
+    /// is called off (it sends nothing, or what it gets back is cancelled if it
+    /// was already past its last check before sending), and a racing
+    /// evaluation holds rather than sending a second, "Paused", alert.
     #[test]
     fn an_auto_pause_during_a_placement_releases_it() {
         let mut s = AppState::new(PathBuf::from("unused.json"));
@@ -764,7 +764,7 @@ mod tests {
             QuoteAction::Deactivate { order_id: None, reason: DeactivateReason::Volatility }
         );
         assert!(s.configs[0].paused);
-        assert!(matches!(s.order_status.get("y"), Some(OrderStatus::Idle)), "placement released");
+        assert!(matches!(s.order_status.get("y"), Some(OrderStatus::Placing { .. })), "kept: its BUY may land");
         assert_eq!(action_of(&all(&mut s, now), "y"), QuoteAction::Hold, "no second alert");
     }
 

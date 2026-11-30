@@ -1613,15 +1613,15 @@ mod tests {
     }
 
     /// A paused/expired leg with no order at decision time: a placement still in
-    /// flight is freed, but one that landed meanwhile is cancelled — never marked
-    /// Idle while its order rests on the book.
+    /// flight keeps the leg (its BUY may still land), and one that landed
+    /// meanwhile is cancelled — never marked Idle while its order rests on the book.
     #[tokio::test]
     async fn settling_a_paused_leg_cancels_an_order_that_landed_meanwhile() {
         let e = env(vec![leg("a", dec!(0.01))]);
         let mut s = e.state.write().await;
         s.order_status.insert("a".into(), OrderStatus::Placing { price: dec!(0.2) });
         assert_eq!(settle_unplaced(&mut s, "a"), None);
-        assert_eq!(s.order_status.get("a"), Some(&OrderStatus::Idle));
+        assert_eq!(s.order_status.get("a"), Some(&OrderStatus::Placing { price: dec!(0.2) }));
 
         s.order_status.insert("a".into(), live("landed"));
         assert_eq!(settle_unplaced(&mut s, "a").as_deref(), Some("landed"));

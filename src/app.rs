@@ -849,8 +849,8 @@ mod tests {
     }
 
     /// A leg paused (or expired, removed, auto-paused) while its placement is
-    /// out goes back to Idle at once, but the call still gets an order back and
-    /// cancels it. Before, shutdown only waited for legs marked Placing: it
+    /// out has that placement called off, but the call still gets an order
+    /// back and cancels it. Before, shutdown only waited for legs marked Placing: it
     /// moved on at once, and the order could land after the final sweep and be
     /// left resting. It waits for the call itself.
     #[tokio::test(start_paused = true)]
@@ -882,12 +882,12 @@ mod tests {
         runner::execute(vec![place], &api, &e.state, &e.alerter, &Arc::new(tokio::sync::Notify::new())).await;
         tokio::time::sleep(Duration::from_millis(10)).await; // the call reaches Polymarket; its answer is held
         assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.2)], "the order is out");
-        // Paused from the dashboard while the call is out: the leg is released.
+        // Paused from the dashboard while the call is out: the placement is called off.
         {
             let mut s = e.state.write().await;
             s.configs[0].paused = true;
             assert_eq!(placer::settle_unplaced(&mut s, "a"), None);
-            assert_eq!(s.order_status.get("a"), Some(&OrderStatus::Idle));
+            assert_eq!(s.order_status.get("a"), Some(&OrderStatus::Placing { price: dec!(0.2) }));
             s.stopping = true;
         }
 

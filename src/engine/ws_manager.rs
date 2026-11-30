@@ -869,7 +869,7 @@ mod bulk_cancel_tests {
             matches!(s.order_status.get("stuck"), Some(OrderStatus::Cancelling { order_id, .. }) if order_id == "o2")
         );
         assert_eq!(s.order_status.get("was_cancelling"), Some(&OrderStatus::Idle), "its cancel was confirmed");
-        assert_eq!(s.order_status.get("placing"), Some(&OrderStatus::Idle));
+        assert_eq!(s.order_status.get("placing"), Some(&OrderStatus::Placing { price: dec!(0.3) }), "its BUY may land");
         assert!(!s.place_failures.contains_key("gone"), "its order did get on the book");
         assert_eq!(s.place_failures.get("stuck"), Some(&2), "unchanged while still open");
         assert_eq!(resolved, vec!["was_cancelling".to_string()], "the alerted stuck cancel is reported once");

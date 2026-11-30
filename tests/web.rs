@@ -2061,7 +2061,8 @@ async fn a_leg_paused_for_low_balance_says_so_until_resumed() {
 
 /// Pausing from the dashboard cancels whatever the leg holds at that moment:
 /// a live order is claimed for cancelling, and a placement still in flight is
-/// freed (the placing task then cancels what it gets back), never left as is.
+/// called off, keeping the leg until its BUY is answered (what it gets back is
+/// then cancelled), never left as is.
 #[tokio::test]
 async fn pausing_claims_the_order_the_leg_holds_now() {
     use polyfarmer::types::OrderStatus;
@@ -2080,7 +2081,7 @@ async fn pausing_claims_the_order_the_leg_holds_now() {
         assert!(s.configs[0].paused);
         match s.order_status.get("mar_leg") {
             Some(OrderStatus::Cancelling { order_id, .. }) => assert!(expect_cancelling && order_id == "ord-now"),
-            Some(OrderStatus::Idle) => assert!(!expect_cancelling, "a live order must be claimed, not dropped"),
+            Some(OrderStatus::Placing { .. }) => assert!(!expect_cancelling, "kept until its BUY is answered"),
             other => panic!("unexpected status {other:?}"),
         }
     }
@@ -2262,7 +2263,7 @@ async fn a_failed_save_undoes_a_group_resume_of_a_repeated_id() {
 
 /// Pause both settles what each leg holds, even a leg that was already paused:
 /// its live order is claimed for cancelling, and a placement still in flight
-/// on the other leg is freed with nothing to cancel.
+/// on the other leg is called off, with nothing to cancel yet.
 #[tokio::test]
 async fn pause_both_claims_a_paused_legs_order_and_frees_a_placement() {
     use polyfarmer::types::OrderStatus;
@@ -2289,7 +2290,11 @@ async fn pause_both_claims_a_paused_legs_order_and_frees_a_placement() {
         "already-paused leg's order claimed: {:?}",
         s.order_status.get("mar_leg")
     );
-    assert_eq!(s.order_status.get("mar_no"), Some(&OrderStatus::Idle), "placement freed, nothing claimed");
+    assert_eq!(
+        s.order_status.get("mar_no"),
+        Some(&OrderStatus::Placing { price: dec!(0.3) }),
+        "placement called off, nothing claimed"
+    );
 }
 
 /// A dashboard pause and an engine auto-pause of another leg at the same
