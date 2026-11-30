@@ -3173,4 +3173,87 @@ mod tests {
             assert_eq!(remove(&e, "a").await, Vec::<String>::new());
         }
     }
+
+    /// Every leg a Start adds gets an id no other leg has: an id is what its
+    /// order status, Remove, Pause and Resume go by.
+    mod start_ids {
+        use rust_decimal_macros::dec;
+
+        use super::super::add_legs;
+        use crate::engine::test_support::{env, leg, Env};
+        use crate::types::{MarketConfig, OrderStatus};
+
+        async fn ids(e: &Env) -> Vec<String> {
+            e.state.read().await.configs.iter().map(|c| c.id.clone()).collect()
+        }
+
+        fn saved_ids(e: &Env) -> Vec<String> {
+            let saved = crate::storage::load_markets(&e.dir.join("markets.json")).unwrap();
+            saved.into_iter().map(|c| c.id).collect()
+        }
+
+        /// `cfg` as JSON without its id, to compare everything else.
+        fn without_id(cfg: &MarketConfig) -> serde_json::Value {
+            let mut v = serde_json::to_value(cfg).unwrap();
+            v.as_object_mut().unwrap().remove("id");
+            v
+        }
+
+        fn assert_unique(ids: &[String]) {
+            let mut sorted = ids.to_vec();
+            sorted.sort();
+            sorted.dedup();
+            assert_eq!(sorted.len(), ids.len(), "ids must be unique: {ids:?}");
+        }
+
+        /// A new leg whose id a saved leg already has gets a fresh one; the
+        /// saved leg keeps its id and its order status.
+        #[tokio::test]
+        async fn a_new_leg_with_a_saved_legs_id_gets_a_fresh_one() {
+            let e = env(vec![leg("a", dec!(0.01))]);
+            let live = OrderStatus::Live { order_id: "o1".into(), price: dec!(0.4) };
+            e.state.write().await.order_status.insert("a".into(), live);
+            let new = MarketConfig { token_id: "999".into(), ..leg("a", dec!(0.01)) };
+
+            add_legs(&e.state, std::slice::from_ref(&new)).await.unwrap();
+
+            let ids = ids(&e).await;
+            let s = e.state.read().await;
+            assert_unique(&ids);
+            assert_eq!(ids[0], "a", "the saved leg keeps its id");
+            assert!(matches!(s.order_status.get("a"), Some(OrderStatus::Live { .. })), "its order stays tracked");
+            assert!(matches!(s.order_status.get(&ids[1]), Some(OrderStatus::Idle)));
+            assert_eq!(without_id(&s.configs[1]), without_id(&new), "only the id changes");
+            drop(s);
+            assert_unique(&saved_ids(&e));
+        }
+
+        /// Two legs of one Start (both sides) with the same id get two ids.
+        #[tokio::test]
+        async fn two_legs_of_one_start_with_one_id_get_two() {
+            let e = env(vec![]);
+            let other = MarketConfig { token_id: "999".into(), ..leg("b", dec!(0.01)) };
+            add_legs(&e.state, &[leg("b", dec!(0.01)), other]).await.unwrap();
+
+            let ids = ids(&e).await;
+            let s = e.state.read().await;
+            assert_eq!(ids.len(), 2);
+            assert_unique(&ids);
+            assert_eq!(ids[0], "b", "the first keeps its id");
+            assert_eq!(s.order_status.len(), 2, "each leg has its own order status");
+            drop(s);
+            assert_unique(&saved_ids(&e));
+        }
+
+        /// Unchanged: legs whose ids are unused keep them, in memory and on disk.
+        #[tokio::test]
+        async fn legs_with_unused_ids_keep_them() {
+            let e = env(vec![leg("a", dec!(0.01))]);
+            let other = MarketConfig { token_id: "999".into(), ..leg("c", dec!(0.01)) };
+            add_legs(&e.state, &[leg("b", dec!(0.01)), other]).await.unwrap();
+            let want = vec!["a".to_string(), "b".into(), "c".into()];
+            assert_eq!(ids(&e).await, want);
+            assert_eq!(saved_ids(&e), want);
+        }
+    }
 }
