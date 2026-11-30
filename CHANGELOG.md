@@ -148,6 +148,10 @@ anything may change between releases.
   book came back before the other's, the bot counted the other side's order (being placed, or resting) as up and
   placed this side, while the other side's own order was then refused for having no book. A side without its book now
   doesn't count until the book is in.
+- **A market stays blocked until its orders are checked, even when an older check finishes first.** After a placement
+  came back unclear, the bot blocks that market until an open-orders check settles it. A check that had started just
+  before (so it couldn't see the new order) could finish empty and lift the block, letting another leg there place
+  before the order was found. Only a check that began after the unclear placement lifts the block now.
 
 ## [0.1.1] - 2026-11-27
 
