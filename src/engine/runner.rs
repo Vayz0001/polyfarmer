@@ -1313,4 +1313,201 @@ mod tests {
         run(&e, &api, &n, next).await;
         assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.25), dec!(0.20)]);
     }
+
+    /// Where leg a's order is when leg b decides.
+    #[derive(Debug, Clone, Copy)]
+    enum AOrder {
+        /// Sent and taken by Polymarket; its reply is held.
+        Placing,
+        Live,
+        /// Claimed for a cancel not confirmed yet.
+        Cancelling,
+        /// Its cancel confirmed; the feed's book still shows it.
+        Released,
+    }
+
+    /// Two legs on one outcome, best bid `bid` with `others` of other people's
+    /// money: a ($`a_size`) quotes a cent under it and needs $100 ahead, b
+    /// quotes two cents under and needs `b_needs` ahead.
+    fn a_and_b(
+        a_size: rust_decimal::Decimal,
+        bid: rust_decimal::Decimal,
+        others: rust_decimal::Decimal,
+        b_needs: rust_decimal::Decimal,
+    ) -> (Env, Arc<Fake>, Arc<Notify>) {
+        let (mut a, mut b) = (leg("a", dec!(0.01)), leg("b", dec!(0.01)));
+        (a.distance, a.min_depth_between, a.order_size) = (dec!(0.01), dec!(100), a_size);
+        (b.distance, b.min_depth_between) = (dec!(0.02), b_needs);
+        let (e, api, n) = setup(vec![a, b]);
+        e.state.try_write().unwrap().books.insert(TOKEN.into(), book_at(bid, others));
+        (e, api, n)
+    }
+
+    /// Place a through the real decision, claim and placement (b holds: too
+    /// little ahead yet), and leave its order `at`. Returns the shares sent.
+    async fn place_a(e: &Env, api: &Arc<Fake>, n: &Arc<Notify>, at: AOrder) -> rust_decimal::Decimal {
+        if matches!(at, AOrder::Placing) {
+            *api.place_gate.lock().unwrap() = Some(Arc::new(Notify::new()));
+        }
+        let first = crate::engine::pairing::decide(&mut *e.state.write().await, |_| true, tokio::time::Instant::now());
+        assert!(matches!(first[0].action, QuoteAction::Place { .. }) && first[1].action == QuoteAction::Hold);
+        run(e, api, n, first).await;
+        let mut s = e.state.write().await;
+        let landed = matches!(s.order_status.get("a"), Some(OrderStatus::Live { .. }));
+        assert_eq!(landed, !matches!(at, AOrder::Placing), "{at:?}");
+        match at {
+            AOrder::Placing | AOrder::Live => {}
+            AOrder::Cancelling => assert!(placer::begin_cancel(&mut s, "a", "0xorder")),
+            AOrder::Released => {
+                assert!(placer::begin_cancel(&mut s, "a", "0xorder"));
+                assert!(placer::free_if_cancelling(&mut s, "a", "0xorder"));
+            }
+        }
+        api.placed_shares.lock().unwrap()[0]
+    }
+
+    /// b's decision alone, through the engine's decision step.
+    fn decide_b(s: &mut AppState) -> Vec<Decision> {
+        crate::engine::pairing::decide(s, |c| c.id == "b", tokio::time::Instant::now())
+    }
+
+    /// a's $500 order rests at 49¢ (1020.41 shares, $500.0009), the whole of
+    /// that level: nobody else bids there. b (48¢) needs $400 ahead and only
+    /// $100 of others at 50¢ is. An Edit takes a down to $50: it saves the
+    /// size, then settles a's order (`web::markets`), and b can decide in
+    /// between. a's order is still the one sent: b holds then, and on through
+    /// the settle and the confirmed cancel while the feed still shows it.
+    async fn an_edit_down_never_makes_our_order_depth(at: AOrder) {
+        let (e, api, n) = a_and_b(dec!(500), dec!(0.50), dec!(100), dec!(400));
+        let sent = place_a(&e, &api, &n, at).await;
+        assert_eq!(sent, dec!(1020.41));
+        e.state.write().await.books.get_mut(TOKEN).unwrap().bids.insert(dec!(0.49), sent);
+        e.state.write().await.configs[0].order_size = dec!(50); // the Edit saves a's new size
+        let b_holds = |d: &[Decision], when: &str| {
+            let b = d.iter().find(|x| x.config_id == "b").map(|x| x.action.clone());
+            assert_eq!(b, Some(QuoteAction::Hold), "{at:?}, {when}: b counts a's order as other people's money");
+        };
+        let d = crate::engine::pairing::decide(&mut *e.state.write().await, |_| true, tokio::time::Instant::now());
+        b_holds(&d, "edited");
+        run(&e, &api, &n, d).await;
+        assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.49)], "{at:?}: b sent a BUY");
+        if matches!(at, AOrder::Placing) {
+            let reply = api.place_gate.lock().unwrap().clone().unwrap();
+            reply.notify_one(); // a's reply arrives before the Edit settles it
+            settle().await;
+            b_holds(&decide_b(&mut *e.state.write().await), "landed");
+        }
+        let claimed = placer::settle_unplaced(&mut *e.state.write().await, "a");
+        assert_eq!(claimed.as_deref(), Some("0xorder"), "{at:?}: the Edit claims a's order");
+        b_holds(&decide_b(&mut *e.state.write().await), "cancelling");
+        assert!(placer::free_if_cancelling(&mut *e.state.write().await, "a", "0xorder"));
+        b_holds(&decide_b(&mut *e.state.write().await), "cancel confirmed");
+    }
+
+    #[tokio::test]
+    async fn an_edit_down_never_makes_a_live_order_of_ours_depth() {
+        an_edit_down_never_makes_our_order_depth(AOrder::Live).await;
+    }
+
+    #[tokio::test]
+    async fn an_edit_down_never_makes_an_order_of_ours_being_placed_depth() {
+        an_edit_down_never_makes_our_order_depth(AOrder::Placing).await;
+    }
+
+    /// The other way: a's $50 at 49¢ (102.04 shares, $49.9996) shares its
+    /// level with $343 of other people's money. An Edit takes a up to $500;
+    /// until its order is settled only $49.9996 of that level is ours, and b
+    /// has $443 ahead of 48¢ ($400 needed): it places.
+    #[tokio::test]
+    async fn an_edit_up_never_counts_other_peoples_money_as_ours() {
+        let (e, api, n) = a_and_b(dec!(50), dec!(0.50), dec!(100), dec!(400));
+        let sent = place_a(&e, &api, &n, AOrder::Live).await;
+        assert_eq!(sent, dec!(102.04));
+        e.state.write().await.books.get_mut(TOKEN).unwrap().bids.insert(dec!(0.49), sent + dec!(700));
+        e.state.write().await.configs[0].order_size = dec!(500);
+        let d = decide_b(&mut *e.state.write().await);
+        assert_eq!(d[0].action, QuoteAction::Place { price: dec!(0.48) });
+        run(&e, &api, &n, d).await;
+        assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.49), dec!(0.48)]);
+    }
+
+    /// a's $50 at 29¢ went out as 172.41 shares: $49.9989 in the book, not
+    /// $50. Others join its level with 100 shares ($29); b (28¢) needs exactly
+    /// the $300 at 30¢ and those $29. Counted at $50, a's order would hide
+    /// $0.0011 of theirs and hold b back for as long as it rests.
+    async fn b_places_on_the_exact_depth_beside_our_rounded_order(at: AOrder) {
+        let (e, api, n) = a_and_b(dec!(50), dec!(0.30), dec!(300), dec!(329));
+        let sent = place_a(&e, &api, &n, at).await;
+        assert_eq!(sent, dec!(172.41));
+        e.state.write().await.books.get_mut(TOKEN).unwrap().bids.insert(dec!(0.29), sent + dec!(100));
+        let d = decide_b(&mut *e.state.write().await);
+        assert_eq!(d[0].action, QuoteAction::Place { price: dec!(0.28) }, "{at:?}");
+        run(&e, &api, &n, d).await;
+        assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.29), dec!(0.28)], "{at:?}: b's claim refused");
+    }
+
+    #[tokio::test]
+    async fn b_places_on_the_exact_depth_beside_our_rounded_order_being_placed() {
+        b_places_on_the_exact_depth_beside_our_rounded_order(AOrder::Placing).await;
+    }
+
+    #[tokio::test]
+    async fn b_places_on_the_exact_depth_beside_our_rounded_live_order() {
+        b_places_on_the_exact_depth_beside_our_rounded_order(AOrder::Live).await;
+    }
+
+    #[tokio::test]
+    async fn b_places_on_the_exact_depth_beside_our_rounded_order_being_cancelled() {
+        b_places_on_the_exact_depth_beside_our_rounded_order(AOrder::Cancelling).await;
+    }
+
+    #[tokio::test]
+    async fn b_places_on_the_exact_depth_beside_our_rounded_order_just_cancelled() {
+        b_places_on_the_exact_depth_beside_our_rounded_order(AOrder::Released).await;
+    }
+
+    /// Unchanged: an order whose size buys a whole number of hundredths of a
+    /// share ($150 at 25¢ is 600 shares) counts at exactly its size, as it
+    /// always has, wherever it is, so every decision beside it is the same.
+    /// b (24¢) needs the $200 at 26¢ and the $100 others add at 25¢: it
+    /// places on exactly that, and holds a hundredth of a cent short of it.
+    #[tokio::test]
+    async fn an_order_sent_at_exactly_its_size_counts_as_before() {
+        for at in [AOrder::Placing, AOrder::Live, AOrder::Cancelling, AOrder::Released] {
+            let (e, api, n) = a_and_b(dec!(150), dec!(0.26), dec!(200), dec!(300));
+            assert_eq!(place_a(&e, &api, &n, at).await, dec!(600));
+            let mut s = e.state.write().await;
+            s.books.get_mut(TOKEN).unwrap().bids.insert(dec!(0.25), dec!(1000));
+            assert_eq!(pairing::own_orders(&s, TOKEN), vec![(dec!(0.25), dec!(150))], "{at:?}");
+            assert_eq!(decide_b(&mut s)[0].action, QuoteAction::Place { price: dec!(0.24) }, "{at:?}");
+            s.configs[1].min_depth_between = dec!(300.0001);
+            assert_eq!(decide_b(&mut s)[0].action, QuoteAction::Hold, "{at:?}");
+        }
+    }
+
+    /// A hand-edited markets.json can hold any size: $1e28 is too large to
+    /// work out in shares at 10¢ (the quotient overflows). That placement
+    /// sends nothing and frees its leg, rather than panicking in the task that
+    /// runs the batch; a normal leg later in the same batch still places.
+    #[tokio::test]
+    async fn a_size_too_large_to_work_out_sends_nothing_and_the_batch_goes_on() {
+        let (mut huge, mut a) = (leg("huge", dec!(0.01)), leg("a", dec!(0.01)));
+        huge.order_size = rust_decimal::Decimal::from_i128_with_scale(10_i128.pow(28), 0);
+        for c in [&mut huge, &mut a] {
+            (c.distance, c.min_depth_between) = (dec!(0.01), dec!(100));
+        }
+        let (e, api, n) = setup(vec![huge, a]);
+        e.state.write().await.books.insert(TOKEN.into(), book_at(dec!(0.11), dec!(600)));
+        let decided =
+            crate::engine::pairing::decide(&mut *e.state.write().await, |_| true, tokio::time::Instant::now());
+        let ids: Vec<_> = decided.iter().map(|d| d.config_id.as_str()).collect();
+        assert_eq!(ids, vec!["huge", "a"]);
+        assert!(decided.iter().all(|d| d.action == QuoteAction::Place { price: dec!(0.10) }));
+        run(&e, &api, &n, decided).await;
+        assert_eq!(*api.placed_shares.lock().unwrap(), vec![dec!(1500)], "only a's $150 at 10¢ went out");
+        let s = e.state.read().await;
+        assert_eq!(s.order_status.get("huge"), Some(&OrderStatus::Idle), "freed, not left Placing");
+        assert!(!s.placing_usd.contains_key("huge"));
+        assert!(matches!(s.order_status.get("a"), Some(OrderStatus::Live { .. })));
+    }
 }

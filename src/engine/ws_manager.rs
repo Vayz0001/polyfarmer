@@ -58,6 +58,9 @@ pub const MAX_PLACE_FAILURES: u32 = 3;
 pub struct PlacedOrder {
     pub token_id: String,
     pub price: rust_decimal::Decimal,
+    /// What it was sent for: the price times the shares sent. The exchange
+    /// takes shares to two decimals, so this can differ from the leg's size
+    /// by a fraction of a cent.
     pub usd: rust_decimal::Decimal,
     /// When `pairing::decide` first found no leg holding it (its cancel
     /// confirmed, its leg removed); `None` while a leg holds it.
@@ -74,14 +77,16 @@ pub struct AppState {
     pub books: HashMap<String, TokenBook>,
     /// Per-config order status
     pub order_status: HashMap<String, OrderStatus>,
-    /// Our orders that went live, by order id. A leg cancelling one no longer
-    /// carries its price, yet the order rests in the book until Polymarket
-    /// confirms it gone, and the feed's book shows it until its update
-    /// arrives: until then it must still be left out of the depth ahead
-    /// (`pairing::own_orders`). Kept while a leg holds it (live or being
-    /// cancelled), then until the feed's book shows it gone, for ten seconds at
-    /// most (`pairing::RELEASED_ORDER_LIMIT`): `pairing::decide` drops the rest
-    /// on every pass.
+    /// Our orders that went live, by order id, each with what it was sent
+    /// for: the depth ahead leaves that out (`pairing::own_orders`), not the
+    /// leg's size, which an Edit changes before the order is settled. A leg
+    /// cancelling one no longer carries its price, yet the order rests in the
+    /// book until Polymarket confirms it gone, and the feed's book shows it
+    /// until its update arrives: until then it must still be left out of the
+    /// depth ahead. Kept while a leg holds it (live or being cancelled), then
+    /// until the feed's book shows it gone, for ten seconds at most
+    /// (`pairing::RELEASED_ORDER_LIMIT`): `pairing::decide` drops the rest on
+    /// every pass.
     pub placed_orders: HashMap<String, PlacedOrder>,
     /// Current market configs (refreshed by the watcher task)
     pub configs: Vec<MarketConfig>,
@@ -94,6 +99,13 @@ pub struct AppState {
     /// finishes late (after a reconnect or pause reset the leg and a newer
     /// attempt claimed it) must not touch the newer attempt's state.
     pub place_attempt: HashMap<String, u64>,
+    /// What each leg's placement in flight sends, in USD: its price times the
+    /// shares it is sent with, recorded when it claims the leg
+    /// (`placer::begin_place`). `pairing::own_orders` counts a `Placing`
+    /// leg's order at this, not at the leg's size, which an Edit can change
+    /// meanwhile. Only read while the leg is `Placing`: every claim records
+    /// its own.
+    pub placing_usd: HashMap<String, rust_decimal::Decimal>,
     /// Source of attempt ids.
     pub next_attempt: u64,
     /// Unconfirmed cancel retries per leg: (order id, failed tries). The count
@@ -173,6 +185,7 @@ impl AppState {
             place_failures: HashMap::new(),
             place_retry_at: HashMap::new(),
             place_attempt: HashMap::new(),
+            placing_usd: HashMap::new(),
             next_attempt: 0,
             cancel_failures: HashMap::new(),
             markets_file,

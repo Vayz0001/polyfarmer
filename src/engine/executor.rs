@@ -117,12 +117,16 @@ impl Executor {
     }
 
     /// Compute share quantity from a USD order size and a price.
-    /// Returns an error if price is zero or negative to prevent division by zero / nonsensical orders.
+    /// Returns an error if price is zero or negative to prevent division by zero / nonsensical orders,
+    /// and if the size is too large to divide by the price (markets.json sets no upper limit on it).
     pub fn shares_from_usd(order_size_usd: Decimal, price: Decimal) -> Result<Decimal> {
         if price <= Decimal::ZERO {
             eyre::bail!("Cannot compute shares: price is {} (must be > 0)", price);
         }
-        Ok((order_size_usd / price).round_dp(2))
+        let Some(shares) = order_size_usd.checked_div(price) else {
+            eyre::bail!("Cannot compute shares: order size ${order_size_usd} is too large to size at price {price}");
+        };
+        Ok(shares.round_dp(2))
     }
 
     /// Tick size the order library validates prices against. The SDK caches it
@@ -725,5 +729,17 @@ mod tests {
         );
         let total: Decimal = merged.iter().flat_map(|e| &e.earnings).map(|a| a.earnings).sum();
         assert_eq!(total, dec!(0.50));
+    }
+
+    /// Shares to two decimals; a price of zero or less, or a size too large
+    /// to divide by the price (markets.json has no upper limit on it), is an
+    /// error, never a panic.
+    #[test]
+    fn shares_are_worked_out_or_refused_never_a_panic() {
+        assert_eq!(Executor::shares_from_usd(dec!(50), dec!(0.29)).unwrap(), dec!(172.41));
+        assert!(Executor::shares_from_usd(dec!(50), dec!(0)).is_err());
+        let huge = Decimal::from_i128_with_scale(10_i128.pow(28), 0);
+        let err = Executor::shares_from_usd(huge, dec!(0.10)).unwrap_err().to_string();
+        assert!(err.contains("too large"), "{err}");
     }
 }

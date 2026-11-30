@@ -108,6 +108,10 @@ anything may change between releases.
   again as soon as the feed reconnects, a moment before each market's fresh book comes in. A placement decided before
   the drop, or one already on its way when the feed dropped, could be sent in that gap at a price checked against the
   old book. It now sends nothing, and the leg quotes again from the fresh book as soon as it arrives.
+- **Our own orders are counted at what was actually sent.** To keep our own bids from counting as protection, the bot
+  subtracts them from the book. It used the leg's current size, so right after an Edit part of our own resting order
+  could look like other people's money (and an Edit up could hold a protected placement back), and share rounding
+  could hold back a placement with exactly enough depth. It now uses the price times the shares actually sent.
 
 ## [0.1.1] - 2026-11-27
 
