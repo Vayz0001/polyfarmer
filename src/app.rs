@@ -327,25 +327,27 @@ pub async fn run() -> Result<()> {
 
 /// The shutdown sequence once the signal is in: refuse new placements, stop
 /// the engine's tasks, cancel every order tracked while placements in flight
-/// land, cancel the ones that landed, sweep every market farmed at the stop
-/// for any order left, then report. Alerts are written to a file,
+/// land, cancel the ones that landed, sweep every market farmed at the stop or
+/// since for any order left, then report. Alerts are written to a file,
 /// synchronously, so they come last: a stalled write can hold up the report,
 /// never a cancel.
 async fn shut_down<A: OrderApi>(state: &RwLock<AppState>, api: &A, alerter: &Alerter, stop_tx: &watch::Sender<bool>) {
-    // 1. Refuse new placements, then stop the engine's tasks. The orders the
-    //    legs hold and the markets they farm are read in the same step: a leg
-    //    removed from the dashboard from here on can't take its market out of
-    //    the sweep.
-    let (tracked, tokens) = {
+    // 1. Refuse new placements, then stop the engine's tasks. The markets
+    //    farmed are read in the same step: a leg removed from the dashboard
+    //    from here on can't take its market out of the sweep.
+    let stop_tokens = {
         let mut s = state.write().await;
         s.stopping = true;
-        (tracked_orders(&s), s.farmed_tokens())
+        s.farmed_tokens()
     };
     let _ = stop_tx.send(true);
 
     // 2. Cancel everything tracked at once: the feed and the quote loop have
     //    stopped, so nothing checks these orders' depth any more. Meanwhile,
     //    let placements already in flight land, so they're cancelled below.
+    //    Read after the stop, not with it: a reply's Live write queued behind
+    //    the stop is then seen here.
+    let tracked = tracked_orders(&*state.read().await);
     let mut problems = Vec::new();
     let (mut gone, still_placing) = tokio::join!(
         cancel_tracked(api, &tracked, SHUTDOWN_CANCEL_LIMIT, &mut problems),
@@ -383,13 +385,20 @@ async fn shut_down<A: OrderApi>(state: &RwLock<AppState>, api: &A, alerter: &Ale
     }
     let maybe_open: Vec<String> = tracked.into_iter().chain(landed).filter(|id| !gone.contains(id)).collect();
 
-    // 4. Sweep every market farmed at the stop for any open order missed so
-    //    far: an orphan, or one a cancel above didn't confirm. Same check as at
-    //    startup, except that an order confirmed gone above isn't cancelled
-    //    again should a listing that lags still show it (the answer to that
-    //    second cancel can be unclear, and read as an order not cancelled), and
-    //    that an order held at the stop or landed since and not confirmed gone
-    //    is cancelled even if the listing doesn't show it yet.
+    // 4. Sweep every market farmed at the stop or now (one added again since
+    //    can hold an old order) for any open order missed so far: an orphan,
+    //    or one a cancel above didn't confirm. Same check as at startup, except
+    //    that an order confirmed gone above isn't cancelled again should a
+    //    listing that lags still show it (the answer to that second cancel can
+    //    be unclear, and read as an order not cancelled), and that an order
+    //    held at the stop or landed since and not confirmed gone is cancelled
+    //    first, by id, even if the listing doesn't show it yet.
+    let mut tokens = state.read().await.farmed_tokens();
+    for token in stop_tokens {
+        if !tokens.contains(&token) {
+            tokens.push(token);
+        }
+    }
     let sweep = cancel_orders_for_tokens(api, &tokens, &maybe_open, &gone);
     match tokio::time::timeout(SHUTDOWN_CANCEL_LIMIT, sweep).await {
         Ok(Ok(())) if still_placing == 0 && unclear == 0 => {
@@ -1554,6 +1563,20 @@ mod shutdown_tests {
             assert_eq!(sent, vec![FIRST_ORDER.to_string()], "{label}: not cancelled again");
             assert!(fake.open.lock().unwrap().get(TOKEN).is_none_or(|ids| ids.is_empty()), "{label}: left on the book");
         }
+    }
+
+    /// The sweep's cancel by id of an order that may still be open isn't
+    /// confirmed either: the order is sent again with what the listings show.
+    #[tokio::test]
+    async fn an_order_the_sweeps_cancel_by_id_does_not_confirm_is_sent_again() {
+        let fake = exchange();
+        fake.place_buy(TOKEN, dec!(0.2), dec!(750)).await.unwrap();
+        let api = SlowToList { fake: Arc::clone(&fake), first: Mutex::new(Some(FirstCancel::NotConfirmed)) };
+        let (tokens, maybe_open) = (vec![TOKEN.to_string()], vec![FIRST_ORDER.to_string()]);
+        super::cancel_orders_for_tokens(&api, &tokens, &maybe_open, &[]).await.unwrap();
+        assert!(api.first.lock().unwrap().is_none(), "cancelled by id first");
+        assert_eq!(*fake.bulk_cancelled.lock().unwrap(), vec![FIRST_ORDER.to_string()], "not sent again");
+        assert!(fake.open.lock().unwrap().get(TOKEN).is_none_or(|ids| ids.is_empty()), "left on the book");
     }
 
     /// As above, on three markets whose listings each take 7 s (inside the

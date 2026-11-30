@@ -545,6 +545,17 @@ pub async fn cancel_orders_for_tokens<A: OrderApi>(
         info!("cancel_orders_for_tokens: no tracked tokens, skipping");
         return Ok(());
     }
+    // `maybe_open` is cancelled by id before anything is listed: slow
+    // listings could use up the caller's time limit before the one cancel
+    // below. What this confirms gone isn't sent again; the rest is.
+    let mut gone = gone.to_vec();
+    let by_id: Vec<String> = maybe_open.iter().filter(|id| !gone.contains(id)).cloned().collect();
+    if !by_id.is_empty() {
+        match api.cancel_many(&by_id).await {
+            Ok(open) => gone.extend(by_id.into_iter().filter(|id| !open.contains(id))),
+            Err(e) => warn!("cancel_orders_for_tokens: cancelling {} order(s) by id failed: {e}", by_id.len()),
+        }
+    }
     info!("cancel_orders_for_tokens: checking {} tokens for open orders", token_ids.len());
     let mut listings = Vec::with_capacity(token_ids.len());
     for token_id in token_ids {
@@ -690,10 +701,10 @@ mod tests {
         assert_eq!(gather_listings(vec![ok(&[]), ok(&["x"])]), (vec!["x".to_string()], 0));
     }
 
-    /// The shutdown sweep cancels what the listings show and the orders that
-    /// may still be open, listed or not, each once, and never an order
-    /// confirmed gone. A market that can't be listed doesn't hold those back.
-    /// At startup (no such orders) only what is listed is cancelled.
+    /// The shutdown sweep cancels the orders that may still be open first, by
+    /// id, listed or not, then what the listings show, each once, and never an
+    /// order confirmed gone. A market that can't be listed doesn't hold those
+    /// back. At startup (no such orders) only what is listed is cancelled.
     #[tokio::test]
     async fn the_sweep_cancels_orders_that_may_be_open_listed_or_not_never_one_confirmed_gone() {
         use crate::engine::test_support::{Fake, TOKEN};
@@ -704,7 +715,7 @@ mod tests {
         api.open.lock().unwrap().insert(TOKEN.into(), ids(&["listed", "gone", "landed-listed"]));
         let maybe_open = ids(&["landed-listed", "landed-unlisted", "gone"]);
         cancel_orders_for_tokens(&*api, &tokens, &maybe_open, &ids(&["gone"])).await.unwrap();
-        assert_eq!(*api.bulk_cancelled.lock().unwrap(), ids(&["listed", "landed-listed", "landed-unlisted"]));
+        assert_eq!(*api.bulk_cancelled.lock().unwrap(), ids(&["landed-listed", "landed-unlisted", "listed"]));
 
         let api = Fake::new(dec!(0.01), dec!(0.01));
         *api.list_fails.lock().unwrap() = true;
