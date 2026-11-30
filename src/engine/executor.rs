@@ -3,6 +3,7 @@ use alloy::signers::local::PrivateKeySigner;
 use alloy::signers::Signer as _;
 use chrono::NaiveDate;
 use eyre::Result;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use polymarket_client_sdk_v2::auth::state::Authenticated;
 use polymarket_client_sdk_v2::auth::Normal;
 use polymarket_client_sdk_v2::clob::types::request::UserRewardsEarningRequest;
@@ -10,7 +11,7 @@ use polymarket_client_sdk_v2::clob::types::response::UserRewardsEarningResponse;
 use polymarket_client_sdk_v2::clob::types::{OrderStatusType, SignatureType};
 use polymarket_client_sdk_v2::clob::{Client, Config as ClobConfig};
 use rust_decimal::Decimal;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::time::Duration;
 use tracing::{error, info, warn};
@@ -529,17 +530,32 @@ fn next_page(cursor: &str, pages: usize) -> Result<Option<String>> {
     Ok(Some(cursor.to_string()))
 }
 
-/// On startup: fetch and cancel any open orders on the given token_ids, except
-/// `gone`: orders already confirmed cancelled that a listing which lags may
-/// still show (the shutdown sweep's; none at startup).
+/// On startup: fetch and cancel any open orders on the given token_ids.
 /// Only touches bot-tracked tokens — manual orders on other markets are untouched.
-/// Through [`OrderApi`], so the shutdown sweep runs against the test fake too.
-pub async fn cancel_orders_for_tokens<A: OrderApi>(api: &A, token_ids: &[String], gone: &[String]) -> Result<()> {
+/// Through [`OrderApi`], so it runs against the test fake too.
+pub async fn cancel_orders_for_tokens<A: OrderApi>(api: &A, token_ids: &[String]) -> Result<()> {
     if token_ids.is_empty() {
         info!("cancel_orders_for_tokens: no tracked tokens, skipping");
         return Ok(());
     }
     info!("cancel_orders_for_tokens: checking {} tokens for open orders", token_ids.len());
+    // Cancel what was found, then fail if any market couldn't be listed:
+    // its old orders may still be resting, and trading beside them is what
+    // this check exists to prevent. The caller retries the whole start.
+    let (all_ids, unlisted) = list_markets(api, token_ids).await;
+    let open = api.cancel_many(&all_ids).await?;
+    if unlisted > 0 {
+        return Err(eyre::eyre!("could not list the open orders of {unlisted} market(s)"));
+    }
+    if !open.is_empty() {
+        return Err(eyre::eyre!("{} open order(s) could not be cancelled", open.len()));
+    }
+    Ok(())
+}
+
+/// Lists the open orders of each market, one after another: every order ID
+/// found, and how many markets couldn't be listed.
+async fn list_markets<A: OrderApi>(api: &A, token_ids: &[String]) -> (Vec<String>, usize) {
     let mut listings = Vec::with_capacity(token_ids.len());
     for token_id in token_ids {
         let listing = api.open_orders(token_id).await;
@@ -551,19 +567,122 @@ pub async fn cancel_orders_for_tokens<A: OrderApi>(api: &A, token_ids: &[String]
         }
         listings.push(listing);
     }
-    // Cancel what was found, then fail if any market couldn't be listed:
-    // its old orders may still be resting, and trading beside them is what
-    // this check exists to prevent. The caller retries the whole start.
-    let (mut all_ids, unlisted) = gather_listings(listings);
-    all_ids.retain(|id| !gone.contains(id));
-    let open = api.cancel_many(&all_ids).await?;
+    gather_listings(listings)
+}
+
+/// Which markets the shutdown sweep is listing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SweepStage {
+    /// Those farmed now.
+    Current,
+    /// Those farmed only at the stop.
+    StopOnly,
+    Done,
+}
+
+/// The shutdown sweep. At once, cancel `maybe_open` (orders held at the stop
+/// or landed since, not confirmed gone) by id, listed or not: a listing can
+/// lag a new order. Meanwhile list the markets farmed now, one by one, and
+/// the moment they are done cancel what they show plus every `maybe_open`
+/// order not confirmed gone by then, even one whose cancel is still out.
+/// Then list the markets farmed only at the stop and cancel what they show.
+///
+/// No cancel waits on another's answer: a slow, failed or missing one could
+/// otherwise use up the caller's time limit before the next is sent. An
+/// order counts as gone once any answer confirms it (a second answer can't
+/// undo that), and one confirmed gone, in `gone` or by an answer so far, is
+/// never sent again: a listing that lags may still show it, and a second
+/// cancel's unclear answer would read as an order not cancelled.
+///
+/// Done once every market is listed and every cancel has answered, or every
+/// order sent is confirmed gone. Fails if one isn't (with a failed cancel's
+/// error, if any) or a market couldn't be listed.
+pub async fn shutdown_sweep<A: OrderApi>(
+    api: &A,
+    current: &[String],
+    stop_only: &[String],
+    maybe_open: &[String],
+    gone: &[String],
+) -> Result<()> {
+    info!(
+        "Shutdown sweep: {} order(s) by id, {} market(s) farmed now, {} only at the stop",
+        maybe_open.len(),
+        current.len(),
+        stop_only.len()
+    );
+    let cancel = move |ids: Vec<String>| async move {
+        let answer = api.cancel_many(&ids).await;
+        (ids, answer)
+    };
+    let mut confirmed: HashSet<String> = gone.iter().cloned().collect();
+    let (mut sent, mut calls) = (HashSet::new(), FuturesUnordered::new());
+    send_cancel(not_confirmed(maybe_open, &confirmed), cancel, &mut sent, &mut calls);
+    let mut listing = std::pin::pin!(list_markets(api, current));
+    let (mut stage, mut unlisted, mut failure) = (SweepStage::Current, 0, None);
+    loop {
+        if stage == SweepStage::Done && (calls.is_empty() || sent.is_subset(&confirmed)) {
+            break;
+        }
+        // Answers first: what they confirm is left out of a cancel sent next.
+        tokio::select! {
+            biased;
+            Some((ids, answer)) = calls.next() => match answer {
+                Ok(open) => confirmed.extend(ids.into_iter().filter(|id| !open.contains(id))),
+                Err(e) => {
+                    warn!("Shutdown sweep: cancelling {} order(s) failed: {e}", ids.len());
+                    failure = Some(e);
+                }
+            },
+            (found, failed) = &mut listing, if stage != SweepStage::Done => {
+                unlisted += failed;
+                if stage == SweepStage::Current {
+                    let ids = not_confirmed(found.iter().chain(maybe_open), &confirmed);
+                    send_cancel(ids, cancel, &mut sent, &mut calls);
+                    listing.set(list_markets(api, stop_only));
+                    stage = SweepStage::StopOnly;
+                } else {
+                    send_cancel(not_confirmed(&found, &confirmed), cancel, &mut sent, &mut calls);
+                    stage = SweepStage::Done;
+                }
+            }
+            else => break,
+        }
+    }
+    let open = sent.difference(&confirmed).count();
+    if let Some(e) = failure.filter(|_| open > 0) {
+        return Err(e);
+    }
     if unlisted > 0 {
         return Err(eyre::eyre!("could not list the open orders of {unlisted} market(s)"));
     }
-    if !open.is_empty() {
-        return Err(eyre::eyre!("{} open order(s) could not be cancelled", open.len()));
+    if open > 0 {
+        return Err(eyre::eyre!("{open} open order(s) could not be cancelled"));
     }
     Ok(())
+}
+
+/// `ids` not confirmed gone, each once, in order.
+fn not_confirmed<'a>(ids: impl IntoIterator<Item = &'a String>, confirmed: &HashSet<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for id in ids {
+        if !confirmed.contains(id) && !out.contains(id) {
+            out.push(id.clone());
+        }
+    }
+    out
+}
+
+/// Sends the cancel of `ids`, unless there are none, and notes them as sent.
+fn send_cancel<F>(
+    ids: Vec<String>,
+    cancel: impl FnOnce(Vec<String>) -> F,
+    sent: &mut HashSet<String>,
+    calls: &mut FuturesUnordered<F>,
+) {
+    if !ids.is_empty() {
+        sent.extend(ids.iter().cloned());
+        calls.push(cancel(ids));
+    }
 }
 
 /// All order IDs found across the markets' listings, and how many markets
@@ -677,6 +796,37 @@ mod tests {
         assert_eq!(ids, vec!["a", "b", "c"], "what was found is still cancelled");
         assert_eq!(failed, 1);
         assert_eq!(gather_listings(vec![ok(&[]), ok(&["x"])]), (vec!["x".to_string()], 0));
+    }
+
+    /// The shutdown sweep cancels the orders that may still be open first, by
+    /// id, listed or not, then what the listings show, each once, and never an
+    /// order confirmed gone. A market that can't be listed doesn't hold those
+    /// back. At startup (no such orders) only what is listed is cancelled.
+    #[tokio::test]
+    async fn the_sweep_cancels_orders_that_may_be_open_listed_or_not_never_one_confirmed_gone() {
+        use crate::engine::test_support::{Fake, TOKEN};
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let tokens = ids(&[TOKEN]);
+
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        api.open.lock().unwrap().insert(TOKEN.into(), ids(&["listed", "gone", "landed-listed"]));
+        let maybe_open = ids(&["landed-listed", "landed-unlisted", "gone"]);
+        shutdown_sweep(&*api, &tokens, &[], &maybe_open, &ids(&["gone"])).await.unwrap();
+        assert_eq!(*api.bulk_cancelled.lock().unwrap(), ids(&["landed-listed", "landed-unlisted", "listed"]));
+
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        *api.list_fails.lock().unwrap() = true;
+        assert!(shutdown_sweep(&*api, &tokens, &[], &ids(&["landed"]), &[]).await.is_err());
+        assert_eq!(*api.bulk_cancelled.lock().unwrap(), ids(&["landed"]), "the listing failed");
+
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        shutdown_sweep(&*api, &[], &[], &ids(&["landed"]), &[]).await.unwrap();
+        assert_eq!(*api.bulk_cancelled.lock().unwrap(), ids(&["landed"]), "no market left to list");
+
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        api.open.lock().unwrap().insert(TOKEN.into(), ids(&["old"]));
+        cancel_orders_for_tokens(&*api, &tokens).await.unwrap();
+        assert_eq!(*api.bulk_cancelled.lock().unwrap(), ids(&["old"]), "startup");
     }
 
     #[test]
