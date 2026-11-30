@@ -105,9 +105,15 @@ pub fn evaluate(
         return QuoteAction::Hold;
     }
 
-    let best_bid = match book.best_bid {
-        Some(b) => b,
-        None => return QuoteAction::Hold, // no data yet
+    let Some(best_bid) = book.best_bid else {
+        // No bids: nothing is ahead of a live order, so one that needs depth
+        // ahead is unprotected. With no order there is no price to quote from.
+        return match status {
+            OrderStatus::Live { order_id, .. } if config.min_depth_between > dec!(0) => {
+                QuoteAction::Cancel { order_id: order_id.clone(), reason: CancelReason::DepthDropped }
+            }
+            _ => QuoteAction::Hold,
+        };
     };
 
     // ── 3. Compute target price (snapped to tick, always ≤ best_bid - distance) ──

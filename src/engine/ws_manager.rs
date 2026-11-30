@@ -539,12 +539,25 @@ async fn cancel_after_disconnect<A: OrderApi>(
             ));
         }
     } else {
-        // No answer at all: keep every status as it is, so nothing is placed
-        // over an order that may still rest. Live legs re-peg through a
-        // verified cancel, and Cancelling ones are retried by the timer.
+        // No answer at all: every order in the request may still rest, and with
+        // the feed down nothing checks a live one. Each is kept cancelling, so
+        // nothing is placed beside it and the 30 s timer retries it until
+        // Polymarket confirms it gone (`placer::confirm_stuck_cancel`), with or
+        // without the feed. A placement in flight keeps its slot.
+        let mut s = state.write().await;
+        let now = std::time::Instant::now();
+        for status in s.order_status.values_mut() {
+            if let OrderStatus::Live { order_id, .. } = status {
+                if requested.contains(order_id) {
+                    *status = OrderStatus::Cancelling { order_id: order_id.clone(), since: now };
+                }
+            }
+        }
+        drop(s);
         alerter.error(
-            "Could not cancel orders after the disconnect (3 attempts failed) — check your open orders on \
-             Polymarket.",
+            "Could not cancel orders after the disconnect (3 attempts failed). They are kept as cancelling and \
+             retried every 30 s; nothing new is placed on those legs until they are gone. Check your open orders \
+             on Polymarket.",
         );
     }
 }
@@ -1351,6 +1364,19 @@ mod book_message_tests {
         assert_eq!(s.order_status.get("a"), Some(&OrderStatus::Idle));
         assert!(s.feed_down && s.books.is_empty());
         assert_eq!(*fake.cancelled.lock().unwrap(), vec!["o1".to_string()]);
+    }
+
+    /// Unchanged: a disconnect whose bulk cancel is answered frees the leg
+    /// whose order it confirmed gone, at once, with no retry left behind.
+    #[tokio::test(start_paused = true)]
+    async fn a_disconnect_cancel_that_is_answered_frees_the_leg() {
+        let (e, api, _) = live_with_depth(vec![protected_leg()]).await;
+        let requested = stop_for_disconnect(&mut *e.state.write().await);
+        cancel_after_disconnect(&*api, &e.state, &e.alerter, &requested).await;
+        assert_eq!(*api.bulk_cancelled.lock().unwrap(), vec!["o1".to_string()]);
+        let mut s = e.state.write().await;
+        assert_eq!(s.order_status.get("a"), Some(&OrderStatus::Idle));
+        assert!(placer::claim_stuck_cancels(&mut s).is_empty());
     }
 
     /// A `book` with no bids at all: nothing is ahead of the live order at 28¢,
