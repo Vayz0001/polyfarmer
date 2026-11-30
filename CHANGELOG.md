@@ -169,6 +169,10 @@ anything may change between releases.
   another's answer, so a slow, failed or missing answer can't hold one back past the cleanup's 20 seconds. Markets
   removed or re-added during shutdown are still checked (markets farmed now first), and the cleanup ends as soon as
   everything it sent is confirmed gone.
+- **Overview's "Resting in orders" keeps counting a bid until its cancel is confirmed.** While Polymarket hadn't yet
+  confirmed a cancel (after a Pause, a depth pull, or a feed or heartbeat loss), the card showed $0 and 0 bids though
+  the order could still be on the book. It now counts that bid at the amount it was sent for, and the line under it
+  says how many bids are being cancelled.
 
 ## [0.1.1] - 2026-11-27
 
