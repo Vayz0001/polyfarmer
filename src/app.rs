@@ -1270,6 +1270,86 @@ mod shutdown_tests {
         assert!(alerts(&e).contains("Shutdown couldn't confirm all orders are gone (no answer)"));
     }
 
+    /// The fake exchange with a listing that lags: an order cancelled through
+    /// `cancel_many` is still listed under its market, and a second cancel of
+    /// it gets an unclear answer (reported still open).
+    struct LaggingListing {
+        fake: Arc<Fake>,
+        /// (token, order) cancelled so far.
+        cancelled: Mutex<Vec<(String, String)>>,
+    }
+
+    impl OrderApi for LaggingListing {
+        fn sdk_tick(&self, t: &str) -> impl Future<Output = Result<Decimal>> + Send {
+            self.fake.sdk_tick(t)
+        }
+        fn refresh_tick(&self, t: &str) -> impl Future<Output = Result<Decimal>> + Send {
+            self.fake.refresh_tick(t)
+        }
+        fn place_buy(&self, t: &str, price: Decimal, shares: Decimal) -> impl Future<Output = Result<String>> + Send {
+            self.fake.place_buy(t, price, shares)
+        }
+        fn cancel(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
+            self.fake.cancel(o)
+        }
+        fn cancel_verified(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
+            self.fake.cancel_verified(o)
+        }
+        fn open_orders(&self, t: &str) -> impl Future<Output = Result<Vec<String>>> + Send {
+            let cancelled = self.cancelled.lock().unwrap();
+            let lagging: Vec<String> =
+                cancelled.iter().filter(|(token, _)| token == t).map(|(_, id)| id.clone()).collect();
+            let listing = self.fake.open_orders(t);
+            async move { Ok(listing.await?.into_iter().chain(lagging).collect()) }
+        }
+        fn cancel_many(&self, ids: &[String]) -> impl Future<Output = Result<Vec<String>>> + Send {
+            let again: Vec<String> = {
+                let open = self.fake.open.lock().unwrap();
+                let mut cancelled = self.cancelled.lock().unwrap();
+                let again = ids.iter().filter(|id| cancelled.iter().any(|(_, c)| c == *id)).cloned().collect();
+                for (token, listed) in open.iter() {
+                    cancelled.extend(listed.iter().filter(|id| ids.contains(id)).map(|id| (token.clone(), id.clone())));
+                }
+                again
+            };
+            let call = self.fake.cancel_many(ids);
+            async move {
+                call.await?;
+                Ok(again)
+            }
+        }
+    }
+
+    /// Polymarket's listing can lag a cancel: shutdown cancels an order, it is
+    /// confirmed gone, and the sweep's listing still shows it. Cancelled again,
+    /// the unclear answer made shutdown report it not confirmed gone. An order
+    /// confirmed cancelled is not cancelled again.
+    #[tokio::test(start_paused = true)]
+    async fn an_order_cancelled_once_is_not_cancelled_again_by_the_sweep() {
+        let mut b = leg("b", dec!(0.01));
+        b.token_id = OTHER_TOKEN.into();
+        let e = env(vec![leg("a", dec!(0.01)), b]);
+        let (fake, take) = a_post_out(&e).await;
+        fake.open.lock().unwrap().insert(OTHER_TOKEN.into(), vec!["0xresting".into()]);
+        let resting = OrderStatus::Live { order_id: "0xresting".into(), price: dec!(0.2) };
+        e.state.write().await.order_status.insert("b".into(), resting);
+        let api = Arc::new(LaggingListing { fake: Arc::clone(&fake), cancelled: Mutex::new(Vec::new()) });
+        let shutdown = tokio::spawn({
+            let (state, api, alerter) = (Arc::clone(&e.state), Arc::clone(&api), Arc::clone(&e.alerter));
+            async move {
+                let (stop_tx, _stop_rx) = watch::channel(false);
+                super::shut_down(&state, &*api, &alerter, &stop_tx).await;
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        take.notify_one(); // a's order lands during the wait
+        shutdown.await.unwrap();
+        let sent = fake.bulk_cancelled.lock().unwrap().clone();
+        assert_eq!(sent, vec!["0xresting".to_string(), "0xorder-1".to_string()], "a confirmed cancel sent again");
+        let alerts = alerts(&e);
+        assert!(!alerts.contains("couldn't confirm") && !alerts.contains("not confirmed"), "{alerts:?}");
+    }
+
     /// Unchanged: with no placement call out shutdown doesn't wait, and one
     /// that ends within 5 s is waited for as before. The orders tracked are
     /// cancelled, then the sweep cancels any other order on the market, and
