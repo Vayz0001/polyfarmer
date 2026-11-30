@@ -125,6 +125,9 @@ anything may change between releases.
 - **Start never gives a new leg an id another leg already has.** Leg ids are made from the time and random letters, and
   Start didn't check them, so in a rare clash two legs could share one id (one order status, and Remove, Pause or
   Resume acting on the wrong leg). A new leg whose id is taken now gets a fresh one.
+- **Overview, Markets and a leg's Edit drawer no longer fail to load on absurd saved values.** A hand-edited
+  `markets.json` with a distance, tick or auto-pause limit far out of range broke those pages. The value now shows as a
+  dash (or an empty field in Edit) and the share estimate is left out.
 
 ## [0.1.1] - 2026-11-27
 

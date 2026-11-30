@@ -41,16 +41,27 @@ pub(super) fn cents(p: Decimal) -> String {
     format!("{:.1}", p * dec!(100))
 }
 
+/// [`cents`] for a saved value that may be out of range (a hand-edited
+/// markets.json): `None` when it is too large to show.
+fn checked_cents(p: Decimal) -> Option<String> {
+    p.checked_mul(dec!(100)).map(|c| format!("{c:.1}"))
+}
+
 /// "Auto-pauses if the best bid reaches 26.0¢ or 36.0¢": the limit either way
-/// from the reference it is measured from (if known).
+/// from the reference it is measured from (if known). Names no price when a
+/// saved value is too large to show.
 fn auto_pause_title(limit: Decimal, reference: Option<Decimal>) -> String {
-    match reference {
-        Some(r) if r - limit > dec!(0) => {
-            format!("Auto-pauses if the best bid reaches {}¢ or {}¢", cents(r - limit), cents(r + limit))
-        }
-        Some(r) => format!("Auto-pauses if the best bid reaches {}¢", cents(r + limit)),
-        None => format!("Auto-pauses if the best bid moves {}¢ either way", cents(limit)),
-    }
+    let title = match reference {
+        Some(r) => r.checked_sub(limit).zip(r.checked_add(limit)).and_then(|(lo, hi)| {
+            if lo > dec!(0) {
+                Some(format!("Auto-pauses if the best bid reaches {}¢ or {}¢", checked_cents(lo)?, checked_cents(hi)?))
+            } else {
+                Some(format!("Auto-pauses if the best bid reaches {}¢", checked_cents(hi)?))
+            }
+        }),
+        None => checked_cents(limit).map(|l| format!("Auto-pauses if the best bid moves {l}¢ either way")),
+    };
+    title.unwrap_or_else(|| "Auto-pause is on, but its saved limit is too large to show.".to_string())
 }
 
 /// Weight in [0, 1] → rounded whole percent ("53%"). Decimal's `{:.0}`
@@ -328,12 +339,20 @@ fn with_pair_wait(mut row: LegRow, wait: Option<PairWait>) -> LegRow {
 /// (`Executor::shares_from_usd`: size / price, 2dp). Uses the live order's
 /// price when there is one; otherwise estimates the next bid from the book
 /// (best bid − distance, snapped down to a tick) and prefixes "~". `None`
-/// (no count shown) without a usable price or when the size is too large to
-/// divide by it.
+/// (no count shown) without a usable price or when the saved values are too
+/// large to compute it.
 fn shares_label(c: &MarketConfig, live_price: Option<Decimal>, best_bid: Option<Decimal>) -> Option<String> {
     let (price, estimated) = match (live_price, best_bid) {
         (Some(p), _) => (p, false),
-        (None, Some(bb)) => (crate::engine::orderbook::TokenBook::snap_to_tick(bb - c.distance, c.tick_size), true),
+        (None, Some(bb)) => {
+            let raw = bb.checked_sub(c.distance)?;
+            // `snap_to_tick` divides by the tick unchecked; a zero tick it
+            // returns as is.
+            if c.tick_size != dec!(0) {
+                raw.checked_div(c.tick_size)?;
+            }
+            (crate::engine::orderbook::TokenBook::snap_to_tick(raw, c.tick_size), true)
+        }
         _ => return None,
     };
     if price <= dec!(0) {
@@ -415,13 +434,16 @@ fn leg_row(
         scoring: is_scoring,
         // A no-break space keeps "below bid" together, so a narrow column
         // wraps as "1.0¢ / below bid" rather than three lines.
-        peg: format!("{}¢ below\u{a0}bid", cents(c.distance)),
+        peg: checked_cents(c.distance).map_or_else(|| "—".to_string(), |d| format!("{d}¢ below\u{a0}bid")),
         size: usd(c.order_size),
         shares: shares_label(c, live.as_ref().map(|(_, p)| *p), top.and_then(|(b, _)| *b)),
         min_depth: if c.min_depth_between > dec!(0) { usd(c.min_depth_between) } else { "—".to_string() },
         expires: until(c.expires_at),
         expires_title: c.expires_at.format("%b %-d, %Y %H:%M UTC").to_string(),
-        auto_pause: c.max_volatility.map(|v| (format!("{}¢", cents(v)), auto_pause_title(v, c.benchmark_bid))),
+        auto_pause: c.max_volatility.map(|v| {
+            let limit = checked_cents(v).map_or_else(|| "—".to_string(), |l| format!("{l}¢"));
+            (limit, auto_pause_title(v, c.benchmark_bid))
+        }),
         token_id: c.token_id.clone(),
         mid_value: mid,
         raw_weight,
@@ -904,6 +926,79 @@ mod tests {
         let fits = MarketConfig { order_size: Decimal::from_i128_with_scale(10_i128.pow(27), 0), ..c };
         let row = leg_row(&fits, 0, None, Some(&top), Some(dec!(4)), &HashMap::new());
         assert_eq!(row.shares.as_deref(), Some("~10000000000000000000000000000 shares"));
+    }
+
+    /// A paused leg with sensible values, a book (best bid 12c) and an
+    /// auto-pause limit, for the absurd-value tests to vary.
+    fn absurd_base() -> MarketConfig {
+        MarketConfig {
+            id: "y".into(),
+            url: String::new(),
+            label: String::new(),
+            condition_id: "0xabc".into(),
+            token_id: "yes".into(),
+            token_label: String::new(),
+            tick_size: dec!(0.01),
+            distance: dec!(0.02),
+            min_depth_between: dec!(0),
+            order_size: dec!(100),
+            expires_at: Utc::now() + chrono::Duration::days(1),
+            paused: true,
+            benchmark_bid: Some(dec!(0.5)),
+            max_volatility: Some(dec!(0.05)),
+        }
+    }
+
+    fn absurd_row(c: &MarketConfig) -> LegRow {
+        let top = (Some(dec!(0.12)), Some(dec!(0.14)));
+        leg_row(c, 0, None, Some(&top), Some(dec!(4)), &HashMap::new())
+    }
+
+    fn big(exp: u32) -> Decimal {
+        Decimal::from_i128_with_scale(10_i128.pow(exp), 0)
+    }
+
+    #[test]
+    fn a_leg_with_sensible_values_renders_peg_shares_and_auto_pause_as_before() {
+        let row = absurd_row(&absurd_base());
+        assert_eq!(row.peg, "2.0¢ below\u{a0}bid");
+        assert_eq!(row.shares.as_deref(), Some("~1000 shares"));
+        assert_eq!(
+            row.auto_pause,
+            Some(("5.0¢".to_string(), "Auto-pauses if the best bid reaches 45.0¢ or 55.0¢".to_string()))
+        );
+    }
+
+    /// Hand-edited values the forms never produce still render a row: what
+    /// can't be shown is a dash or left out, never a panic or a wrong number.
+    #[test]
+    fn a_leg_with_a_distance_too_large_to_show_renders_a_dash() {
+        for distance in [big(27), -big(27)] {
+            let row = absurd_row(&MarketConfig { distance, ..absurd_base() });
+            assert_eq!((row.status_label, row.peg.as_str()), ("Paused", "—"), "{distance}");
+        }
+    }
+
+    #[test]
+    fn a_leg_whose_next_bid_is_too_large_to_snap_shows_no_share_count() {
+        // (best bid - distance) / tick is past Decimal::MAX.
+        for (distance, tick_size) in [(-big(25), dec!(0.0001)), (dec!(-10), Decimal::new(1, 28))] {
+            let row = absurd_row(&MarketConfig { distance, tick_size, ..absurd_base() });
+            assert_eq!((row.status_label, row.shares), ("Paused", None), "{distance} / {tick_size}");
+        }
+    }
+
+    #[test]
+    fn an_auto_pause_limit_too_large_to_show_renders_a_dash_and_no_prices() {
+        let row = absurd_row(&MarketConfig { max_volatility: Some(big(27)), ..absurd_base() });
+        let (v, title) = row.auto_pause.unwrap_or_default();
+        assert_eq!(v, "—");
+        assert!(title.starts_with("Auto-pause") && !title.chars().any(|ch| ch.is_ascii_digit()), "{title}");
+        // A benchmark too large to show names no trigger prices either.
+        let row = absurd_row(&MarketConfig { benchmark_bid: Some(big(27)), ..absurd_base() });
+        let (v, title) = row.auto_pause.unwrap_or_default();
+        assert_eq!(v, "5.0¢");
+        assert!(title.starts_with("Auto-pause") && !title.chars().any(|ch| ch.is_ascii_digit()), "{title}");
     }
 
     #[test]
