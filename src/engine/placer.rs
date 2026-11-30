@@ -1262,6 +1262,93 @@ mod tests {
         assert_eq!(attempt(&e, &api, "a", dec!(0.21), later).await, Some(Outcome::Placed));
     }
 
+    /// Starts an open-orders check on the token whose listing is taken now
+    /// and whose reply is held until the returned gate is notified.
+    async fn check_with_the_listing_held(
+        e: &Env,
+        api: &Arc<Fake>,
+    ) -> (tokio::task::JoinHandle<usize>, Arc<tokio::sync::Notify>) {
+        let list = Arc::new(tokio::sync::Notify::new());
+        *api.list_gate.lock().unwrap() = Some(Arc::clone(&list));
+        let check = tokio::spawn({
+            let (api, state, alerter) = (Arc::clone(api), Arc::clone(&e.state), Arc::clone(&e.alerter));
+            async move { reconcile(&*api, &state, &alerter, TOKEN).await }
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!check.is_finished(), "the listing is taken, its reply held");
+        *api.list_gate.lock().unwrap() = None;
+        (check, list)
+    }
+
+    /// A routine check lists the market (nothing open) and its reply is slow.
+    /// Meanwhile leg a's placement times out, and its order lands after that
+    /// listing. The older listing must not clear the newer mark: leg b stays
+    /// blocked until a check that began after the unclear placement settles
+    /// it, and that check cancels the order.
+    #[tokio::test(start_paused = true)]
+    async fn an_older_listing_does_not_clear_a_newer_unclear_placement() {
+        let e = env_with_book(vec![leg("a", dec!(0.01)), leg("b", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        let (check, list) = check_with_the_listing_held(&e, &api).await;
+        api.script(Err("placing the order timed out after 15s"));
+        assert_eq!(attempt(&e, &api, "a", dec!(0.21), Instant::now()).await, Some(Outcome::Outage { tries: 1 }));
+        api.open.lock().unwrap().insert(TOKEN.into(), vec!["landed-anyway".into()]);
+        list.notify_one();
+        assert_eq!(check.await.unwrap(), 0, "its listing was from before the order");
+        assert!(e.state.read().await.reconcile_tokens.contains(TOKEN), "the newer mark is kept");
+        assert_eq!(attempt(&e, &api, "b", dec!(0.21), Instant::now()).await, None, "b stays blocked");
+        // The check the unclear placement scheduled began after it: it settles it.
+        tokio::time::sleep(RECONCILE_AFTER_UNCLEAR + Duration::from_millis(50)).await;
+        assert_eq!(*api.bulk_cancelled.lock().unwrap(), vec!["landed-anyway".to_string()]);
+        assert!(e.state.read().await.reconcile_tokens.is_empty());
+        assert_eq!(attempt(&e, &api, "b", dec!(0.21), Instant::now()).await, Some(Outcome::Placed));
+    }
+
+    /// The same with the market already marked when the check began: leg a
+    /// was released (a reconnect) while its POST was out, and that POST times
+    /// out during the listing. That is a newer unclear placement than the one
+    /// the check began after, and the older listing must not clear it either.
+    #[tokio::test(start_paused = true)]
+    async fn an_older_listing_does_not_clear_a_mark_renewed_during_it() {
+        let e = env_with_book(vec![leg("a", dec!(0.01)), leg("b", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        api.script(Err("placing the order timed out after 15s"));
+        let accept = Arc::new(tokio::sync::Notify::new());
+        *api.accept_gate.lock().unwrap() = Some(Arc::clone(&accept));
+        let a1 = begin_place(&mut *e.state.write().await, "a", dec!(0.21), Instant::now()).unwrap();
+        let post = tokio::spawn(run_place(
+            Arc::clone(&api),
+            Arc::clone(&e.state),
+            Arc::clone(&e.alerter),
+            "a".into(),
+            a1,
+            TOKEN.into(),
+            dec!(150),
+            dec!(0.21),
+            dec!(0.01),
+        ));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!post.is_finished(), "a's POST is out");
+        *api.accept_gate.lock().unwrap() = None;
+        {
+            let mut s = e.state.write().await;
+            s.order_status.insert("a".into(), OrderStatus::Idle);
+            s.reconcile_tokens.insert(TOKEN.into()); // an earlier placement there went unclear
+        }
+        let (check, list) = check_with_the_listing_held(&e, &api).await;
+        accept.notify_one();
+        assert_eq!(post.await.unwrap(), Outcome::Superseded);
+        api.open.lock().unwrap().insert(TOKEN.into(), vec!["landed-anyway".into()]);
+        list.notify_one();
+        assert_eq!(check.await.unwrap(), 0, "its listing was from before the order");
+        assert!(e.state.read().await.reconcile_tokens.contains(TOKEN), "the renewed mark is kept");
+        assert_eq!(attempt(&e, &api, "b", dec!(0.21), Instant::now()).await, None, "b stays blocked");
+        tokio::time::sleep(RECONCILE_AFTER_UNCLEAR + Duration::from_millis(50)).await;
+        assert_eq!(*api.bulk_cancelled.lock().unwrap(), vec!["landed-anyway".to_string()]);
+        assert!(e.state.read().await.reconcile_tokens.is_empty());
+        assert_eq!(attempt(&e, &api, "b", dec!(0.21), Instant::now()).await, Some(Outcome::Placed));
+    }
+
     #[test]
     fn outages_and_rejections_are_told_apart() {
         for t in [
