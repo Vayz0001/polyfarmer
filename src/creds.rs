@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use chacha20poly1305::aead::Aead;
 use chacha20poly1305::{ChaCha20Poly1305, Key, KeyInit, Nonce};
-use eyre::{eyre, Result};
+use eyre::{eyre, Result, WrapErr};
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use rand::{RngExt, TryRng};
@@ -208,7 +208,7 @@ impl CredentialStore {
         if !self.master_path().exists() {
             // A fresh key could never decrypt the saved wallet; writing one would
             // turn a missing file into an unexplained decrypt error later.
-            if self.has_wallet() {
+            if self.wallet_exists()? {
                 return Err(eyre!(
                     "master.key is missing but wallet.enc exists in {}. Restore master.key from the same backup \
                      as wallet.enc, or delete wallet.enc and enter the wallet again in Settings.",
@@ -302,8 +302,16 @@ impl CredentialStore {
 
     // ── wallet credentials ──────────────────────────────────────────────────────
 
+    /// Whether a wallet may be saved: false only when wallet.enc is known to be
+    /// absent. If that can't be checked (e.g. no permission to look in the data
+    /// dir) a wallet may be there, and `load_wallet` reports the error.
     pub fn has_wallet(&self) -> bool {
-        self.wallet_path().exists()
+        !matches!(self.wallet_exists(), Ok(false))
+    }
+
+    fn wallet_exists(&self) -> Result<bool> {
+        let path = self.wallet_path();
+        path.try_exists().wrap_err_with(|| format!("can't check whether {} exists", path.display()))
     }
 
     /// Encrypt and store the wallet credentials.
@@ -320,7 +328,7 @@ impl CredentialStore {
 
     /// Load and decrypt the wallet credentials, if configured.
     pub fn load_wallet(&self) -> Result<Option<WalletCreds>> {
-        if !self.has_wallet() {
+        if !self.wallet_exists()? {
             return Ok(None);
         }
         let blob = fs::read(self.wallet_path())?;
@@ -573,5 +581,46 @@ mod tests {
         assert_eq!(fs::read(dir.join("wallet.enc")).unwrap(), wallet_before, "wallet.enc is untouched");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_wallet_file_is_no_wallet() {
+        let dir = temp_dir();
+        let store = CredentialStore::open(&dir).unwrap();
+        assert!(!store.has_wallet());
+        assert!(store.load_wallet().unwrap().is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Without search permission on the data dir, whether wallet.enc exists
+    /// can't be told. That is not "no wallet": the engine must report it
+    /// instead of waiting for a wallet, and Remove must wait as it does with a
+    /// wallet saved.
+    #[cfg(unix)]
+    #[test]
+    fn a_wallet_that_cannot_be_checked_is_not_no_wallet() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir();
+        let store = CredentialStore::open(&dir).unwrap();
+        store.set_wallet("0xprivkey", "0xWalletAddr").unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o600)).unwrap();
+        if dir.join("wallet.enc").try_exists().is_ok() {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let _ = fs::remove_dir_all(&dir);
+            eprintln!("skipped: permissions aren't enforced for this user (root?)");
+            return;
+        }
+
+        let has_wallet = store.has_wallet();
+        let loaded = store.load_wallet().map(|w| w.is_some());
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(
+            has_wallet && loaded.is_err(),
+            "may hold a wallet, and loading it is an error: has_wallet {has_wallet}, load_wallet {loaded:?}"
+        );
+        let Err(e) = loaded else { return };
+        assert!(format!("{e:#}").contains("wallet.enc"), "names the file: {e:#}");
     }
 }

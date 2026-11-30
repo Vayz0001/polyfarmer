@@ -2832,6 +2832,44 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    mod startup_check {
+        use std::sync::Arc;
+
+        use rust_decimal_macros::dec;
+
+        use super::super::startup_check_pending;
+        use crate::creds::CredentialStore;
+        use crate::engine::test_support::{env, leg};
+        use crate::web::WebState;
+
+        /// Before the startup check (AwaitingWallet), Remove waits whenever a
+        /// wallet may be saved, including one whose file can't be checked, and
+        /// goes ahead only when there is surely none.
+        #[tokio::test]
+        async fn remove_waits_when_the_wallet_cannot_be_checked() {
+            use std::os::unix::fs::PermissionsExt;
+            let e = env(vec![leg("a", dec!(0.01))]);
+            let data = e.dir.join("data");
+            let state = WebState::new(Arc::new(CredentialStore::open(&data).unwrap()), Arc::clone(&e.state));
+            assert!(!startup_check_pending(&state, "a").await, "no wallet saved");
+
+            state.store.set_wallet("0xprivkey", "0xWalletAddr").unwrap();
+            assert!(startup_check_pending(&state, "a").await, "a wallet saved");
+
+            std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let checkable = data.join("wallet.enc").try_exists().is_ok();
+            let pending = startup_check_pending(&state, "a").await;
+            std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let _ = std::fs::remove_dir_all(&e.dir);
+            if checkable {
+                eprintln!("skipped: permissions aren't enforced for this user (root?)");
+                return;
+            }
+            assert!(pending, "a wallet that can't be checked may be saved");
+        }
+    }
+
     mod remove {
         use std::sync::Arc;
         use std::time::Duration;
