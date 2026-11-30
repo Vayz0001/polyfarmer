@@ -116,6 +116,10 @@ anything may change between releases.
   hold an order size above $1,000,000 or a tick size finer than 0.0001 (Polymarket's finest), values too large or too
   fine for the bot's arithmetic. Such a leg now loads paused with the reason; Edit can fix the size, and a leg with a
   bad tick has to be removed and added again.
+- **A wallet file the bot can't check no longer counts as "no wallet".** If the data folder couldn't be read (for
+  example, a permission problem), the bot treated the wallet as missing: it waited for a wallet instead of reporting the
+  error, and Remove didn't wait for the startup check. It now reports the error, and Remove waits as it does with a
+  wallet saved. A wallet that really isn't there is handled as before.
 
 ## [0.1.1] - 2026-11-27
 
