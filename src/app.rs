@@ -1556,6 +1556,98 @@ mod shutdown_tests {
         }
     }
 
+    /// As above, on three markets whose listings each take 7 s (inside the
+    /// executor's 10 s limit). The sweep listed them all before its one
+    /// cancel and its 20 s ran out first, so the order was never cancelled
+    /// again. It is now cancelled by id before the sweep lists anything.
+    #[tokio::test(start_paused = true)]
+    async fn an_unconfirmed_order_is_cancelled_again_before_slow_listings_use_up_the_sweep() {
+        let (mut b, mut c) = (leg("b", dec!(0.01)), leg("c", dec!(0.01)));
+        (b.token_id, c.token_id) = (OTHER_TOKEN.into(), "third-token".into());
+        let e = env(vec![leg("a", dec!(0.01)), b, c]);
+        let fake = exchange();
+        let order_id = fake.place_buy(TOKEN, dec!(0.2), dec!(750)).await.unwrap();
+        e.state.write().await.order_status.insert("a".into(), OrderStatus::Live { order_id, price: dec!(0.2) });
+        let listing = Arc::new(Notify::new());
+        *fake.list_gate.lock().unwrap() = Some(Arc::clone(&listing));
+        let slow_listings = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(7)).await;
+                listing.notify_one(); // one listing answers every 7 s
+            }
+        });
+        let api = Arc::new(SlowToList { fake: Arc::clone(&fake), first: Mutex::new(Some(FirstCancel::Fails)) });
+        tokio::time::timeout(Duration::from_secs(60), shut_down(&e, &api)).await.unwrap().unwrap();
+        slow_listings.abort();
+        assert_eq!(*fake.bulk_cancelled.lock().unwrap(), vec![FIRST_ORDER.to_string()], "not cancelled again");
+        assert!(fake.open.lock().unwrap().get(TOKEN).is_none_or(|ids| ids.is_empty()), "left on the book");
+    }
+
+    /// Polymarket takes leg a's order and the reply comes in just as the stop
+    /// does: the write that records it Live queues right behind shutdown's.
+    /// Leg b's POST is still out. Shutdown read the orders held in that same
+    /// write, saw a still placing, and cancelled its order only after b's
+    /// placement. It reads them after the stop again, and cancels it at once.
+    #[tokio::test(start_paused = true)]
+    async fn an_order_recorded_live_just_behind_the_stop_is_cancelled_at_once() {
+        let mut b = leg("b", dec!(0.01));
+        b.token_id = OTHER_TOKEN.into();
+        let e = env(vec![leg("a", dec!(0.01)), b]);
+        let (api, take) = a_post_out(&e).await;
+        let reply = Arc::new(Notify::new());
+        *api.place_gate.lock().unwrap() = Some(Arc::clone(&reply));
+        take.notify_one(); // Polymarket takes a's order; the reply is held
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        // b quotes 20¢ on its own market; its POST waits before Polymarket takes it.
+        let mut book = TokenBook { best_bid: Some(dec!(0.23)), best_ask: Some(dec!(0.24)), ..Default::default() };
+        book.bids.insert(dec!(0.23), dec!(3000));
+        e.state.write().await.books.insert(OTHER_TOKEN.into(), book);
+        let place_b = Decision {
+            config_id: "b".into(),
+            action: QuoteAction::Place { price: dec!(0.2) },
+            token_id: OTHER_TOKEN.into(),
+            tick_size: dec!(0.01),
+        };
+        runner::execute(vec![place_b], &api, &e.state, &e.alerter, &Arc::new(Notify::new())).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let held = e.state.read().await; // shutdown's write, then a's, queue behind this
+        let shutdown = shut_down(&e, &api);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        reply.notify_one(); // a's reply comes in
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        drop(held);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let sent = api.bulk_cancelled.lock().unwrap().clone();
+        assert_eq!(sent, vec![FIRST_ORDER.to_string()], "not cancelled while b's POST is out");
+        tokio::time::timeout(Duration::from_secs(60), shutdown).await.unwrap().unwrap();
+    }
+
+    /// An order of ours rests on a market no leg farms at the stop (its leg
+    /// was removed while its POST went unclear). During the settle wait a leg
+    /// on that market is added again. The sweep listed only the markets
+    /// farmed at the stop and left the order; it lists those added since too.
+    #[tokio::test(start_paused = true)]
+    async fn a_market_added_during_shutdown_is_still_swept() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let (api, take) = a_post_out(&e).await;
+        api.open.lock().unwrap().insert(OTHER_TOKEN.into(), vec!["0xold".into()]);
+        let shutdown = shut_down(&e, &api);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!shutdown.is_finished(), "waits for a's POST");
+        {
+            // What Add does: the leg is farmed at once.
+            let mut b = leg("b", dec!(0.01));
+            b.token_id = OTHER_TOKEN.into();
+            let mut s = e.state.write().await;
+            s.order_status.insert("b".into(), OrderStatus::Idle);
+            s.configs.push(b);
+        }
+        take.notify_one(); // a's order lands during the wait
+        tokio::time::timeout(Duration::from_secs(60), shutdown).await.unwrap().unwrap();
+        assert!(api.open.lock().unwrap().get(OTHER_TOKEN).is_none_or(|ids| ids.is_empty()), "left on the book");
+        assert_eq!(*api.bulk_cancelled.lock().unwrap(), vec![FIRST_ORDER.to_string(), "0xold".to_string()]);
+    }
+
     /// Unchanged: with no placement call out shutdown doesn't wait, and one
     /// that ends within 5 s is waited for as before. The orders tracked are
     /// cancelled, then the sweep cancels any other order on the market, and
