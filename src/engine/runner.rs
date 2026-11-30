@@ -1603,9 +1603,10 @@ mod tests {
     /// a's $500 order rests at 49¢ (1020.41 shares, $500.0009), the whole of
     /// that level: nobody else bids there. b (48¢) needs $400 ahead and only
     /// $100 of others at 50¢ is. An Edit takes a down to $50: it saves the
-    /// size, then settles a's order (`web::markets`), and b can decide in
-    /// between. a's order is still the one sent: b holds then, and on through
-    /// the settle and the confirmed cancel while the feed still shows it.
+    /// size and settles a's order under one lock (`web::markets`). b is
+    /// decided at each step, the new size saved with a's order still as sent,
+    /// then that order being cancelled, then confirmed gone while the feed
+    /// still shows it, and holds at each: a's order counts at what was sent.
     async fn an_edit_down_never_makes_our_order_depth(at: AOrder) {
         let (e, api, n) = a_and_b(dec!(500), dec!(0.50), dec!(100), dec!(400));
         let sent = place_a(&e, &api, &n, at).await;

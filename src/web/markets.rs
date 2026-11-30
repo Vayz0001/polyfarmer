@@ -1874,13 +1874,13 @@ pub async fn edit_submit(
 
     let values = EditValues { order_size, distance, min_depth, max_volatility, expires_at, new_benchmark };
     let committed = commit_edit(&mut *state.engine.write().await, &id, &leg, &values);
-    let requote_order = match committed {
-        Ok(requote) => requote,
+    let claimed = match committed {
+        Ok(claimed) => claimed,
         Err(e) => return fail(e).await,
     };
 
-    if requote_order.is_some() {
-        cancel_leg_order(&state, &id).await;
+    if let Some(order_id) = claimed {
+        cancel_claimed(&state, &id, &order_id).await;
     }
     state.quote_nudge.notify_one();
 
@@ -1904,9 +1904,13 @@ const EDIT_STALE: &str = "This leg changed while you were editing — reload and
 
 /// The commit of an Edit, under the engine's write lock: apply `v` to leg `id`,
 /// validate and save, or change nothing and say why. `snapshot` is the leg as
-/// the Edit read it before the lock. `Some(())` when the order's size or
-/// distance changed, so the leg's order must be settled.
-fn commit_edit(s: &mut AppState, id: &str, snapshot: &MarketConfig, v: &EditValues) -> Result<Option<()>, String> {
+/// the Edit read it before the lock. When the order's size or distance
+/// changed, the leg's order is settled under the same lock
+/// (`placer::settle_unplaced`), so no placement with the old values passes
+/// its last check before sending once the new ones are saved; one already
+/// past that check has its order cancelled when it lands. `Some` is a live
+/// order it claimed for cancelling.
+fn commit_edit(s: &mut AppState, id: &str, snapshot: &MarketConfig, v: &EditValues) -> Result<Option<String>, String> {
     let Some(cfg) = s.configs.iter_mut().find(|c| c.id == id) else {
         return Err("This market leg no longer exists.".into());
     };
@@ -1933,16 +1937,15 @@ fn commit_edit(s: &mut AppState, id: &str, snapshot: &MarketConfig, v: &EditValu
         return Err(e);
     }
     let quote_changed = old.order_size != v.order_size || old.distance != v.distance;
-    // Size or distance changed: settle whatever the leg holds once saved — a
-    // live order, or one still being placed with the old settings.
-    let requote = quote_changed.then_some(());
     if let Err(e) = save_configs(s) {
         if let Some(cfg) = s.configs.iter_mut().find(|c| c.id == id) {
             *cfg = old;
         }
         return Err(format!("Failed to save markets.json: {e}"));
     }
-    Ok(requote)
+    // Size or distance changed: settle whatever the leg holds once saved — a
+    // live order, or one still being placed with the old settings.
+    Ok(if quote_changed { crate::engine::placer::settle_unplaced(s, id) } else { None })
 }
 
 // ── Remove / pause / resume ─────────────────────────────────────────────────
@@ -1965,24 +1968,10 @@ async fn reply(state: &WebState, session: &Session, view: &str, flash: Option<St
     }
 }
 
-/// Cancel whatever order the leg holds *now* and return it to Idle once
-/// confirmed off the book. Read under the lock at this moment, not earlier: the
-/// caller saved `markets.json` in between, and the engine may have replaced the
-/// order meanwhile — that newer order is the one to cancel, and overwriting it
-/// would leave it resting untracked. A placement still in flight is called off
-/// (it sends nothing, or, if already past its last check before sending, its
-/// order is cancelled when it lands). Unconfirmed cancels stay `Cancelling`;
-/// the engine's 30s timer retries them (`placer::confirm_stuck_cancel`).
-async fn cancel_leg_order(state: &WebState, id: &str) {
-    let Some(order_id) = crate::engine::placer::settle_unplaced(&mut *state.engine.write().await, id) else {
-        return;
-    };
-    cancel_claimed(state, id, &order_id).await;
-}
-
 /// Cancel `order_id`, which leg `id` holds as `Cancelling` (claimed by
 /// `placer::settle_unplaced`), and return the leg to Idle once confirmed off
-/// the book, if it still holds that cancel.
+/// the book, if it still holds that cancel. Unconfirmed cancels stay
+/// `Cancelling`; the engine's 30s timer retries them (`placer::confirm_stuck_cancel`).
 async fn cancel_claimed(state: &WebState, id: &str, order_id: &str) {
     if let Some((executor, _)) = state.engine_handle.get().await {
         let confirmed = executor.cancel_order_verified(order_id).await.unwrap_or(false);
@@ -3247,6 +3236,37 @@ mod tests {
             assert!(
                 matches!(s.order_status.get("a"), Some(OrderStatus::Cancelling { order_id, .. }) if order_id == "0xorder-1")
             );
+        }
+
+        /// a's placement has claimed the leg and Polymarket answers its tick
+        /// read slowly. The read ends while an Edit to $100 is saving (under
+        /// the engine's lock), so the placement's last check before sending
+        /// waits for that lock. The new size is saved by the time it runs:
+        /// the old $150 order must not be sent.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_edit_saved_during_a_tick_read_sends_no_old_order() {
+            let (e, state, api) = farming_a();
+            let tick = Arc::new(Notify::new());
+            *api.tick_gate.lock().unwrap() = Some(Arc::clone(&tick));
+            quote_pass(&e, &api).await;
+            let started = tokio::time::timeout(Duration::from_secs(5), api.tick_entered.notified()).await;
+            assert!(started.is_ok(), "no tick read reached the gate within 5 s: the placement never started");
+            *api.tick_gate.lock().unwrap() = None;
+            let writer: crate::storage::MarketsWriter = Arc::new(move |path, configs| {
+                tick.notify_one();
+                // Blocks the test's thread, not the runtime's workers: the
+                // placement's check reaches the lock while the save holds it.
+                std::thread::sleep(Duration::from_millis(200));
+                crate::storage::save_markets(path, configs)
+            });
+            e.state.write().await.markets_writer = writer;
+            edit_to_100(&state).await;
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let shares = api.placed_shares.lock().unwrap().clone();
+            assert!(shares.is_empty(), "the old order went out after the Edit saved its new size: {shares:?} shares");
+            assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
+            quote_pass(&e, &api).await;
+            assert_eq!(*api.placed_shares.lock().unwrap(), vec![dec!(370.37)], "the new size");
         }
     }
 
