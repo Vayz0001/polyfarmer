@@ -2911,6 +2911,123 @@ mod tests {
         }
     }
 
+    /// What an Edit, a Pause or a group Pause does with a leg's order: claim
+    /// it under the lock that saves the change, then cancel it
+    /// (`cancel_claimed`, here against the fake exchange).
+    mod settle {
+        use rust_decimal_macros::dec;
+
+        use super::super::{commit_edit, save_configs, settle_claimed, EditValues};
+        use crate::engine::placer::settle_unplaced;
+        use crate::engine::test_support::{alerts, env, leg, Env, Fake, TOKEN};
+        use crate::engine::ws_manager::PlacedOrder;
+        use crate::types::{MarketConfig, OrderStatus};
+
+        /// Legs `ids`, each holding a live order "o-{id}" at 40¢ that the engine placed.
+        async fn live(ids: &[&str]) -> Env {
+            let e = env(ids.iter().map(|id| leg(id, dec!(0.01))).collect());
+            let mut s = e.state.write().await;
+            for id in ids {
+                let order = format!("o-{id}");
+                s.order_status.insert(id.to_string(), OrderStatus::Live { order_id: order.clone(), price: dec!(0.4) });
+                let placed =
+                    PlacedOrder { token_id: TOKEN.into(), price: dec!(0.4), usd: dec!(150), released_at: None };
+                s.placed_orders.insert(order, placed);
+            }
+            drop(s);
+            e
+        }
+
+        /// An Edit of leg a's size to $100, committed as `edit_submit` does:
+        /// saved, and its order claimed.
+        async fn edit_size(e: &Env) -> String {
+            let mut s = e.state.write().await;
+            let was = s.configs[0].clone();
+            let values = EditValues {
+                order_size: dec!(100),
+                distance: was.distance,
+                min_depth: was.min_depth_between,
+                max_volatility: was.max_volatility,
+                expires_at: None,
+                new_benchmark: None,
+            };
+            commit_edit(&mut s, "a", &was, &values).unwrap().unwrap()
+        }
+
+        /// A Pause of legs `ids`, as `set_paused` does: paused and saved, then
+        /// each leg's order claimed.
+        async fn pause(e: &Env, ids: &[&str]) -> Vec<(String, String)> {
+            let mut s = e.state.write().await;
+            for c in s.configs.iter_mut().filter(|c| ids.contains(&c.id.as_str())) {
+                c.paused = true;
+            }
+            save_configs(&mut s).unwrap();
+            ids.iter().filter_map(|id| settle_unplaced(&mut s, id).map(|o| (id.to_string(), o))).collect()
+        }
+
+        async fn settle(e: &Env, api: &Fake, id: &str, order_id: &str) {
+            settle_claimed(&e.state, (api, &*e.alerter), id, order_id).await;
+        }
+
+        fn saved(e: &Env) -> Vec<MarketConfig> {
+            serde_json::from_str(&std::fs::read_to_string(e.dir.join("markets.json")).unwrap()).unwrap()
+        }
+
+        /// Unchanged: an Edit's or a group Pause's claimed order confirmed
+        /// cancelled frees each leg; the Edit's values and the pause are kept,
+        /// and nothing is said about a fill.
+        #[tokio::test]
+        async fn a_claimed_order_cancelled_plainly_frees_the_leg() {
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            let e = live(&["a"]).await;
+            let order = edit_size(&e).await;
+            settle(&e, &api, "a", &order).await;
+            let s = e.state.read().await;
+            assert_eq!((s.order_status.get("a"), s.configs[0].paused), (Some(&OrderStatus::Idle), false));
+            drop(s);
+            assert_eq!((saved(&e)[0].order_size, saved(&e)[0].paused), (dec!(100), false));
+            assert!(!alerts(&e).contains("Order filled"));
+
+            let e = live(&["a", "b"]).await;
+            for (id, order) in pause(&e, &["a", "b"]).await {
+                settle(&e, &api, &id, &order).await;
+            }
+            let s = e.state.read().await;
+            for (i, id) in ["a", "b"].into_iter().enumerate() {
+                assert_eq!((s.order_status.get(id), s.configs[i].paused), (Some(&OrderStatus::Idle), true), "{id}");
+            }
+            drop(s);
+            assert!(saved(&e).iter().all(|c| c.paused));
+            assert!(!alerts(&e).contains("Order filled"));
+        }
+
+        /// Unchanged: a claimed cancel not confirmed (still open, or the call
+        /// failed) keeps the leg cancelling for the engine's timer to retry,
+        /// and a confirmation for an order the leg no longer holds changes
+        /// nothing.
+        #[tokio::test]
+        async fn an_unconfirmed_or_stale_settle_leaves_the_leg_as_it_is() {
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            let e = live(&["a"]).await;
+            assert_eq!(pause(&e, &["a"]).await, vec![("a".to_string(), "o-a".to_string())]);
+            api.verify.lock().unwrap().push_back(Ok(false));
+            api.verify.lock().unwrap().push_back(Err("Internal: error sending request".into()));
+            for _ in 0..2 {
+                settle(&e, &api, "a", "o-a").await;
+                let held = e.state.read().await.order_status.get("a").cloned();
+                assert!(
+                    matches!(&held, Some(OrderStatus::Cancelling { order_id, .. }) if order_id == "o-a"),
+                    "{held:?}"
+                );
+            }
+            let newer = OrderStatus::Cancelling { order_id: "o-new".into(), since: std::time::Instant::now() };
+            e.state.write().await.order_status.insert("a".into(), newer.clone());
+            settle(&e, &api, "a", "o-a").await;
+            assert_eq!(e.state.read().await.order_status.get("a"), Some(&newer));
+            assert!(!alerts(&e).contains("Order filled"));
+        }
+    }
+
     #[cfg(unix)]
     mod startup_check {
         use std::sync::Arc;
@@ -2957,7 +3074,7 @@ mod tests {
         use tokio::sync::Notify;
 
         use super::super::{remove_leg, Removal};
-        use crate::engine::test_support::{env, leg, Env, Fake, TOKEN};
+        use crate::engine::test_support::{alerts, env, leg, Env, Fake, TOKEN};
         use crate::types::OrderStatus;
 
         fn live(order_id: &str) -> OrderStatus {
@@ -3076,6 +3193,17 @@ mod tests {
             let s = e.state.read().await;
             assert!(s.configs.is_empty() && !s.order_status.contains_key("a"));
             assert!(!saved(&e).contains("\"id\": \"a\""), "{}", saved(&e));
+        }
+
+        /// Unchanged: a remove whose cancel is confirmed plainly says nothing
+        /// about a fill.
+        #[tokio::test]
+        async fn a_plain_remove_reports_no_fill() {
+            let e = leg_with(live("old")).await;
+            let fake = Fake::new(dec!(0.01), dec!(0.01));
+            let outcome = remove_leg(&e.state, Some((fake.as_ref(), &*e.alerter)), "a").await;
+            assert!(matches!(outcome, Removal::Removed { .. }), "{outcome:?}");
+            assert!(!alerts(&e).contains("Order filled"), "{}", alerts(&e));
         }
 
         /// A pause whose cancel is still unconfirmed left the leg Cancelling:
