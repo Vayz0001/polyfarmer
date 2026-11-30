@@ -1599,6 +1599,52 @@ mod tests {
         }
     }
 
+    /// No's order filled (or was cancelled by hand on Polymarket) while its leg
+    /// still showed it live. Once the order check has confirmed it gone by its
+    /// id (`placer::reconcile`), No is paused until resumed and no longer
+    /// counts as up: Yes's grace clock runs and Yes is pulled after the grace
+    /// period. Before, No stayed Live on an order that no longer existed, and
+    /// Yes rested alone for good. Either leg order.
+    #[tokio::test]
+    async fn a_side_whose_order_vanished_stops_counting_as_up_once_checked() {
+        use crate::engine::test_support::{env, Fake};
+
+        for flip in [false, true] {
+            let mut legs = vec![leg("y", "YES", CID), leg("n", "NO", CID)];
+            if flip {
+                legs.reverse();
+            }
+            let (e, api) = (env(legs), Fake::new(dec!(0.01), dec!(0.01)));
+            {
+                let mut s = e.state.write().await;
+                s.books.insert("YES".into(), book(dec!(0.95), dec!(0.96), dec!(100)));
+                s.books.insert("NO".into(), book(dec!(0.04), dec!(0.05), dec!(100)));
+                live(&mut s, "y", dec!(0.94));
+                live(&mut s, "n", dec!(0.03));
+            }
+            api.open.lock().unwrap().insert("YES".into(), vec!["ord-y".into()]);
+            api.open.lock().unwrap().insert("NO".into(), vec!["ord-n".into()]);
+            let t0 = Instant::now();
+            all(&mut *e.state.write().await, t0);
+            assert!(!e.state.read().await.pair_alone_since.contains_key("y"), "flip {flip}: both up");
+
+            api.take_off_book("ord-n"); // filled
+            placer::reconcile(&*api, &e.state, &e.alerter, "NO").await;
+            let mut s = e.state.write().await;
+            let t1 = t0 + Duration::from_secs(1);
+            let d = all(&mut s, t1);
+            assert!(s.pair_alone_since.contains_key("y"), "flip {flip}: Yes is up alone, No's order is gone");
+            assert_eq!(action_of(&d, "y"), QuoteAction::Hold, "flip {flip}: inside the grace period");
+            assert_eq!((status_of(&s, "n"), cfg(&mut s, "n").paused), (OrderStatus::Idle, true), "flip {flip}");
+            assert_eq!(action_of(&d, "n"), QuoteAction::Hold, "flip {flip}: No waits for a Resume");
+            assert_eq!(
+                action_of(&all(&mut s, t1 + PAIR_GRACE), "y"),
+                QuoteAction::Cancel { order_id: "ord-y".into(), reason: CancelReason::OtherSideDown },
+                "flip {flip}"
+            );
+        }
+    }
+
     /// Unchanged: a healthy pair goes up together and stays up past the grace
     /// period with no clock, back-off or waiting reason, whichever leg comes
     /// first; a re-peg on one side (not a safety pull) still counts as up.

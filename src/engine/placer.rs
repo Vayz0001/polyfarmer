@@ -1431,6 +1431,37 @@ mod tests {
         assert!(s.reconciling.is_empty(), "the check slot is freed");
     }
 
+    /// A leg's order filled (or was cancelled by hand on Polymarket): it is no
+    /// longer listed, and Polymarket confirms it gone by its id. The order
+    /// check frees the leg, pauses it (saved) and says so: the owner resumes
+    /// it when ready. Before, the check only looked for orders no leg
+    /// tracked: the leg stayed Live on an order that no longer existed.
+    #[tokio::test(start_paused = true)]
+    async fn an_order_that_filled_pauses_its_leg_once_the_check_confirms_it_gone() {
+        let e = env_with_book(vec![leg("a", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        *api.keeps_book.lock().unwrap() = true;
+        assert_eq!(attempt(&e, &api, "a", dec!(0.21), Instant::now()).await, Some(Outcome::Placed));
+        api.take_off_book("0xorder-1"); // filled
+        assert_eq!(reconcile(&*api, &e.state, &e.alerter, TOKEN).await, 0, "nothing to cancel");
+        let s = e.state.read().await;
+        assert_eq!((s.order_status.get("a"), s.configs[0].paused), (Some(&OrderStatus::Idle), true));
+        drop(s);
+        let file = std::fs::read_to_string(e.dir.join("markets.json")).unwrap();
+        let saved: Vec<MarketConfig> = serde_json::from_str(&file).unwrap();
+        assert!(saved[0].paused, "the pause is saved");
+        let said = alerts(&e);
+        assert!(said.contains("Order gone · leg a"), "{said}");
+        for words in [
+            "0xorder-1",
+            "filled, or was cancelled outside Polyfarmer",
+            "A fill shows in Positions",
+            "The leg is paused: resume it from Markets when ready",
+        ] {
+            assert!(said.contains(words), "{words:?} in {said}");
+        }
+    }
+
     #[test]
     fn outages_and_rejections_are_told_apart() {
         for t in [

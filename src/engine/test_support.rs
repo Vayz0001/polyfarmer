@@ -138,12 +138,18 @@ impl Fake {
             }
         }
     }
+    /// Takes the order off the book: no longer listed under any market. A
+    /// test calls it for an order that filled or was cancelled by hand on
+    /// Polymarket, with no cancel from the bot.
+    pub(crate) fn take_off_book(&self, order_id: &str) {
+        for ids in self.open.lock().unwrap().values_mut() {
+            ids.retain(|id| id != order_id);
+        }
+    }
     /// With `keeps_book`, a cancelled order leaves the book.
     fn unlist(&self, order_id: &str) {
         if *self.keeps_book.lock().unwrap() {
-            for ids in self.open.lock().unwrap().values_mut() {
-                ids.retain(|id| id != order_id);
-            }
+            self.take_off_book(order_id);
         }
     }
 }
