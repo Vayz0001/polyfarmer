@@ -390,14 +390,17 @@ pub async fn cancel_orphan<A: OrderApi>(api: &A, alerter: &Alerter, order_id: &s
     }
 }
 
-/// Pause a leg after a volatility trigger and save `markets.json` while still
-/// holding the write lock, so the saved list always includes the pause and a
-/// leg removed meanwhile is never brought back by this save. Returns the leg's
-/// label and the save result, or `None` if the leg no longer exists.
+/// Save the pause of a leg whose volatility trip was decided (the decision
+/// step, `pairing::decide`, pauses it under its lock): `markets.json` is
+/// written while still holding the write lock, so the saved list always
+/// includes the pause and a leg removed meanwhile is never brought back by
+/// this save. A leg resumed since is neither paused again nor saved: that
+/// would undo the Resume and the benchmark it restarted. Returns the leg's
+/// label and the save result, or `None` if the leg no longer exists or was
+/// resumed.
 pub async fn auto_pause(state: &RwLock<AppState>, config_id: &str) -> Option<(String, Result<()>)> {
-    let mut s = state.write().await;
-    let cfg = s.configs.iter_mut().find(|c| c.id == config_id)?;
-    cfg.paused = true;
+    let s = state.write().await;
+    let cfg = s.configs.iter().find(|c| c.id == config_id).filter(|c| c.paused)?;
     let label = cfg.label.clone();
     let saved = save_markets(&s.markets_file, &s.configs);
     Some((label, saved))
@@ -2019,6 +2022,7 @@ mod tests {
     #[tokio::test]
     async fn auto_pause_saves_under_the_lock_and_never_brings_back_a_removed_leg() {
         let e = env(vec![leg("a", dec!(0.01)), leg("b", dec!(0.01))]);
+        e.state.write().await.configs[0].paused = true; // as the decision step leaves it, in memory only
         let (label, saved) = auto_pause(&e.state, "a").await.unwrap();
         assert_eq!(label, "leg a");
         assert!(saved.is_ok());
