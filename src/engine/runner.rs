@@ -1714,10 +1714,11 @@ mod tests {
         }
     }
 
-    /// A hand-edited markets.json can hold any size: $1e28 is too large to
-    /// work out in shares at 10¢ (the quotient overflows). That placement
-    /// sends nothing and frees its leg, rather than panicking in the task that
-    /// runs the batch; a normal leg later in the same batch still places.
+    /// A size too large to work out in shares: $1e28 at 10¢ (the quotient
+    /// overflows). A saved leg that large loads paused
+    /// (`MarketConfig::validate`), but should one reach a placement it sends
+    /// nothing and frees its leg, rather than panicking in the task that runs
+    /// the batch; a normal leg later in the same batch still places.
     #[tokio::test]
     async fn a_size_too_large_to_work_out_sends_nothing_and_the_batch_goes_on() {
         let (mut huge, mut a) = (leg("huge", dec!(0.01)), leg("a", dec!(0.01)));

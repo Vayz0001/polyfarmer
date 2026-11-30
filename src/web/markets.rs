@@ -1176,7 +1176,8 @@ fn min_order_shortfall(cfg: &MarketConfig, best_bid: Decimal, min_shares: Decima
         return None;
     }
     let rest = other_side_price(best_bid, cfg.distance, cfg.tick_size)?;
-    // `rest` is above 0, the only price `shares_from_usd` refuses.
+    // `shares_from_usd` refuses a price of 0 or less, or a size too large to
+    // divide by it: `rest` is above 0, and the forms cap the size well below that.
     let shares = Executor::shares_from_usd(cfg.order_size, rest).ok()?;
     if shares >= min_shares {
         return None;
