@@ -7,7 +7,7 @@
   <div class="kpi">
     <div class="k">Resting in orders</div>
     <div class="v">{{ in_orders }}</div>
-    <div class="s">{{ live_legs }} live bid{% if live_legs != 1 %}s{% endif %}</div>
+    <div class="s">{% if cancelling > 0 %}{{ bids }} bid{% if bids != 1 %}s{% endif %}, {{ cancelling }} being cancelled{% else %}{{ bids }} live bid{% if bids != 1 %}s{% endif %}{% endif %}</div>
   </div>
   <div class="kpi">
     <div class="k">Rewards today</div>
