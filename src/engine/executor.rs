@@ -529,13 +529,19 @@ fn next_page(cursor: &str, pages: usize) -> Result<Option<String>> {
     Ok(Some(cursor.to_string()))
 }
 
-/// On startup: fetch and cancel any open orders on the given token_ids, except
+/// On startup: fetch and cancel any open orders on the given token_ids, plus
+/// `maybe_open` whether listed or not (a listing can lag a new order), except
 /// `gone`: orders already confirmed cancelled that a listing which lags may
-/// still show (the shutdown sweep's; none at startup).
+/// still show. Both are the shutdown sweep's; none at startup.
 /// Only touches bot-tracked tokens — manual orders on other markets are untouched.
 /// Through [`OrderApi`], so the shutdown sweep runs against the test fake too.
-pub async fn cancel_orders_for_tokens<A: OrderApi>(api: &A, token_ids: &[String], gone: &[String]) -> Result<()> {
-    if token_ids.is_empty() {
+pub async fn cancel_orders_for_tokens<A: OrderApi>(
+    api: &A,
+    token_ids: &[String],
+    maybe_open: &[String],
+    gone: &[String],
+) -> Result<()> {
+    if token_ids.is_empty() && maybe_open.is_empty() {
         info!("cancel_orders_for_tokens: no tracked tokens, skipping");
         return Ok(());
     }
@@ -555,6 +561,11 @@ pub async fn cancel_orders_for_tokens<A: OrderApi>(api: &A, token_ids: &[String]
     // its old orders may still be resting, and trading beside them is what
     // this check exists to prevent. The caller retries the whole start.
     let (mut all_ids, unlisted) = gather_listings(listings);
+    for id in maybe_open {
+        if !all_ids.contains(id) {
+            all_ids.push(id.clone());
+        }
+    }
     all_ids.retain(|id| !gone.contains(id));
     let open = api.cancel_many(&all_ids).await?;
     if unlisted > 0 {
@@ -677,6 +688,37 @@ mod tests {
         assert_eq!(ids, vec!["a", "b", "c"], "what was found is still cancelled");
         assert_eq!(failed, 1);
         assert_eq!(gather_listings(vec![ok(&[]), ok(&["x"])]), (vec!["x".to_string()], 0));
+    }
+
+    /// The shutdown sweep cancels what the listings show and the orders that
+    /// may still be open, listed or not, each once, and never an order
+    /// confirmed gone. A market that can't be listed doesn't hold those back.
+    /// At startup (no such orders) only what is listed is cancelled.
+    #[tokio::test]
+    async fn the_sweep_cancels_orders_that_may_be_open_listed_or_not_never_one_confirmed_gone() {
+        use crate::engine::test_support::{Fake, TOKEN};
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let tokens = ids(&[TOKEN]);
+
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        api.open.lock().unwrap().insert(TOKEN.into(), ids(&["listed", "gone", "landed-listed"]));
+        let maybe_open = ids(&["landed-listed", "landed-unlisted", "gone"]);
+        cancel_orders_for_tokens(&*api, &tokens, &maybe_open, &ids(&["gone"])).await.unwrap();
+        assert_eq!(*api.bulk_cancelled.lock().unwrap(), ids(&["listed", "landed-listed", "landed-unlisted"]));
+
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        *api.list_fails.lock().unwrap() = true;
+        assert!(cancel_orders_for_tokens(&*api, &tokens, &ids(&["landed"]), &[]).await.is_err());
+        assert_eq!(*api.bulk_cancelled.lock().unwrap(), ids(&["landed"]), "the listing failed");
+
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        cancel_orders_for_tokens(&*api, &[], &ids(&["landed"]), &[]).await.unwrap();
+        assert_eq!(*api.bulk_cancelled.lock().unwrap(), ids(&["landed"]), "no market left to list");
+
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        api.open.lock().unwrap().insert(TOKEN.into(), ids(&["old"]));
+        cancel_orders_for_tokens(&*api, &tokens, &[], &[]).await.unwrap();
+        assert_eq!(*api.bulk_cancelled.lock().unwrap(), ids(&["old"]), "startup");
     }
 
     #[test]
