@@ -983,6 +983,9 @@ mod shutdown_tests {
 
     /// What shutdown says when a placement may still land after it.
     const STILL_OUT: &str = "order placement(s) still in progress";
+    /// What it says when a placement came back unclear and its order may still land.
+    const UNCLEAR: &str = "market(s) where an order placement went unclear";
+    const OTHER_TOKEN: &str = "other-token";
 
     /// A fake exchange that keeps its book: an order is listed from the moment
     /// it is taken until a cancel of it is confirmed.
@@ -1054,6 +1057,58 @@ mod shutdown_tests {
         let (waited, alerts) = (started.elapsed(), alerts(&e));
         assert!(alerts.contains(&format!("1 {STILL_OUT}")), "reported clean after {waited:?}, alerts: {alerts:?}");
         assert!(waited >= Duration::from_secs(15), "gave up after {waited:?}");
+    }
+
+    /// Our side gives up on a POST during the wait (the executor's 15 s
+    /// limit): the call ends and the sweep finds nothing, but Polymarket may
+    /// still take the order after that listing. Shutdown says so instead of
+    /// reporting a clean sweep.
+    #[tokio::test(start_paused = true)]
+    async fn a_post_that_timed_out_during_the_wait_is_reported_not_swept_clean() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let (api, take) = a_post_out(&e).await;
+        api.script(Err("placing the order timed out after 15s"));
+        let shutdown = shut_down(&e, &api);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        take.notify_one(); // the call ends with the timeout, nothing on the book yet
+        tokio::time::timeout(Duration::from_secs(60), shutdown).await.unwrap().unwrap();
+        assert!(api.placed.lock().unwrap().is_empty());
+        let alerts = alerts(&e);
+        assert!(alerts.contains(&format!("1 {UNCLEAR}")), "reported clean, alerts: {alerts:?}");
+    }
+
+    /// A POST on one market comes back unclear (a network error) while a call
+    /// on another market keeps the wait going. The check of the first market's
+    /// open orders, 2 s later, lists nothing; that listing can't cover the
+    /// order landing after it, so shutdown still says it may land.
+    #[tokio::test(start_paused = true)]
+    async fn an_unclear_post_is_still_reported_after_its_market_was_checked_during_the_wait() {
+        let mut b = leg("b", dec!(0.01));
+        b.token_id = OTHER_TOKEN.into();
+        let e = env(vec![leg("a", dec!(0.01)), b]);
+        let (api, take) = a_post_out(&e).await;
+        // b quotes 20¢ on its own market, and Polymarket is as slow to take it.
+        let mut book = TokenBook { best_bid: Some(dec!(0.23)), best_ask: Some(dec!(0.24)), ..Default::default() };
+        book.bids.insert(dec!(0.23), dec!(3000));
+        e.state.write().await.books.insert(OTHER_TOKEN.into(), book);
+        let place_b = Decision {
+            config_id: "b".into(),
+            action: QuoteAction::Place { price: dec!(0.2) },
+            token_id: OTHER_TOKEN.into(),
+            tick_size: dec!(0.01),
+        };
+        runner::execute(vec![place_b], &api, &e.state, &e.alerter, &Arc::new(Notify::new())).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        api.script(Err("Internal: error sending request"));
+        let shutdown = shut_down(&e, &api);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        take.notify_one(); // the first call held ends unclear; its market is checked 2 s later
+        tokio::time::sleep(Duration::from_secs(9)).await;
+        take.notify_one(); // the other lands at 10 s
+        tokio::time::timeout(Duration::from_secs(60), shutdown).await.unwrap().unwrap();
+        assert_eq!(*api.bulk_cancelled.lock().unwrap(), vec!["0xorder-1".to_string()], "the order that landed");
+        let alerts = alerts(&e);
+        assert!(alerts.contains(&format!("1 {UNCLEAR}")), "reported clean, alerts: {alerts:?}");
     }
 
     /// Unchanged: with no placement call out shutdown doesn't wait, and one
