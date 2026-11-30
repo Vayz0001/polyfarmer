@@ -180,6 +180,13 @@ anything may change between releases.
   Removing a leg whose order is on its way keeps it, paused and saved; remove it again a moment later.
 - **An Edit of size or distance can no longer let the order with the old values go out after the new ones are
   saved.**
+- **A leg whose order filled or was cancelled on Polymarket is paused instead of looking live.** Before, the bot kept
+  such a leg marked "live" on an order that no longer existed: the dashboard showed it resting, it counted as your own
+  depth, and in markets under 10¢ or over 90¢ the other side kept counting it as up and could rest alone. The 30-second
+  order check now asks Polymarket about any order its listing no longer shows. Once Polymarket confirms it gone, the leg
+  is paused (and saved) and you get an "Order gone" alert: filled, or cancelled outside Polyfarmer; a fill shows in
+  Positions. Resume the leg from Markets when you're ready. An order that just hasn't appeared in the listing yet is
+  kept, and the bot's own cancels during a feed or heartbeat loss or shutdown never pause a leg.
 
 ## [0.1.1] - 2026-11-27
 

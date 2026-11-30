@@ -1348,6 +1348,9 @@ mod book_message_tests {
         async fn cancel_verified(&self, o: &str) -> eyre::Result<bool> {
             self.0.cancel_verified(o).await
         }
+        async fn order_gone(&self, o: &str) -> eyre::Result<bool> {
+            self.0.order_gone(o).await
+        }
         async fn open_orders(&self, t: &str) -> eyre::Result<Vec<String>> {
             self.0.open_orders(t).await
         }

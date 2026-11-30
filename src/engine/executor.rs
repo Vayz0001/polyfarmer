@@ -301,6 +301,23 @@ impl Executor {
         }
     }
 
+    /// Look an order up via GET /order, without cancelling it. `Ok(true)`
+    /// once it is off the CLOB by the same rule as `cancel_order_verified`:
+    /// MATCHED / CANCELED, or no such order (404). `Ok(false)` while it rests.
+    /// `Err` when that couldn't be established. One call, not retried: the
+    /// order check that asks runs again on the next timer tick.
+    pub async fn order_gone(&self, order_id: &str) -> Result<bool> {
+        let looked = match tokio::time::timeout(READ_LIMIT, self.client.order(order_id)).await {
+            Ok(r) => r,
+            Err(_) => return Err(eyre::eyre!("looking up order {order_id} timed out after {}s", READ_LIMIT.as_secs())),
+        };
+        match looked {
+            Err(e) if is_not_found(&e) => Ok(true),
+            Err(e) => Err(eyre::eyre!("could not look up order {order_id}: {e}")),
+            Ok(o) => Ok(is_off_book(&o.status)),
+        }
+    }
+
     /// Cancel a specific list of order IDs (bot-managed orders only).
     /// Uses the bulk SDK endpoint — one API call for all IDs. Retries on transient errors.
     ///
