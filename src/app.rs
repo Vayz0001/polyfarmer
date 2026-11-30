@@ -1141,4 +1141,29 @@ mod shutdown_tests {
         assert!(api.open_orders(TOKEN).await.unwrap().is_empty());
         assert!(!alerts(&e).contains(STILL_OUT));
     }
+
+    /// Unchanged: a POST Polymarket rejects during the wait is a clear answer
+    /// (no order), and a market whose unclear placement was checked clean
+    /// before the stop is clear too. Neither makes shutdown report one.
+    #[tokio::test(start_paused = true)]
+    async fn a_rejected_post_or_a_market_checked_before_the_stop_keeps_shutdown_clean() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let (api, take) = a_post_out(&e).await;
+        api.script(Err("invalid order size"));
+        let shutdown = shut_down(&e, &api);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        take.notify_one(); // rejected
+        shutdown.await.unwrap();
+        let alerts_rejected = alerts(&e);
+        assert!(alerts_rejected.contains("Order placement failed: invalid order size"), "{alerts_rejected:?}");
+        assert!(!alerts_rejected.contains(UNCLEAR) && !alerts_rejected.contains(STILL_OUT), "{alerts_rejected:?}");
+
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let (api, take) = a_post_out(&e).await;
+        api.script(Err("Internal: error sending request"));
+        take.notify_one(); // unclear, before the stop
+        tokio::time::sleep(Duration::from_secs(3)).await; // its market is checked 2 s later: nothing there
+        shut_down(&e, &api).await.unwrap();
+        assert!(!alerts(&e).contains(UNCLEAR));
+    }
 }
