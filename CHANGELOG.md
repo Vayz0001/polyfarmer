@@ -122,6 +122,9 @@ anything may change between releases.
   wallet saved. A wallet that really isn't there is handled as before.
 - **The Markets table no longer crashes on a paused leg with a size too large to count in shares.** Such a leg now
   shows its dollar size with no share count, as when the price is unknown, instead of breaking the page.
+- **Start never gives a new leg an id another leg already has.** Leg ids are made from the time and random letters, and
+  Start didn't check them, so in a rare clash two legs could share one id (one order status, and Remove, Pause or
+  Resume acting on the wrong leg). A new leg whose id is taken now gets a fresh one.
 
 ## [0.1.1] - 2026-11-27
 
