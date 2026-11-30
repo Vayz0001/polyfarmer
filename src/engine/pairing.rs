@@ -1107,6 +1107,261 @@ mod tests {
         }
     }
 
+    fn cfg<'a>(s: &'a mut AppState, id: &str) -> &'a mut MarketConfig {
+        s.configs.iter_mut().find(|c| c.id == id).expect("leg")
+    }
+
+    fn status_of(s: &AppState, id: &str) -> OrderStatus {
+        s.order_status.get(id).cloned().unwrap_or_default()
+    }
+
+    /// Carry out a pass's decisions in order, as far as the runner does under
+    /// the lock before any call to Polymarket (`runner::execute`): a Place is
+    /// claimed only if it still stands, a cancel claims the leg's order, and a
+    /// deactivation claims it or frees a placement in flight.
+    fn claim(s: &mut AppState, d: &[Decision], now: Instant) {
+        for x in d {
+            let id = x.config_id.as_str();
+            match &x.action {
+                QuoteAction::Place { price } => {
+                    if place_stands(s, id, *price, now) {
+                        placer::begin_place(s, id, *price, now);
+                    }
+                }
+                QuoteAction::Cancel { order_id, .. } => {
+                    placer::begin_cancel(s, id, order_id);
+                }
+                QuoteAction::Deactivate { order_id, .. } => {
+                    if !order_id.as_ref().is_some_and(|oid| placer::begin_cancel(s, id, oid)) {
+                        placer::settle_unplaced(s, id);
+                    }
+                }
+                QuoteAction::Hold | QuoteAction::Replace { .. } => {}
+            }
+        }
+    }
+
+    /// A side whose market waits on an open-orders check (a placement there
+    /// went unclear) has its own claim refused (`placer::begin_place`), so it
+    /// is not placing in this pass: the other side must not go up on its
+    /// strength, whichever leg comes first. Once the check clears, both go up
+    /// together.
+    #[test]
+    fn a_side_waiting_on_an_order_check_does_not_let_the_other_go_up() {
+        let mut wrong = Vec::new();
+        for flip in [false, true] {
+            let mut s = state(dec!(100), dec!(100));
+            if flip {
+                s.configs.reverse();
+            }
+            s.reconcile_tokens.insert("NO".into());
+            let t0 = Instant::now();
+            let d = all(&mut s, t0);
+            claim(&mut s, &d, t0);
+            let (y, n) = (status_of(&s, "y"), status_of(&s, "n"));
+            if y != OrderStatus::Idle
+                || action_of(&d, "y") != QuoteAction::Hold
+                || s.pair_wait.get("y") != Some(&PairWait::OtherSide)
+            {
+                wrong.push(format!("flip {flip}: Yes decided {:?}, now {y:?}; No now {n:?}", action_of(&d, "y")));
+            }
+
+            s.reconcile_tokens.clear();
+            let t1 = t0 + Duration::from_secs(1);
+            let d = all(&mut s, t1);
+            claim(&mut s, &d, t1);
+            for id in ["y", "n"] {
+                assert!(matches!(s.order_status.get(id), Some(OrderStatus::Placing { .. })), "flip {flip}: {id}");
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The other side has an order, but its own decision in this same pass
+    /// takes it down: paused, expired, auto-paused, depth gone under it, or
+    /// pulled by this rule. It isn't up for this side to join, whichever leg
+    /// comes first, so this side doesn't go up alone.
+    #[test]
+    fn a_side_coming_down_this_pass_does_not_let_the_other_go_up() {
+        type Setup = Box<dyn Fn(&mut AppState, Instant) -> Instant>;
+        type Stop = fn(&mut MarketConfig);
+        let mut cases: Vec<(String, Setup)> = Vec::new();
+        let stops: [(&str, Stop); 3] = [
+            ("paused", |c| c.paused = true),
+            ("expired", |c| c.expires_at = Utc::now() - chrono::Duration::seconds(1)),
+            ("auto-paused", |c| (c.benchmark_bid, c.max_volatility) = (Some(dec!(0.10)), Some(dec!(0.05)))),
+        ];
+        for (why, stop) in stops {
+            for order in [
+                OrderStatus::Live { order_id: "ord-n".into(), price: dec!(0.03) },
+                OrderStatus::Placing { price: dec!(0.03) },
+            ] {
+                let name = format!("{why}, {order:?}");
+                cases.push((
+                    name,
+                    Box::new(move |s, t| {
+                        s.order_status.insert("n".into(), order.clone());
+                        stop(cfg(s, "n"));
+                        t
+                    }),
+                ));
+            }
+        }
+        cases.push((
+            "depth gone under its live order".into(),
+            Box::new(|s, t| {
+                live(s, "n", dec!(0.03));
+                s.books.insert("NO".into(), book(dec!(0.04), dec!(0.05), dec!(0)));
+                t
+            }),
+        ));
+        cases.push((
+            "live, pulled by the rule".into(),
+            Box::new(|s, t| {
+                // No has been up alone (Yes had no depth) for the grace period.
+                s.books.insert("YES".into(), book(dec!(0.95), dec!(0.96), dec!(0)));
+                live(s, "n", dec!(0.03));
+                all(s, t);
+                s.books.insert("YES".into(), book(dec!(0.95), dec!(0.96), dec!(100)));
+                t + PAIR_GRACE
+            }),
+        ));
+        let mut wrong = Vec::new();
+        for (name, setup) in cases {
+            for flip in [false, true] {
+                let mut s = state(dec!(100), dec!(100));
+                if flip {
+                    s.configs.reverse();
+                }
+                let now = setup(&mut s, Instant::now());
+                let d = all(&mut s, now);
+                let n = action_of(&d, "n");
+                assert!(
+                    matches!(n, QuoteAction::Cancel { .. } | QuoteAction::Deactivate { .. }),
+                    "{name}, flip {flip}: No must be coming down, got {n:?}"
+                );
+                claim(&mut s, &d, now);
+                let y = status_of(&s, "y");
+                if y != OrderStatus::Idle
+                    || action_of(&d, "y") != QuoteAction::Hold
+                    || s.pair_wait.get("y") != Some(&PairWait::OtherSide)
+                {
+                    wrong.push(format!("{name}, flip {flip}: Yes decided {:?}, now {y:?}", action_of(&d, "y")));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A live side is up alone from the pass in which the other side's order
+    /// starts coming down: its grace period runs from then, and its back-off
+    /// isn't cleared as if both were up together, whichever leg comes first.
+    #[test]
+    fn a_side_coming_down_does_not_keep_the_other_up() {
+        type Setup = fn(&mut AppState);
+        let cases: [(&str, Setup); 2] = [
+            ("paused", |s| cfg(s, "n").paused = true),
+            ("depth gone", |s| {
+                s.books.insert("NO".into(), book(dec!(0.04), dec!(0.05), dec!(0)));
+            }),
+        ];
+        let mut wrong = Vec::new();
+        for (name, setup) in cases {
+            for flip in [false, true] {
+                let mut s = state(dec!(100), dec!(100));
+                if flip {
+                    s.configs.reverse();
+                }
+                live(&mut s, "y", dec!(0.94));
+                live(&mut s, "n", dec!(0.03));
+                s.pair_pulls.insert("y".into(), 2);
+                setup(&mut s);
+                let t0 = Instant::now();
+                let d = all(&mut s, t0);
+                let n = action_of(&d, "n");
+                assert!(
+                    matches!(n, QuoteAction::Cancel { .. } | QuoteAction::Deactivate { .. }),
+                    "{name}, flip {flip}: No must be coming down, got {n:?}"
+                );
+                assert_eq!(action_of(&d, "y"), QuoteAction::Hold, "{name}, flip {flip}");
+                claim(&mut s, &d, t0);
+                // No's cancel is confirmed.
+                s.order_status.insert("n".into(), OrderStatus::Idle);
+                let almost = action_of(&all(&mut s, t0 + PAIR_GRACE - Duration::from_millis(1)), "y");
+                let due = action_of(&all(&mut s, t0 + PAIR_GRACE), "y");
+                let retry = s.pair_retry_at.get("y").map(|at| at.saturating_duration_since(t0));
+                let pulled = QuoteAction::Cancel { order_id: "ord-y".into(), reason: CancelReason::OtherSideDown };
+                // The third pull: 30 s doubled twice.
+                if almost != QuoteAction::Hold || due != pulled || retry != Some(PAIR_GRACE + Duration::from_secs(120))
+                {
+                    wrong.push(format!("{name}, flip {flip}: Yes {almost:?} then {due:?}, retry after {retry:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Unchanged: a healthy pair goes up together and stays up past the grace
+    /// period with no clock, back-off or waiting reason, whichever leg comes
+    /// first; a re-peg on one side (not a safety pull) still counts as up.
+    #[test]
+    fn a_healthy_pair_goes_up_together_and_stays_up_in_either_order() {
+        for flip in [false, true] {
+            let mut s = state(dec!(100), dec!(100));
+            if flip {
+                s.configs.reverse();
+            }
+            let t0 = Instant::now();
+            let d = all(&mut s, t0);
+            claim(&mut s, &d, t0);
+            for id in ["y", "n"] {
+                assert!(matches!(s.order_status.get(id), Some(OrderStatus::Placing { .. })), "flip {flip}: {id}");
+            }
+            live(&mut s, "y", dec!(0.94));
+            live(&mut s, "n", dec!(0.03));
+            for secs in [1, 30, 90, 600] {
+                let d = all(&mut s, t0 + Duration::from_secs(secs));
+                assert_eq!(action_of(&d, "y"), QuoteAction::Hold, "flip {flip}, {secs}s");
+                assert_eq!(action_of(&d, "n"), QuoteAction::Hold, "flip {flip}, {secs}s");
+            }
+            assert!(s.pair_alone_since.is_empty() && s.pair_pulls.is_empty() && s.pair_wait.is_empty());
+            // No's best bid moves up: it re-pegs, and still counts as up.
+            s.books.insert("NO".into(), book(dec!(0.05), dec!(0.06), dec!(100)));
+            let d = all(&mut s, t0 + Duration::from_secs(601));
+            assert_eq!(
+                action_of(&d, "n"),
+                QuoteAction::Replace { order_id: "ord-n".into(), new_price: dec!(0.04) },
+                "flip {flip}"
+            );
+            assert_eq!(action_of(&d, "y"), QuoteAction::Hold, "flip {flip}");
+            assert!(s.pair_alone_since.is_empty(), "flip {flip}");
+        }
+    }
+
+    /// Unchanged: well inside 10–90¢ the other side isn't consulted, so one
+    /// coming down or waiting on an order check holds nothing back.
+    #[test]
+    fn well_inside_ten_to_ninety_the_other_side_holds_nothing_back() {
+        for blocked in [false, true] {
+            for flip in [false, true] {
+                let mut s = state(dec!(100), dec!(100));
+                if flip {
+                    s.configs.reverse();
+                }
+                s.books.insert("YES".into(), book(dec!(0.50), dec!(0.51), dec!(100)));
+                s.books.insert("NO".into(), book(dec!(0.49), dec!(0.50), dec!(100)));
+                if blocked {
+                    s.reconcile_tokens.insert("NO".into());
+                } else {
+                    live(&mut s, "n", dec!(0.48));
+                    cfg(&mut s, "n").paused = true;
+                }
+                let d = all(&mut s, Instant::now());
+                assert_eq!(action_of(&d, "y"), QuoteAction::Place { price: dec!(0.49) }, "{blocked} {flip}");
+            }
+        }
+    }
+
     #[test]
     fn a_single_outcome_farm_stays_off_the_book_while_two_sided_only() {
         let mut s = state(dec!(100), dec!(100));
