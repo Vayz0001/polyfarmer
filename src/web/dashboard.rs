@@ -1065,4 +1065,59 @@ mod tests {
         assert_eq!(usd(dec!(0.004)), "$0.00");
         assert_eq!(usd(dec!(1500)), "$1.5k");
     }
+
+    /// The Overview's "Resting in orders" card, rendered by its handler for
+    /// these legs in these states with these orders on record: (amount, the
+    /// line under it).
+    async fn resting_card(
+        legs: Vec<MarketConfig>,
+        statuses: Vec<(&str, OrderStatus)>,
+        placed: Vec<(&str, crate::engine::ws_manager::PlacedOrder)>,
+    ) -> (String, String) {
+        use std::sync::Arc;
+        let e = crate::engine::test_support::env(legs);
+        {
+            let mut s = e.state.write().await;
+            for (id, st) in statuses {
+                s.order_status.insert(id.into(), st);
+            }
+            for (id, o) in placed {
+                s.placed_orders.insert(id.into(), o);
+            }
+        }
+        let store = crate::creds::CredentialStore::open(e.dir.join("data")).unwrap();
+        let Html(html) = overview_kpis(State(WebState::new(Arc::new(store), Arc::clone(&e.state)))).await;
+        let card = html.split("Resting in orders</div>").nth(1).unwrap();
+        let field = |class: &str| {
+            let after = card.split(&format!("<div class=\"{class}\">")).nth(1).unwrap();
+            after.split("</div>").next().unwrap().trim().to_string()
+        };
+        (field("v"), field("s"))
+    }
+
+    fn placed(price: Decimal, usd: Decimal) -> crate::engine::ws_manager::PlacedOrder {
+        crate::engine::ws_manager::PlacedOrder {
+            token_id: crate::engine::test_support::TOKEN.into(),
+            price,
+            usd,
+            released_at: None,
+        }
+    }
+
+    fn cancelling(order_id: &str) -> OrderStatus {
+        OrderStatus::Cancelling { order_id: order_id.into(), since: std::time::Instant::now() }
+    }
+
+    /// Only a confirmed cancel counts as cancelled: a paused leg whose cancel
+    /// Polymarket hasn't confirmed may still have its order on the book, at
+    /// what it was sent for (here less than the leg's size, which an Edit
+    /// changed since).
+    #[tokio::test]
+    async fn a_bid_being_cancelled_still_counts_as_resting_in_orders() {
+        let mut a = crate::engine::test_support::leg("a", dec!(0.01));
+        a.paused = true;
+        let card =
+            resting_card(vec![a], vec![("a", cancelling("o1"))], vec![("o1", placed(dec!(0.40), dec!(99.99)))]).await;
+        assert_eq!(card, ("$99.99".to_string(), "1 bid, 1 being cancelled".to_string()));
+    }
 }
