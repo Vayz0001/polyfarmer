@@ -1697,6 +1697,78 @@ mod tests {
         assert!(!alerts(&e).contains("Order gone"));
     }
 
+    /// The bot's own sweeps cancel every order while their legs still show
+    /// them live: when the feed drops, when the heartbeat is lost, and at
+    /// shutdown. An order check whose lookup comes back meanwhile finds the
+    /// order cancelled, by the bot itself: the leg is neither freed nor paused
+    /// (the sweep settles it), nothing is saved and nothing is said.
+    #[tokio::test(start_paused = true)]
+    async fn an_order_the_bots_own_sweep_cancelled_pauses_nothing() {
+        /// A sweep's name, and how it starts: the flag it sets.
+        type Sweep = (&'static str, fn(&mut AppState));
+        let sweeps: [Sweep; 3] = [
+            ("the feed dropped", |s| s.feed_down = true),
+            ("the heartbeat was lost", |s| s.heartbeat_paused = true),
+            ("shutting down", |s| s.stopping = true),
+        ];
+        for (sweep, starts) in sweeps {
+            let e = env(vec![leg("a", dec!(0.01))]);
+            let api = Fake::new(dec!(0.01), dec!(0.01)); // lists nothing: the sweep took the order down
+            let live = OrderStatus::Live { order_id: "o1".into(), price: dec!(0.2) };
+            e.state.write().await.order_status.insert("a".into(), live.clone());
+            let reply = Arc::new(tokio::sync::Notify::new());
+            *api.lookup_gate.lock().unwrap() = Some(Arc::clone(&reply));
+            let check = tokio::spawn({
+                let (api, state, alerter) = (Arc::clone(&api), Arc::clone(&e.state), Arc::clone(&e.alerter));
+                async move { reconcile(&*api, &state, &alerter, TOKEN).await }
+            });
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert_eq!(*api.looked_up.lock().unwrap(), vec!["o1".to_string()], "{sweep}: its lookup is out");
+            starts(&mut *e.state.write().await);
+            reply.notify_one();
+            check.await.unwrap();
+            let s = e.state.read().await;
+            assert_eq!((s.order_status.get("a"), s.configs[0].paused), (Some(&live), false), "{sweep}");
+            drop(s);
+            let file = std::fs::read_to_string(e.dir.join("markets.json")).unwrap();
+            let saved: Vec<MarketConfig> = serde_json::from_str(&file).unwrap();
+            assert!(!saved[0].paused, "{sweep}: nothing saved");
+            assert!(!alerts(&e).contains("Order gone"), "{sweep}");
+        }
+    }
+
+    /// A slow lookup doesn't hold the market's check: a placement there that
+    /// goes unclear meanwhile still gets its own check two seconds later,
+    /// which lists the market and cancels the order that landed.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_lookup_does_not_hold_up_the_check_after_an_unclear_placement() {
+        let e = env_with_book(vec![leg("a", dec!(0.01)), leg("b", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        let live = OrderStatus::Live { order_id: "gone-a".into(), price: dec!(0.2) };
+        e.state.write().await.order_status.insert("a".into(), live);
+        let reply = Arc::new(tokio::sync::Notify::new());
+        *api.lookup_gate.lock().unwrap() = Some(Arc::clone(&reply));
+        let check = tokio::spawn({
+            let (api, state, alerter) = (Arc::clone(&api), Arc::clone(&e.state), Arc::clone(&e.alerter));
+            async move { reconcile(&*api, &state, &alerter, TOKEN).await }
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(*api.looked_up.lock().unwrap(), vec!["gone-a".to_string()], "a's lookup is out");
+
+        api.script(Err("placing the order timed out after 15s"));
+        assert_eq!(attempt(&e, &api, "b", dec!(0.21), Instant::now()).await, Some(Outcome::Outage { tries: 1 }));
+        api.open.lock().unwrap().insert(TOKEN.into(), vec!["landed-anyway".into()]);
+        tokio::time::sleep(RECONCILE_AFTER_UNCLEAR + Duration::from_millis(50)).await;
+        assert_eq!(*api.bulk_cancelled.lock().unwrap(), vec!["landed-anyway".to_string()]);
+        assert!(e.state.read().await.reconcile_tokens.is_empty(), "b's market is checked clean");
+
+        *api.lookup_gate.lock().unwrap() = None;
+        reply.notify_waiters();
+        check.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(e.state.read().await.configs[0].paused, "a's order is gone all the same");
+    }
+
     #[test]
     fn outages_and_rejections_are_told_apart() {
         for t in [
