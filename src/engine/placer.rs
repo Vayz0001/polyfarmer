@@ -277,7 +277,8 @@ pub fn free_if_cancelling(s: &mut AppState, config_id: &str, order_id: &str) -> 
     still
 }
 
-/// Cancel the order of a leg that was just paused, expired or auto-paused.
+/// Cancel the order of a leg that was just paused, expired or auto-paused, or
+/// that landed while the feed or the heartbeat was down (`run_place`).
 /// The leg goes back to Idle only once the cancel is confirmed. If it can't be
 /// confirmed the leg stays Cancelling and the timer retries it
 /// ([`confirm_stuck_cancel`]); freeing it anyway would let the quoter forget an
@@ -627,7 +628,9 @@ pub enum Outcome {
     },
     /// Something reset the slot while we were placing (pause, remove, reconnect),
     /// or the last check before sending found placing stopped for the leg, its
-    /// market waiting on an open-orders check, or no book for its token.
+    /// market waiting on an open-orders check, or no book for its token. Also
+    /// an order that landed while the feed or the heartbeat was down: it is
+    /// cancelled at once.
     Superseded,
 }
 
@@ -721,8 +724,9 @@ pub async fn run_place<A: OrderApi>(
     // library builds, signs and sends the order) only a lost slot counts: the
     // order that comes back is then cancelled as an orphan (below). A feed
     // drop doesn't take the slot by itself; the bulk cancel run at the
-    // disconnect, before reconnecting, frees it only once Polymarket answers,
-    // so after one with no answer the order that comes back is tracked Live.
+    // disconnect, before reconnecting, frees it only once Polymarket answers.
+    // An order that comes back while the feed or the heartbeat is down is
+    // tracked and cancelled at once (below).
     {
         let mut s = state.write().await;
         let refused = if !owns(&s, &config_id, attempt) {
@@ -755,7 +759,18 @@ pub async fn run_place<A: OrderApi>(
                 return Outcome::Superseded;
             }
             s.placed_orders.insert(order_id.clone(), PlacedOrder { token_id, price, usd: sent_usd, released_at: None });
-            s.order_status.insert(config_id.clone(), OrderStatus::Live { order_id, price });
+            // The feed dropped or the heartbeat was lost while the order was on
+            // its way, and their sweep takes our orders down: nothing can check
+            // this one now (no book, or Polymarket unreachable), so it comes
+            // down too. Only a confirmed cancel frees the leg; until then the
+            // timer retries it (`confirm_stuck_cancel`).
+            let pull = s.feed_down || s.heartbeat_paused;
+            let status = if pull {
+                OrderStatus::Cancelling { order_id: order_id.clone(), since: std::time::Instant::now() }
+            } else {
+                OrderStatus::Live { order_id: order_id.clone(), price }
+            };
+            s.order_status.insert(config_id.clone(), status);
             s.place_attempt.remove(&config_id);
             s.placing_usd.remove(&config_id);
             s.place_failures.remove(&config_id);
@@ -763,6 +778,17 @@ pub async fn run_place<A: OrderApi>(
             s.low_balance_since.remove(&config_id);
             s.place_outage.remove(&config_id);
             let replaced = s.repegging.remove(&config_id);
+            if pull {
+                let (label, _) = names(&s, &config_id);
+                drop(s);
+                warn!("Order {order_id} landed while the feed or the heartbeat was down — cancelling it");
+                alerter.warn(format!(
+                    "Order pulled · {label}\nIt reached Polymarket after the market feed dropped or the heartbeat \
+                     was lost, while every order is being taken down. Cancelling it."
+                ));
+                cancel_deactivated(&*api, &state, &config_id, &order_id).await;
+                return Outcome::Superseded;
+            }
             let (label, token_label) = names(&s, &config_id);
             drop(s);
             alerter.info(format!(

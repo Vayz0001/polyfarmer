@@ -157,6 +157,12 @@ anything may change between releases.
   the leg again and saved that (so it stayed paused after a restart), or cancelled the leg's order or the one it placed
   since. The resumed or extended leg now keeps running with its order, and no false alert is sent; only a cancel the
   auto-pause had already started still finishes.
+- **Losing the market feed or the heartbeat now takes every order down, including late ones.** An order sent just
+  before the feed dropped or the heartbeat was lost, which reached Polymarket afterwards, stayed up with nothing
+  checking it; it is now cancelled as soon as it lands. If the cancel after a disconnect got no answer at all, its
+  orders stayed marked as live and nothing retried them while the feed was down; they are now retried every 30 seconds
+  until Polymarket confirms them gone. A market whose book shows no bids at all now pulls an order that needs depth
+  ahead of it, instead of leaving it up.
 
 ## [0.1.1] - 2026-11-27
 

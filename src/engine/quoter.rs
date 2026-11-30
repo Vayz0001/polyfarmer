@@ -105,9 +105,15 @@ pub fn evaluate(
         return QuoteAction::Hold;
     }
 
-    let best_bid = match book.best_bid {
-        Some(b) => b,
-        None => return QuoteAction::Hold, // no data yet
+    let Some(best_bid) = book.best_bid else {
+        // No bids: nothing is ahead of a live order, so one that needs depth
+        // ahead is unprotected. With no order there is no price to quote from.
+        return match status {
+            OrderStatus::Live { order_id, .. } if config.min_depth_between > dec!(0) => {
+                QuoteAction::Cancel { order_id: order_id.clone(), reason: CancelReason::DepthDropped }
+            }
+            _ => QuoteAction::Hold,
+        };
     };
 
     // ── 3. Compute target price (snapped to tick, always ≤ best_bid - distance) ──
@@ -357,6 +363,24 @@ mod tests {
         assert_eq!(evaluate(&cfg, &book, &OrderStatus::Idle, &[]), QuoteAction::Hold);
         book.bids.insert(dec!(0.29), dec!(500) / dec!(0.29));
         assert_eq!(evaluate(&cfg, &book, &OrderStatus::Idle, &[]), QuoteAction::Place { price: dec!(0.28) });
+    }
+
+    /// No bids at all: nothing is ahead of a live order. One that needs depth
+    /// ahead is pulled. A leg with no minimum keeps its order, and a leg with
+    /// no order waits: there is no price to quote from.
+    #[test]
+    fn an_empty_bid_side_pulls_a_live_order_that_needs_depth_ahead() {
+        let book = TokenBook { best_bid: None, best_ask: Some(dec!(0.31)), ..Default::default() };
+        let cfg = config(dec!(0.02), dec!(400));
+        let live = OrderStatus::Live { order_id: "ord1".to_string(), price: dec!(0.28) };
+        assert_eq!(
+            ev(&cfg, &book, &live),
+            QuoteAction::Cancel { order_id: "ord1".to_string(), reason: CancelReason::DepthDropped }
+        );
+        assert_eq!(ev(&config(dec!(0.02), dec!(0)), &book, &live), QuoteAction::Hold, "no minimum");
+        for status in [OrderStatus::Idle, OrderStatus::Placing { price: dec!(0.28) }] {
+            assert_eq!(ev(&cfg, &book, &status), QuoteAction::Hold, "{status:?}");
+        }
     }
 
     #[test]
