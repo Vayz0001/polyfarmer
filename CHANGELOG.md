@@ -187,6 +187,11 @@ anything may change between releases.
   is paused (and saved) and you get an "Order gone" alert: filled, or cancelled outside Polyfarmer; a fill shows in
   Positions. Resume the leg from Markets when you're ready. An order that just hasn't appeared in the listing yet is
   kept, and the bot's own cancels during a feed or heartbeat loss or shutdown never pause a leg.
+- **Removing a market's last leg no longer drops an order check that is still pending.** After a placement there whose
+  answer was unclear, the bot checks the market's open orders for an order it doesn't know about. Removing the market's
+  last leg before that check ran took the market out of every check (also after a restart), so such an order could rest
+  unwatched. Remove now cancels the leg's own order as usual and keeps the leg, paused, until the check is done; remove
+  it again a moment later.
 
 ## [0.1.1] - 2026-11-27
 
