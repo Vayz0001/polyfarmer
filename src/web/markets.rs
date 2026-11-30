@@ -1906,8 +1906,10 @@ const EDIT_STALE: &str = "This leg changed while you were editing — reload and
 /// validate and save, or change nothing and say why. `snapshot` is the leg as
 /// the Edit read it before the lock. When the order's size or distance
 /// changed, the leg's order is settled under the same lock
-/// (`placer::settle_unplaced`), so no order with the old values is sent once
-/// the new ones are saved: `Some` is a live order it claimed for cancelling.
+/// (`placer::settle_unplaced`), so no placement with the old values passes
+/// its last check before sending once the new ones are saved; one already
+/// past that check has its order cancelled when it lands. `Some` is a live
+/// order it claimed for cancelling.
 fn commit_edit(s: &mut AppState, id: &str, snapshot: &MarketConfig, v: &EditValues) -> Result<Option<String>, String> {
     let Some(cfg) = s.configs.iter_mut().find(|c| c.id == id) else {
         return Err("This market leg no longer exists.".into());
