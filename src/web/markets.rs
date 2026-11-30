@@ -2832,6 +2832,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     mod startup_check {
         use std::sync::Arc;
 
@@ -2845,7 +2846,6 @@ mod tests {
         /// Before the startup check (AwaitingWallet), Remove waits whenever a
         /// wallet may be saved, including one whose file can't be checked, and
         /// goes ahead only when there is surely none.
-        #[cfg(unix)]
         #[tokio::test]
         async fn remove_waits_when_the_wallet_cannot_be_checked() {
             use std::os::unix::fs::PermissionsExt;
