@@ -1,5 +1,6 @@
 use crate::engine::alerts::Alerter;
 use crate::engine::executor::Executor;
+use crate::engine::placer::OrderApi;
 use crate::engine::ws_manager::AppState;
 use crate::types::OrderStatus;
 use std::sync::Arc;
@@ -53,68 +54,7 @@ pub fn spawn(
                                     failures
                                 ));
 
-                                // Include Cancelling — the in-flight cancel may not have
-                                // completed before the CLOB became unreachable; re-cancel is idempotent.
-                                // Pause placement first, in the same step as collecting the
-                                // orders, so nothing is placed while they're being cancelled.
-                                let live_order_ids: Vec<String> = {
-                                    let mut s = state.write().await;
-                                    s.heartbeat_paused = true;
-                                    s.order_status.values().filter_map(|status| {
-                                        match status {
-                                            OrderStatus::Live { order_id, .. } |
-                                            OrderStatus::Cancelling { order_id, .. } => Some(order_id.clone()),
-                                            _ => None,
-                                        }
-                                    }).collect()
-                                };
-
-                                match executor.cancel_orders(&live_order_ids).await {
-                                    Ok(still_open) => {
-                                        // Live and confirmed gone → Idle. Live and still open →
-                                        // Cancelling, so the bot never places over it and the 30s
-                                        // timer keeps cancelling it (placer::confirm_stuck_cancel).
-                                        // Legs already Cancelling stay so: the timer confirms them.
-                                        let mut s = state.write().await;
-                                        for status in s.order_status.values_mut() {
-                                            // Only orders in this cancel request: one placed
-                                            // meanwhile stays tracked.
-                                            if let OrderStatus::Live { order_id, .. } = status {
-                                                if !live_order_ids.contains(order_id) {
-                                                    continue;
-                                                }
-                                                *status = if still_open.contains(order_id) {
-                                                    OrderStatus::Cancelling {
-                                                        order_id: order_id.clone(),
-                                                        since: std::time::Instant::now(),
-                                                    }
-                                                } else {
-                                                    OrderStatus::Idle
-                                                };
-                                            }
-                                        }
-                                        s.heartbeat_paused = true;
-                                        drop(s);
-                                        if still_open.is_empty() {
-                                            alerter.warn("Orders cancelled — placement paused until heartbeat recovers");
-                                        } else {
-                                            alerter.error(format!(
-                                                "Heartbeat lost: {} order(s) could not be confirmed cancelled and are \
-                                                 being retried. Placement paused until the heartbeat recovers.",
-                                                still_open.len()
-                                            ));
-                                        }
-                                    }
-                                    Err(e) => {
-                                        error!("Heartbeat cancel_orders failed: {}", e);
-                                        alerter.error(format!(
-                                            "Heartbeat cancel failed — manual check required: {}",
-                                            e
-                                        ));
-                                        let mut s = state.write().await;
-                                        s.heartbeat_paused = true;
-                                    }
-                                }
+                                sweep_after_heartbeat_loss(&*executor, &state, &alerter).await;
                                 failures = 0;
                             }
                         }
@@ -129,4 +69,125 @@ pub fn spawn(
             }
         }
     });
+}
+
+/// The heartbeat was lost: stop placing and take down every order the legs
+/// hold, through the bulk cancel.
+async fn sweep_after_heartbeat_loss<A: OrderApi>(api: &A, state: &RwLock<AppState>, alerter: &Alerter) {
+    // Include Cancelling — the in-flight cancel may not have
+    // completed before the CLOB became unreachable; re-cancel is idempotent.
+    // Pause placement first, in the same step as collecting the
+    // orders, so nothing is placed while they're being cancelled.
+    let live_order_ids: Vec<String> = {
+        let mut s = state.write().await;
+        s.heartbeat_paused = true;
+        s.order_status
+            .values()
+            .filter_map(|status| match status {
+                OrderStatus::Live { order_id, .. } | OrderStatus::Cancelling { order_id, .. } => Some(order_id.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    match api.cancel_many(&live_order_ids).await {
+        Ok(still_open) => {
+            // Live and confirmed gone → Idle. Live and still open →
+            // Cancelling, so the bot never places over it and the 30s
+            // timer keeps cancelling it (placer::confirm_stuck_cancel).
+            // Legs already Cancelling stay so: the timer confirms them.
+            let mut s = state.write().await;
+            for status in s.order_status.values_mut() {
+                // Only orders in this cancel request: one placed
+                // meanwhile stays tracked.
+                if let OrderStatus::Live { order_id, .. } = status {
+                    if !live_order_ids.contains(order_id) {
+                        continue;
+                    }
+                    *status = if still_open.contains(order_id) {
+                        OrderStatus::Cancelling { order_id: order_id.clone(), since: std::time::Instant::now() }
+                    } else {
+                        OrderStatus::Idle
+                    };
+                }
+            }
+            s.heartbeat_paused = true;
+            drop(s);
+            if still_open.is_empty() {
+                alerter.warn("Orders cancelled — placement paused until heartbeat recovers");
+            } else {
+                alerter.error(format!(
+                    "Heartbeat lost: {} order(s) could not be confirmed cancelled and are \
+                     being retried. Placement paused until the heartbeat recovers.",
+                    still_open.len()
+                ));
+            }
+        }
+        Err(e) => {
+            error!("Heartbeat cancel_orders failed: {}", e);
+            alerter.error(format!("Heartbeat cancel failed — manual check required: {}", e));
+            let mut s = state.write().await;
+            s.heartbeat_paused = true;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::test_support::{alerts, env, leg, Fake};
+    use rust_decimal_macros::dec;
+
+    fn live(order_id: &str) -> OrderStatus {
+        OrderStatus::Live { order_id: order_id.into(), price: dec!(0.2) }
+    }
+
+    /// Unchanged: the sweep stops placing and cancels every order the legs
+    /// hold, Live or Cancelling. A Live order confirmed gone frees its leg; one
+    /// still open is kept cancelling; a leg already cancelling stays so (the
+    /// timer confirms it). One alert says how it went.
+    #[tokio::test]
+    async fn the_sweep_frees_what_is_confirmed_gone_and_keeps_the_rest_cancelling() {
+        let e = env(["a", "b", "c", "d"].map(|id| leg(id, dec!(0.01))).to_vec());
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        let held = OrderStatus::Cancelling { order_id: "o3".into(), since: std::time::Instant::now() };
+        for (id, status) in [("a", live("o1")), ("b", live("o2")), ("c", held.clone()), ("d", OrderStatus::Idle)] {
+            e.state.write().await.order_status.insert(id.into(), status);
+        }
+        api.bulk_open.lock().unwrap().push("o2".into());
+        sweep_after_heartbeat_loss(&*api, &e.state, &e.alerter).await;
+        let mut sent = api.bulk_cancelled.lock().unwrap().clone();
+        sent.sort();
+        assert_eq!(sent, ["o1", "o2", "o3"].map(String::from));
+        let s = e.state.read().await;
+        assert!(s.heartbeat_paused);
+        assert_eq!(s.order_status.get("a"), Some(&OrderStatus::Idle));
+        let b = s.order_status.get("b").cloned();
+        assert!(matches!(&b, Some(OrderStatus::Cancelling { order_id, .. }) if order_id == "o2"), "{b:?}");
+        assert_eq!((s.order_status.get("c"), s.order_status.get("d")), (Some(&held), Some(&OrderStatus::Idle)));
+        assert!(s.configs.iter().all(|c| !c.paused));
+        drop(s);
+        assert!(alerts(&e).contains("Heartbeat lost: 1 order(s) could not be confirmed cancelled"));
+    }
+
+    /// Unchanged: every order confirmed gone, or the cancel failing, each
+    /// gives its own alert; a failed cancel leaves the legs as they were.
+    #[tokio::test]
+    async fn the_sweep_says_when_all_are_gone_and_when_the_cancel_failed() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        e.state.write().await.order_status.insert("a".into(), live("o1"));
+        sweep_after_heartbeat_loss(&*Fake::new(dec!(0.01), dec!(0.01)), &e.state, &e.alerter).await;
+        assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
+        assert!(alerts(&e).contains("Orders cancelled — placement paused until heartbeat recovers"));
+
+        let e = env(vec![leg("a", dec!(0.01))]);
+        e.state.write().await.order_status.insert("a".into(), live("o1"));
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        api.bulk_script.lock().unwrap().push_back(Err("Internal: error sending request".into()));
+        sweep_after_heartbeat_loss(&*api, &e.state, &e.alerter).await;
+        let s = e.state.read().await;
+        assert_eq!((s.order_status.get("a"), s.heartbeat_paused), (Some(&live("o1")), true));
+        drop(s);
+        assert!(alerts(&e).contains("Heartbeat cancel failed — manual check required"));
+    }
 }
