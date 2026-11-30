@@ -2086,6 +2086,25 @@ async fn remove_leg<A: OrderApi>(engine: &RwLock<AppState>, api: Option<&A>, id:
         for c in s.configs.iter_mut().filter(|c| c.id == id) {
             c.paused = true;
         }
+        // A placement in flight is called off: not sent if that comes before
+        // its last check before sending; past that check, its order is
+        // cancelled when it comes back (see run_place). Its BUY may be on its
+        // way, so deleted now, that order would have nothing tracking it: kept,
+        // paused and saved here, under this lock, whatever happens to the
+        // order next.
+        if matches!(s.order_status.get(id), Some(OrderStatus::Placing { .. })) {
+            crate::engine::placer::settle_unplaced(&mut s, id);
+            let label = s.configs.iter().find(|c| c.id == id).map(|c| c.label.clone()).unwrap_or_default();
+            return Removal::Kept(match save_configs(&mut s) {
+                Ok(()) => format!(
+                    "{label} had an order on its way to Polymarket, so it was kept, paused: that order is \
+                     cancelled when it lands. Remove it again in a moment."
+                ),
+                Err(e) => {
+                    format!("{label} had an order on its way to Polymarket, so it was kept, but saving failed: {e}")
+                }
+            });
+        }
         match (s.order_status.get(id), api) {
             // Already being cancelled (say, by a pause whose cancel is unconfirmed).
             (Some(OrderStatus::Cancelling { order_id, .. }), _) => Some(order_id.clone()),
@@ -2094,9 +2113,7 @@ async fn remove_leg<A: OrderApi>(engine: &RwLock<AppState>, api: Option<&A>, id:
             (Some(OrderStatus::Live { order_id, .. }), None) => Some(order_id.clone()),
             // Claimed the way pause and edit do: a live order becomes Cancelling,
             // which stops the engine placing for this leg even if it is resumed
-            // meanwhile. A placement in flight is called off: not sent if that
-            // comes before its last check before sending; past that check, its
-            // order is cancelled when it comes back (see run_place).
+            // meanwhile.
             _ => crate::engine::placer::settle_unplaced(&mut s, id),
         }
     };
@@ -2130,19 +2147,6 @@ async fn remove_leg<A: OrderApi>(engine: &RwLock<AppState>, api: Option<&A>, id:
     let Some(leg) = s.configs.iter().find(|c| c.id == id) else {
         return Removal::Missing;
     };
-    // Its BUY may still be on its way (called off in step 1, its order is
-    // cancelled when it lands): deleted now, that order would have nothing
-    // tracking it. Kept, paused and saved, until Polymarket answers.
-    if leg.paused && matches!(s.order_status.get(id), Some(OrderStatus::Placing { .. })) {
-        let label = leg.label.clone();
-        return Removal::Kept(match save_configs(&mut s) {
-            Ok(()) => format!(
-                "{label} had an order on its way to Polymarket, so it was kept, paused: that order is cancelled \
-                 when it lands. Remove it again in a moment."
-            ),
-            Err(e) => format!("{label} had an order on its way to Polymarket, so it was kept, but saving failed: {e}"),
-        });
-    }
     // Resumed in another tab while the cancel ran: the engine may be quoting
     // it again, and deleting it would leave that order on Polymarket untracked.
     if !leg.paused || !matches!(s.order_status.get(id), None | Some(OrderStatus::Idle)) {

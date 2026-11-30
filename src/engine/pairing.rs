@@ -302,11 +302,15 @@ fn pull(s: &mut AppState, id: &str, wait: PairWait, now: Instant) {
 
 /// A partner's order, live or being placed, that stays up through this pass:
 /// its token has a book, its own decision isn't a cancel or a deactivation
-/// (paused, expired, auto-paused, depth gone under it) and this rule isn't
-/// pulling it. Read from the state as the pass found it, so the answer is the
-/// same whichever leg [`decide`] takes first.
+/// (paused, expired, auto-paused, depth gone under it), this rule isn't
+/// pulling it, and it isn't a placement called off
+/// (`AppState::cancel_on_landing`), whose order is cancelled when it lands.
+/// Read from the state as the pass found it, so the answer is the same
+/// whichever leg [`decide`] takes first.
 fn stays_up(s: &AppState, p: &MarketConfig, status: &OrderStatus, now: Instant) -> bool {
-    keeps_its_order(s, p, status) && !(matches!(status, OrderStatus::Live { .. }) && pulled(s, p, now))
+    !s.cancel_on_landing.contains(&p.id)
+        && keeps_its_order(s, p, status)
+        && !(matches!(status, OrderStatus::Live { .. }) && pulled(s, p, now))
 }
 
 /// `p`'s own decision leaves its order up (or re-pegs it). One with no book
