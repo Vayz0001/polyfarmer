@@ -529,13 +529,13 @@ fn next_page(cursor: &str, pages: usize) -> Result<Option<String>> {
     Ok(Some(cursor.to_string()))
 }
 
-/// On startup: fetch and cancel any open orders on the given token_ids. The
-/// shutdown sweep also cancels `known`, orders it knows are ours whether or
-/// not a listing shows them yet (none at startup).
+/// On startup: fetch and cancel any open orders on the given token_ids, except
+/// `gone`: orders already confirmed cancelled that a listing which lags may
+/// still show (the shutdown sweep's; none at startup).
 /// Only touches bot-tracked tokens — manual orders on other markets are untouched.
 /// Through [`OrderApi`], so the shutdown sweep runs against the test fake too.
-pub async fn cancel_orders_for_tokens<A: OrderApi>(api: &A, token_ids: &[String], known: &[String]) -> Result<()> {
-    if token_ids.is_empty() && known.is_empty() {
+pub async fn cancel_orders_for_tokens<A: OrderApi>(api: &A, token_ids: &[String], gone: &[String]) -> Result<()> {
+    if token_ids.is_empty() {
         info!("cancel_orders_for_tokens: no tracked tokens, skipping");
         return Ok(());
     }
@@ -555,11 +555,7 @@ pub async fn cancel_orders_for_tokens<A: OrderApi>(api: &A, token_ids: &[String]
     // its old orders may still be resting, and trading beside them is what
     // this check exists to prevent. The caller retries the whole start.
     let (mut all_ids, unlisted) = gather_listings(listings);
-    for id in known {
-        if !all_ids.contains(id) {
-            all_ids.push(id.clone());
-        }
-    }
+    all_ids.retain(|id| !gone.contains(id));
     let open = api.cancel_many(&all_ids).await?;
     if unlisted > 0 {
         return Err(eyre::eyre!("could not list the open orders of {unlisted} market(s)"));

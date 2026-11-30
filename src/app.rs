@@ -20,14 +20,18 @@ use tracing::{error, info, warn};
 /// the executor's `PLACE_LIMIT` for a POST, plus a second to handle the reply:
 /// an order Polymarket takes after the final sweep stays on the book.
 const SHUTDOWN_SETTLE: Duration = PLACE_LIMIT.saturating_add(Duration::from_secs(1));
-/// Shutdown: the limit for each of the two cancel steps. The first runs while
-/// placements land; then the sweep. 20 + 20 stays inside the service's 60 s
-/// stop timeout (deploy/polyfarmer.service).
+/// Shutdown: the limit for cancelling the orders tracked at the stop (while
+/// placements land) and for the final sweep.
 const SHUTDOWN_CANCEL_LIMIT: Duration = Duration::from_secs(20);
-// Past the stop timeout the process is killed before it has swept.
+/// Shutdown: the limit for cancelling the orders that landed during the wait,
+/// before the sweep lists anything. More than one cancel attempt (the executor
+/// gives each 10 s).
+const SHUTDOWN_LANDED_LIMIT: Duration = Duration::from_secs(15);
+// 20 + 15 + 20 stays inside the service's 60 s stop timeout
+// (deploy/polyfarmer.service): past it the process is killed before it has swept.
 const _: () = {
     let (settle, cancel) = (SHUTDOWN_SETTLE.as_secs(), SHUTDOWN_CANCEL_LIMIT.as_secs());
-    assert!((if settle > cancel { settle } else { cancel }) + cancel < 60);
+    assert!((if settle > cancel { settle } else { cancel }) + SHUTDOWN_LANDED_LIMIT.as_secs() + cancel < 60);
 };
 const QUOTE_TIMER_INTERVAL: Duration = Duration::from_secs(30);
 const HOURLY_SUMMARY_INTERVAL: Duration = Duration::from_secs(3600);
@@ -323,9 +327,9 @@ pub async fn run() -> Result<()> {
 
 /// The shutdown sequence once the signal is in: refuse new placements, stop
 /// the engine's tasks, cancel every order tracked while placements in flight
-/// land, sweep every farmed market for any order left, then report. Alerts are
-/// written to a file, synchronously, so they come last: a stalled write can
-/// hold up the report, never a cancel.
+/// land, cancel the ones that landed, sweep every farmed market for any order
+/// left, then report. Alerts are written to a file, synchronously, so they come
+/// last: a stalled write can hold up the report, never a cancel.
 async fn shut_down<A: OrderApi>(state: &RwLock<AppState>, api: &A, alerter: &Alerter, stop_tx: &watch::Sender<bool>) {
     // 1. Refuse new placements, then stop the engine's tasks.
     state.write().await.stopping = true;
@@ -335,23 +339,11 @@ async fn shut_down<A: OrderApi>(state: &RwLock<AppState>, api: &A, alerter: &Ale
     //    stopped, so nothing checks these orders' depth any more. Meanwhile,
     //    let placements already in flight land, so they're cancelled below.
     let tracked = tracked_orders(&*state.read().await);
-    let (cancelled, still_placing) = tokio::join!(
-        tokio::time::timeout(SHUTDOWN_CANCEL_LIMIT, api.cancel_many(&tracked)),
+    let mut problems = Vec::new();
+    let (mut gone, still_placing) = tokio::join!(
+        cancel_tracked(api, &tracked, SHUTDOWN_CANCEL_LIMIT, &mut problems),
         settle_placements(state, SHUTDOWN_SETTLE),
     );
-    let mut problems = Vec::new();
-    match cancelled {
-        Ok(Ok(open)) if open.is_empty() => {}
-        Ok(Ok(open)) => {
-            error!("Shutdown: {} order(s) could not be cancelled: {:?}", open.len(), open);
-            problems.push(format!(
-                "Shutting down with {} order(s) not confirmed cancelled — check your open orders on Polymarket.",
-                open.len()
-            ));
-        }
-        Ok(Err(e)) => error!("Shutdown cancel failed: {}", e),
-        Err(_) => error!("Shutdown cancel got no answer within {}s", SHUTDOWN_CANCEL_LIMIT.as_secs()),
-    }
     if still_placing > 0 {
         // The sweep below lists each market once: an order taken after that is left on the book.
         error!(
@@ -375,15 +367,21 @@ async fn shut_down<A: OrderApi>(state: &RwLock<AppState>, api: &A, alerter: &Ale
         ));
     }
 
-    // 3. Sweep every farmed market for any open order missed so far: an orphan,
-    //    or one that landed during the wait. Same check as at startup; the ones
-    //    the legs now track that weren't cancelled above go in by id, listed yet or not.
-    let (landed, tokens) = {
-        let s = state.read().await;
-        let landed: Vec<String> = tracked_orders(&s).into_iter().filter(|id| !tracked.contains(id)).collect();
-        (landed, s.farmed_tokens())
-    };
-    match tokio::time::timeout(SHUTDOWN_CANCEL_LIMIT, cancel_orders_for_tokens(api, &tokens, &landed)).await {
+    // 3. Cancel the orders that landed during the wait, by id, before the sweep
+    //    lists anything: a listing that stalls would use up the sweep's time.
+    let landed: Vec<String> =
+        tracked_orders(&*state.read().await).into_iter().filter(|id| !tracked.contains(id)).collect();
+    if !landed.is_empty() {
+        gone.extend(cancel_tracked(api, &landed, SHUTDOWN_LANDED_LIMIT, &mut problems).await);
+    }
+
+    // 4. Sweep every farmed market for any open order missed so far: an orphan,
+    //    or one a cancel above didn't confirm. Same check as at startup, except
+    //    that an order confirmed gone above isn't cancelled again should a
+    //    listing that lags still show it (the answer to that second cancel can
+    //    be unclear, and read as an order not cancelled).
+    let tokens: Vec<String> = state.read().await.farmed_tokens();
+    match tokio::time::timeout(SHUTDOWN_CANCEL_LIMIT, cancel_orders_for_tokens(api, &tokens, &gone)).await {
         Ok(Ok(())) if still_placing == 0 && unclear == 0 => {
             info!("Shutdown sweep: no open orders left on farmed markets")
         }
@@ -401,10 +399,41 @@ async fn shut_down<A: OrderApi>(state: &RwLock<AppState>, api: &A, alerter: &Ale
         }
     }
 
-    // 4. Report, once every cancel is out.
+    // 5. Report, once every cancel is out.
     alerter.warn("Bot shutting down — cancelling open orders");
     for problem in problems {
         alerter.error(problem);
+    }
+}
+
+/// A shutdown cancel of the orders `ids`, given up after `limit`. Returns the
+/// ones confirmed gone. Orders left unconfirmed are logged and go in `problems`
+/// (the report written at the end); a failed or unanswered cancel is logged.
+async fn cancel_tracked<A: OrderApi>(
+    api: &A,
+    ids: &[String],
+    limit: Duration,
+    problems: &mut Vec<String>,
+) -> Vec<String> {
+    match tokio::time::timeout(limit, api.cancel_many(ids)).await {
+        Ok(Ok(open)) => {
+            if !open.is_empty() {
+                error!("Shutdown: {} order(s) could not be cancelled: {:?}", open.len(), open);
+                problems.push(format!(
+                    "Shutting down with {} order(s) not confirmed cancelled — check your open orders on Polymarket.",
+                    open.len()
+                ));
+            }
+            ids.iter().filter(|id| !open.contains(id)).cloned().collect()
+        }
+        Ok(Err(e)) => {
+            error!("Shutdown cancel failed: {}", e);
+            Vec::new()
+        }
+        Err(_) => {
+            error!("Shutdown cancel got no answer within {}s", limit.as_secs());
+            Vec::new()
+        }
     }
 }
 
