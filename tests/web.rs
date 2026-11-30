@@ -2476,6 +2476,67 @@ async fn a_leg_without_a_token_id_can_only_be_removed() {
     assert!(engine.read().await.configs.is_empty());
 }
 
+/// A saved size above the dashboard's cap can't resume; an Edit to a size the
+/// form accepts fixes it, after which the leg resumes.
+#[tokio::test]
+async fn a_leg_above_the_size_cap_resumes_only_after_edit() {
+    use polyfarmer::types::OrderStatus;
+    use rust_decimal_macros::dec;
+    let (app, pw, engine, _, state) = app_state_with_leg(OrderStatus::Idle);
+    seed_book_and_min(&state, "123", dec!(0.40), dec!(5)).await;
+    {
+        let mut s = engine.write().await;
+        s.configs[0].order_size = dec!(10000000000000000000000000000);
+        s.configs[0].paused = true;
+    }
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+
+    let (_, trigger) = post_as(&app, &cookie, "/markets/mar_leg/resume", format!("csrf={csrf}")).await;
+    assert_eq!(
+        error_toast(trigger),
+        "Can't resume Will the test pass? (Yes): order_size must be at most 1000000, got \
+         10000000000000000000000000000. Fix it in Edit, or remove it."
+    );
+    assert!(leg_of(&*engine.read().await, "mar_leg").paused, "not resumed");
+
+    let (status, out) = post_form(&app, &cookie, "/markets/mar_leg/edit", edit_leg(&csrf, "100", "2", "500")).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(leg_of(&*engine.read().await, "mar_leg").order_size, dec!(100));
+
+    let (_, trigger) = post_as(&app, &cookie, "/markets/mar_leg/resume", format!("csrf={csrf}")).await;
+    assert_eq!(error_toast(trigger), "", "resumed without an error");
+    assert!(!leg_of(&*engine.read().await, "mar_leg").paused);
+}
+
+/// A saved tick finer than Polymarket's finest can't resume, and Edit, which
+/// has no tick field, saves nothing: the leg can only be added again.
+#[tokio::test]
+async fn a_leg_below_the_finest_tick_can_only_be_removed() {
+    use polyfarmer::types::OrderStatus;
+    use rust_decimal_macros::dec;
+    let (app, pw, engine, _, state) = app_state_with_leg(OrderStatus::Idle);
+    seed_book_and_min(&state, "123", dec!(0.40), dec!(5)).await;
+    {
+        let mut s = engine.write().await;
+        s.configs[0].tick_size = dec!(0.000000000000000000000001);
+        s.configs[0].paused = true;
+    }
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+
+    let (_, trigger) = post_as(&app, &cookie, "/markets/mar_leg/resume", format!("csrf={csrf}")).await;
+    assert_eq!(
+        error_toast(trigger),
+        "Can't resume Will the test pass? (Yes): tick_size must be at least 0.0001, got \
+         0.000000000000000000000001. Remove it and add the market again."
+    );
+
+    let (status, out) = post_form(&app, &cookie, "/markets/mar_leg/edit", edit_leg(&csrf, "60", "2", "500")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(out.contains("tick_size must be at least 0.0001"), "{out}");
+    let s = engine.read().await;
+    assert!(s.configs[0].paused && s.configs[0].order_size == dec!(100), "edit refused, nothing changed");
+}
+
 /// An auto-pause limit with no benchmark would never trip: Resume refuses it,
 /// and an Edit that keeps the same limit starts it from today's best bid, after
 /// which the leg resumes.

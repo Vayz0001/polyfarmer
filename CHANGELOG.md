@@ -112,6 +112,10 @@ anything may change between releases.
   subtracts them from the book. It used the leg's current size, so right after an Edit part of our own resting order
   could look like other people's money (and an Edit up could hold a protected placement back), and share rounding
   could hold back a placement with exactly enough depth. It now uses the price times the shares actually sent.
+- **A saved leg with a size or tick the dashboard would never accept loads paused.** A hand-edited `markets.json` could
+  hold an order size above $1,000,000 or a tick size finer than 0.0001 (Polymarket's finest), values too large or too
+  fine for the bot's arithmetic. Such a leg now loads paused with the reason; Edit can fix the size, and a leg with a
+  bad tick has to be removed and added again.
 
 ## [0.1.1] - 2026-11-27
 

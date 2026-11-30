@@ -315,6 +315,63 @@ mod load_tests {
         assert_eq!(loaded[0].max_volatility, Some(dec!(0.03)), "kept as it was");
     }
 
+    /// A size above the dashboard's cap would overflow the engine's sizing and
+    /// own-order sums: the leg is loaded paused, and Edit can set a new size.
+    #[test]
+    fn a_size_above_the_dashboard_cap_is_loaded_paused() {
+        let path = std::env::temp_dir().join(format!("pf-markets-{}.json", uuid::Uuid::new_v4()));
+        let mut huge = leg("big", "123", dec!(0.02));
+        huge.order_size = dec!(10000000000000000000000000000);
+        save_markets(&path, &[huge]).unwrap();
+        let loaded = load_markets(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        assert!(loaded[0].paused, "a size the dashboard would refuse doesn't trade");
+        assert_eq!(
+            loaded[0].describe_problem().as_deref(),
+            Some(
+                "Le Pen (YES): order_size must be at most 1000000, got 10000000000000000000000000000. Fix it in \
+                 Edit, or remove it."
+            )
+        );
+        assert_eq!(loaded[0].order_size, dec!(10000000000000000000000000000), "kept as it was");
+    }
+
+    /// A tick finer than Polymarket's finest (0.0001) would overflow the
+    /// engine's share maths. Edit has no tick field: the leg can only be added again.
+    #[test]
+    fn a_tick_below_polymarkets_finest_is_loaded_paused() {
+        let path = std::env::temp_dir().join(format!("pf-markets-{}.json", uuid::Uuid::new_v4()));
+        let mut fine = leg("fine", "123", dec!(0.02));
+        fine.tick_size = dec!(0.000000000000000000000001);
+        save_markets(&path, &[fine]).unwrap();
+        let loaded = load_markets(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        assert!(loaded[0].paused, "a tick Polymarket never uses doesn't trade");
+        assert_eq!(
+            loaded[0].describe_problem().as_deref(),
+            Some(
+                "Le Pen (YES): tick_size must be at least 0.0001, got 0.000000000000000000000001. Remove it and add \
+                 the market again."
+            )
+        );
+        assert_eq!(loaded[0].tick_size, dec!(0.000000000000000000000001), "kept as it was");
+    }
+
+    /// The bounds are the dashboard's own, inclusive: a leg at exactly the
+    /// size cap and Polymarket's finest tick loads exactly as saved.
+    #[test]
+    fn a_leg_at_the_size_cap_and_finest_tick_loads_exactly_as_saved() {
+        let path = std::env::temp_dir().join(format!("pf-markets-{}.json", uuid::Uuid::new_v4()));
+        let mut edge = leg("edge", "123", dec!(0.02));
+        edge.order_size = dec!(1000000);
+        edge.tick_size = dec!(0.0001);
+        let legs = [edge];
+        save_markets(&path, &legs).unwrap();
+        let loaded = load_markets(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        assert_eq!(serde_json::to_string(&loaded).unwrap(), serde_json::to_string(&legs).unwrap());
+    }
+
     /// Valid legs load exactly as saved: auto-pause with its benchmark, no
     /// auto-pause, and a benchmark left over from a limit turned off in Edit.
     #[test]
