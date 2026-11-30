@@ -119,9 +119,10 @@ const RECONCILE_AFTER_UNCLEAR: Duration = Duration::from_secs(2);
 /// it is in flight, so an order that is just landing isn't mistaken for a
 /// stray one. Clears the market's "check before placing" mark once it's clean
 /// (`checked_clean`), unless a placement there went unclear after the check
-/// began. Also pauses a leg whose live order the listing leaves out once
-/// Polymarket confirms that order gone (`pause_gone`). Returns how many
-/// orders it cancelled.
+/// began. Then, with the market's check freed (so a slow lookup never holds
+/// up the check after an unclear placement there), pauses a leg whose live
+/// order the listing left out once Polymarket confirms that order gone
+/// (`pause_gone`). Returns how many orders it cancelled.
 pub async fn reconcile<A: OrderApi>(api: &A, state: &RwLock<AppState>, alerter: &Alerter, token: &str) -> usize {
     {
         let mut s = state.write().await;
@@ -130,25 +131,33 @@ pub async fn reconcile<A: OrderApi>(api: &A, state: &RwLock<AppState>, alerter: 
         }
         s.reconciling.insert(token.to_string(), Check::Covers);
     }
-    let cancelled = reconcile_inner(api, state, alerter, token).await;
+    let (cancelled, unlisted) = reconcile_inner(api, state, alerter, token).await;
     state.write().await.reconciling.remove(token);
+    pause_gone(api, state, alerter, unlisted).await;
     cancelled
 }
 
-async fn reconcile_inner<A: OrderApi>(api: &A, state: &RwLock<AppState>, alerter: &Alerter, token: &str) -> usize {
+/// The check itself: how many stray orders it cancelled, and the live orders
+/// (leg, order) its listing left out.
+async fn reconcile_inner<A: OrderApi>(
+    api: &A,
+    state: &RwLock<AppState>,
+    alerter: &Alerter,
+    token: &str,
+) -> (usize, Vec<(String, String)>) {
     let placing = |s: &AppState| {
         s.configs
             .iter()
             .any(|c| c.token_id == token && matches!(s.order_status.get(&c.id), Some(OrderStatus::Placing { .. })))
     };
     if placing(&*state.read().await) {
-        return 0;
+        return (0, Vec::new());
     }
     let open = match api.open_orders(token).await {
         Ok(ids) => ids,
         Err(e) => {
             warn!("Order check for token {}…: couldn't list open orders: {e}", token.get(..8).unwrap_or(token));
-            return 0;
+            return (0, Vec::new());
         }
     };
     // Decide under the lock, after listing: an order that became tracked
@@ -156,7 +165,7 @@ async fn reconcile_inner<A: OrderApi>(api: &A, state: &RwLock<AppState>, alerter
     let (stray, unlisted, label) = {
         let mut s = state.write().await;
         if placing(&s) {
-            return 0;
+            return (0, Vec::new());
         }
         // Live orders the listing leaves out: filled, cancelled by hand, or
         // just placed and not listed yet. Each is looked up by its id. One
@@ -190,24 +199,18 @@ async fn reconcile_inner<A: OrderApi>(api: &A, state: &RwLock<AppState>, alerter
         let label = s.configs.iter().find(|c| c.token_id == token).map(|c| c.label.clone());
         (stray, unlisted, label.unwrap_or_else(|| format!("token {}…", token.get(..8).unwrap_or(token))))
     };
-    // Side by side: a slow lookup never holds up the cancel of a stray order.
-    let cancel = async {
-        if stray.is_empty() {
-            0
-        } else {
-            cancel_strays(api, state, alerter, token, &stray, &label).await
-        }
-    };
-    tokio::join!(cancel, pause_gone(api, state, alerter, unlisted)).0
+    let cancelled = if stray.is_empty() { 0 } else { cancel_strays(api, state, alerter, token, &stray, &label).await };
+    (cancelled, unlisted)
 }
 
 /// Look up each live order the listing left out (leg, order). The leg of each
 /// one Polymarket confirms gone (it filled, or was cancelled outside the bot)
 /// is freed (Idle) and paused, saved under the same lock: it places nothing
 /// until the owner resumes it. Only while the leg still holds that very
-/// order, so a newer one is never dropped. A listing can lag an order just
-/// placed, so the listing alone frees nothing; a lookup that finds the order
-/// resting, or that fails, changes nothing (the next check asks again).
+/// order, so a newer one is never dropped, and never while one of the bot's
+/// own sweeps runs. A listing can lag an order just placed, so the listing
+/// alone frees nothing; a lookup that finds the order resting, or that fails,
+/// changes nothing (the next check asks again).
 async fn pause_gone<A: OrderApi>(
     api: &A,
     state: &RwLock<AppState>,
@@ -228,6 +231,12 @@ async fn pause_gone<A: OrderApi>(
             }
         }
         let mut s = state.write().await;
+        // The feed's drop, the heartbeat's loss and shutdown each cancel every
+        // order while its leg still shows it live, then settle the legs
+        // themselves: an order found cancelled now may be the bot's own doing.
+        if s.feed_down || s.heartbeat_paused || s.stopping {
+            continue;
+        }
         let price = match s.order_status.get(&config_id) {
             Some(OrderStatus::Live { order_id: o, price }) if *o == order_id => *price,
             _ => continue, // moved on meanwhile (cancelled, replaced, removed)
