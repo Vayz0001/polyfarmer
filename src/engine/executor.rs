@@ -31,7 +31,8 @@ const _: () = assert!(RETRY_ATTEMPTS >= 1);
 const HEARTBEAT_LIMIT: Duration = Duration::from_secs(5);
 const CANCEL_LIMIT: Duration = Duration::from_secs(10);
 const LIST_LIMIT: Duration = Duration::from_secs(10);
-const PLACE_LIMIT: Duration = Duration::from_secs(15);
+/// Also how long shutdown waits for a placement still out (`app::SHUTDOWN_SETTLE`).
+pub(crate) const PLACE_LIMIT: Duration = Duration::from_secs(15);
 const READ_LIMIT: Duration = Duration::from_secs(10);
 const REWARDS_LIMIT: Duration = Duration::from_secs(20);
 const SIGN_IN_LIMIT: Duration = Duration::from_secs(30);

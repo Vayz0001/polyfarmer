@@ -3,7 +3,7 @@
 
 use crate::config::Config;
 use crate::engine::alerts::Alerter;
-use crate::engine::executor::{cancel_orders_for_tokens, Executor};
+use crate::engine::executor::{cancel_orders_for_tokens, Executor, PLACE_LIMIT};
 use crate::engine::placer::OrderApi;
 use crate::engine::ws_manager::AppState;
 use crate::engine::{heartbeat, pairing, placer, runner, ws_manager};
@@ -16,11 +16,15 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch, Notify, RwLock};
 use tracing::{error, info, warn};
 
-/// Shutdown: how long placements already in flight may take to land.
-const SHUTDOWN_SETTLE: Duration = Duration::from_secs(5);
-/// Shutdown: the limit for each of the two cancel steps. 5 + 20 + 20 stays
+/// Shutdown: how long placements already in flight may take to land. It covers
+/// the executor's `PLACE_LIMIT` for a POST, plus a second to handle the reply:
+/// an order Polymarket takes after the final sweep stays on the book.
+const SHUTDOWN_SETTLE: Duration = PLACE_LIMIT.saturating_add(Duration::from_secs(1));
+/// Shutdown: the limit for each of the two cancel steps. 16 + 20 + 20 stays
 /// inside the service's 60 s stop timeout (deploy/polyfarmer.service).
 const SHUTDOWN_CANCEL_LIMIT: Duration = Duration::from_secs(20);
+// Past the stop timeout the process is killed before it has swept.
+const _: () = assert!(SHUTDOWN_SETTLE.as_secs() + 2 * SHUTDOWN_CANCEL_LIMIT.as_secs() < 60);
 const QUOTE_TIMER_INTERVAL: Duration = Duration::from_secs(30);
 const HOURLY_SUMMARY_INTERVAL: Duration = Duration::from_secs(3600);
 /// How often the boot task re-checks for a newly-configured wallet (cheap,
@@ -324,7 +328,15 @@ async fn shut_down<A: OrderApi>(state: &RwLock<AppState>, api: &A, alerter: &Ale
     // 2. Let placements already in flight land, so they're cancelled below.
     let still_placing = settle_placements(state, SHUTDOWN_SETTLE).await;
     if still_placing > 0 {
-        warn!("Shutdown: {still_placing} placement(s) still in flight — the final sweep catches them if they land");
+        // The sweep below lists each market once: an order taken after that is left on the book.
+        error!(
+            "Shutdown: {still_placing} placement(s) still in flight after {}s — an order may land after the final sweep",
+            SHUTDOWN_SETTLE.as_secs()
+        );
+        alerter.error(format!(
+            "Shutting down with {still_placing} order placement(s) still in progress — an order may land on \
+             Polymarket after the bot stops. Check your open orders on Polymarket."
+        ));
     }
 
     // 3. Cancel everything tracked. Include Cancelling — the in-flight cancel
@@ -356,7 +368,8 @@ async fn shut_down<A: OrderApi>(state: &RwLock<AppState>, api: &A, alerter: &Ale
     //    one that landed after it, or an orphan. Same check as at startup.
     let tokens: Vec<String> = state.read().await.farmed_tokens();
     match tokio::time::timeout(SHUTDOWN_CANCEL_LIMIT, cancel_orders_for_tokens(api, &tokens)).await {
-        Ok(Ok(())) => info!("Shutdown sweep: no open orders left on farmed markets"),
+        Ok(Ok(())) if still_placing == 0 => info!("Shutdown sweep: no open orders left on farmed markets"),
+        Ok(Ok(())) => warn!("Shutdown sweep: no open orders found, but {still_placing} placement(s) may land after it"),
         Ok(Err(e)) => {
             error!("Shutdown sweep failed: {e}");
             alerter.error(format!("Shutdown couldn't confirm all orders are gone ({e}) — check Polymarket."));
