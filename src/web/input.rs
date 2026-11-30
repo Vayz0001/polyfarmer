@@ -13,17 +13,10 @@ use chrono::{DateTime, Duration, Utc};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 
-use crate::types::MAX_ORDER_SIZE_USD;
+use crate::types::{
+    MAX_DISTANCE_CENTS, MAX_MIN_DEPTH_USD, MAX_ORDER_SIZE_USD, MAX_PRICE_CENTS, MAX_VOLATILITY_CENTS, MIN_PRICE_CENTS,
+};
 
-/// Cap on "depth ahead of me" (USD).
-pub const MAX_MIN_DEPTH_USD: Decimal = dec!(100000000);
-/// Largest distance below the best bid, in cents.
-pub const MAX_DISTANCE_CENTS: Decimal = dec!(50);
-/// Largest auto-pause threshold, in cents.
-pub const MAX_VOLATILITY_CENTS: Decimal = dec!(100);
-/// Valid bid prices, in cents (Polymarket's finest tick is 0.01¢ = 0.0001).
-pub const MIN_PRICE_CENTS: Decimal = dec!(0.01);
-pub const MAX_PRICE_CENTS: Decimal = dec!(99.99);
 /// Longest numeric string we will even try to parse.
 const MAX_NUMBER_LEN: usize = 32;
 /// Longest free-text search we keep (it becomes a cache key).
