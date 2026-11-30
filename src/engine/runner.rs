@@ -512,6 +512,7 @@ mod tests {
     async fn an_auto_pause_is_saved_and_alerted() {
         let (e, api, n) = setup(vec![leg("a", dec!(0.01))]);
         e.state.write().await.order_status.insert("a".into(), live("o1", dec!(0.2)));
+        e.state.write().await.configs[0].paused = true; // as the decision step leaves it, in memory only
         let trip = QuoteAction::Deactivate { order_id: Some("o1".into()), reason: DeactivateReason::Volatility };
         run(&e, &api, &n, vec![d("a", trip)]).await;
         assert!(e.state.read().await.configs[0].paused);
@@ -519,6 +520,166 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(e.dir.join("markets.json")).unwrap()).unwrap();
         assert!(saved[0].paused, "saved");
         assert!(alerts(&e).contains("Auto-paused · leg a"));
+        assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
+    }
+
+    fn decide_now(s: &mut AppState) -> Vec<Decision> {
+        crate::engine::pairing::decide(s, |_| true, tokio::time::Instant::now())
+    }
+    /// Leg a as `markets.json` holds it now.
+    fn saved_leg(e: &Env) -> MarketConfig {
+        let saved: Vec<MarketConfig> =
+            serde_json::from_str(&std::fs::read_to_string(e.dir.join("markets.json")).unwrap()).unwrap();
+        saved[0].clone()
+    }
+    /// Leg a, auto-pausing 5¢ from a 30¢ benchmark, on a 36¢ best bid with
+    /// $600 ahead: past its limit. From a fresh start there it quotes at 34¢.
+    async fn tripped() -> (Env, Arc<Fake>, Arc<Notify>) {
+        let mut a = leg("a", dec!(0.01));
+        (a.distance, a.min_depth_between) = (dec!(0.02), dec!(400));
+        (a.benchmark_bid, a.max_volatility) = (Some(dec!(0.30)), Some(dec!(0.05)));
+        let (e, api, n) = setup(vec![a]);
+        e.state.write().await.books.insert(TOKEN.into(), book_at(dec!(0.36), dec!(600)));
+        (e, api, n)
+    }
+    /// The dashboard's Resume of leg a (`web::markets`): unpaused, its limit
+    /// restarted from today's best bid, saved.
+    async fn resume(e: &Env, bid: rust_decimal::Decimal) {
+        let mut s = e.state.write().await;
+        (s.configs[0].paused, s.configs[0].benchmark_bid) = (false, Some(bid));
+        crate::storage::save_markets(&s.markets_file, &s.configs).unwrap();
+    }
+    /// Leg a past its expiry with a live order at 28¢ (best bid 30¢, $500 ahead).
+    async fn expired() -> (Env, Arc<Fake>, Arc<Notify>) {
+        let mut a = leg("a", dec!(0.01));
+        (a.distance, a.min_depth_between) = (dec!(0.02), dec!(400));
+        a.expires_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+        let (e, api, n) = setup(vec![a]);
+        {
+            let mut s = e.state.write().await;
+            s.books.insert(TOKEN.into(), book_at(dec!(0.30), dec!(500)));
+            s.order_status.insert("a".into(), live("o1", dec!(0.28)));
+        }
+        (e, api, n)
+    }
+    fn a_day_from_now() -> chrono::DateTime<chrono::Utc> {
+        chrono::Utc::now() + chrono::Duration::days(1)
+    }
+
+    /// An auto-pause is decided (the leg paused and its order claimed under
+    /// the decision lock), then the owner resumes the leg from today's bid
+    /// before the runner carries the decision out. The Resume stands, in
+    /// memory and on disk, and the leg quotes again from it; the order the
+    /// trip claimed is still cancelled. Before, the runner paused the leg
+    /// again and saved that.
+    #[tokio::test]
+    async fn an_auto_pause_carried_out_after_a_resume_leaves_the_resume_standing() {
+        let (e, api, n) = tripped().await;
+        e.state.write().await.order_status.insert("a".into(), live("o1", dec!(0.28)));
+        let decided = decide_now(&mut *e.state.write().await);
+        let trip = QuoteAction::Deactivate { order_id: Some("o1".into()), reason: DeactivateReason::Volatility };
+        assert_eq!(decided[0].action, trip);
+        resume(&e, dec!(0.36)).await;
+        run(&e, &api, &n, decided).await;
+        assert!(!e.state.read().await.configs[0].paused, "the Resume was undone");
+        let on_disk = saved_leg(&e);
+        assert_eq!((on_disk.paused, on_disk.benchmark_bid), (false, Some(dec!(0.36))), "undone on disk");
+        assert_eq!(*api.cancelled.lock().unwrap(), vec!["o1".to_string()], "the order the trip claimed");
+        assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
+        assert!(!alerts(&e).contains("Auto-paused · leg a"), "the leg is running");
+        assert_eq!(decide_now(&mut *e.state.write().await)[0].action, QuoteAction::Place { price: dec!(0.34) });
+    }
+
+    /// The same race with no order up at the trip: resumed, the leg places a
+    /// new order before the runner carries out the trip. That order is the
+    /// resumed leg's: it stays up, and the leg stays resumed.
+    #[tokio::test]
+    async fn an_auto_pause_carried_out_after_a_resume_spares_the_order_placed_since() {
+        let (e, api, n) = tripped().await;
+        let decided = decide_now(&mut *e.state.write().await);
+        assert_eq!(decided[0].action, QuoteAction::Deactivate { order_id: None, reason: DeactivateReason::Volatility });
+        resume(&e, dec!(0.36)).await;
+        let fresh = decide_now(&mut *e.state.write().await);
+        run(&e, &api, &n, fresh).await;
+        assert_eq!(e.state.read().await.order_status.get("a"), Some(&live("0xorder", dec!(0.34))));
+        run(&e, &api, &n, decided).await;
+        assert!(api.cancelled.lock().unwrap().is_empty(), "the order placed after the Resume was pulled");
+        assert_eq!(e.state.read().await.order_status.get("a"), Some(&live("0xorder", dec!(0.34))));
+        assert!(!e.state.read().await.configs[0].paused && !saved_leg(&e).paused, "the Resume was undone");
+    }
+
+    /// An expiry is decided, then an Edit extends the leg before the runner
+    /// carries it out. The leg is no longer expired: it keeps its order, and
+    /// no "Expired" alert goes out.
+    #[tokio::test]
+    async fn an_expiry_carried_out_after_an_extension_leaves_the_leg_quoting() {
+        let (e, api, n) = expired().await;
+        let decided = decide_now(&mut *e.state.write().await);
+        let expiry = QuoteAction::Deactivate { order_id: Some("o1".into()), reason: DeactivateReason::Expired };
+        assert_eq!(decided[0].action, expiry);
+        e.state.write().await.configs[0].expires_at = a_day_from_now();
+        run(&e, &api, &n, decided).await;
+        assert!(api.cancelled.lock().unwrap().is_empty(), "the extended leg's order was cancelled");
+        assert_eq!(e.state.read().await.order_status.get("a"), Some(&live("o1", dec!(0.28))));
+        assert!(!alerts(&e).contains("Expired · leg a"));
+    }
+
+    /// The same race where the Edit also changes the size: the Edit takes the
+    /// old order down itself (`web::markets`) and the leg places a new one
+    /// before the runner carries out the expiry. That new order stays up.
+    #[tokio::test]
+    async fn an_expiry_carried_out_after_an_extension_spares_the_order_placed_since() {
+        let (e, api, n) = expired().await;
+        let decided = decide_now(&mut *e.state.write().await);
+        assert!(matches!(decided[0].action, QuoteAction::Deactivate { reason: DeactivateReason::Expired, .. }));
+        {
+            let mut s = e.state.write().await;
+            (s.configs[0].expires_at, s.configs[0].order_size) = (a_day_from_now(), dec!(100));
+            assert_eq!(placer::settle_unplaced(&mut s, "a").as_deref(), Some("o1"));
+            assert!(placer::free_if_cancelling(&mut s, "a", "o1"), "the Edit's cancel confirmed");
+        }
+        let fresh = decide_now(&mut *e.state.write().await);
+        run(&e, &api, &n, fresh).await;
+        assert_eq!(e.state.read().await.order_status.get("a"), Some(&live("0xorder", dec!(0.28))));
+        run(&e, &api, &n, decided).await;
+        assert!(api.cancelled.lock().unwrap().is_empty(), "the order placed after the extension was pulled");
+        assert_eq!(e.state.read().await.order_status.get("a"), Some(&live("0xorder", dec!(0.28))));
+    }
+
+    /// Unchanged: an auto-pause nobody resumed is saved, alerted once and
+    /// cancels its order, through the real decision step.
+    #[tokio::test]
+    async fn an_auto_pause_nobody_resumed_still_saves_alerts_and_cancels() {
+        let (e, api, n) = tripped().await;
+        e.state.write().await.order_status.insert("a".into(), live("o1", dec!(0.28)));
+        let fresh = decide_now(&mut *e.state.write().await);
+        run(&e, &api, &n, fresh).await;
+        assert!(e.state.read().await.configs[0].paused);
+        let on_disk = saved_leg(&e);
+        assert_eq!((on_disk.paused, on_disk.benchmark_bid), (true, Some(dec!(0.30))), "saved");
+        assert_eq!(*api.cancelled.lock().unwrap(), vec!["o1".to_string()]);
+        assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
+        assert_eq!(alerts(&e).matches("Auto-paused · leg a").count(), 1);
+    }
+
+    /// Unchanged: an expiry nobody extended cancels the leg's order, alerted
+    /// once, and the order of a placement that landed after the decision
+    /// (none was up when it was made) is cancelled too, never left untracked.
+    #[tokio::test]
+    async fn an_expiry_nobody_extended_still_cancels_what_the_leg_holds() {
+        let (e, api, n) = expired().await;
+        let fresh = decide_now(&mut *e.state.write().await);
+        run(&e, &api, &n, fresh).await;
+        assert_eq!(*api.cancelled.lock().unwrap(), vec!["o1".to_string()]);
+        assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
+        assert_eq!(alerts(&e).matches("Expired · leg a").count(), 1);
+
+        e.state.write().await.order_status.insert("a".into(), OrderStatus::Placing { price: dec!(0.28) });
+        let decided = decide_now(&mut *e.state.write().await);
+        assert_eq!(decided[0].action, QuoteAction::Deactivate { order_id: None, reason: DeactivateReason::Expired });
+        e.state.write().await.order_status.insert("a".into(), live("landed", dec!(0.28)));
+        run(&e, &api, &n, decided).await;
+        assert_eq!(*api.cancelled.lock().unwrap(), vec!["o1".to_string(), "landed".to_string()]);
         assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
     }
 

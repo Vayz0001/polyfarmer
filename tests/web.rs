@@ -2123,10 +2123,12 @@ async fn race_first_markets_write(engine: &Engine, race: Race) -> RaceTask {
     task
 }
 
-/// An engine auto-pause of `id`, which must save.
+/// An engine auto-pause of `id`, which must save: decided (the leg paused in
+/// memory under the lock, as `pairing::decide` does), then saved by the runner.
 fn engine_auto_pause(engine: &Engine, id: &'static str) -> Race {
     let engine = Arc::clone(engine);
     Box::pin(async move {
+        engine.write().await.configs.iter_mut().filter(|c| c.id == id).for_each(|c| c.paused = true);
         let saved = polyfarmer::engine::placer::auto_pause(&engine, id).await;
         assert!(matches!(saved, Some((_, Ok(())))), "auto-pause saved");
     })
@@ -2306,21 +2308,29 @@ async fn a_dashboard_pause_keeps_an_engine_auto_pause_that_saved_meanwhile() {
     assert!(saved.iter().all(|c| c.paused), "both legs paused on disk: {saved:?}");
 }
 
-/// Resuming a leg while the engine auto-pauses it: whichever lands last in
-/// memory is what markets.json says, so an auto-paused leg can't quote again
-/// after a restart.
+/// Resuming a leg whose auto-pause the engine has decided (paused in memory)
+/// but not yet carried out: the Resume saves first, so it stands. The engine's
+/// save of the auto-pause, right after it, changes nothing, and markets.json
+/// says what memory says.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_dashboard_resume_does_not_undo_an_engine_auto_pause_on_disk() {
+async fn a_dashboard_resume_is_not_undone_by_an_engine_auto_pause_decided_before_it() {
     let (app, pw, engine, markets_file) = app_with_leg(polyfarmer::types::OrderStatus::Idle);
     engine.write().await.configs[0].paused = true;
     let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
-    let task = race_first_markets_write(&engine, engine_auto_pause(&engine, "mar_leg")).await;
+    let auto_pause: Race = {
+        let engine = Arc::clone(&engine);
+        Box::pin(async move {
+            let saved = polyfarmer::engine::placer::auto_pause(&engine, "mar_leg").await;
+            assert!(saved.is_none(), "the auto-pause was saved over the Resume");
+        })
+    };
+    let task = race_first_markets_write(&engine, auto_pause).await;
 
     let (status, _) = post_form(&app, &cookie, "/markets/mar_leg/resume", format!("csrf={csrf}")).await;
     assert_eq!(status, StatusCode::OK);
 
     let saved = finish_race_and_check_disk(task, &engine, &markets_file).await;
-    assert!(saved[0].paused, "the auto-pause came last: {saved:?}");
+    assert!(!saved[0].paused, "the Resume stands: {saved:?}");
 }
 
 /// An edit and an engine auto-pause of another leg at the same moment: both

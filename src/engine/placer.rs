@@ -2019,6 +2019,7 @@ mod tests {
     #[tokio::test]
     async fn auto_pause_saves_under_the_lock_and_never_brings_back_a_removed_leg() {
         let e = env(vec![leg("a", dec!(0.01)), leg("b", dec!(0.01))]);
+        e.state.write().await.configs[0].paused = true; // as the decision step leaves it, in memory only
         let (label, saved) = auto_pause(&e.state, "a").await.unwrap();
         assert_eq!(label, "leg a");
         assert!(saved.is_ok());
