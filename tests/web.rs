@@ -764,6 +764,47 @@ async fn preview_endpoint_checks_the_csrf_token() {
     assert!(out.contains("Enter a price"), "{out}");
 }
 
+/// The market view opens with an empty "Your bid", so the preview's first
+/// request has no price: it asks for one instead of showing an error.
+#[tokio::test]
+async fn preview_with_no_bid_picked_asks_for_one_instead_of_an_error() {
+    let (app, pw) = test_app();
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    for price in ["", "%20%20"] {
+        let (status, out) = post_form(
+            &app,
+            &cookie,
+            "/markets/view/preview",
+            format!("csrf={csrf}&slug=x&side=0&sides=one&price_cents={price}&order_size=100"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(out.contains("Pick a bid"), "price {price:?}: {out}");
+        assert!(!out.contains("alert err") && !out.contains("Enter a price"), "price {price:?}: {out}");
+    }
+    // A price that is typed but wrong is still an error.
+    let (_, out) = post_form(
+        &app,
+        &cookie,
+        "/markets/view/preview",
+        format!("csrf={csrf}&slug=x&side=0&sides=one&price_cents=abc&order_size=100"),
+    )
+    .await;
+    assert!(out.contains("alert err") && out.contains("Enter a price"), "{out}");
+}
+
+#[tokio::test]
+async fn start_with_no_bid_picked_is_refused() {
+    let (app, pw) = test_app();
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    let body = format!(
+        "csrf={csrf}&slug=whatever&side=0&sides=one&price_cents=&order_size=100&min_depth_usd=0&max_volatility_cents=&expires_in=7d"
+    );
+    let (status, out) = post_form(&app, &cookie, "/markets/start", body).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(out.contains("price between"), "{out}");
+}
+
 #[tokio::test]
 async fn oversized_request_bodies_are_rejected() {
     let (app, _) = test_app();

@@ -223,8 +223,9 @@ pub struct SideView {
     pub idx: usize,
     pub label: String,
     pub price_cents: String,
-    /// Price (¢) prefilled when this outcome is selected — the "balanced"
+    /// Price (¢) suggested when this outcome is selected — the "balanced"
     /// reward-weight vs fill-risk starting point, "" if no reward program.
+    /// Shown as the bid box's placeholder: no bid is picked until you pick one.
     pub default_price_cents: String,
     pub selected: bool,
     /// This outcome's token id (to tell which outcomes you already farm).
@@ -258,7 +259,7 @@ fn group_options(tick: Decimal) -> Vec<GroupOpt> {
         .collect()
 }
 
-/// Sensible prefilled bid: the Balanced preset (≈50% reward weight), else the
+/// Sensible suggested bid: the Balanced preset (≈50% reward weight), else the
 /// first available one.
 fn default_price_cents(mid: Decimal, max_spread: Decimal, tick: Decimal, best_bid: Option<Decimal>) -> String {
     let presets = market_data::placement_presets(mid, max_spread, tick, best_bid);
@@ -300,7 +301,8 @@ struct MarketViewTemplate {
     default_size: String,
     /// The safeguards the form starts with (Settings → Defaults for new markets).
     d: super::defaults::FormDefaults,
-    /// Default price (¢) prefilled: the Balanced preset, else the first one.
+    /// Suggested price (¢), the bid box's placeholder: the Balanced preset,
+    /// else the first one.
     default_price_cents: String,
     /// Tick in cents (input step/min) and the highest valid price in cents.
     tick_cents: String,
@@ -939,6 +941,9 @@ fn pct(w: Decimal) -> String {
     super::dashboard::pct(w)
 }
 
+/// The preview while no bid is picked.
+const PICK_A_BID: &str = "<p class=\"help\">Pick a bid: type a price or click a bid in the book.</p>";
+
 /// POST /markets/view/preview — server-side placement feedback (fill risk,
 /// both-sides derivation, true reward weight), debounced as you type. Reads
 /// the hub's live book, so it costs no Polymarket calls once streaming.
@@ -949,6 +954,10 @@ pub async fn view_preview(
 ) -> Html<String> {
     if !verify_csrf(&session, &form.csrf).await {
         return render(&PlacementPreviewTemplate::message(true, Some("Session expired — reload the page.".into())));
+    }
+    // The bid box starts empty: nothing is wrong yet, there's just nothing to preview.
+    if form.price_cents.trim().is_empty() {
+        return Html(PICK_A_BID.to_string());
     }
     let price = match input::price_cents(&form.price_cents) {
         Ok(p) => p,
@@ -2562,6 +2571,85 @@ mod tests {
         let html = t.render().unwrap();
         assert!(html.contains("49.6 sh · $19.84") && html.contains("under 50 min"), "{html}");
         assert!(html.contains("no room below its best bid") && !html.contains("-1.0¢"), "{html}");
+    }
+
+    fn market_view_page(default_price_cents: &str) -> String {
+        let sides = ["Yes", "No"]
+            .iter()
+            .enumerate()
+            .map(|(i, label)| SideView {
+                idx: i,
+                label: (*label).into(),
+                price_cents: "50".into(),
+                default_price_cents: default_price_cents.into(),
+                selected: i == 0,
+                token: i.to_string(),
+            })
+            .collect();
+        MarketViewTemplate {
+            shell: Shell { active: "markets", csrf: "t".into() },
+            csrf_token: "t".into(),
+            slug: "q".into(),
+            url: String::new(),
+            condition_id: "0xabc".into(),
+            question: "Q?".into(),
+            image: None,
+            group_item_title: None,
+            has_rewards: true,
+            reward_pool: "$100".into(),
+            reward_min: "50 shares".into(),
+            reward_max_spread: "±3¢".into(),
+            volume_24hr: None,
+            liquidity: None,
+            resolves: None,
+            countdown: None,
+            farming: true,
+            sides,
+            selected_idx: 0,
+            selected_label: "Yes".into(),
+            group_opts: group_options(dec!(0.001)),
+            sides_both: false,
+            ladder: empty_ladder(dec!(0.9)),
+            default_size: "100".into(),
+            d: super::super::defaults::FormDefaults::default(),
+            default_price_cents: default_price_cents.into(),
+            tick_cents: "0.1".into(),
+            price_max_cents: "99.9".into(),
+            reward_min_shares: "50".into(),
+            reward_max_spread_cents: "3".into(),
+            trade_filters: vec![],
+            default_trade_filter: market_flow::DEFAULT_TRADE_FILTER,
+        }
+        .render()
+        .unwrap()
+    }
+
+    /// The `<input ...>` tag with this id.
+    fn input_tag<'a>(html: &'a str, id: &str) -> &'a str {
+        let at = html.find(&format!("id=\"{id}\"")).unwrap();
+        let start = html[..at].rfind("<input").unwrap();
+        let end = at + html[at..].find('>').unwrap();
+        &html[start..=end]
+    }
+
+    /// No bid is picked when a market opens: "Your bid" is empty (so the book
+    /// shows no "YOUR BID"), with the suggested price as its placeholder.
+    #[test]
+    fn the_market_view_opens_with_no_bid_picked() {
+        let html = market_view_page("89.9");
+        let price = input_tag(&html, "price");
+        assert!(!price.contains("value="), "{price}");
+        assert!(price.contains("placeholder=\"89.9\""), "{price}");
+        assert!(price.contains("required"), "{price}");
+        // Each outcome still carries its own suggestion for the Yes/No switch.
+        assert_eq!(html.matches("data-default-price=\"89.9\"").count(), 2, "{html}");
+    }
+
+    /// The rest of the form keeps its prefilled values.
+    #[test]
+    fn the_market_view_still_prefills_the_size() {
+        let html = market_view_page("89.9");
+        assert!(input_tag(&html, "order_size").contains("value=\"100\""));
     }
 
     fn two_outcome_market() -> MarketRef {

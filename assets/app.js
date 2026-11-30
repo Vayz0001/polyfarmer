@@ -530,7 +530,9 @@
       gotEvent: false,
       poll: null,
       scrolled: false,
-      book: null
+      book: null,
+      // The owner last typed shares while no bid was picked (USD couldn't follow).
+      sharesFirst: false
     };
     // What the ladder on screen shows: the server renders the page's side at
     // the raw tick; later swaps say which side and grouping they were asked for.
@@ -538,8 +540,8 @@
     var g = pref("pf-group", "");
     if (g && $('#group button[data-group="' + g + '"]')) { MV.group = g; mvSyncGroup(); }
     $("#price").addEventListener("input", function () { mvSyncShares(); mvUpdate(); });
-    $("#order_size").addEventListener("input", function () { mvSyncShares(); mvUpdate(); });
-    $("#order_shares").addEventListener("input", function () { mvSyncUsd(); mvUpdate(); });
+    $("#order_size").addEventListener("input", function () { MV.sharesFirst = false; mvSyncShares(); mvUpdate(); });
+    $("#order_shares").addEventListener("input", function () { MV.sharesFirst = !(priceP() > 0); mvSyncUsd(); mvUpdate(); });
     mvReadBook();
     mvCenterBook();
     mvSyncShares();
@@ -575,6 +577,8 @@
   function decimals(x) { var s = String(x); var i = s.indexOf("."); return i < 0 ? 0 : s.length - i - 1; }
   function fmtC(c) { return (Math.round(c / MV.tickC) * MV.tickC).toFixed(decimals(MV.tickC)); }
   function priceP() { return num($("#price").value) / 100; }   // price units
+  // The bid box is empty (not mistyped: a number box reads "" for "abc" too).
+  function mvNoBid() { var el = $("#price"); return el.value === "" && !el.validity.badInput; }
   function both() { return $("#f-sides").value === "both"; }
 
   // Shares as the engine places them: 2 decimals, half to even (Rust's round_dp).
@@ -590,7 +594,15 @@
     if (suf) suf.textContent = both() && label ? label + " shares" : "shares";
   }
   function mvSyncShares() {
-    var p = priceP(), usd = num($("#order_size").value), per = both() ? usd / 2 : usd;
+    var p = priceP();
+    // Shares typed before a bid was picked are the size the owner meant: the
+    // USD follows them (also while a price is typed digit by digit) until the
+    // owner edits the USD, or the shares with a bid picked.
+    if (MV.sharesFirst) {
+      if (num($("#order_shares").value) > 0) { if (p > 0) mvSyncUsd(); mvSharesLabel(); return; }
+      MV.sharesFirst = false;
+    }
+    var usd = num($("#order_size").value), per = both() ? usd / 2 : usd;
     $("#order_shares").value = p > 0 && usd > 0 ? Math.round(per / p) : "";
     mvSharesLabel();
   }
@@ -633,7 +645,8 @@
       box.className = "score bad"; val.textContent = "—"; bar.style.width = "0";
       why.textContent = "No reward program on this market.";
     } else if (!b || !(b.mid > 0) || !(p > 0) || !(usd > 0)) {
-      box.className = "score"; val.textContent = "—"; bar.style.width = "0"; why.textContent = "";
+      box.className = "score"; val.textContent = "—"; bar.style.width = "0";
+      why.textContent = mvNoBid() ? "Pick a bid to see its reward weight." : "";
     } else {
       var perUsd = both() ? usd / 2 : usd;
       var shares = shares2(perUsd / p);
@@ -666,6 +679,10 @@
       bar.style.width = Math.min(100, eff * 100) + "%";
       why.textContent = reasons.length ? reasons.join(" · ") : both() ? "Inside the zone, two-sided, above the size minimum." : "Inside the zone and above the size minimum.";
     }
+    // Start's "required" check names what's missing. Cleared as soon as a bid
+    // is picked, also when a book click sets it (which fires no input event).
+    var priceEl = $("#price");
+    priceEl.setCustomValidity(mvNoBid() ? "Pick a bid: type a price or click a bid in the book." : "");
     var hint = $("#peg-hint");
     if (hint) hint.textContent = b && b.bb > 0 && p > 0 && p < b.bb ? "follows " + ((b.bb - p) * 100).toFixed(1) + "¢ below best bid" : "";
     mvMarkBid();
@@ -816,13 +833,19 @@
   }
 
   function mvSelectSide(i) {
+    var changed = i !== MV.side;
     MV.side = i;
     $("#f-side").value = i;
     var btn = $('#side-toggle button[data-side="' + i + '"]');
     $$("#side-toggle button").forEach(function (b) { b.classList.toggle("selected", b === btn); });
     var label = btn ? btn.dataset.label : "";
     $("#book-title").textContent = label; $("#chart-title").textContent = label;
-    if (btn && btn.dataset.defaultPrice) $("#price").value = btn.dataset.defaultPrice;
+    // A picked bid was a price on the other outcome's book: start this one
+    // unpicked, with its own suggestion as the hint.
+    if (changed) {
+      $("#price").value = "";
+      if (btn) $("#price").placeholder = btn.dataset.defaultPrice || "";
+    }
     MV.scrolled = false;
     mvFetchBook(); mvConnect(); mvLoadChart();
     mvSyncShares(); mvUpdate();

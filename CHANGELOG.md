@@ -206,6 +206,10 @@ anything may change between releases.
   Remove said nothing. Now you get an "Order filled" alert; an edited leg is paused (saved, new values kept) and a
   removed leg is still removed. If a fill's pause can't be saved, it is saved the next time that fill is seen, unless
   you resumed the leg meanwhile.
+- **A market's "Your bid" box opens empty.** It was filled with a suggested price, so the order book marked a
+  "YOUR BID" level before you picked one, right next to your real order. The suggestion now shows as a grey hint in
+  the box, and the book marks your bid only once you type a price or click a bid. Switching Yes/No clears it too, Start
+  asks you to pick a bid, and shares you type before picking one keep their count.
 
 ## [0.1.1] - 2026-11-27
 
