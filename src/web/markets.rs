@@ -3320,4 +3320,63 @@ mod tests {
             assert!(parts[2].bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()), "{id}");
         }
     }
+
+    mod edit_drawer {
+        use std::sync::Arc;
+
+        use axum::extract::{Path, Query, State};
+        use rust_decimal::Decimal;
+        use rust_decimal_macros::dec;
+        use tower_sessions::Session;
+
+        use super::super::{edit_form, EditParams};
+        use crate::creds::CredentialStore;
+        use crate::engine::test_support::{env, leg};
+        use crate::types::MarketConfig;
+        use crate::web::WebState;
+
+        /// The Edit drawer's HTML for `cfg`, through the real handler.
+        async fn drawer(cfg: MarketConfig) -> String {
+            let e = env(vec![cfg]);
+            let store = CredentialStore::open(e.dir.join("data")).unwrap();
+            let state = WebState::new(Arc::new(store), Arc::clone(&e.state));
+            let session = Session::new(None, Arc::new(state.sessions.clone()), None);
+            let id = e.state.read().await.configs[0].id.clone();
+            edit_form(State(state), session, Path(id), Query(EditParams { focus: String::new() })).await.0
+        }
+
+        /// The `value` of the drawer's input `id`.
+        fn value(html: &str, id: &str) -> String {
+            let input = &html[html.find(&format!("id=\"{id}\"")).unwrap()..];
+            let start = input.find("value=\"").unwrap() + "value=\"".len();
+            input[start..start + input[start..].find('"').unwrap()].to_string()
+        }
+
+        fn big(exp: u32) -> Decimal {
+            Decimal::from_i128_with_scale(10_i128.pow(exp), 0)
+        }
+
+        #[tokio::test]
+        async fn a_leg_with_sensible_values_opens_with_them_in_cents() {
+            let html = drawer(MarketConfig { max_volatility: Some(dec!(0.05)), ..leg("a", dec!(0.001)) }).await;
+            assert_eq!(value(&html, "e-dist"), "2.3");
+            assert_eq!(value(&html, "e-vol"), "5");
+            let html = drawer(leg("a", dec!(0.001))).await;
+            assert_eq!(value(&html, "e-vol"), "", "no auto-pause");
+        }
+
+        /// A hand-edited distance too large to show in cents opens the drawer
+        /// (the way to repair the leg) with that field empty.
+        #[tokio::test]
+        async fn a_leg_with_a_distance_too_large_to_show_opens_with_it_empty() {
+            let html = drawer(MarketConfig { distance: big(27), paused: true, ..leg("a", dec!(0.01)) }).await;
+            assert_eq!(value(&html, "e-dist"), "");
+        }
+
+        #[tokio::test]
+        async fn a_leg_with_an_auto_pause_limit_too_large_to_show_opens_with_it_empty() {
+            let html = drawer(MarketConfig { max_volatility: Some(big(27)), ..leg("a", dec!(0.001)) }).await;
+            assert_eq!((value(&html, "e-dist").as_str(), value(&html, "e-vol").as_str()), ("2.3", ""));
+        }
+    }
 }
