@@ -530,7 +530,9 @@
       gotEvent: false,
       poll: null,
       scrolled: false,
-      book: null
+      book: null,
+      // The owner last typed shares while no bid was picked (USD couldn't follow).
+      sharesFirst: false
     };
     // What the ladder on screen shows: the server renders the page's side at
     // the raw tick; later swaps say which side and grouping they were asked for.
@@ -538,8 +540,8 @@
     var g = pref("pf-group", "");
     if (g && $('#group button[data-group="' + g + '"]')) { MV.group = g; mvSyncGroup(); }
     $("#price").addEventListener("input", function () { mvSyncShares(); mvUpdate(); });
-    $("#order_size").addEventListener("input", function () { mvSyncShares(); mvUpdate(); });
-    $("#order_shares").addEventListener("input", function () { mvSyncUsd(); mvUpdate(); });
+    $("#order_size").addEventListener("input", function () { MV.sharesFirst = false; mvSyncShares(); mvUpdate(); });
+    $("#order_shares").addEventListener("input", function () { MV.sharesFirst = !(priceP() > 0); mvSyncUsd(); mvUpdate(); });
     mvReadBook();
     mvCenterBook();
     mvSyncShares();
@@ -592,7 +594,15 @@
     if (suf) suf.textContent = both() && label ? label + " shares" : "shares";
   }
   function mvSyncShares() {
-    var p = priceP(), usd = num($("#order_size").value), per = both() ? usd / 2 : usd;
+    var p = priceP();
+    // Shares typed before a bid was picked are the size the owner meant: the
+    // USD follows them (also while a price is typed digit by digit) until the
+    // owner edits the USD, or the shares with a bid picked.
+    if (MV.sharesFirst) {
+      if (num($("#order_shares").value) > 0) { if (p > 0) mvSyncUsd(); mvSharesLabel(); return; }
+      MV.sharesFirst = false;
+    }
+    var usd = num($("#order_size").value), per = both() ? usd / 2 : usd;
     $("#order_shares").value = p > 0 && usd > 0 ? Math.round(per / p) : "";
     mvSharesLabel();
   }
@@ -823,6 +833,7 @@
   }
 
   function mvSelectSide(i) {
+    var changed = i !== MV.side;
     MV.side = i;
     $("#f-side").value = i;
     var btn = $('#side-toggle button[data-side="' + i + '"]');
@@ -831,8 +842,10 @@
     $("#book-title").textContent = label; $("#chart-title").textContent = label;
     // A picked bid was a price on the other outcome's book: start this one
     // unpicked, with its own suggestion as the hint.
-    $("#price").value = "";
-    if (btn) $("#price").placeholder = btn.dataset.defaultPrice || "";
+    if (changed) {
+      $("#price").value = "";
+      if (btn) $("#price").placeholder = btn.dataset.defaultPrice || "";
+    }
     MV.scrolled = false;
     mvFetchBook(); mvConnect(); mvLoadChart();
     mvSyncShares(); mvUpdate();
