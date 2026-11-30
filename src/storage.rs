@@ -417,8 +417,8 @@ mod load_tests {
                     c.max_volatility = Some(dec!(0.03));
                     c.benchmark_bid = Some(dec!(1000000000000000000000000000));
                 },
-                "benchmark_bid must be between 0.0001 and 0.9999, got 1000000000000000000000000000. Fix it in Edit, \
-                 or remove it.",
+                "benchmark_bid must be between 0.0001 and 0.9999, got 1000000000000000000000000000. Change or turn \
+                 off its auto-pause limit in Edit, or remove it.",
             ),
             (
                 "benchmark of 1",
@@ -426,7 +426,8 @@ mod load_tests {
                     c.max_volatility = Some(dec!(0.03));
                     c.benchmark_bid = Some(dec!(1));
                 },
-                "benchmark_bid must be between 0.0001 and 0.9999, got 1. Fix it in Edit, or remove it.",
+                "benchmark_bid must be between 0.0001 and 0.9999, got 1. Change or turn off its auto-pause limit in \
+                 Edit, or remove it.",
             ),
             (
                 "benchmark of 0",
@@ -434,7 +435,8 @@ mod load_tests {
                     c.max_volatility = Some(dec!(0.03));
                     c.benchmark_bid = Some(dec!(0));
                 },
-                "benchmark_bid must be between 0.0001 and 0.9999, got 0. Fix it in Edit, or remove it.",
+                "benchmark_bid must be between 0.0001 and 0.9999, got 0. Change or turn off its auto-pause limit in \
+                 Edit, or remove it.",
             ),
             (
                 "huge tick",

@@ -101,6 +101,10 @@ impl MarketConfig {
         // leg it can't make valid.
         let fix = if self.token_id.is_empty() || self.tick_size < MIN_TICK_SIZE || self.tick_size > MAX_TICK_SIZE {
             "Remove it and add the market again."
+        } else if self.bad_benchmark().is_some() {
+            // Edit samples a new starting bid only for a changed limit; one
+            // turned off no longer reads it.
+            "Change or turn off its auto-pause limit in Edit, or remove it."
         } else {
             "Fix it in Edit, or remove it."
         };
@@ -154,13 +158,9 @@ impl MarketConfig {
             if limit > max_limit {
                 return Some(format!("max_volatility must be at most {max_limit}, got {limit}"));
             }
-            // Only read with a limit set: one left over with the limit off is
-            // never used, and Edit could not clear it.
-            if let Some(bid) = self.benchmark_bid {
-                let (lo, hi) = ((MIN_PRICE_CENTS / dec!(100)).normalize(), (MAX_PRICE_CENTS / dec!(100)).normalize());
-                if !(lo..=hi).contains(&bid) {
-                    return Some(format!("benchmark_bid must be between {lo} and {hi}, got {bid}"));
-                }
+            if let Some(bid) = self.bad_benchmark() {
+                let (lo, hi) = benchmark_bounds();
+                return Some(format!("benchmark_bid must be between {lo} and {hi}, got {bid}"));
             }
         }
         if self.tick_size > MAX_TICK_SIZE {
@@ -168,6 +168,19 @@ impl MarketConfig {
         }
         None
     }
+
+    /// The starting best bid, if auto-pause is set and it is not a valid
+    /// price. Only read with a limit set: one left over with the limit off is
+    /// never used, and Edit could not clear it.
+    fn bad_benchmark(&self) -> Option<Decimal> {
+        let (lo, hi) = benchmark_bounds();
+        self.max_volatility.and(self.benchmark_bid).filter(|bid| !(lo..=hi).contains(bid))
+    }
+}
+
+/// The valid range of an auto-pause starting bid, in price units: the forms' bid prices.
+fn benchmark_bounds() -> (Decimal, Decimal) {
+    ((MIN_PRICE_CENTS / dec!(100)).normalize(), (MAX_PRICE_CENTS / dec!(100)).normalize())
 }
 
 // ── Runtime order status (in-memory only) ─────────────────────────────────────
