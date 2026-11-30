@@ -197,6 +197,10 @@ anything may change between releases.
   pull, an expiry or pause, an order called off as it lands, a cancel retry, an orphan's cancel, or the order check
   that finds an order filled pauses the leg (saved) with an "Order filled" alert, and nothing more is bought until you
   resume it. Each fill is reported once.
+- **A fill the bot learns of from one of its cancel-alls also pauses the leg.** When the market feed dropped, the
+  heartbeat to Polymarket was lost, or the bot shut down, a filled order in that cancel's answer read as cancelled: the
+  leg quoted again once the feed or heartbeat was back, or on the next start. Now its leg is paused (saved) with an
+  "Order filled" alert, like a fill seen by a single cancel.
 
 ## [0.1.1] - 2026-11-27
 
