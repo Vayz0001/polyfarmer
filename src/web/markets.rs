@@ -1984,19 +1984,25 @@ async fn cancel_claimed(state: &WebState, id: &str, order_id: &str) {
 /// [`OrderApi`] so tests can stand in for Polymarket: the leg returns to Idle
 /// once its order is confirmed off the book, if it still holds that cancel.
 /// Unconfirmed cancels stay `Cancelling`; the engine's 30s timer retries them
-/// (`placer::confirm_stuck_cancel`).
+/// (`placer::confirm_stuck_cancel`). An order found filled stops the leg
+/// instead (`placer::pause_for_fill`): paused and saved, an Edit's new values
+/// kept, and the owner told.
 async fn settle_claimed<A: OrderApi>(
     engine: &RwLock<AppState>,
-    (api, _alerter): (&A, &Alerter),
+    (api, alerter): (&A, &Alerter),
     id: &str,
     order_id: &str,
 ) {
-    let confirmed = matches!(api.cancel_verified(order_id).await, Ok(Fate::Gone | Fate::Filled));
-    if confirmed {
-        let mut s = engine.write().await;
-        if matches!(s.order_status.get(id), Some(OrderStatus::Cancelling { order_id: oid, .. }) if *oid == order_id) {
-            s.order_status.insert(id.to_string(), OrderStatus::Idle);
+    match api.cancel_verified(order_id).await {
+        Ok(Fate::Gone) => {
+            let mut s = engine.write().await;
+            if matches!(s.order_status.get(id), Some(OrderStatus::Cancelling { order_id: oid, .. }) if *oid == order_id)
+            {
+                s.order_status.insert(id.to_string(), OrderStatus::Idle);
+            }
         }
+        Ok(Fate::Filled) => crate::engine::placer::pause_for_fill(engine, alerter, id, order_id).await,
+        Ok(Fate::Open) | Err(_) => {}
     }
 }
 
@@ -2125,11 +2131,13 @@ async fn remove_leg<A: OrderApi>(engine: &RwLock<AppState>, api: Option<(&A, &Al
     };
 
     // 2. Cancel it and confirm it is off the book.
+    let mut filled = false;
     if let Some(order_id) = &order_id {
         let confirmed = match api {
             Some((api, _)) => api.cancel_verified(order_id).await,
             None => Err(eyre::eyre!("the engine is not running")),
         };
+        filled = matches!(confirmed, Ok(Fate::Filled));
         let off_book = |fate| if fate == Fate::Open { Err(eyre::eyre!("it is still live")) } else { Ok(()) };
         if let Err(why) = confirmed.and_then(off_book) {
             tracing::warn!("Remove {id}: could not confirm cancel of {order_id}: {why}");
@@ -2144,8 +2152,27 @@ async fn remove_leg<A: OrderApi>(engine: &RwLock<AppState>, api: Option<(&A, &Al
         }
     }
 
-    // 3. Remove the leg, if it is still paused with no order.
-    finish_remove(&mut *engine.write().await, id, order_id.as_deref())
+    // 3. Remove the leg, if it is still paused with no order. A fill the
+    //    cancel found changes nothing about that: a deleted leg can't buy, so
+    //    the fill is only reported; a leg kept (resumed meanwhile, or held for
+    //    an order check) is stopped for it like any fill.
+    let (removal, fill) = {
+        let mut s = engine.write().await;
+        let label = s.configs.iter().find(|c| c.id == id).map(|c| c.label.clone());
+        let removal = finish_remove(&mut s, id, order_id.as_deref());
+        let fill = match (order_id.as_deref().filter(|_| filled), &removal, label) {
+            (Some(order_id), Removal::Removed { .. }, Some(label)) => {
+                crate::engine::placer::removed_leg_fill(&mut s, &label, order_id)
+            }
+            (Some(order_id), ..) => crate::engine::placer::stop_for_fill(&mut s, id, order_id),
+            (None, ..) => None,
+        };
+        (removal, fill)
+    };
+    if let (Some(stop), Some((_, alerter)), Some(order_id)) = (fill, api, order_id.as_deref()) {
+        crate::engine::placer::report_fill(alerter, order_id, stop);
+    }
+    removal
 }
 
 /// The last step of a remove, under the engine's write lock, once the leg's
