@@ -1736,6 +1736,32 @@ mod shutdown_tests {
         assert_eq!(*fake.bulk_cancelled.lock().unwrap(), vec![FIRST_ORDER.to_string(), "0xlost".to_string()]);
     }
 
+    /// Polymarket cancels at once but answers each cancel only after 25 s,
+    /// past every limit (the executor's retries of one call take as long).
+    /// Leg a's order, cancelled at the stop, is so never confirmed, and an
+    /// order no leg tracks rests on b's market. The sweep sent the cancel of
+    /// what it listed only once its cancel by id had answered, and its 20 s
+    /// ran out first: the untracked order rested after exit.
+    #[tokio::test(start_paused = true)]
+    async fn a_cancel_by_id_with_no_answer_does_not_hold_up_the_cancel_of_a_listed_stray() {
+        let mut b = leg("b", dec!(0.01));
+        b.token_id = OTHER_TOKEN.into();
+        let e = env(vec![leg("a", dec!(0.01)), b]);
+        let fake = exchange();
+        let order_id = fake.place_buy(TOKEN, dec!(0.2), dec!(750)).await.unwrap();
+        e.state.write().await.order_status.insert("a".into(), OrderStatus::Live { order_id, price: dec!(0.2) });
+        fake.open.lock().unwrap().insert(OTHER_TOKEN.into(), vec!["0xlost".into()]);
+        let api = Arc::new(Slow {
+            api: SlowToList { fake: Arc::clone(&fake), first: Mutex::new(None) },
+            list: Duration::ZERO,
+            cancel: Duration::from_secs(25),
+        });
+        tokio::time::timeout(Duration::from_secs(60), shut_down(&e, &api)).await.unwrap().unwrap();
+        assert!(fake.open.lock().unwrap().get(OTHER_TOKEN).is_none_or(|ids| ids.is_empty()), "left on the book");
+        let sent = fake.bulk_cancelled.lock().unwrap().clone();
+        assert_eq!(sent, vec![FIRST_ORDER.to_string(), FIRST_ORDER.to_string(), "0xlost".to_string()]);
+    }
+
     /// Unchanged: with no placement call out shutdown doesn't wait, and one
     /// that ends within 5 s is waited for as before. The orders tracked are
     /// cancelled, then the sweep cancels any other order on the market, and
