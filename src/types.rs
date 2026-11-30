@@ -5,10 +5,12 @@ use serde::{Deserialize, Serialize};
 
 /// Hard cap on one order's USD size. Far above any sensible farming order; its
 /// job is keeping downstream `size / price` (≤ 1e6 / 0.0001 = 1e10 shares) far
-/// from `Decimal` overflow. The dashboard's forms and every loaded leg hold to it.
+/// from `Decimal` overflow. The dashboard's forms refuse a larger size, and a
+/// loaded leg above it fails validation and is loaded paused.
 pub const MAX_ORDER_SIZE_USD: Decimal = dec!(1000000);
-/// Polymarket's finest tick size. Every loaded leg's tick is at least this, so
-/// its resting price is too: the 0.0001 in the bound above.
+/// Polymarket's finest tick size. A leg that passes validation has a tick of at
+/// least this, so its resting price is too: the 0.0001 in the bound above. A
+/// loaded leg with a finer tick fails validation and is loaded paused.
 const MIN_TICK_SIZE: Decimal = dec!(0.0001);
 
 // ── Market config ─────────────────────────────────────────────────────────────
