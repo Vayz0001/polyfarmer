@@ -130,7 +130,18 @@ pub fn decide(s: &mut AppState, select: impl Fn(&MarketConfig) -> bool, now: Ins
         };
         let status = s.order_status.get(&c.id).cloned().unwrap_or_default();
         let own = own_orders(s, &c.token_id);
-        let raw = quoter::evaluate(c, book, &status, &own);
+        let raw = match quoter::evaluate(c, book, &status, &own) {
+            // A placement called off for a pause or an expiry
+            // (`AppState::cancel_on_landing`) has had it carried out: it holds
+            // until its BUY is answered, like a cancel in flight, rather than
+            // being stopped (and alerted) again on every pass.
+            QuoteAction::Deactivate { reason: DeactivateReason::Paused | DeactivateReason::Expired, .. }
+                if s.cancel_on_landing.contains(&c.id) =>
+            {
+                QuoteAction::Hold
+            }
+            raw => raw,
+        };
         let (id, token, tick) = (c.id.clone(), c.token_id.clone(), c.tick_size);
         let action = gate(s, i, &status, raw, now);
         if let QuoteAction::Deactivate { order_id, reason: DeactivateReason::Volatility } = &action {
@@ -145,12 +156,12 @@ pub fn decide(s: &mut AppState, select: impl Fn(&MarketConfig) -> bool, now: Ins
                         OrderStatus::Cancelling { order_id: oid.clone(), since: std::time::Instant::now() },
                     );
                 }
-                // A placement in flight finds it no longer owns the leg: if
-                // this comes before its last check before sending, it sends
-                // nothing, and otherwise it cancels the order it gets back
-                // (placer::run_place).
+                // A placement in flight is called off and keeps the leg (its
+                // BUY may be on its way): if this comes before its last check
+                // before sending, it sends nothing, and otherwise the order it
+                // gets back is cancelled (placer::settle_unplaced).
                 (OrderStatus::Placing { .. }, _) => {
-                    s.order_status.insert(id.clone(), OrderStatus::Idle);
+                    s.cancel_on_landing.insert(id.clone());
                 }
                 _ => {}
             }
@@ -291,11 +302,15 @@ fn pull(s: &mut AppState, id: &str, wait: PairWait, now: Instant) {
 
 /// A partner's order, live or being placed, that stays up through this pass:
 /// its token has a book, its own decision isn't a cancel or a deactivation
-/// (paused, expired, auto-paused, depth gone under it) and this rule isn't
-/// pulling it. Read from the state as the pass found it, so the answer is the
-/// same whichever leg [`decide`] takes first.
+/// (paused, expired, auto-paused, depth gone under it), this rule isn't
+/// pulling it, and it isn't a placement called off
+/// (`AppState::cancel_on_landing`), whose order is cancelled when it lands.
+/// Read from the state as the pass found it, so the answer is the same
+/// whichever leg [`decide`] takes first.
 fn stays_up(s: &AppState, p: &MarketConfig, status: &OrderStatus, now: Instant) -> bool {
-    keeps_its_order(s, p, status) && !(matches!(status, OrderStatus::Live { .. }) && pulled(s, p, now))
+    !s.cancel_on_landing.contains(&p.id)
+        && keeps_its_order(s, p, status)
+        && !(matches!(status, OrderStatus::Live { .. }) && pulled(s, p, now))
 }
 
 /// `p`'s own decision leaves its order up (or re-pegs it). One with no book
@@ -744,10 +759,10 @@ mod tests {
         }
     }
 
-    /// A trip while an order is being placed: the placement no longer owns the
-    /// leg (so it sends nothing, or cancels what it gets back if it was already
-    /// past its last check before sending), and a racing evaluation holds
-    /// rather than sending a second, "Paused", alert.
+    /// A trip while an order is being placed: the placement keeps the leg but
+    /// is called off (it sends nothing, or what it gets back is cancelled if it
+    /// was already past its last check before sending), and a racing
+    /// evaluation holds rather than sending a second, "Paused", alert.
     #[test]
     fn an_auto_pause_during_a_placement_releases_it() {
         let mut s = AppState::new(PathBuf::from("unused.json"));
@@ -764,7 +779,7 @@ mod tests {
             QuoteAction::Deactivate { order_id: None, reason: DeactivateReason::Volatility }
         );
         assert!(s.configs[0].paused);
-        assert!(matches!(s.order_status.get("y"), Some(OrderStatus::Idle)), "placement released");
+        assert!(matches!(s.order_status.get("y"), Some(OrderStatus::Placing { .. })), "kept: its BUY may land");
         assert_eq!(action_of(&all(&mut s, now), "y"), QuoteAction::Hold, "no second alert");
     }
 
@@ -1291,6 +1306,39 @@ mod tests {
                 {
                     wrong.push(format!("{name}, flip {flip}: Yes decided {:?}, now {y:?}", action_of(&d, "y")));
                 }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// No's BUY is out when both legs are paused: its placement is called off
+    /// (its order is cancelled when it lands). The depth under No then goes,
+    /// and both are resumed before No's BUY is answered. No's placement won't
+    /// stay up, and No could not place now: Yes must not go up on its strength,
+    /// whichever leg comes first.
+    #[test]
+    fn a_side_whose_placement_was_called_off_does_not_let_the_other_go_up() {
+        let mut wrong = Vec::new();
+        for flip in [false, true] {
+            let mut s = state(dec!(100), dec!(100));
+            if flip {
+                s.configs.reverse();
+            }
+            let now = Instant::now();
+            placer::begin_place(&mut s, "n", dec!(0.03), now).expect("No's slot claimed");
+            for id in ["y", "n"] {
+                cfg(&mut s, id).paused = true; // Pause both, as the dashboard does
+                placer::settle_unplaced(&mut s, id);
+            }
+            s.books.insert("NO".into(), book(dec!(0.04), dec!(0.05), dec!(0)));
+            for id in ["y", "n"] {
+                cfg(&mut s, id).paused = false; // Resume both
+            }
+            let d = all(&mut s, now);
+            claim(&mut s, &d, now);
+            let y = status_of(&s, "y");
+            if y != OrderStatus::Idle || action_of(&d, "y") != QuoteAction::Hold {
+                wrong.push(format!("flip {flip}: Yes decided {:?}, now {y:?}", action_of(&d, "y")));
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");

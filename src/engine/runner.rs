@@ -271,9 +271,10 @@ async fn deactivate<A: OrderApi>(
 
     // Mark Cancelling now, so later book events hold instead of alerting again.
     // Claim the decided order if the leg still holds it; otherwise settle what
-    // it holds now: an in-flight placement is freed (it sends nothing, or, if
-    // already past its last check before sending, cancels its own order), one
-    // that landed meanwhile is cancelled — never left untracked.
+    // it holds now: an in-flight placement is called off (it sends nothing,
+    // or, if already past its last check before sending, its order is
+    // cancelled when it lands), one that landed meanwhile is cancelled —
+    // never left untracked.
     let (stands, target) = {
         let mut s = state.write().await;
         if superseded(&s, &config_id, &reason) {
@@ -713,6 +714,40 @@ mod tests {
         e.state.write().await.order_status.insert("a".into(), live("landed", dec!(0.28)));
         run(&e, &api, &n, decided).await;
         assert_eq!(*api.cancelled.lock().unwrap(), vec!["o1".to_string(), "landed".to_string()]);
+        assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
+    }
+
+    /// a's BUY at 28¢ is out, its reply slow, when its expiry passes; the
+    /// engine takes the expiry in (one alert), and an Edit then extends the
+    /// leg. No second BUY may go out before Polymarket answers the first,
+    /// and that one, once it lands, is cancelled.
+    #[tokio::test]
+    async fn an_expiry_and_extension_while_a_post_is_out_send_no_second_buy() {
+        async fn quote_pass(e: &Env, api: &Arc<Fake>, n: &Arc<Notify>) {
+            let decided = decide_now(&mut *e.state.write().await);
+            run(e, api, n, decided).await;
+        }
+        let mut a = leg("a", dec!(0.01));
+        (a.distance, a.min_depth_between) = (dec!(0.02), dec!(400));
+        let (e, api, n) = setup(vec![a]);
+        *api.keeps_book.lock().unwrap() = true;
+        e.state.write().await.books.insert(TOKEN.into(), book_at(dec!(0.30), dec!(500)));
+        let reply = Arc::new(Notify::new());
+        *api.place_gate.lock().unwrap() = Some(Arc::clone(&reply));
+        quote_pass(&e, &api, &n).await;
+        assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.28)], "taken by Polymarket, the reply held");
+        *api.place_gate.lock().unwrap() = None;
+        e.state.write().await.configs[0].expires_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+        for _ in 0..2 {
+            quote_pass(&e, &api, &n).await;
+        }
+        assert_eq!(alerts(&e).matches("Expired · leg a").count(), 1);
+        e.state.write().await.configs[0].expires_at = a_day_from_now();
+        quote_pass(&e, &api, &n).await;
+        assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.28)], "a second BUY went out beside the first");
+        reply.notify_one();
+        settle().await;
+        assert_eq!(*api.cancelled.lock().unwrap(), vec!["0xorder-1".to_string()], "cancelled once it landed");
         assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
     }
 
@@ -1679,10 +1714,11 @@ mod tests {
         }
     }
 
-    /// A hand-edited markets.json can hold any size: $1e28 is too large to
-    /// work out in shares at 10¢ (the quotient overflows). That placement
-    /// sends nothing and frees its leg, rather than panicking in the task that
-    /// runs the batch; a normal leg later in the same batch still places.
+    /// A size too large to work out in shares: $1e28 at 10¢ (the quotient
+    /// overflows). A saved leg that large loads paused
+    /// (`MarketConfig::validate`), but should one reach a placement it sends
+    /// nothing and frees its leg, rather than panicking in the task that runs
+    /// the batch; a normal leg later in the same batch still places.
     #[tokio::test]
     async fn a_size_too_large_to_work_out_sends_nothing_and_the_batch_goes_on() {
         let (mut huge, mut a) = (leg("huge", dec!(0.01)), leg("a", dec!(0.01)));

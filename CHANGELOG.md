@@ -173,6 +173,11 @@ anything may change between releases.
   confirmed a cancel (after a Pause, a depth pull, or a feed or heartbeat loss), the card showed $0 and 0 bids though
   the order could still be on the book. It now counts that bid at the amount it was sent for, and the line under it
   says how many bids are being cancelled.
+- **A placement called off while its order is on its way no longer lets a second order go out beside it.** After a
+  Pause, Remove, Edit, expiry, auto-pause or a reconnect while a BUY was still on its way to Polymarket, the leg was
+  freed at once and could place again. Now it waits until Polymarket answers: the order that lands is tracked and
+  cancelled until Polymarket confirms it, and the other side of a two-sided market doesn't go up on its strength.
+  Removing a leg whose order is on its way keeps it, paused and saved; remove it again a moment later.
 
 ## [0.1.1] - 2026-11-27
 

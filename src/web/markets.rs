@@ -1176,7 +1176,8 @@ fn min_order_shortfall(cfg: &MarketConfig, best_bid: Decimal, min_shares: Decima
         return None;
     }
     let rest = other_side_price(best_bid, cfg.distance, cfg.tick_size)?;
-    // `rest` is above 0, the only price `shares_from_usd` refuses.
+    // `shares_from_usd` refuses a price of 0 or less, or a size too large to
+    // divide by it: `rest` is above 0, and the forms cap the size well below that.
     let shares = Executor::shares_from_usd(cfg.order_size, rest).ok()?;
     if shares >= min_shares {
         return None;
@@ -1968,9 +1969,9 @@ async fn reply(state: &WebState, session: &Session, view: &str, flash: Option<St
 /// confirmed off the book. Read under the lock at this moment, not earlier: the
 /// caller saved `markets.json` in between, and the engine may have replaced the
 /// order meanwhile — that newer order is the one to cancel, and overwriting it
-/// would leave it resting untracked. A placement still in flight is freed (it
-/// sends nothing, or, if already past its last check before sending, cancels
-/// its own order when it lands). Unconfirmed cancels stay `Cancelling`;
+/// would leave it resting untracked. A placement still in flight is called off
+/// (it sends nothing, or, if already past its last check before sending, its
+/// order is cancelled when it lands). Unconfirmed cancels stay `Cancelling`;
 /// the engine's 30s timer retries them (`placer::confirm_stuck_cancel`).
 async fn cancel_leg_order(state: &WebState, id: &str) {
     let Some(order_id) = crate::engine::placer::settle_unplaced(&mut *state.engine.write().await, id) else {
@@ -2085,6 +2086,25 @@ async fn remove_leg<A: OrderApi>(engine: &RwLock<AppState>, api: Option<&A>, id:
         for c in s.configs.iter_mut().filter(|c| c.id == id) {
             c.paused = true;
         }
+        // A placement in flight is called off: not sent if that comes before
+        // its last check before sending; past that check, its order is
+        // cancelled when it comes back (see run_place). Its BUY may be on its
+        // way, so deleted now, that order would have nothing tracking it: kept,
+        // paused and saved here, under this lock, whatever happens to the
+        // order next.
+        if matches!(s.order_status.get(id), Some(OrderStatus::Placing { .. })) {
+            crate::engine::placer::settle_unplaced(&mut s, id);
+            let label = s.configs.iter().find(|c| c.id == id).map(|c| c.label.clone()).unwrap_or_default();
+            return Removal::Kept(match save_configs(&mut s) {
+                Ok(()) => format!(
+                    "{label} had an order on its way to Polymarket, so it was kept, paused: that order is \
+                     cancelled when it lands. Remove it again in a moment."
+                ),
+                Err(e) => {
+                    format!("{label} had an order on its way to Polymarket, so it was kept, but saving failed: {e}")
+                }
+            });
+        }
         match (s.order_status.get(id), api) {
             // Already being cancelled (say, by a pause whose cancel is unconfirmed).
             (Some(OrderStatus::Cancelling { order_id, .. }), _) => Some(order_id.clone()),
@@ -2093,10 +2113,7 @@ async fn remove_leg<A: OrderApi>(engine: &RwLock<AppState>, api: Option<&A>, id:
             (Some(OrderStatus::Live { order_id, .. }), None) => Some(order_id.clone()),
             // Claimed the way pause and edit do: a live order becomes Cancelling,
             // which stops the engine placing for this leg even if it is resumed
-            // meanwhile. An order still being placed is not sent if the placing
-            // task sees the status has moved on at its last check before sending;
-            // past that check, the task cancels the order when it comes back
-            // (see run_place).
+            // meanwhile.
             _ => crate::engine::placer::settle_unplaced(&mut s, id),
         }
     };
@@ -2312,7 +2329,7 @@ async fn set_paused(state: &WebState, legs: &[(String, Option<Decimal>)], pausin
             }
         }
         // Pausing settles whatever each leg holds once saved: a live order is
-        // claimed for cancelling, a placement still in flight is freed.
+        // claimed for cancelling, a placement still in flight is called off.
         let mut orders = Vec::new();
         if pausing {
             for (id, ..) in &changed {
@@ -3056,6 +3073,180 @@ mod tests {
                 "still tracked"
             );
             assert!(saved(&e).contains("\"paused\": true"), "{}", saved(&e));
+        }
+    }
+
+    /// A placement whose BUY may be on its way to Polymarket keeps its leg
+    /// until Polymarket answers: an Edit, Pause or Remove meanwhile must not
+    /// let the engine send a second BUY beside it, nor lose the first.
+    mod placement_fence {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use axum::extract::{Form, Path, State};
+        use rust_decimal::Decimal;
+        use rust_decimal_macros::dec;
+        use tokio::sync::Notify;
+        use tower_sessions::Session;
+
+        use super::super::{csrf_token, edit_submit, remove_leg, set_paused, EditForm, Removal};
+        use crate::creds::CredentialStore;
+        use crate::engine::orderbook::TokenBook;
+        use crate::engine::test_support::{alerts, env, leg, Env, Fake, TOKEN};
+        use crate::engine::{pairing, placer, runner};
+        use crate::types::OrderStatus;
+        use crate::web::WebState;
+
+        /// Leg a ($150, 2.3¢ under the best bid, $500 ahead needed) on a 30¢
+        /// book with $600 of other bids: it quotes 27¢. The fake exchange
+        /// gives each order its own id.
+        fn farming_a() -> (Env, WebState, Arc<Fake>) {
+            let e = env(vec![leg("a", dec!(0.01))]);
+            let mut book = TokenBook { best_bid: Some(dec!(0.30)), best_ask: Some(dec!(0.31)), ..Default::default() };
+            book.bids.insert(dec!(0.30), dec!(2000));
+            e.state.try_write().unwrap().books.insert(TOKEN.into(), book);
+            let store = CredentialStore::open(e.dir.join("data")).unwrap();
+            let state = WebState::new(Arc::new(store), Arc::clone(&e.state));
+            state.caches.min_order_size.put(TOKEN, dec!(5));
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            *api.keeps_book.lock().unwrap() = true;
+            (e, state, api)
+        }
+
+        /// A quote pass, as the engine runs one on a nudge or the 30 s timer.
+        async fn quote_pass(e: &Env, api: &Arc<Fake>) {
+            let decided = pairing::decide(&mut *e.state.write().await, |_| true, tokio::time::Instant::now());
+            runner::execute(decided, api, &e.state, &e.alerter, &Arc::new(Notify::new())).await;
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+
+        /// a's BUY at 27¢ reaches Polymarket and its reply is held. Returns
+        /// what lets it land.
+        async fn placed_with_the_reply_held(e: &Env, api: &Arc<Fake>) -> Arc<Notify> {
+            let reply = Arc::new(Notify::new());
+            *api.place_gate.lock().unwrap() = Some(Arc::clone(&reply));
+            quote_pass(e, api).await;
+            assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.27)], "taken by Polymarket, the reply held");
+            *api.place_gate.lock().unwrap() = None;
+            reply
+        }
+
+        /// The Edit form taking a from $150 to $100, all else kept.
+        async fn edit_to_100(state: &WebState) {
+            let session = Session::new(None, Arc::new(state.sessions.clone()), None);
+            let form = EditForm {
+                csrf: csrf_token(&session).await,
+                order_size: "100".into(),
+                distance_cents: "2.3".into(),
+                min_depth_usd: "500".into(),
+                max_volatility_cents: String::new(),
+                expires_in: "keep".into(),
+                expires_custom: String::new(),
+                expires_custom_unit: String::new(),
+            };
+            edit_submit(State(state.clone()), session, Path("a".into()), Form(form)).await;
+            assert_eq!(state.engine.read().await.configs[0].order_size, dec!(100), "the Edit saved");
+        }
+
+        /// The first BUY lands: it is cancelled, the leg freed, and the next
+        /// quote pass places again, with `shares` (the leg's size as saved).
+        async fn the_first_lands_and_is_cancelled_then_a_quotes_again(
+            e: &Env,
+            api: &Arc<Fake>,
+            reply: &Notify,
+            shares: Decimal,
+        ) {
+            reply.notify_one();
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            assert_eq!(*api.cancelled.lock().unwrap(), vec!["0xorder-1".to_string()], "cancelled once it landed");
+            assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
+            quote_pass(e, api).await;
+            assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.27), dec!(0.27)]);
+            assert_eq!(api.placed_shares.lock().unwrap()[1], shares);
+        }
+
+        /// a is edited to $100 while its BUY is out, and the engine runs the
+        /// quote pass the Edit nudges. No second BUY may go out before
+        /// Polymarket answers the first.
+        #[tokio::test]
+        async fn an_edit_while_a_post_is_out_sends_no_second_buy() {
+            let (e, state, api) = farming_a();
+            let reply = placed_with_the_reply_held(&e, &api).await;
+            edit_to_100(&state).await;
+            quote_pass(&e, &api).await;
+            assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.27)], "a second BUY went out beside the first");
+            the_first_lands_and_is_cancelled_then_a_quotes_again(&e, &api, &reply, dec!(370.37)).await;
+        }
+
+        /// a is paused while its BUY is out (the engine takes the pause in),
+        /// then resumed, which nudges a quote pass. No second BUY may go out
+        /// before Polymarket answers the first.
+        #[tokio::test]
+        async fn a_pause_and_resume_while_a_post_is_out_send_no_second_buy() {
+            let (e, state, api) = farming_a();
+            let reply = placed_with_the_reply_held(&e, &api).await;
+            set_paused(&state, &[("a".into(), None)], true).await.unwrap();
+            quote_pass(&e, &api).await;
+            set_paused(&state, &[("a".into(), None)], false).await.unwrap();
+            quote_pass(&e, &api).await;
+            assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.27)], "a second BUY went out beside the first");
+            assert!(!alerts(&e).contains("Paused · leg a"), "the dashboard's own pause alerts nothing");
+            the_first_lands_and_is_cancelled_then_a_quotes_again(&e, &api, &reply, dec!(555.56)).await;
+        }
+
+        /// a is removed while its BUY is out. Its order may still land, so a
+        /// is kept (paused) rather than deleted with nothing left to track
+        /// that order: once it lands it is held as being cancelled, and the
+        /// 30 s timer retries its cancel until Polymarket confirms it. Then a
+        /// can be removed.
+        #[tokio::test]
+        async fn a_leg_removed_while_its_post_is_out_keeps_its_order_tracked() {
+            let (e, _state, api) = farming_a();
+            let reply = placed_with_the_reply_held(&e, &api).await;
+            let outcome = remove_leg(&e.state, Some(api.as_ref()), "a").await;
+            assert!(matches!(&outcome, Removal::Kept(flash) if flash.contains("on its way")), "{outcome:?}");
+            assert!(crate::storage::load_markets(&e.dir.join("markets.json")).unwrap()[0].paused, "saved paused");
+            api.verify.lock().unwrap().push_back(Ok(false)); // the first cancel isn't confirmed
+            reply.notify_one();
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let held = e.state.read().await.order_status.get("a").cloned();
+            assert!(
+                matches!(&held, Some(OrderStatus::Cancelling { order_id, .. }) if order_id == "0xorder-1"),
+                "{held:?}"
+            );
+            assert!(placer::confirm_stuck_cancel(&*api, &e.state, &e.alerter, "a", "0xorder-1").await);
+            let outcome = remove_leg(&e.state, Some(api.as_ref()), "a").await;
+            assert!(matches!(outcome, Removal::Removed { .. }), "{outcome:?}");
+        }
+
+        /// The same Remove, with a's BUY answered just after the Remove has
+        /// paused a and called its placement off: the order that lands is
+        /// being cancelled when the Remove looks again. a is kept all the
+        /// same, and its pause is saved, so a restart doesn't bring it back
+        /// active.
+        #[tokio::test(start_paused = true)]
+        async fn a_leg_removed_while_its_post_is_answered_is_kept_paused_and_saved() {
+            let (e, _state, api) = farming_a();
+            let reply = placed_with_the_reply_held(&e, &api).await;
+            api.verify.lock().unwrap().push_back(Ok(false)); // its cancel isn't confirmed yet
+            let held = e.state.write().await;
+            let remove = tokio::spawn({
+                let (state, api) = (Arc::clone(&e.state), Arc::clone(&api));
+                async move { remove_leg(&state, Some(api.as_ref()), "a").await }
+            });
+            tokio::time::sleep(Duration::from_millis(10)).await; // the Remove waits for the lock first
+            reply.notify_one(); // then the answer, which lands right after the Remove's first step
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            drop(held);
+            let outcome = remove.await.unwrap();
+            let saved = crate::storage::load_markets(&e.dir.join("markets.json")).unwrap();
+            assert!(saved[0].paused, "kept, but saved active: {outcome:?}");
+            assert!(matches!(&outcome, Removal::Kept(flash) if flash.contains("on its way")), "{outcome:?}");
+            let s = e.state.read().await;
+            assert!(s.configs[0].paused);
+            assert!(
+                matches!(s.order_status.get("a"), Some(OrderStatus::Cancelling { order_id, .. }) if order_id == "0xorder-1")
+            );
         }
     }
 

@@ -96,9 +96,17 @@ pub struct AppState {
     /// Cleared on success and when the leg is removed.
     pub place_retry_at: HashMap<String, tokio::time::Instant>,
     /// Which placement attempt owns a leg's `Placing` status. A task that
-    /// finishes late (after a reconnect or pause reset the leg and a newer
-    /// attempt claimed it) must not touch the newer attempt's state.
+    /// finishes late (after the leg was reset under it and a newer attempt
+    /// claimed it) must not touch the newer attempt's state.
     pub place_attempt: HashMap<String, u64>,
+    /// Legs whose placement in flight was called off (paused, edited,
+    /// removed, expired, auto-paused, or the feed dropped and its bulk cancel
+    /// was answered) while its BUY may be on its way to Polymarket. The leg
+    /// stays `Placing` until that BUY is answered, so nothing is placed
+    /// beside it: `placer::run_place` sends nothing if it hasn't sent yet,
+    /// and otherwise tracks the order it gets back and cancels it. Cleared
+    /// when the placement ends.
+    pub cancel_on_landing: HashSet<String>,
     /// What each leg's placement in flight sends, in USD: its price times the
     /// shares it is sent with, recorded when it claims the leg
     /// (`placer::begin_place`). `pairing::own_orders` counts a `Placing`
@@ -157,9 +165,9 @@ pub struct AppState {
     /// Shutting down: nothing new is placed (`placer::begin_place`).
     pub stopping: bool,
     /// Placement calls still out (`placer::run_place`), whether or not their
-    /// leg still waits for them: one whose leg was released meanwhile (paused,
-    /// expired, removed) sends nothing if that came before its last check before
-    /// sending, and otherwise gets an order back and cancels it. Shutdown waits
+    /// leg still waits for them: one called off meanwhile (paused, edited,
+    /// expired, removed) sends nothing if that came before its last check
+    /// before sending, and otherwise gets an order back and cancels it. Shutdown waits
     /// for them (`app::settle_placements`). Kept by `placer::InFlight`.
     pub placements_in_flight: Arc<std::sync::atomic::AtomicUsize>,
     /// Tokens whose open orders must be checked before any leg on them places
@@ -188,6 +196,7 @@ impl AppState {
             place_failures: HashMap::new(),
             place_retry_at: HashMap::new(),
             place_attempt: HashMap::new(),
+            cancel_on_landing: HashSet::new(),
             placing_usd: HashMap::new(),
             next_attempt: 0,
             cancel_failures: HashMap::new(),
@@ -570,13 +579,16 @@ async fn cancel_after_disconnect<A: OrderApi>(
 ///   count is cleared: the order did get on the book);
 /// - order still open → kept `Cancelling` it, so nothing is placed beside it and
 ///   the 30 s timer keeps cancelling it;
-/// - a placement in flight is freed (it sends nothing if this comes before its
-///   last check before sending, and otherwise cancels its order when it lands).
+/// - a placement in flight keeps its leg and is called off
+///   (`AppState::cancel_on_landing`): its BUY may be on its way, and a freed
+///   leg would place a second one. It sends nothing if this comes before its
+///   last check before sending, and otherwise its order is cancelled when it lands.
 ///
 /// Returns the labels of stuck cancels this confirmed that had already alerted.
 pub fn reset_after_bulk_cancel(s: &mut AppState, requested: &[String], still_open: &[String]) -> Vec<String> {
     let mut had_live: HashSet<String> = HashSet::new();
     let mut freed: HashSet<String> = HashSet::new();
+    let mut placing: Vec<String> = Vec::new();
     for (id, status) in s.order_status.iter_mut() {
         let order = match status {
             OrderStatus::Live { order_id, .. } | OrderStatus::Cancelling { order_id, .. } => Some(order_id.clone()),
@@ -591,12 +603,17 @@ pub fn reset_after_bulk_cancel(s: &mut AppState, requested: &[String], still_ope
                 continue;
             }
         }
+        if matches!(status, OrderStatus::Placing { .. }) {
+            placing.push(id.clone());
+            continue;
+        }
         if matches!(status, OrderStatus::Live { .. }) {
             had_live.insert(id.clone());
         }
         *status = OrderStatus::Idle;
         freed.insert(id.clone());
     }
+    s.cancel_on_landing.extend(placing);
     for id in &had_live {
         s.place_failures.remove(id);
     }
@@ -869,7 +886,7 @@ mod bulk_cancel_tests {
             matches!(s.order_status.get("stuck"), Some(OrderStatus::Cancelling { order_id, .. }) if order_id == "o2")
         );
         assert_eq!(s.order_status.get("was_cancelling"), Some(&OrderStatus::Idle), "its cancel was confirmed");
-        assert_eq!(s.order_status.get("placing"), Some(&OrderStatus::Idle));
+        assert_eq!(s.order_status.get("placing"), Some(&OrderStatus::Placing { price: dec!(0.3) }), "its BUY may land");
         assert!(!s.place_failures.contains_key("gone"), "its order did get on the book");
         assert_eq!(s.place_failures.get("stuck"), Some(&2), "unchanged while still open");
         assert_eq!(resolved, vec!["was_cancelling".to_string()], "the alerted stuck cancel is reported once");
@@ -1395,5 +1412,59 @@ mod book_message_tests {
         send(&e, &api, &n, no_bids).await;
         assert_eq!(*api.cancelled.lock().unwrap(), vec!["o1".to_string()], "held with nothing ahead");
         assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
+    }
+
+    /// The fake exchange giving each order its own id, and a's BUY at 28¢
+    /// out with its reply held (later orders are answered at once). Returns
+    /// what lets the first reply land.
+    async fn first_buy_out(legs: Vec<MarketConfig>) -> (Env, Arc<Fake>, Arc<Notify>, Arc<Notify>) {
+        let (e, api, n) = (env(legs), Fake::new(dec!(0.01), dec!(0.01)), Arc::new(Notify::new()));
+        *api.keeps_book.lock().unwrap() = true;
+        let reply = placed_with_the_reply_held(&e, &api, &n).await;
+        *api.place_gate.lock().unwrap() = None;
+        (e, api, n, reply)
+    }
+
+    /// The first BUY lands after all: it is cancelled and the leg freed.
+    async fn the_first_lands_and_is_cancelled(e: &Env, api: &Fake, reply: &Notify) {
+        reply.notify_one();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(*api.cancelled.lock().unwrap(), vec!["0xorder-1".to_string()], "cancelled once it landed");
+        assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
+    }
+
+    /// a's BUY is out, its reply slow, when the feed drops. Nothing of ours
+    /// is live, and the bulk cancel is answered. Once the feed is back, its
+    /// snapshot must not send a second BUY before the first is answered.
+    #[tokio::test(start_paused = true)]
+    async fn a_reconnect_while_a_post_is_out_sends_no_second_buy() {
+        let (e, api, n, reply) = first_buy_out(vec![protected_leg()]).await;
+        let requested = stop_for_disconnect(&mut *e.state.write().await);
+        cancel_after_disconnect(&*api, &e.state, &e.alerter, &requested).await;
+        e.state.write().await.feed_down = false; // reconnected
+        send(&e, &api, &n, json!([book_msg(dec!(0.30), dec!(600))])).await;
+        assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.28)], "a second BUY went out beside the first");
+        the_first_lands_and_is_cancelled(&e, &api, &reply).await;
+    }
+
+    /// a's BUY is out, its reply slow, when a book update trips its
+    /// auto-pause; the owner resumes it from the new price. The next book
+    /// update must not send a second BUY before the first is answered.
+    #[tokio::test(start_paused = true)]
+    async fn an_auto_pause_and_resume_while_a_post_is_out_send_no_second_buy() {
+        let mut a = protected_leg();
+        (a.benchmark_bid, a.max_volatility) = (Some(dec!(0.30)), Some(dec!(0.05)));
+        let (e, api, n, reply) = first_buy_out(vec![a]).await;
+        send(&e, &api, &n, book_msg(dec!(0.36), dec!(600))).await;
+        assert!(e.state.read().await.configs[0].paused, "auto-paused");
+        send(&e, &api, &n, book_msg(dec!(0.36), dec!(600))).await; // a paused leg holds
+        {
+            let mut s = e.state.write().await; // Resume, from today's best bid
+            (s.configs[0].paused, s.configs[0].benchmark_bid) = (false, Some(dec!(0.36)));
+        }
+        send(&e, &api, &n, book_msg(dec!(0.36), dec!(600))).await;
+        assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.28)], "a second BUY went out beside the first");
+        assert_eq!(alerts(&e).matches("leg a").count(), 1, "one alert, the auto-pause's");
+        the_first_lands_and_is_cancelled(&e, &api, &reply).await;
     }
 }

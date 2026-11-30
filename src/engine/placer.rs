@@ -517,16 +517,19 @@ pub fn begin_cancel(s: &mut AppState, config_id: &str, order_id: &str) -> bool {
     }
 }
 
-/// A paused or expired leg that had no order when it was evaluated: free it. If
-/// a placement finished in the meantime, its order is claimed for cancelling and
-/// returned instead (marking it Idle would leave it resting, untracked). A
-/// placement still in flight is set Idle; `run_place` then sees it no longer
-/// owns the leg: if this comes before its last check before sending the order,
-/// it sends nothing, and otherwise it cancels what it gets back.
+/// A paused, expired or edited leg that had no order when it was evaluated:
+/// settle what it holds. If a placement finished in the meantime, its order is
+/// claimed for cancelling and returned (marking it Idle would leave it
+/// resting, untracked). A placement still in flight is called off
+/// (`AppState::cancel_on_landing`) and keeps the leg: its BUY may be on its
+/// way, and a freed leg would place a second one beside it. `run_place` then
+/// sends nothing if this comes before its last check before sending, and
+/// otherwise cancels the order it gets back; the leg is freed once
+/// Polymarket confirms that order gone.
 pub fn settle_unplaced(s: &mut AppState, config_id: &str) -> Option<String> {
     match s.order_status.get(config_id) {
         Some(OrderStatus::Placing { .. }) => {
-            s.order_status.insert(config_id.to_string(), OrderStatus::Idle);
+            s.cancel_on_landing.insert(config_id.to_string());
             None
         }
         Some(OrderStatus::Live { order_id, .. }) => {
@@ -543,7 +546,10 @@ fn owns(s: &AppState, config_id: &str, attempt: u64) -> bool {
         && s.place_attempt.get(config_id) == Some(&attempt)
 }
 
-/// Back to Idle if this attempt still owns the leg. Returns whether it did.
+/// Back to Idle if this attempt still owns the leg. Returns whether how it
+/// ended is the leg's to count (a failure, a backoff, a balance check): not
+/// when it lost the leg, nor when it was called off
+/// (`AppState::cancel_on_landing`), which frees the leg all the same.
 fn release(s: &mut AppState, config_id: &str, attempt: u64) -> bool {
     if !owns(s, config_id, attempt) {
         return false;
@@ -551,7 +557,7 @@ fn release(s: &mut AppState, config_id: &str, attempt: u64) -> bool {
     s.order_status.insert(config_id.to_string(), OrderStatus::Idle);
     s.place_attempt.remove(config_id);
     s.placing_usd.remove(config_id);
-    true
+    !s.cancel_on_landing.remove(config_id)
 }
 
 /// Adopt a new tick size for every leg on `token_id`: update memory, then save.
@@ -626,11 +632,11 @@ pub enum Outcome {
     Outage {
         tries: u32,
     },
-    /// Something reset the slot while we were placing (pause, remove, reconnect),
-    /// or the last check before sending found placing stopped for the leg, its
-    /// market waiting on an open-orders check, or no book for its token. Also
-    /// an order that landed while the feed or the heartbeat was down: it is
-    /// cancelled at once.
+    /// The placement was called off (pause, edit, remove, reconnect) or lost
+    /// its slot while it ran, or the last check before sending found placing
+    /// stopped for the leg, its market waiting on an open-orders check, or no
+    /// book for its token. Also an order that landed after it was called off,
+    /// or while the feed or the heartbeat was down: it is cancelled at once.
     Superseded,
 }
 
@@ -715,24 +721,26 @@ pub async fn run_place<A: OrderApi>(
     // The tick read can be slow, and meanwhile the leg may have been paused,
     // edited, removed or claimed again, or the bot lost the heartbeat or the
     // feed, or began shutting down. Sent anyway, the order would be cancelled
-    // as an orphan or rest on a stopped leg. A placement on this market that
+    // when it lands or rest on a stopped leg. A placement on this market that
     // went unclear meanwhile holds it, as at the claim, until its open orders
     // are checked. So does a token with no book: the feed dropped and came
     // back during the read (a bulk cancel with no answer keeps the slot), and
     // the price was checked against the book from before the drop. Nothing
     // is awaited between this and `place_buy`. After it (while the order
-    // library builds, signs and sends the order) only a lost slot counts: the
-    // order that comes back is then cancelled as an orphan (below). A feed
-    // drop doesn't take the slot by itself; the bulk cancel run at the
-    // disconnect, before reconnecting, frees it only once Polymarket answers.
-    // An order that comes back while the feed or the heartbeat is down is
-    // tracked and cancelled at once (below).
+    // library builds, signs and sends the order) only a call-off or a lost
+    // slot counts: the order that comes back is then cancelled (below). A
+    // feed drop doesn't call it off by itself; the bulk cancel run at the
+    // disconnect, before reconnecting, does once Polymarket answers. An order
+    // that comes back while the feed or the heartbeat is down is tracked and
+    // cancelled at once (below).
     {
         let mut s = state.write().await;
         let refused = if !owns(&s, &config_id, attempt) {
             Some("it lost the slot (leg released or claimed again)")
         } else if placeable(&s, &config_id).is_none() {
             Some("placing stopped (paused, expired, removed, heartbeat, feed, shutting down or low balance)")
+        } else if s.cancel_on_landing.contains(&config_id) {
+            Some("it was called off (edited, or the feed dropped)")
         } else if s.reconcile_tokens.contains(&token_id) {
             Some("its market waits on an open-orders check")
         } else if !s.books.contains_key(&token_id) {
@@ -759,12 +767,15 @@ pub async fn run_place<A: OrderApi>(
                 return Outcome::Superseded;
             }
             s.placed_orders.insert(order_id.clone(), PlacedOrder { token_id, price, usd: sent_usd, released_at: None });
-            // The feed dropped or the heartbeat was lost while the order was on
-            // its way, and their sweep takes our orders down: nothing can check
-            // this one now (no book, or Polymarket unreachable), so it comes
-            // down too. Only a confirmed cancel frees the leg; until then the
-            // timer retries it (`confirm_stuck_cancel`).
-            let pull = s.feed_down || s.heartbeat_paused;
+            // Called off while the order was on its way (paused, edited,
+            // removed...), or the feed dropped or the heartbeat was lost
+            // meanwhile, and their sweep takes our orders down: nothing can
+            // check this one now (no book, or Polymarket unreachable). Either
+            // way it comes down. Only a confirmed cancel frees the leg; until
+            // then the timer retries it (`confirm_stuck_cancel`).
+            let called_off = s.cancel_on_landing.remove(&config_id);
+            let feed_lost = s.feed_down || s.heartbeat_paused;
+            let pull = called_off || feed_lost;
             let status = if pull {
                 OrderStatus::Cancelling { order_id: order_id.clone(), since: std::time::Instant::now() }
             } else {
@@ -781,11 +792,15 @@ pub async fn run_place<A: OrderApi>(
             if pull {
                 let (label, _) = names(&s, &config_id);
                 drop(s);
-                warn!("Order {order_id} landed while the feed or the heartbeat was down — cancelling it");
-                alerter.warn(format!(
-                    "Order pulled · {label}\nIt reached Polymarket after the market feed dropped or the heartbeat \
-                     was lost, while every order is being taken down. Cancelling it."
-                ));
+                if feed_lost {
+                    warn!("Order {order_id} landed while the feed or the heartbeat was down — cancelling it");
+                    alerter.warn(format!(
+                        "Order pulled · {label}\nIt reached Polymarket after the market feed dropped or the \
+                         heartbeat was lost, while every order is being taken down. Cancelling it."
+                    ));
+                } else {
+                    info!("Order {order_id} landed after its placement was called off — cancelling it");
+                }
                 cancel_deactivated(&*api, &state, &config_id, &order_id).await;
                 return Outcome::Superseded;
             }
@@ -1613,15 +1628,15 @@ mod tests {
     }
 
     /// A paused/expired leg with no order at decision time: a placement still in
-    /// flight is freed, but one that landed meanwhile is cancelled — never marked
-    /// Idle while its order rests on the book.
+    /// flight keeps the leg (its BUY may still land), and one that landed
+    /// meanwhile is cancelled — never marked Idle while its order rests on the book.
     #[tokio::test]
     async fn settling_a_paused_leg_cancels_an_order_that_landed_meanwhile() {
         let e = env(vec![leg("a", dec!(0.01))]);
         let mut s = e.state.write().await;
         s.order_status.insert("a".into(), OrderStatus::Placing { price: dec!(0.2) });
         assert_eq!(settle_unplaced(&mut s, "a"), None);
-        assert_eq!(s.order_status.get("a"), Some(&OrderStatus::Idle));
+        assert_eq!(s.order_status.get("a"), Some(&OrderStatus::Placing { price: dec!(0.2) }));
 
         s.order_status.insert("a".into(), live("landed"));
         assert_eq!(settle_unplaced(&mut s, "a").as_deref(), Some("landed"));
@@ -1792,6 +1807,51 @@ mod tests {
         assert_eq!(s.order_status.get("a"), Some(&OrderStatus::Placing { price: dec!(0.21) }), "newer claim kept");
         assert_eq!(s.place_attempt.get("a"), Some(&new));
         assert!(s.place_failures.is_empty() && s.place_retry_at.is_empty(), "no failure charged to it");
+    }
+
+    /// Unchanged: a placement settled (a pause) while its POST is out, and
+    /// then refused, or answered unclearly, frees the leg with nothing
+    /// charged to it. An unclear answer still holds its market until its
+    /// open orders are checked.
+    #[tokio::test(start_paused = true)]
+    async fn a_settled_post_that_is_refused_frees_the_leg_with_nothing_charged() {
+        for refusal in [
+            "Status: error(400 Bad Request) making POST call to /order with invalid",
+            "not enough balance",
+            "Internal: error sending request",
+        ] {
+            let e = env_with_book(vec![leg("a", dec!(0.01))]);
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            api.script(Err(refusal));
+            let answer = Arc::new(tokio::sync::Notify::new());
+            *api.place_gate.lock().unwrap() = Some(Arc::clone(&answer));
+            let claimed = begin_place(&mut *e.state.write().await, "a", dec!(0.21), Instant::now()).unwrap();
+            let call = tokio::spawn(run_place(
+                Arc::clone(&api),
+                Arc::clone(&e.state),
+                Arc::clone(&e.alerter),
+                "a".into(),
+                claimed,
+                TOKEN.into(),
+                dec!(150),
+                dec!(0.21),
+                dec!(0.01),
+            ));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert!(!call.is_finished(), "the POST is out, its answer held");
+            {
+                let mut s = e.state.write().await;
+                s.configs[0].paused = true;
+                assert_eq!(settle_unplaced(&mut s, "a"), None);
+            }
+            answer.notify_one();
+            assert_eq!(call.await.unwrap(), Outcome::Superseded, "{refusal}");
+            let s = e.state.read().await;
+            assert_eq!(s.order_status.get("a"), Some(&OrderStatus::Idle), "{refusal}");
+            assert!(s.place_failures.is_empty() && s.place_retry_at.is_empty() && s.place_outage.is_empty());
+            assert!(s.low_balance_since.is_empty() && s.low_balance_paused.is_empty(), "{refusal}");
+            assert_eq!(s.reconcile_tokens.contains(TOKEN), is_transient(refusal), "{refusal}");
+        }
     }
 
     /// Unchanged: the tick read before the POST finds the market moved to 1¢,
