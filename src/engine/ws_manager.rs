@@ -396,26 +396,7 @@ pub fn spawn(
                 break;
             }
 
-            // Block placement first, then collect the orders to cancel — in one
-            // step, so nothing can be placed between the two. The books are
-            // stale from here on and are rebuilt from snapshots on reconnect.
-            // Cancelling ones are included: a cancel may not have completed before
-            // the disconnect, and re-cancelling is idempotent.
-            let live_order_ids: Vec<String> = {
-                let mut s = state.write().await;
-                s.feed_down = true;
-                s.books.clear();
-                s.snapshotted.clear();
-                s.order_status
-                    .values()
-                    .filter_map(|status| match status {
-                        OrderStatus::Live { order_id, .. } | OrderStatus::Cancelling { order_id, .. } => {
-                            Some(order_id.clone())
-                        }
-                        _ => None,
-                    })
-                    .collect()
-            };
+            let live_order_ids = stop_for_disconnect(&mut *state.write().await);
 
             warn!("WS disconnected: {} — cancelling {} bot orders", disconnect_reason, live_order_ids.len());
             let now = std::time::Instant::now();
@@ -429,54 +410,7 @@ pub fn spawn(
                 disconnect_alerted = true;
             }
 
-            // Retry up to 3 times — only orders confirmed gone are reset. Resetting one
-            // that is still open would let the bot place a second order beside it.
-            let mut remaining = live_order_ids.clone();
-            let mut answered = false;
-            for attempt in 1u32..=3 {
-                match executor.cancel_orders(&remaining).await {
-                    Ok(open) => {
-                        answered = true;
-                        remaining = open;
-                        if remaining.is_empty() {
-                            break;
-                        }
-                        warn!("cancel_orders attempt {}/3: {} order(s) still open", attempt, remaining.len());
-                    }
-                    Err(e) => error!("cancel_orders attempt {}/3 failed: {}", attempt, e),
-                }
-                if attempt < 3 {
-                    tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
-                }
-            }
-
-            if answered {
-                let resolved = {
-                    let mut s = state.write().await;
-                    let resolved = reset_after_bulk_cancel(&mut s, &live_order_ids, &remaining);
-                    s.snapshotted.clear();
-                    s.books.clear();
-                    resolved
-                };
-                for label in resolved {
-                    alerter.info(format!("Cancel confirmed · {label}\nConfirmed by the reconnect's cancel."));
-                }
-                if !remaining.is_empty() {
-                    alerter.error(format!(
-                        "{} order(s) could not be confirmed cancelled after the disconnect. They are kept as \
-                         cancelling and retried every 30 s; nothing new is placed on those legs until they are gone.",
-                        remaining.len()
-                    ));
-                }
-            } else {
-                // No answer at all: keep every status as it is, so nothing is placed
-                // over an order that may still rest. Live legs re-peg through a
-                // verified cancel, and Cancelling ones are retried by the timer.
-                alerter.error(
-                    "Could not cancel orders after the disconnect (3 attempts failed) — check your open orders on \
-                     Polymarket.",
-                );
-            }
+            cancel_after_disconnect(&*executor, &state, &alerter, &live_order_ids).await;
 
             // Back to a short delay only after a connection that stayed up.
             backoff_ms = next_backoff_ms(backoff_ms, connected_at.elapsed());
@@ -538,6 +472,81 @@ pub(crate) async fn apply_command<S: Sink<Message> + Unpin>(
         }
     }
     Ok(())
+}
+
+/// The feed dropped: block placement first, then collect the orders to cancel
+/// — in one step, so nothing can be placed between the two. The books are
+/// stale from here on and are rebuilt from snapshots on reconnect. Cancelling
+/// ones are included: a cancel may not have completed before the disconnect,
+/// and re-cancelling is idempotent.
+fn stop_for_disconnect(s: &mut AppState) -> Vec<String> {
+    s.feed_down = true;
+    s.books.clear();
+    s.snapshotted.clear();
+    s.order_status
+        .values()
+        .filter_map(|status| match status {
+            OrderStatus::Live { order_id, .. } | OrderStatus::Cancelling { order_id, .. } => Some(order_id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The disconnect's bulk cancel of `requested` (from [`stop_for_disconnect`]).
+async fn cancel_after_disconnect<A: OrderApi>(
+    api: &A,
+    state: &RwLock<AppState>,
+    alerter: &Alerter,
+    requested: &[String],
+) {
+    // Retry up to 3 times — only orders confirmed gone are reset. Resetting one
+    // that is still open would let the bot place a second order beside it.
+    let mut remaining = requested.to_vec();
+    let mut answered = false;
+    for attempt in 1u32..=3 {
+        match api.cancel_many(&remaining).await {
+            Ok(open) => {
+                answered = true;
+                remaining = open;
+                if remaining.is_empty() {
+                    break;
+                }
+                warn!("cancel_orders attempt {}/3: {} order(s) still open", attempt, remaining.len());
+            }
+            Err(e) => error!("cancel_orders attempt {}/3 failed: {}", attempt, e),
+        }
+        if attempt < 3 {
+            tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
+        }
+    }
+
+    if answered {
+        let resolved = {
+            let mut s = state.write().await;
+            let resolved = reset_after_bulk_cancel(&mut s, requested, &remaining);
+            s.snapshotted.clear();
+            s.books.clear();
+            resolved
+        };
+        for label in resolved {
+            alerter.info(format!("Cancel confirmed · {label}\nConfirmed by the reconnect's cancel."));
+        }
+        if !remaining.is_empty() {
+            alerter.error(format!(
+                "{} order(s) could not be confirmed cancelled after the disconnect. They are kept as \
+                 cancelling and retried every 30 s; nothing new is placed on those legs until they are gone.",
+                remaining.len()
+            ));
+        }
+    } else {
+        // No answer at all: keep every status as it is, so nothing is placed
+        // over an order that may still rest. Live legs re-peg through a
+        // verified cancel, and Cancelling ones are retried by the timer.
+        alerter.error(
+            "Could not cancel orders after the disconnect (3 attempts failed) — check your open orders on \
+             Polymarket.",
+        );
+    }
 }
 
 /// After a reconnect's bulk cancel of `requested`, given the ones still open.
