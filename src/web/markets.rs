@@ -3087,6 +3087,91 @@ mod tests {
         }
     }
 
+    /// A fill's pause that couldn't be saved must not be lost when the fill
+    /// is learned again: a restart would read the leg unpaused and buy.
+    mod unsaved_fill_pause {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use rust_decimal_macros::dec;
+        use tokio::sync::Notify;
+        use tokio::task::JoinHandle;
+
+        use super::super::{remove_leg, set_paused, Removal};
+        use crate::creds::CredentialStore;
+        use crate::engine::placer::reconcile;
+        use crate::engine::test_support::{alerts, env, leg, Env, Fake, TOKEN};
+        use crate::types::{MarketConfig, OrderStatus};
+        use crate::web::WebState;
+
+        fn saved(e: &Env) -> Vec<MarketConfig> {
+            serde_json::from_str(&std::fs::read_to_string(e.dir.join("markets.json")).unwrap()).unwrap()
+        }
+
+        /// Leg a's order "old" filled. The order check's lookup of it is out
+        /// (its reply held) when a Remove's cancel finds the fill while
+        /// markets.json can't be written (the disk is full): the remove can't
+        /// save, so the leg is kept, paused in memory, and its pause isn't
+        /// saved either. Then the file can be written again, as it was.
+        /// Returns the env, the held reply and the order check.
+        async fn fill_pause_not_saved() -> (Env, Arc<Notify>, JoinHandle<usize>) {
+            let e = env(vec![leg("a", dec!(0.01))]);
+            let live = OrderStatus::Live { order_id: "old".into(), price: dec!(0.4) };
+            e.state.write().await.order_status.insert("a".into(), live);
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            api.fill("old");
+            let reply = Arc::new(Notify::new());
+            *api.lookup_gate.lock().unwrap() = Some(Arc::clone(&reply));
+            let check = tokio::spawn({
+                let (api, state, alerter) = (Arc::clone(&api), Arc::clone(&e.state), Arc::clone(&e.alerter));
+                async move { reconcile(&*api, &state, &alerter, TOKEN).await }
+            });
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while api.looked_up.lock().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let file = e.dir.join("markets.json");
+            let before = std::fs::read_to_string(&file).unwrap();
+            std::fs::remove_file(&file).unwrap();
+            std::fs::create_dir(&file).unwrap();
+            let outcome = remove_leg(&e.state, Some((api.as_ref(), &*e.alerter)), "a").await;
+            assert!(matches!(&outcome, Removal::Kept(f) if f.contains("saving failed")), "{outcome:?}");
+            assert!(alerts(&e).contains("'leg a' is paused but the pause could not be saved"), "{}", alerts(&e));
+            std::fs::remove_dir(&file).unwrap();
+            std::fs::write(&file, before).unwrap();
+            (e, reply, check)
+        }
+
+        /// Once the file can be written again, the order check's late answer
+        /// (MATCHED) saves the pause. The owner was told of the fill once.
+        #[tokio::test]
+        async fn a_fill_pause_that_could_not_be_saved_is_saved_when_the_fill_is_seen_again() {
+            let (e, reply, check) = fill_pause_not_saved().await;
+            reply.notify_one();
+            check.await.unwrap();
+            assert!(saved(&e).iter().any(|c| c.id == "a" && c.paused), "the pause is saved now");
+            assert_eq!(alerts(&e).matches("Order filled · leg a").count(), 1, "{}", alerts(&e));
+        }
+
+        /// The same, but the owner resumes the leg before the fill is seen
+        /// again: the Resume stands, in memory and in markets.json.
+        #[tokio::test]
+        async fn a_resume_before_the_fill_is_seen_again_stands() {
+            let (e, reply, check) = fill_pause_not_saved().await;
+            let store = CredentialStore::open(e.dir.join("data")).unwrap();
+            let web = WebState::new(Arc::new(store), Arc::clone(&e.state));
+            set_paused(&web, &[("a".into(), None)], false).await.unwrap();
+            reply.notify_one();
+            check.await.unwrap();
+            assert!(!e.state.read().await.configs[0].paused, "paused again after the Resume");
+            assert!(saved(&e).iter().any(|c| c.id == "a" && !c.paused), "saved unpaused");
+            assert_eq!(alerts(&e).matches("Order filled · leg a").count(), 1, "{}", alerts(&e));
+        }
+    }
+
     #[cfg(unix)]
     mod startup_check {
         use std::sync::Arc;
