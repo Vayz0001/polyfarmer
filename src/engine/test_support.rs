@@ -74,6 +74,14 @@ pub(crate) struct Fake {
     pub(crate) tick_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// Notified each time a tick read reaches a set `tick_gate`: it has started.
     pub(crate) tick_entered: Arc<tokio::sync::Notify>,
+    /// Orders looked up through `order_gone`, in order.
+    pub(crate) looked_up: Mutex<Vec<String>>,
+    /// Scripted `order_gone` replies. Without one the book answers: an order
+    /// is gone once no market lists it in `open`.
+    pub(crate) lookups: Mutex<VecDeque<std::result::Result<bool, String>>>,
+    /// When set, `order_gone` takes its answer when it is called and waits
+    /// for this before it replies.
+    pub(crate) lookup_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 impl Fake {
@@ -99,6 +107,9 @@ impl Fake {
             bulk_cancelled: Mutex::new(Vec::new()),
             tick_gate: Mutex::new(None),
             tick_entered: Arc::new(tokio::sync::Notify::new()),
+            looked_up: Mutex::new(Vec::new()),
+            lookups: Mutex::new(VecDeque::new()),
+            lookup_gate: Mutex::new(None),
         })
     }
     pub(crate) fn script(&self, r: std::result::Result<(), &str>) {
@@ -211,6 +222,21 @@ impl OrderApi for Fake {
                 self.unlist(o);
                 Ok(true)
             }
+        }
+    }
+    fn order_gone(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
+        self.looked_up.lock().unwrap().push(o.to_string());
+        let scripted = self.lookups.lock().unwrap().pop_front();
+        let answer = match scripted {
+            Some(scripted) => scripted.map_err(|e| eyre::eyre!(e)),
+            None => Ok(!self.open.lock().unwrap().values().any(|ids| ids.iter().any(|id| id == o))),
+        };
+        let gate = self.lookup_gate.lock().unwrap().clone();
+        async move {
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+            answer
         }
     }
     fn open_orders(&self, token_id: &str) -> impl Future<Output = Result<Vec<String>>> + Send {

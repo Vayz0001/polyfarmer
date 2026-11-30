@@ -960,6 +960,9 @@ mod quote_loop_tests {
         fn cancel_verified(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
             self.fake.cancel_verified(o)
         }
+        fn order_gone(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
+            self.fake.order_gone(o)
+        }
         fn open_orders(&self, t: &str) -> impl Future<Output = Result<Vec<String>>> + Send {
             *self.listings.lock().unwrap().entry(t.to_string()).or_default() += 1;
             self.fake.open_orders(t)
@@ -1255,6 +1258,9 @@ mod shutdown_tests {
         fn cancel_verified(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
             self.fake.cancel_verified(o)
         }
+        fn order_gone(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
+            self.fake.order_gone(o)
+        }
         fn open_orders(&self, t: &str) -> impl Future<Output = Result<Vec<String>>> + Send {
             self.note(format!("list {t}"));
             self.fake.open_orders(t)
@@ -1341,6 +1347,9 @@ mod shutdown_tests {
         }
         fn cancel_verified(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
             self.fake.cancel_verified(o)
+        }
+        fn order_gone(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
+            self.fake.order_gone(o)
         }
         fn open_orders(&self, t: &str) -> impl Future<Output = Result<Vec<String>>> + Send {
             let cancelled = self.cancelled.lock().unwrap();
@@ -1437,6 +1446,9 @@ mod shutdown_tests {
         }
         fn cancel_verified(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
             self.fake.cancel_verified(o)
+        }
+        fn order_gone(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
+            self.fake.order_gone(o)
         }
         fn open_orders(&self, t: &str) -> impl Future<Output = Result<Vec<String>>> + Send {
             let listing = self.fake.open_orders(t);
@@ -1694,6 +1706,9 @@ mod shutdown_tests {
         fn cancel_verified(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
             self.api.cancel_verified(o)
         }
+        fn order_gone(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
+            self.api.order_gone(o)
+        }
         fn open_orders(&self, t: &str) -> impl Future<Output = Result<Vec<String>>> + Send {
             let (listing, wait) = (self.api.open_orders(t), self.list);
             async move {
@@ -1785,6 +1800,9 @@ mod shutdown_tests {
         }
         fn cancel_verified(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
             self.fake.cancel_verified(o)
+        }
+        fn order_gone(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
+            self.fake.order_gone(o)
         }
         fn open_orders(&self, t: &str) -> impl Future<Output = Result<Vec<String>>> + Send {
             self.fake.open_orders(t)
@@ -1894,6 +1912,9 @@ mod shutdown_tests {
         }
         fn cancel_verified(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
             self.fake.cancel_verified(o)
+        }
+        fn order_gone(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
+            self.fake.order_gone(o)
         }
         fn open_orders(&self, t: &str) -> impl Future<Output = Result<Vec<String>>> + Send {
             self.calls.lock().unwrap().push(format!("list {t}"));

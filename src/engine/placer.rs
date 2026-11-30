@@ -56,6 +56,11 @@ pub trait OrderApi: Send + Sync + 'static {
     /// once the order is confirmed off the book (cancelled, filled or never
     /// existed), `Err` when that could not be established.
     fn cancel_verified(&self, order_id: &str) -> impl Future<Output = Result<bool>> + Send;
+    /// Look an order up by its id, without cancelling it: `Ok(true)` once
+    /// Polymarket says it is off the book (filled, cancelled, or no such
+    /// order), `Ok(false)` while it rests, `Err` when that could not be
+    /// established.
+    fn order_gone(&self, order_id: &str) -> impl Future<Output = Result<bool>> + Send;
     /// IDs of our open orders on one token (all pages).
     fn open_orders(&self, token_id: &str) -> impl Future<Output = Result<Vec<String>>> + Send;
     /// Cancel several orders; returns the IDs still open afterwards.
@@ -82,6 +87,9 @@ impl OrderApi for Executor {
     }
     fn cancel_verified(&self, order_id: &str) -> impl Future<Output = Result<bool>> + Send {
         self.cancel_order_verified(order_id)
+    }
+    fn order_gone(&self, order_id: &str) -> impl Future<Output = Result<bool>> + Send {
+        Executor::order_gone(self, order_id)
     }
     fn open_orders(&self, token_id: &str) -> impl Future<Output = Result<Vec<String>>> + Send {
         self.fetch_open_order_ids(token_id)
@@ -111,7 +119,9 @@ const RECONCILE_AFTER_UNCLEAR: Duration = Duration::from_secs(2);
 /// it is in flight, so an order that is just landing isn't mistaken for a
 /// stray one. Clears the market's "check before placing" mark once it's clean
 /// (`checked_clean`), unless a placement there went unclear after the check
-/// began. Returns how many orders it cancelled.
+/// began. Also pauses a leg whose live order the listing leaves out once
+/// Polymarket confirms that order gone (`pause_gone`). Returns how many
+/// orders it cancelled.
 pub async fn reconcile<A: OrderApi>(api: &A, state: &RwLock<AppState>, alerter: &Alerter, token: &str) -> usize {
     {
         let mut s = state.write().await;
@@ -143,11 +153,25 @@ async fn reconcile_inner<A: OrderApi>(api: &A, state: &RwLock<AppState>, alerter
     };
     // Decide under the lock, after listing: an order that became tracked
     // meanwhile is excluded; a placement started meanwhile defers the check.
-    let (stray, label) = {
+    let (stray, unlisted, label) = {
         let mut s = state.write().await;
         if placing(&s) {
             return 0;
         }
+        // Live orders the listing leaves out: filled, cancelled by hand, or
+        // just placed and not listed yet. Each is looked up by its id. One
+        // being cancelled is left to its cancel's confirmation.
+        let unlisted: Vec<(String, String)> = s
+            .configs
+            .iter()
+            .filter(|c| c.token_id == token)
+            .filter_map(|c| match s.order_status.get(&c.id) {
+                Some(OrderStatus::Live { order_id, .. }) if !open.contains(order_id) => {
+                    Some((c.id.clone(), order_id.clone()))
+                }
+                _ => None,
+            })
+            .collect();
         let tracked: std::collections::HashSet<&str> = s
             .configs
             .iter()
@@ -162,12 +186,72 @@ async fn reconcile_inner<A: OrderApi>(api: &A, state: &RwLock<AppState>, alerter
         let stray: Vec<String> = open.into_iter().filter(|id| !tracked.contains(id.as_str())).collect();
         if stray.is_empty() {
             checked_clean(&mut s, token);
-            return 0;
         }
         let label = s.configs.iter().find(|c| c.token_id == token).map(|c| c.label.clone());
-        (stray, label.unwrap_or_else(|| format!("token {}…", token.get(..8).unwrap_or(token))))
+        (stray, unlisted, label.unwrap_or_else(|| format!("token {}…", token.get(..8).unwrap_or(token))))
     };
-    cancel_strays(api, state, alerter, token, &stray, &label).await
+    // Side by side: a slow lookup never holds up the cancel of a stray order.
+    let cancel = async {
+        if stray.is_empty() {
+            0
+        } else {
+            cancel_strays(api, state, alerter, token, &stray, &label).await
+        }
+    };
+    tokio::join!(cancel, pause_gone(api, state, alerter, unlisted)).0
+}
+
+/// Look up each live order the listing left out (leg, order). The leg of each
+/// one Polymarket confirms gone (it filled, or was cancelled outside the bot)
+/// is freed (Idle) and paused, saved under the same lock: it places nothing
+/// until the owner resumes it. Only while the leg still holds that very
+/// order, so a newer one is never dropped. A listing can lag an order just
+/// placed, so the listing alone frees nothing; a lookup that finds the order
+/// resting, or that fails, changes nothing (the next check asks again).
+async fn pause_gone<A: OrderApi>(
+    api: &A,
+    state: &RwLock<AppState>,
+    alerter: &Alerter,
+    unlisted: Vec<(String, String)>,
+) {
+    let looked = futures_util::future::join_all(unlisted.iter().map(|(_, order_id)| api.order_gone(order_id))).await;
+    for ((config_id, order_id), looked) in unlisted.into_iter().zip(looked) {
+        match looked {
+            Ok(true) => {}
+            Ok(false) => {
+                info!("Order {order_id} is not listed yet but rests on Polymarket — kept");
+                continue;
+            }
+            Err(e) => {
+                warn!("Order check: couldn't confirm whether unlisted order {order_id} is gone — kept: {e}");
+                continue;
+            }
+        }
+        let mut s = state.write().await;
+        let price = match s.order_status.get(&config_id) {
+            Some(OrderStatus::Live { order_id: o, price }) if *o == order_id => *price,
+            _ => continue, // moved on meanwhile (cancelled, replaced, removed)
+        };
+        s.order_status.insert(config_id.clone(), OrderStatus::Idle);
+        let Some(cfg) = s.configs.iter_mut().find(|c| c.id == config_id) else { continue }; // removed: nothing to pause
+        cfg.paused = true;
+        let label = cfg.label.clone();
+        let saved = save_markets(&s.markets_file, &s.configs);
+        drop(s);
+        warn!("Order {order_id} of leg {config_id} is gone from Polymarket (filled or cancelled) — leg paused");
+        if let Err(e) = &saved {
+            error!("Could not save the pause of '{label}' after its order {order_id} was found gone: {e}");
+            alerter.error(format!(
+                "'{label}' is paused but the pause could not be saved: {e}\nIt would resume after a restart."
+            ));
+        }
+        alerter.warn(format!(
+            "Order gone · {label}\nOrder {order_id} (BUY @ {}) is no longer on Polymarket: it filled, or was \
+             cancelled outside Polyfarmer. A fill shows in Positions. The leg is paused: resume it from Markets \
+             when ready.",
+            cents(price)
+        ));
+    }
 }
 
 /// Cancel `stray`, the orders on `token`'s market (`label` in messages) that
@@ -1474,6 +1558,143 @@ mod tests {
         ] {
             assert!(said.contains(words), "{words:?} in {said}");
         }
+    }
+
+    /// A listing can lag an order just placed: one it leaves out that
+    /// Polymarket still has by its id is kept, with no alert.
+    #[tokio::test(start_paused = true)]
+    async fn a_live_order_not_listed_yet_is_kept() {
+        let e = env_with_book(vec![leg("a", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        *api.keeps_book.lock().unwrap() = true;
+        let (check, list) = check_with_the_listing_held(&e, &api).await;
+        assert_eq!(attempt(&e, &api, "a", dec!(0.21), Instant::now()).await, Some(Outcome::Placed));
+        list.notify_one();
+        assert_eq!(check.await.unwrap(), 0);
+        assert_eq!(*api.looked_up.lock().unwrap(), vec!["0xorder-1".to_string()]);
+        let live = OrderStatus::Live { order_id: "0xorder-1".into(), price: dec!(0.21) };
+        let s = e.state.read().await;
+        assert_eq!((s.order_status.get("a"), s.configs[0].paused), (Some(&live), false));
+        assert!(!alerts(&e).contains("Order gone"));
+    }
+
+    /// A leg paused because its order is gone places nothing, however long it
+    /// waits, until it is resumed; then it quotes as usual.
+    #[tokio::test(start_paused = true)]
+    async fn a_leg_paused_for_a_gone_order_places_nothing_until_resumed() {
+        use crate::engine::quoter::QuoteAction;
+        let e = env(vec![leg("a", dec!(0.01))]);
+        // Best bid 25¢ with $750 of other bids: the leg quotes 22¢.
+        let mut book = crate::engine::orderbook::TokenBook {
+            best_bid: Some(dec!(0.25)),
+            best_ask: Some(dec!(0.26)),
+            ..Default::default()
+        };
+        book.bids.insert(dec!(0.25), dec!(3000));
+        e.state.write().await.books.insert(TOKEN.into(), book);
+        let decided =
+            |s: &mut AppState, now: Instant| crate::engine::pairing::decide(s, |_| true, now).remove(0).action;
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        *api.keeps_book.lock().unwrap() = true;
+        assert_eq!(attempt(&e, &api, "a", dec!(0.22), Instant::now()).await, Some(Outcome::Placed));
+        api.take_off_book("0xorder-1"); // filled
+        assert_eq!(reconcile(&*api, &e.state, &e.alerter, TOKEN).await, 0);
+        for later in [0, 60, 600].map(Duration::from_secs) {
+            let now = Instant::now() + later;
+            assert_eq!(decided(&mut *e.state.write().await, now), QuoteAction::Hold, "{later:?}");
+            assert_eq!(attempt(&e, &api, "a", dec!(0.22), now).await, None, "{later:?}");
+        }
+        assert_eq!(api.placed.lock().unwrap().len(), 1, "nothing placed while paused");
+
+        e.state.write().await.configs[0].paused = false; // Resume, as the dashboard's does
+        assert_eq!(decided(&mut *e.state.write().await, Instant::now()), QuoteAction::Place { price: dec!(0.22) });
+        assert_eq!(attempt(&e, &api, "a", dec!(0.22), Instant::now()).await, Some(Outcome::Placed));
+    }
+
+    /// If saving that pause fails, the leg is still paused now and the user is
+    /// told it would resume after a restart.
+    #[tokio::test]
+    async fn a_pause_for_a_gone_order_that_cannot_be_saved_is_reported() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01)); // lists nothing: the order is gone
+        let live = OrderStatus::Live { order_id: "gone-a".into(), price: dec!(0.21) };
+        e.state.write().await.order_status.insert("a".into(), live);
+        // Make the save fail: markets.json becomes a directory.
+        let file = e.dir.join("markets.json");
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert_eq!(reconcile(&*api, &e.state, &e.alerter, TOKEN).await, 0);
+        let s = e.state.read().await;
+        assert_eq!((s.order_status.get("a"), s.configs[0].paused), (Some(&OrderStatus::Idle), true));
+        drop(s);
+        let said = alerts(&e);
+        assert!(said.contains("'leg a' is paused but the pause could not be saved"), "{said}");
+        assert!(said.contains("Order gone · leg a"), "{said}");
+    }
+
+    /// Only a live order the listing leaves out is looked up: not a listed
+    /// one, not one being cancelled (its cancel's confirmation settles it),
+    /// and nothing when the listing fails. A failed lookup frees and pauses
+    /// nothing; the next check asks again.
+    #[tokio::test]
+    async fn the_order_check_looks_up_only_a_live_order_its_listing_left_out() {
+        let e = env(vec![leg("a", dec!(0.01)), leg("b", dec!(0.01)), leg("c", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        let a = OrderStatus::Live { order_id: "listed-a".into(), price: dec!(0.2) };
+        let b = OrderStatus::Cancelling { order_id: "gone-b".into(), since: std::time::Instant::now() };
+        let c = OrderStatus::Live { order_id: "gone-c".into(), price: dec!(0.2) };
+        for (id, st) in [("a", &a), ("b", &b), ("c", &c)] {
+            e.state.write().await.order_status.insert(id.into(), st.clone());
+        }
+        api.open.lock().unwrap().insert(TOKEN.into(), vec!["listed-a".into()]);
+        let statuses = |s: &AppState| ["a", "b", "c"].map(|id| s.order_status.get(id).cloned());
+        let paused = |s: &AppState| s.configs.iter().map(|c| c.paused).collect::<Vec<_>>();
+        *api.list_fails.lock().unwrap() = true;
+        assert_eq!(reconcile(&*api, &e.state, &e.alerter, TOKEN).await, 0);
+        assert!(api.looked_up.lock().unwrap().is_empty(), "a failed listing checks nothing");
+
+        *api.list_fails.lock().unwrap() = false;
+        api.lookups.lock().unwrap().push_back(Err("looking up order gone-c timed out after 10s".into()));
+        assert_eq!(reconcile(&*api, &e.state, &e.alerter, TOKEN).await, 0);
+        assert_eq!(statuses(&*e.state.read().await), [Some(a.clone()), Some(b.clone()), Some(c)], "nothing confirmed");
+        assert_eq!(paused(&*e.state.read().await), [false; 3], "nothing confirmed");
+        assert_eq!(reconcile(&*api, &e.state, &e.alerter, TOKEN).await, 0);
+        assert_eq!(*api.looked_up.lock().unwrap(), vec!["gone-c".to_string(), "gone-c".to_string()]);
+        assert_eq!(statuses(&*e.state.read().await), [Some(a), Some(b), Some(OrderStatus::Idle)]);
+        assert_eq!(paused(&*e.state.read().await), [false, false, true]);
+        assert!(api.bulk_cancelled.lock().unwrap().is_empty());
+    }
+
+    /// The leg moves on while its old order is looked up (a re-peg's cancel of
+    /// it is confirmed and a new order lands): the old order's confirmation
+    /// frees and pauses nothing, and the newer order stays tracked. A stray order found
+    /// by the same check is cancelled meanwhile, not after the slow lookup.
+    #[tokio::test(start_paused = true)]
+    async fn a_newer_order_survives_the_lookup_of_the_old_one() {
+        let e = env_with_book(vec![leg("a", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        *api.keeps_book.lock().unwrap() = true;
+        assert_eq!(attempt(&e, &api, "a", dec!(0.21), Instant::now()).await, Some(Outcome::Placed));
+        api.open.lock().unwrap().insert(TOKEN.into(), vec!["stray".into()]); // 0xorder-1 filled
+        let reply = Arc::new(tokio::sync::Notify::new());
+        *api.lookup_gate.lock().unwrap() = Some(Arc::clone(&reply));
+        let check = tokio::spawn({
+            let (api, state, alerter) = (Arc::clone(&api), Arc::clone(&e.state), Arc::clone(&e.alerter));
+            async move { reconcile(&*api, &state, &alerter, TOKEN).await }
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(*api.looked_up.lock().unwrap(), vec!["0xorder-1".to_string()], "its lookup is out");
+        assert_eq!(*api.bulk_cancelled.lock().unwrap(), vec!["stray".to_string()], "not held up by the lookup");
+        assert!(begin_cancel(&mut *e.state.write().await, "a", "0xorder-1"));
+        cancel_deactivated(&*api, &e.state, "a", "0xorder-1").await;
+        assert_eq!(attempt(&e, &api, "a", dec!(0.22), Instant::now()).await, Some(Outcome::Placed));
+
+        reply.notify_one();
+        assert_eq!(check.await.unwrap(), 1);
+        let newer = OrderStatus::Live { order_id: "0xorder-2".into(), price: dec!(0.22) };
+        let s = e.state.read().await;
+        assert_eq!((s.order_status.get("a"), s.configs[0].paused), (Some(&newer), false));
+        assert!(!alerts(&e).contains("Order gone"));
     }
 
     #[test]
