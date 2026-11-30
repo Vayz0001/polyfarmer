@@ -271,9 +271,10 @@ async fn deactivate<A: OrderApi>(
 
     // Mark Cancelling now, so later book events hold instead of alerting again.
     // Claim the decided order if the leg still holds it; otherwise settle what
-    // it holds now: an in-flight placement is freed (it sends nothing, or, if
-    // already past its last check before sending, cancels its own order), one
-    // that landed meanwhile is cancelled — never left untracked.
+    // it holds now: an in-flight placement is called off (it sends nothing,
+    // or, if already past its last check before sending, its order is
+    // cancelled when it lands), one that landed meanwhile is cancelled —
+    // never left untracked.
     let (stands, target) = {
         let mut s = state.write().await;
         if superseded(&s, &config_id, &reason) {

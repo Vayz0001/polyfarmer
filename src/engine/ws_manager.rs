@@ -96,9 +96,17 @@ pub struct AppState {
     /// Cleared on success and when the leg is removed.
     pub place_retry_at: HashMap<String, tokio::time::Instant>,
     /// Which placement attempt owns a leg's `Placing` status. A task that
-    /// finishes late (after a reconnect or pause reset the leg and a newer
-    /// attempt claimed it) must not touch the newer attempt's state.
+    /// finishes late (after the leg was reset under it and a newer attempt
+    /// claimed it) must not touch the newer attempt's state.
     pub place_attempt: HashMap<String, u64>,
+    /// Legs whose placement in flight was called off (paused, edited,
+    /// removed, expired, auto-paused, or the feed dropped and its bulk cancel
+    /// was answered) while its BUY may be on its way to Polymarket. The leg
+    /// stays `Placing` until that BUY is answered, so nothing is placed
+    /// beside it: `placer::run_place` sends nothing if it hasn't sent yet,
+    /// and otherwise tracks the order it gets back and cancels it. Cleared
+    /// when the placement ends.
+    pub cancel_on_landing: HashSet<String>,
     /// What each leg's placement in flight sends, in USD: its price times the
     /// shares it is sent with, recorded when it claims the leg
     /// (`placer::begin_place`). `pairing::own_orders` counts a `Placing`
@@ -157,9 +165,9 @@ pub struct AppState {
     /// Shutting down: nothing new is placed (`placer::begin_place`).
     pub stopping: bool,
     /// Placement calls still out (`placer::run_place`), whether or not their
-    /// leg still waits for them: one whose leg was released meanwhile (paused,
-    /// expired, removed) sends nothing if that came before its last check before
-    /// sending, and otherwise gets an order back and cancels it. Shutdown waits
+    /// leg still waits for them: one called off meanwhile (paused, edited,
+    /// expired, removed) sends nothing if that came before its last check
+    /// before sending, and otherwise gets an order back and cancels it. Shutdown waits
     /// for them (`app::settle_placements`). Kept by `placer::InFlight`.
     pub placements_in_flight: Arc<std::sync::atomic::AtomicUsize>,
     /// Tokens whose open orders must be checked before any leg on them places
@@ -188,6 +196,7 @@ impl AppState {
             place_failures: HashMap::new(),
             place_retry_at: HashMap::new(),
             place_attempt: HashMap::new(),
+            cancel_on_landing: HashSet::new(),
             placing_usd: HashMap::new(),
             next_attempt: 0,
             cancel_failures: HashMap::new(),
@@ -570,13 +579,16 @@ async fn cancel_after_disconnect<A: OrderApi>(
 ///   count is cleared: the order did get on the book);
 /// - order still open → kept `Cancelling` it, so nothing is placed beside it and
 ///   the 30 s timer keeps cancelling it;
-/// - a placement in flight is freed (it sends nothing if this comes before its
-///   last check before sending, and otherwise cancels its order when it lands).
+/// - a placement in flight keeps its leg and is called off
+///   (`AppState::cancel_on_landing`): its BUY may be on its way, and a freed
+///   leg would place a second one. It sends nothing if this comes before its
+///   last check before sending, and otherwise its order is cancelled when it lands.
 ///
 /// Returns the labels of stuck cancels this confirmed that had already alerted.
 pub fn reset_after_bulk_cancel(s: &mut AppState, requested: &[String], still_open: &[String]) -> Vec<String> {
     let mut had_live: HashSet<String> = HashSet::new();
     let mut freed: HashSet<String> = HashSet::new();
+    let mut placing: Vec<String> = Vec::new();
     for (id, status) in s.order_status.iter_mut() {
         let order = match status {
             OrderStatus::Live { order_id, .. } | OrderStatus::Cancelling { order_id, .. } => Some(order_id.clone()),
@@ -591,12 +603,17 @@ pub fn reset_after_bulk_cancel(s: &mut AppState, requested: &[String], still_ope
                 continue;
             }
         }
+        if matches!(status, OrderStatus::Placing { .. }) {
+            placing.push(id.clone());
+            continue;
+        }
         if matches!(status, OrderStatus::Live { .. }) {
             had_live.insert(id.clone());
         }
         *status = OrderStatus::Idle;
         freed.insert(id.clone());
     }
+    s.cancel_on_landing.extend(placing);
     for id in &had_live {
         s.place_failures.remove(id);
     }

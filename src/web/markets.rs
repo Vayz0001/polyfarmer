@@ -1968,9 +1968,9 @@ async fn reply(state: &WebState, session: &Session, view: &str, flash: Option<St
 /// confirmed off the book. Read under the lock at this moment, not earlier: the
 /// caller saved `markets.json` in between, and the engine may have replaced the
 /// order meanwhile — that newer order is the one to cancel, and overwriting it
-/// would leave it resting untracked. A placement still in flight is freed (it
-/// sends nothing, or, if already past its last check before sending, cancels
-/// its own order when it lands). Unconfirmed cancels stay `Cancelling`;
+/// would leave it resting untracked. A placement still in flight is called off
+/// (it sends nothing, or, if already past its last check before sending, its
+/// order is cancelled when it lands). Unconfirmed cancels stay `Cancelling`;
 /// the engine's 30s timer retries them (`placer::confirm_stuck_cancel`).
 async fn cancel_leg_order(state: &WebState, id: &str) {
     let Some(order_id) = crate::engine::placer::settle_unplaced(&mut *state.engine.write().await, id) else {
@@ -2093,10 +2093,9 @@ async fn remove_leg<A: OrderApi>(engine: &RwLock<AppState>, api: Option<&A>, id:
             (Some(OrderStatus::Live { order_id, .. }), None) => Some(order_id.clone()),
             // Claimed the way pause and edit do: a live order becomes Cancelling,
             // which stops the engine placing for this leg even if it is resumed
-            // meanwhile. An order still being placed is not sent if the placing
-            // task sees the status has moved on at its last check before sending;
-            // past that check, the task cancels the order when it comes back
-            // (see run_place).
+            // meanwhile. A placement in flight is called off: not sent if that
+            // comes before its last check before sending; past that check, its
+            // order is cancelled when it comes back (see run_place).
             _ => crate::engine::placer::settle_unplaced(&mut s, id),
         }
     };
@@ -2130,6 +2129,19 @@ async fn remove_leg<A: OrderApi>(engine: &RwLock<AppState>, api: Option<&A>, id:
     let Some(leg) = s.configs.iter().find(|c| c.id == id) else {
         return Removal::Missing;
     };
+    // Its BUY may still be on its way (called off in step 1, its order is
+    // cancelled when it lands): deleted now, that order would have nothing
+    // tracking it. Kept, paused and saved, until Polymarket answers.
+    if leg.paused && matches!(s.order_status.get(id), Some(OrderStatus::Placing { .. })) {
+        let label = leg.label.clone();
+        return Removal::Kept(match save_configs(&mut s) {
+            Ok(()) => format!(
+                "{label} had an order on its way to Polymarket, so it was kept, paused: that order is cancelled \
+                 when it lands. Remove it again in a moment."
+            ),
+            Err(e) => format!("{label} had an order on its way to Polymarket, so it was kept, but saving failed: {e}"),
+        });
+    }
     // Resumed in another tab while the cancel ran: the engine may be quoting
     // it again, and deleting it would leave that order on Polymarket untracked.
     if !leg.paused || !matches!(s.order_status.get(id), None | Some(OrderStatus::Idle)) {
@@ -2312,7 +2324,7 @@ async fn set_paused(state: &WebState, legs: &[(String, Option<Decimal>)], pausin
             }
         }
         // Pausing settles whatever each leg holds once saved: a live order is
-        // claimed for cancelling, a placement still in flight is freed.
+        // claimed for cancelling, a placement still in flight is called off.
         let mut orders = Vec::new();
         if pausing {
             for (id, ..) in &changed {

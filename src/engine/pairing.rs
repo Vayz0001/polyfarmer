@@ -130,7 +130,18 @@ pub fn decide(s: &mut AppState, select: impl Fn(&MarketConfig) -> bool, now: Ins
         };
         let status = s.order_status.get(&c.id).cloned().unwrap_or_default();
         let own = own_orders(s, &c.token_id);
-        let raw = quoter::evaluate(c, book, &status, &own);
+        let raw = match quoter::evaluate(c, book, &status, &own) {
+            // A placement called off for a pause or an expiry
+            // (`AppState::cancel_on_landing`) has had it carried out: it holds
+            // until its BUY is answered, like a cancel in flight, rather than
+            // being stopped (and alerted) again on every pass.
+            QuoteAction::Deactivate { reason: DeactivateReason::Paused | DeactivateReason::Expired, .. }
+                if s.cancel_on_landing.contains(&c.id) =>
+            {
+                QuoteAction::Hold
+            }
+            raw => raw,
+        };
         let (id, token, tick) = (c.id.clone(), c.token_id.clone(), c.tick_size);
         let action = gate(s, i, &status, raw, now);
         if let QuoteAction::Deactivate { order_id, reason: DeactivateReason::Volatility } = &action {
@@ -145,12 +156,12 @@ pub fn decide(s: &mut AppState, select: impl Fn(&MarketConfig) -> bool, now: Ins
                         OrderStatus::Cancelling { order_id: oid.clone(), since: std::time::Instant::now() },
                     );
                 }
-                // A placement in flight finds it no longer owns the leg: if
-                // this comes before its last check before sending, it sends
-                // nothing, and otherwise it cancels the order it gets back
-                // (placer::run_place).
+                // A placement in flight is called off and keeps the leg (its
+                // BUY may be on its way): if this comes before its last check
+                // before sending, it sends nothing, and otherwise the order it
+                // gets back is cancelled (placer::settle_unplaced).
                 (OrderStatus::Placing { .. }, _) => {
-                    s.order_status.insert(id.clone(), OrderStatus::Idle);
+                    s.cancel_on_landing.insert(id.clone());
                 }
                 _ => {}
             }
