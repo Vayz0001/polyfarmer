@@ -13,10 +13,8 @@ use chrono::{DateTime, Duration, Utc};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 
-/// Hard cap on one order's USD size. Far above any sensible farming order; its
-/// job is keeping downstream `size / price` (≤ 1e6 / 0.0001 = 1e10 shares) far
-/// from `Decimal` overflow.
-pub const MAX_ORDER_SIZE_USD: Decimal = dec!(1000000);
+use crate::types::MAX_ORDER_SIZE_USD;
+
 /// Cap on "depth ahead of me" (USD).
 pub const MAX_MIN_DEPTH_USD: Decimal = dec!(100000000);
 /// Largest distance below the best bid, in cents.

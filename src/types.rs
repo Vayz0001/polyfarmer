@@ -1,6 +1,15 @@
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
+
+/// Hard cap on one order's USD size. Far above any sensible farming order; its
+/// job is keeping downstream `size / price` (≤ 1e6 / 0.0001 = 1e10 shares) far
+/// from `Decimal` overflow. The dashboard's forms and every loaded leg hold to it.
+pub const MAX_ORDER_SIZE_USD: Decimal = dec!(1000000);
+/// Polymarket's finest tick size. Every loaded leg's tick is at least this, so
+/// its resting price is too: the 0.0001 in the bound above.
+const MIN_TICK_SIZE: Decimal = dec!(0.0001);
 
 // ── Market config ─────────────────────────────────────────────────────────────
 // Written by the dashboard, read by the LP engine.
@@ -75,7 +84,7 @@ impl MarketConfig {
         // tick size: a leg with either wrong can only be added again. Checked
         // on the fields, not the first problem, so Edit is never offered for a
         // leg it can't make valid.
-        let fix = if self.token_id.is_empty() || self.tick_size <= rust_decimal::Decimal::ZERO {
+        let fix = if self.token_id.is_empty() || self.tick_size < MIN_TICK_SIZE {
             "Remove it and add the market again."
         } else {
             "Fix it in Edit, or remove it."
@@ -95,8 +104,14 @@ impl MarketConfig {
         if self.order_size <= Decimal::ZERO {
             return Some(format!("order_size must be > 0, got {}", self.order_size));
         }
+        if self.order_size > MAX_ORDER_SIZE_USD {
+            return Some(format!("order_size must be at most {MAX_ORDER_SIZE_USD}, got {}", self.order_size));
+        }
         if self.tick_size <= Decimal::ZERO {
             return Some(format!("tick_size must be > 0, got {}", self.tick_size));
+        }
+        if self.tick_size < MIN_TICK_SIZE {
+            return Some(format!("tick_size must be at least {MIN_TICK_SIZE}, got {}", self.tick_size));
         }
         if self.min_depth_between < Decimal::ZERO {
             return Some(format!("min_depth_between must be >= 0, got {}", self.min_depth_between));
