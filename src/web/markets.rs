@@ -3248,6 +3248,37 @@ mod tests {
                 matches!(s.order_status.get("a"), Some(OrderStatus::Cancelling { order_id, .. }) if order_id == "0xorder-1")
             );
         }
+
+        /// a's placement has claimed the leg and Polymarket answers its tick
+        /// read slowly. The read ends while an Edit to $100 is saving (under
+        /// the engine's lock), so the placement's last check before sending
+        /// waits for that lock. The new size is saved by the time it runs:
+        /// the old $150 order must not be sent.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_edit_saved_during_a_tick_read_sends_no_old_order() {
+            let (e, state, api) = farming_a();
+            let tick = Arc::new(Notify::new());
+            *api.tick_gate.lock().unwrap() = Some(Arc::clone(&tick));
+            quote_pass(&e, &api).await;
+            let started = tokio::time::timeout(Duration::from_secs(5), api.tick_entered.notified()).await;
+            assert!(started.is_ok(), "no tick read reached the gate within 5 s: the placement never started");
+            *api.tick_gate.lock().unwrap() = None;
+            let writer: crate::storage::MarketsWriter = Arc::new(move |path, configs| {
+                tick.notify_one();
+                // Blocks the test's thread, not the runtime's workers: the
+                // placement's check reaches the lock while the save holds it.
+                std::thread::sleep(Duration::from_millis(200));
+                crate::storage::save_markets(path, configs)
+            });
+            e.state.write().await.markets_writer = writer;
+            edit_to_100(&state).await;
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let shares = api.placed_shares.lock().unwrap().clone();
+            assert!(shares.is_empty(), "the old order went out after the Edit saved its new size: {shares:?} shares");
+            assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
+            quote_pass(&e, &api).await;
+            assert_eq!(*api.placed_shares.lock().unwrap(), vec![dec!(370.37)], "the new size");
+        }
     }
 
     /// The feed's subscriptions follow the legs as Remove and Start change
