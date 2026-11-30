@@ -1566,7 +1566,7 @@ mod shutdown_tests {
     }
 
     /// The sweep's cancel by id of an order that may still be open isn't
-    /// confirmed either: the order is sent again with what the listings show.
+    /// confirmed either: the order is sent once more, after the listings.
     #[tokio::test]
     async fn an_order_the_sweeps_cancel_by_id_does_not_confirm_is_sent_again() {
         let fake = exchange();

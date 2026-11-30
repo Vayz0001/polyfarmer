@@ -550,23 +550,20 @@ pub async fn cancel_orders_for_tokens<A: OrderApi>(
     // first cancel's answer: slow listings or a slow answer could otherwise
     // use up the caller's time limit before the other cancel is sent. An id
     // in the cancel by id is left out of the other, so no id is in two calls
-    // at once; those it doesn't confirm get one more cancel once it answers.
+    // at once. Those it doesn't confirm get one more cancel once both are
+    // done: after the listings, so a short outage can't fail both tries.
     let by_id: Vec<String> = maybe_open.iter().filter(|id| !gone.contains(id)).cloned().collect();
     let cancel_by_id = async {
         if by_id.is_empty() {
-            return Ok(Vec::new());
+            return Vec::new();
         }
-        let unconfirmed: Vec<String> = match api.cancel_many(&by_id).await {
+        match api.cancel_many(&by_id).await {
             Ok(open) => by_id.iter().filter(|id| open.contains(id)).cloned().collect(),
             Err(e) => {
                 warn!("cancel_orders_for_tokens: cancelling {} order(s) by id failed: {e}", by_id.len());
                 by_id.clone()
             }
-        };
-        if unconfirmed.is_empty() {
-            return Ok(Vec::new());
         }
-        api.cancel_many(&unconfirmed).await
     };
     let list_and_cancel = async {
         info!("cancel_orders_for_tokens: checking {} tokens for open orders", token_ids.len());
@@ -588,7 +585,8 @@ pub async fn cancel_orders_for_tokens<A: OrderApi>(
         listed.retain(|id| !gone.contains(id) && !by_id.contains(id));
         (api.cancel_many(&listed).await, unlisted)
     };
-    let (by_id_open, (listed_open, unlisted)) = tokio::join!(cancel_by_id, list_and_cancel);
+    let (unconfirmed, (listed_open, unlisted)) = tokio::join!(cancel_by_id, list_and_cancel);
+    let by_id_open = if unconfirmed.is_empty() { Ok(Vec::new()) } else { api.cancel_many(&unconfirmed).await };
     let open = listed_open?.len() + by_id_open?.len();
     if unlisted > 0 {
         return Err(eyre::eyre!("could not list the open orders of {unlisted} market(s)"));
