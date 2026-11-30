@@ -245,10 +245,12 @@ async fn repeg<A: OrderApi>(
 }
 
 /// Paused, expired or auto-paused: alert once, then cancel the order the leg
-/// holds (or settle a placement in flight). An auto-pause is saved first. A
-/// decision the leg has moved past since it was made (resumed after an
-/// auto-pause, extended after an expiry) only finishes the cancel already
-/// claimed for its order: it pauses, saves, settles and alerts nothing.
+/// holds (or settle a placement in flight). An auto-pause is saved first, and
+/// only while the leg is still paused. A decision the leg has moved past by the
+/// time its order is claimed (resumed after an auto-pause, extended after an
+/// expiry) only finishes the cancel already claimed for its order: it pauses,
+/// settles and alerts nothing. A Resume that lands after the auto-pause's save
+/// saves again itself, so markets.json still ends as memory does.
 async fn deactivate<A: OrderApi>(
     api: &Arc<A>,
     state: &Arc<RwLock<AppState>>,
