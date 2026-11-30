@@ -919,7 +919,7 @@ mod tests {
 
 #[cfg(test)]
 mod quote_loop_tests {
-    use crate::engine::placer::OrderApi;
+    use crate::engine::placer::{Fate, OrderApi};
     use crate::engine::test_support::{env, leg, Fake, TOKEN};
     use eyre::Result;
     use rust_decimal::Decimal;
@@ -954,13 +954,13 @@ mod quote_loop_tests {
         fn place_buy(&self, t: &str, price: Decimal, shares: Decimal) -> impl Future<Output = Result<String>> + Send {
             self.fake.place_buy(t, price, shares)
         }
-        fn cancel(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
+        fn cancel(&self, o: &str) -> impl Future<Output = Result<Fate>> + Send {
             self.fake.cancel(o)
         }
-        fn cancel_verified(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
+        fn cancel_verified(&self, o: &str) -> impl Future<Output = Result<Fate>> + Send {
             self.fake.cancel_verified(o)
         }
-        fn order_gone(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
+        fn order_gone(&self, o: &str) -> impl Future<Output = Result<Fate>> + Send {
             self.fake.order_gone(o)
         }
         fn open_orders(&self, t: &str) -> impl Future<Output = Result<Vec<String>>> + Send {
@@ -1057,7 +1057,7 @@ mod quote_loop_tests {
 mod shutdown_tests {
     use crate::engine::orderbook::TokenBook;
     use crate::engine::pairing::Decision;
-    use crate::engine::placer::OrderApi;
+    use crate::engine::placer::{Fate, OrderApi};
     use crate::engine::quoter::QuoteAction;
     use crate::engine::runner;
     use crate::engine::test_support::{alerts, env, leg, Env, Fake, TOKEN};
@@ -1252,13 +1252,13 @@ mod shutdown_tests {
         fn place_buy(&self, t: &str, price: Decimal, shares: Decimal) -> impl Future<Output = Result<String>> + Send {
             self.fake.place_buy(t, price, shares)
         }
-        fn cancel(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
+        fn cancel(&self, o: &str) -> impl Future<Output = Result<Fate>> + Send {
             self.fake.cancel(o)
         }
-        fn cancel_verified(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
+        fn cancel_verified(&self, o: &str) -> impl Future<Output = Result<Fate>> + Send {
             self.fake.cancel_verified(o)
         }
-        fn order_gone(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
+        fn order_gone(&self, o: &str) -> impl Future<Output = Result<Fate>> + Send {
             self.fake.order_gone(o)
         }
         fn open_orders(&self, t: &str) -> impl Future<Output = Result<Vec<String>>> + Send {
@@ -1342,13 +1342,13 @@ mod shutdown_tests {
         fn place_buy(&self, t: &str, price: Decimal, shares: Decimal) -> impl Future<Output = Result<String>> + Send {
             self.fake.place_buy(t, price, shares)
         }
-        fn cancel(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
+        fn cancel(&self, o: &str) -> impl Future<Output = Result<Fate>> + Send {
             self.fake.cancel(o)
         }
-        fn cancel_verified(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
+        fn cancel_verified(&self, o: &str) -> impl Future<Output = Result<Fate>> + Send {
             self.fake.cancel_verified(o)
         }
-        fn order_gone(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
+        fn order_gone(&self, o: &str) -> impl Future<Output = Result<Fate>> + Send {
             self.fake.order_gone(o)
         }
         fn open_orders(&self, t: &str) -> impl Future<Output = Result<Vec<String>>> + Send {
@@ -1441,13 +1441,13 @@ mod shutdown_tests {
         fn place_buy(&self, t: &str, price: Decimal, shares: Decimal) -> impl Future<Output = Result<String>> + Send {
             self.fake.place_buy(t, price, shares)
         }
-        fn cancel(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
+        fn cancel(&self, o: &str) -> impl Future<Output = Result<Fate>> + Send {
             self.fake.cancel(o)
         }
-        fn cancel_verified(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
+        fn cancel_verified(&self, o: &str) -> impl Future<Output = Result<Fate>> + Send {
             self.fake.cancel_verified(o)
         }
-        fn order_gone(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
+        fn order_gone(&self, o: &str) -> impl Future<Output = Result<Fate>> + Send {
             self.fake.order_gone(o)
         }
         fn open_orders(&self, t: &str) -> impl Future<Output = Result<Vec<String>>> + Send {
@@ -1700,13 +1700,13 @@ mod shutdown_tests {
         fn place_buy(&self, t: &str, price: Decimal, shares: Decimal) -> impl Future<Output = Result<String>> + Send {
             self.api.place_buy(t, price, shares)
         }
-        fn cancel(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
+        fn cancel(&self, o: &str) -> impl Future<Output = Result<Fate>> + Send {
             self.api.cancel(o)
         }
-        fn cancel_verified(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
+        fn cancel_verified(&self, o: &str) -> impl Future<Output = Result<Fate>> + Send {
             self.api.cancel_verified(o)
         }
-        fn order_gone(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
+        fn order_gone(&self, o: &str) -> impl Future<Output = Result<Fate>> + Send {
             self.api.order_gone(o)
         }
         fn open_orders(&self, t: &str) -> impl Future<Output = Result<Vec<String>>> + Send {
@@ -1795,13 +1795,13 @@ mod shutdown_tests {
         fn place_buy(&self, t: &str, price: Decimal, shares: Decimal) -> impl Future<Output = Result<String>> + Send {
             self.fake.place_buy(t, price, shares)
         }
-        fn cancel(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
+        fn cancel(&self, o: &str) -> impl Future<Output = Result<Fate>> + Send {
             self.fake.cancel(o)
         }
-        fn cancel_verified(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
+        fn cancel_verified(&self, o: &str) -> impl Future<Output = Result<Fate>> + Send {
             self.fake.cancel_verified(o)
         }
-        fn order_gone(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
+        fn order_gone(&self, o: &str) -> impl Future<Output = Result<Fate>> + Send {
             self.fake.order_gone(o)
         }
         fn open_orders(&self, t: &str) -> impl Future<Output = Result<Vec<String>>> + Send {
@@ -1907,13 +1907,13 @@ mod shutdown_tests {
         fn place_buy(&self, t: &str, price: Decimal, shares: Decimal) -> impl Future<Output = Result<String>> + Send {
             self.fake.place_buy(t, price, shares)
         }
-        fn cancel(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
+        fn cancel(&self, o: &str) -> impl Future<Output = Result<Fate>> + Send {
             self.fake.cancel(o)
         }
-        fn cancel_verified(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
+        fn cancel_verified(&self, o: &str) -> impl Future<Output = Result<Fate>> + Send {
             self.fake.cancel_verified(o)
         }
-        fn order_gone(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
+        fn order_gone(&self, o: &str) -> impl Future<Output = Result<Fate>> + Send {
             self.fake.order_gone(o)
         }
         fn open_orders(&self, t: &str) -> impl Future<Output = Result<Vec<String>>> + Send {

@@ -21,7 +21,7 @@ use tracing::{error, info, warn};
 
 use crate::engine::alerts::Alerter;
 use crate::engine::pairing::{self, Decision};
-use crate::engine::placer::{self, OrderApi};
+use crate::engine::placer::{self, Fate, OrderApi};
 use crate::engine::quoter::{CancelReason, DeactivateReason, QuoteAction};
 use crate::engine::ws_manager::AppState;
 use crate::types::OrderStatus;
@@ -129,7 +129,7 @@ async fn cancel<A: OrderApi>(
     let (api, state, alerter, nudge) = (Arc::clone(api), Arc::clone(state), Arc::clone(alerter), Arc::clone(nudge));
     tokio::spawn(async move {
         match api.cancel_verified(&order_id).await {
-            Ok(true) => {
+            Ok(Fate::Gone | Fate::Filled) => {
                 if let Some((label, token_label, size)) = leg {
                     let why = reason.describe();
                     alerter.info(format!("Order cancelled · {label}\n${size} of {token_label} — {why}"));
@@ -139,7 +139,7 @@ async fn cancel<A: OrderApi>(
                     nudge.notify_one();
                 }
             }
-            Ok(false) => {
+            Ok(Fate::Open) => {
                 warn!("Order {order_id} still on the book after a verified cancel — the timer retries it");
                 alerter.warn(format!("Order {order_id} cancel unconfirmed (still live) — will retry via 30s timer"));
             }
@@ -223,7 +223,7 @@ async fn repeg<A: OrderApi>(
         return;
     }
     match api.cancel_verified(order_id).await {
-        Ok(true) => {
+        Ok(Fate::Gone | Fate::Filled) => {
             let freed = {
                 let mut s = state.write().await;
                 let freed = placer::free_if_cancelling(&mut s, config_id, order_id);
@@ -239,7 +239,7 @@ async fn repeg<A: OrderApi>(
         }
         // Still on the book, or unknown: stay Cancelling; the timer retries
         // until Polymarket confirms, and nothing is placed beside it.
-        Ok(false) => warn!("Replace: {order_id} still on the book after a verified cancel — the timer retries it"),
+        Ok(Fate::Open) => warn!("Replace: {order_id} still on the book after a verified cancel — the timer retries it"),
         Err(e) => error!("Replace: cancel of {order_id} failed (the timer retries it): {e}"),
     }
 }

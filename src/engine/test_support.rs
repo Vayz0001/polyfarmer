@@ -14,7 +14,7 @@ use rust_decimal_macros::dec;
 use tokio::sync::RwLock;
 
 use crate::engine::alerts::Alerter;
-use crate::engine::placer::{aligned, OrderApi};
+use crate::engine::placer::{aligned, Fate, OrderApi};
 use crate::engine::ws_manager::AppState;
 use crate::storage::save_markets;
 use crate::types::{MarketConfig, OrderStatus};
@@ -39,7 +39,9 @@ pub(crate) struct Fake {
     pub(crate) scripted: Mutex<VecDeque<std::result::Result<(), String>>>,
     pub(crate) refresh_fails: Mutex<bool>,
     pub(crate) cancelled: Mutex<Vec<String>>,
-    /// Scripted `cancel_verified` replies (default: confirmed gone).
+    /// Scripted `cancel_verified` replies: `Ok(true)` confirmed cancelled
+    /// (`Fate::Gone`), `Ok(false)` still open. Without one: `Fate::Filled`
+    /// for a filled order, else confirmed cancelled.
     pub(crate) verify: Mutex<VecDeque<std::result::Result<bool, String>>>,
     /// Makes `cancel_verified` hang (to exercise the timeout).
     pub(crate) verify_hangs: Mutex<bool>,
@@ -76,8 +78,9 @@ pub(crate) struct Fake {
     pub(crate) tick_entered: Arc<tokio::sync::Notify>,
     /// Orders looked up through `order_gone`, in order.
     pub(crate) looked_up: Mutex<Vec<String>>,
-    /// Scripted `order_gone` replies. Without one the book answers: an order
-    /// is gone once no market lists it in `open`.
+    /// Scripted `order_gone` replies: `Ok(true)` gone (`Fate::Gone`),
+    /// `Ok(false)` resting. Without one the book answers: an order is gone
+    /// once no market lists it in `open`, `Fate::Filled` if it filled.
     pub(crate) lookups: Mutex<VecDeque<std::result::Result<bool, String>>>,
     /// When set, `order_gone` takes its answer when it is called and waits
     /// for this before it replies.
@@ -175,6 +178,17 @@ impl Fake {
             self.take_off_book(order_id);
         }
     }
+    fn has_filled(&self, order_id: &str) -> bool {
+        self.filled.lock().unwrap().iter().any(|id| id == order_id)
+    }
+    /// A scripted answer as a `Fate`: `true` gone, `false` still open.
+    fn scripted(answer: std::result::Result<bool, String>) -> Result<Fate> {
+        match answer {
+            Ok(true) => Ok(Fate::Gone),
+            Ok(false) => Ok(Fate::Open),
+            Err(e) => Err(eyre::eyre!(e)),
+        }
+    }
 }
 
 impl OrderApi for Fake {
@@ -212,12 +226,15 @@ impl OrderApi for Fake {
         }
         out
     }
-    async fn cancel(&self, o: &str) -> Result<bool> {
+    async fn cancel(&self, o: &str) -> Result<Fate> {
         self.cancelled.lock().unwrap().push(o.to_string());
+        if self.has_filled(o) {
+            return Ok(Fate::Filled);
+        }
         self.unlist(o);
-        Ok(true)
+        Ok(Fate::Gone)
     }
-    async fn cancel_verified(&self, o: &str) -> Result<bool> {
+    async fn cancel_verified(&self, o: &str) -> Result<Fate> {
         self.cancelled.lock().unwrap().push(o.to_string());
         if *self.verify_hangs.lock().unwrap() {
             std::future::pending::<()>().await;
@@ -228,22 +245,29 @@ impl OrderApi for Fake {
         }
         let reply = self.verify.lock().unwrap().pop_front();
         match reply {
-            Some(Ok(false)) => Ok(false),
-            Some(Err(e)) => Err(eyre::eyre!(e)),
-            // "order already matched", which the executor reads as gone.
-            None if self.filled.lock().unwrap().iter().any(|id| id == o) => Ok(true),
-            Some(Ok(true)) | None => {
+            Some(answer) => {
+                let fate = Self::scripted(answer)?;
+                if fate == Fate::Gone {
+                    self.unlist(o);
+                }
+                Ok(fate)
+            }
+            None if self.has_filled(o) => Ok(Fate::Filled), // "order already matched"
+            None => {
                 self.unlist(o);
-                Ok(true)
+                Ok(Fate::Gone)
             }
         }
     }
-    fn order_gone(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
+    fn order_gone(&self, o: &str) -> impl Future<Output = Result<Fate>> + Send {
         self.looked_up.lock().unwrap().push(o.to_string());
         let scripted = self.lookups.lock().unwrap().pop_front();
+        let listed = self.open.lock().unwrap().values().any(|ids| ids.iter().any(|id| id == o));
         let answer = match scripted {
-            Some(scripted) => scripted.map_err(|e| eyre::eyre!(e)),
-            None => Ok(!self.open.lock().unwrap().values().any(|ids| ids.iter().any(|id| id == o))),
+            Some(scripted) => Self::scripted(scripted),
+            None if listed => Ok(Fate::Open),
+            None if self.has_filled(o) => Ok(Fate::Filled), // MATCHED
+            None => Ok(Fate::Gone),
         };
         let gate = self.lookup_gate.lock().unwrap().clone();
         async move {
@@ -349,7 +373,7 @@ mod tests {
     use tokio::sync::Notify;
 
     use super::{Fake, TOKEN};
-    use crate::engine::placer::OrderApi;
+    use crate::engine::placer::{Fate, OrderApi};
 
     fn ids(v: &[&str]) -> Vec<String> {
         v.iter().map(|&s| s.to_string()).collect()
@@ -374,8 +398,8 @@ mod tests {
         assert_eq!(api.place_buy(TOKEN, dec!(0.21), dec!(750)).await.unwrap(), "0xorder");
         assert!(api.open_orders(TOKEN).await.unwrap().is_empty(), "nothing listed by itself");
         api.open.lock().unwrap().insert(TOKEN.into(), ids(&["0xorder"]));
-        assert!(api.cancel_verified("0xorder").await.unwrap());
-        assert!(api.cancel("0xorder").await.unwrap());
+        assert_eq!(api.cancel_verified("0xorder").await.unwrap(), Fate::Gone);
+        assert_eq!(api.cancel("0xorder").await.unwrap(), Fate::Gone);
         assert_eq!(api.open_orders(TOKEN).await.unwrap(), ids(&["0xorder"]), "only a test edits the listing");
     }
 
@@ -393,11 +417,11 @@ mod tests {
 
         api.verify.lock().unwrap().push_back(Ok(false));
         api.verify.lock().unwrap().push_back(Err("timeout".into()));
-        assert!(!api.cancel_verified("0xorder-1").await.unwrap());
+        assert_eq!(api.cancel_verified("0xorder-1").await.unwrap(), Fate::Open);
         assert!(api.cancel_verified("0xorder-1").await.is_err());
         assert_eq!(api.open_orders(TOKEN).await.unwrap(), ids(&["0xorder-1", "0xorder-3"]), "unconfirmed: listed");
-        assert!(api.cancel_verified("0xorder-1").await.unwrap());
-        assert!(api.cancel("0xorder-3").await.unwrap());
+        assert_eq!(api.cancel_verified("0xorder-1").await.unwrap(), Fate::Gone);
+        assert_eq!(api.cancel("0xorder-3").await.unwrap(), Fate::Gone);
         assert!(api.open_orders(TOKEN).await.unwrap().is_empty());
         assert_eq!(api.open_orders("other").await.unwrap(), ids(&["0xorder-2"]));
     }
@@ -485,7 +509,7 @@ mod tests {
         assert_eq!(api.open_orders(TOKEN).await.unwrap(), ids(&["0xorder-1"]));
 
         confirm.notify_one();
-        assert!(cancel.await.unwrap().unwrap());
+        assert_eq!(cancel.await.unwrap().unwrap(), Fate::Gone);
         assert!(api.open_orders(TOKEN).await.unwrap().is_empty());
     }
 }

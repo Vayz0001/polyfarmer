@@ -16,7 +16,7 @@ use std::str::FromStr;
 use std::time::Duration;
 use tracing::{error, info, warn};
 
-use crate::engine::placer::OrderApi;
+use crate::engine::placer::{Fate, OrderApi};
 
 const CLOB_URL: &str = "https://clob.polymarket.com";
 const POLYGON_CHAIN_ID: u64 = 137;
@@ -199,8 +199,9 @@ impl Executor {
 
     /// Cancel a single order by ID.
     /// Retries up to RETRY_ATTEMPTS times on transient errors (cancel is idempotent).
-    /// Returns true if confirmed cancelled, false otherwise (logs reason if available).
-    pub async fn cancel_order(&self, order_id: &str) -> Result<bool> {
+    /// Returns `Gone` or `Filled` once confirmed off the book, `Open` otherwise
+    /// (logs reason if available).
+    pub async fn cancel_order(&self, order_id: &str) -> Result<Fate> {
         let mut last_err = None;
         for attempt in 1..=RETRY_ATTEMPTS {
             // Use the bulk endpoint — the singular DELETE /order endpoint returns
@@ -211,7 +212,7 @@ impl Executor {
                     let id_lower = order_id.to_lowercase();
                     let cancelled = response.canceled.iter().any(|id| id.to_lowercase() == id_lower);
                     if cancelled {
-                        return Ok(true);
+                        return Ok(Fate::Gone);
                     }
 
                     // Look for the order ID as the key (normal Polymarket response).
@@ -223,10 +224,10 @@ impl Executor {
                         // "already canceled or matched" means the order is gone — treat as success.
                         if reason.contains("already canceled") || reason.contains("already matched") {
                             info!("Order {} already gone ({})", order_id, reason);
-                            return Ok(true);
+                            return Ok(Fate::Gone);
                         }
                         warn!("Order {} NOT cancelled — reason: {}", order_id, reason);
-                        return Ok(false);
+                        return Ok(Fate::Open);
                     }
 
                     // Ambiguous response — Polymarket sometimes returns not_canceled
@@ -237,7 +238,7 @@ impl Executor {
                         "Order {} status unclear — canceled={:?} not_canceled={:?}",
                         order_id, response.canceled, response.not_canceled
                     );
-                    return Ok(false);
+                    return Ok(Fate::Open);
                 }
                 Err(e) => {
                     warn!("cancel_order attempt {}/{}: {}", attempt, RETRY_ATTEMPTS, e);
@@ -252,22 +253,26 @@ impl Executor {
     }
 
     /// Cancel an order and verify the result via GET /order when the cancel
-    /// response is ambiguous (i.e. cancel_order returned Ok(false)).
+    /// response is ambiguous (i.e. cancel_order returned `Open`).
     ///
     /// Returns:
-    ///   Ok(true)  — order confirmed off the CLOB: cancelled, or GET /order says
-    ///               it doesn't exist (404) or is MATCHED / CANCELED
-    ///   Ok(false) — GET /order shows it still resting and a second cancel didn't
-    ///               confirm either
-    ///   Err(_)    — couldn't tell (network / API failure, including a failed
-    ///               GET /order)
+    ///   Ok(Gone)   — order confirmed off the CLOB: cancelled, or GET /order
+    ///                says it doesn't exist (404) or is CANCELED
+    ///   Ok(Filled) — order confirmed off the CLOB because it filled: GET
+    ///                /order says MATCHED
+    ///   Ok(Open)   — GET /order shows it still resting and a second cancel
+    ///                didn't confirm either
+    ///   Err(_)     — couldn't tell (network / API failure, including a failed
+    ///                GET /order)
     ///
-    /// Only Ok(true) frees a leg: anything else leaves it Cancelling and the
-    /// engine's 30s timer retries, so an order that may still rest is never
-    /// forgotten (which could leave two orders up, or one up on a paused leg).
-    pub async fn cancel_order_verified(&self, order_id: &str) -> Result<bool> {
-        if self.cancel_order(order_id).await? {
-            return Ok(true);
+    /// Only an order off the CLOB frees a leg: anything else leaves it
+    /// Cancelling and the engine's 30s timer retries, so an order that may
+    /// still rest is never forgotten (which could leave two orders up, or one
+    /// up on a paused leg).
+    pub async fn cancel_order_verified(&self, order_id: &str) -> Result<Fate> {
+        let first = self.cancel_order(order_id).await?;
+        if first != Fate::Open {
+            return Ok(first);
         }
         info!("cancel_order ambiguous for {} — verifying via GET /order", order_id);
         let looked = match tokio::time::timeout(CANCEL_LIMIT, self.client.order(order_id)).await {
@@ -277,44 +282,44 @@ impl Executor {
         match looked {
             Err(e) if is_not_found(&e) => {
                 info!("Order {} confirmed gone via GET /order", order_id);
-                Ok(true)
+                Ok(Fate::Gone)
             }
             Err(e) => Err(eyre::eyre!("could not check order {order_id} after an unclear cancel: {e}")),
             Ok(o) if is_off_book(&o.status) => {
                 info!("Order {} already off the book ({:?})", order_id, o.status);
-                Ok(true)
+                Ok(status_fate(&o.status))
             }
             Ok(o) => {
                 warn!("Order {} still {:?} per GET /order — retrying cancel", order_id, o.status);
                 match self.cancel_order(order_id).await {
-                    Ok(true) => Ok(true),
-                    Ok(false) => {
+                    Ok(Fate::Open) => {
                         // Possibly mid-match (Polymarket can answer "can't be found" while the
                         // record still says live). Not treated as gone: the timer retries, and
                         // a later GET shows it MATCHED or not found.
                         warn!("Order {} still resting after two cancel attempts — will retry", order_id);
-                        Ok(false)
+                        Ok(Fate::Open)
                     }
-                    Err(e) => Err(e),
+                    other => other,
                 }
             }
         }
     }
 
-    /// Look an order up via GET /order, without cancelling it. `Ok(true)`
-    /// once it is off the CLOB by the same rule as `cancel_order_verified`:
-    /// MATCHED / CANCELED, or no such order (404). `Ok(false)` while it rests.
-    /// `Err` when that couldn't be established. One call, not retried: the
-    /// order check that asks runs again on the next timer tick.
-    pub async fn order_gone(&self, order_id: &str) -> Result<bool> {
+    /// Look an order up via GET /order, without cancelling it. `Gone` or
+    /// `Filled` once it is off the CLOB by the same rule as
+    /// `cancel_order_verified`: MATCHED / CANCELED, or no such order (404).
+    /// `Open` while it rests. `Err` when that couldn't be established. One
+    /// call, not retried: the order check that asks runs again on the next
+    /// timer tick.
+    pub async fn order_gone(&self, order_id: &str) -> Result<Fate> {
         let looked = match tokio::time::timeout(READ_LIMIT, self.client.order(order_id)).await {
             Ok(r) => r,
             Err(_) => return Err(eyre::eyre!("looking up order {order_id} timed out after {}s", READ_LIMIT.as_secs())),
         };
         match looked {
-            Err(e) if is_not_found(&e) => Ok(true),
+            Err(e) if is_not_found(&e) => Ok(Fate::Gone),
             Err(e) => Err(eyre::eyre!("could not look up order {order_id}: {e}")),
-            Ok(o) => Ok(is_off_book(&o.status)),
+            Ok(o) => Ok(status_fate(&o.status)),
         }
     }
 
@@ -514,6 +519,16 @@ fn is_not_found(e: &polymarket_client_sdk_v2::error::Error) -> bool {
 /// (LIVE, DELAYED, UNMATCHED, or a status we don't know) counts as resting.
 fn is_off_book(status: &OrderStatusType) -> bool {
     matches!(status, OrderStatusType::Matched | OrderStatusType::Canceled)
+}
+
+/// What a GET /order status says became of the order: MATCHED is a fill,
+/// CANCELED gone, anything else still resting ([`is_off_book`]).
+fn status_fate(status: &OrderStatusType) -> Fate {
+    match status {
+        OrderStatusType::Matched => Fate::Filled,
+        s if is_off_book(s) => Fate::Gone,
+        _ => Fate::Open,
+    }
 }
 
 /// The order id from a place reply, or an error with Polymarket's message.

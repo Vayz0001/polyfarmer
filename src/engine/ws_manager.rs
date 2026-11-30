@@ -984,6 +984,7 @@ mod farmed_tokens_tests {
 #[cfg(test)]
 mod book_message_tests {
     use super::*;
+    use crate::engine::placer::Fate;
     use crate::engine::test_support::{alerts, env, leg, Env, Fake, TOKEN};
     use rust_decimal::Decimal;
     use rust_decimal_macros::dec;
@@ -1342,13 +1343,13 @@ mod book_message_tests {
         async fn place_buy(&self, t: &str, price: Decimal, shares: Decimal) -> eyre::Result<String> {
             self.0.place_buy(t, price, shares).await
         }
-        async fn cancel(&self, o: &str) -> eyre::Result<bool> {
+        async fn cancel(&self, o: &str) -> eyre::Result<Fate> {
             self.0.cancel(o).await
         }
-        async fn cancel_verified(&self, o: &str) -> eyre::Result<bool> {
+        async fn cancel_verified(&self, o: &str) -> eyre::Result<Fate> {
             self.0.cancel_verified(o).await
         }
-        async fn order_gone(&self, o: &str) -> eyre::Result<bool> {
+        async fn order_gone(&self, o: &str) -> eyre::Result<Fate> {
             self.0.order_gone(o).await
         }
         async fn open_orders(&self, t: &str) -> eyre::Result<Vec<String>> {

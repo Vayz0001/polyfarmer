@@ -42,6 +42,19 @@ const RETRY_BASE: Duration = Duration::from_secs(2);
 /// Longest delay between attempts.
 const RETRY_MAX: Duration = Duration::from_secs(60);
 
+/// What Polymarket says became of one of our orders, from a cancel's answer
+/// or a lookup (`Executor` reads it from Polymarket's words and statuses).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fate {
+    /// It may still rest on the book: still live, or the answer was unclear.
+    Open,
+    /// Off the book: cancelled, or no such order. Whether part of it filled
+    /// first can't be told from this.
+    Gone,
+    /// Off the book because it filled (MATCHED, "order already matched").
+    Filled,
+}
+
 /// The exchange calls placement needs. `Executor` is the real one; tests use a
 /// fake so the whole flow (tick refresh, backoff, pause after rejections) runs offline.
 pub trait OrderApi: Send + Sync + 'static {
@@ -51,16 +64,15 @@ pub trait OrderApi: Send + Sync + 'static {
     fn refresh_tick(&self, token_id: &str) -> impl Future<Output = Result<Decimal>> + Send;
     fn place_buy(&self, token_id: &str, price: Decimal, shares: Decimal)
         -> impl Future<Output = Result<String>> + Send;
-    fn cancel(&self, order_id: &str) -> impl Future<Output = Result<bool>> + Send;
-    /// Cancel and, when the reply is ambiguous, check Polymarket: `Ok(true)`
-    /// once the order is confirmed off the book (cancelled, filled or never
-    /// existed), `Err` when that could not be established.
-    fn cancel_verified(&self, order_id: &str) -> impl Future<Output = Result<bool>> + Send;
-    /// Look an order up by its id, without cancelling it: `Ok(true)` once
-    /// Polymarket says it is off the book (filled, cancelled, or no such
-    /// order), `Ok(false)` while it rests, `Err` when that could not be
-    /// established.
-    fn order_gone(&self, order_id: &str) -> impl Future<Output = Result<bool>> + Send;
+    fn cancel(&self, order_id: &str) -> impl Future<Output = Result<Fate>> + Send;
+    /// Cancel and, when the reply is ambiguous, check Polymarket: `Gone` or
+    /// `Filled` once the order is confirmed off the book, `Open` while it
+    /// still rests, `Err` when that could not be established.
+    fn cancel_verified(&self, order_id: &str) -> impl Future<Output = Result<Fate>> + Send;
+    /// Look an order up by its id, without cancelling it: `Gone` or `Filled`
+    /// once Polymarket says it is off the book, `Open` while it rests, `Err`
+    /// when that could not be established.
+    fn order_gone(&self, order_id: &str) -> impl Future<Output = Result<Fate>> + Send;
     /// IDs of our open orders on one token (all pages).
     fn open_orders(&self, token_id: &str) -> impl Future<Output = Result<Vec<String>>> + Send;
     /// Cancel several orders; returns the IDs still open afterwards.
@@ -82,13 +94,13 @@ impl OrderApi for Executor {
     ) -> impl Future<Output = Result<String>> + Send {
         self.place_buy_order(token_id, price, shares)
     }
-    fn cancel(&self, order_id: &str) -> impl Future<Output = Result<bool>> + Send {
+    fn cancel(&self, order_id: &str) -> impl Future<Output = Result<Fate>> + Send {
         self.cancel_order(order_id)
     }
-    fn cancel_verified(&self, order_id: &str) -> impl Future<Output = Result<bool>> + Send {
+    fn cancel_verified(&self, order_id: &str) -> impl Future<Output = Result<Fate>> + Send {
         self.cancel_order_verified(order_id)
     }
-    fn order_gone(&self, order_id: &str) -> impl Future<Output = Result<bool>> + Send {
+    fn order_gone(&self, order_id: &str) -> impl Future<Output = Result<Fate>> + Send {
         Executor::order_gone(self, order_id)
     }
     fn open_orders(&self, token_id: &str) -> impl Future<Output = Result<Vec<String>>> + Send {
@@ -220,8 +232,8 @@ async fn pause_gone<A: OrderApi>(
     let looked = futures_util::future::join_all(unlisted.iter().map(|(_, order_id)| api.order_gone(order_id))).await;
     for ((config_id, order_id), looked) in unlisted.into_iter().zip(looked) {
         match looked {
-            Ok(true) => {}
-            Ok(false) => {
+            Ok(Fate::Gone | Fate::Filled) => {}
+            Ok(Fate::Open) => {
                 info!("Order {order_id} is not listed yet but rests on Polymarket — kept");
                 continue;
             }
@@ -369,9 +381,14 @@ pub async fn low_balance(state: &RwLock<AppState>, alerter: &Alerter, config_id:
     Outcome::PausedNoBalance
 }
 
-/// Cancel `order_id` and wait (bounded) for Polymarket to confirm it is gone.
-async fn confirmed_gone<A: OrderApi>(api: &A, order_id: &str) -> bool {
-    matches!(tokio::time::timeout(CANCEL_CONFIRM_TIMEOUT, api.cancel_verified(order_id)).await, Ok(Ok(true)))
+/// Cancel `order_id` and wait (bounded) for Polymarket to confirm it off the
+/// book (`Gone` or `Filled`). `Open` while it may still rest: still live, an
+/// error, or no answer in time.
+async fn confirmed_gone<A: OrderApi>(api: &A, order_id: &str) -> Fate {
+    match tokio::time::timeout(CANCEL_CONFIRM_TIMEOUT, api.cancel_verified(order_id)).await {
+        Ok(Ok(fate)) => fate,
+        Ok(Err(_)) | Err(_) => Fate::Open,
+    }
 }
 
 /// Free the leg (Idle) if it is still cancelling exactly `order_id`.
@@ -391,7 +408,7 @@ pub fn free_if_cancelling(s: &mut AppState, config_id: &str, order_id: &str) -> 
 /// ([`confirm_stuck_cancel`]); freeing it anyway would let the quoter forget an
 /// order that may still be resting while the leg shows as paused.
 pub async fn cancel_deactivated<A: OrderApi>(api: &A, state: &RwLock<AppState>, config_id: &str, order_id: &str) {
-    if confirmed_gone(api, order_id).await {
+    if confirmed_gone(api, order_id).await != Fate::Open {
         free_if_cancelling(&mut *state.write().await, config_id, order_id);
     } else {
         warn!("Cancel of order {order_id} not confirmed — the timer will retry it");
@@ -426,7 +443,7 @@ pub async fn confirm_stuck_cancel<A: OrderApi>(
     config_id: &str,
     order_id: &str,
 ) -> bool {
-    let gone = confirmed_gone(api, order_id).await;
+    let gone = confirmed_gone(api, order_id).await != Fate::Open;
     let mut s = state.write().await;
     let label = s.configs.iter().find(|c| c.id == config_id).map(|c| c.label.clone());
     let alerted_before = matches!(s.cancel_failures.get(config_id),
@@ -489,7 +506,7 @@ The leg can quote again.",
 /// placement that lost a race), and alert if Polymarket doesn't confirm it.
 pub async fn cancel_orphan<A: OrderApi>(api: &A, alerter: &Alerter, order_id: &str) {
     warn!("Cancelling orphan order {order_id}");
-    if !confirmed_gone(api, order_id).await {
+    if confirmed_gone(api, order_id).await == Fate::Open {
         error!("Could not confirm cancel of orphan order {order_id}");
         alerter.error(format!(
             "An order placed while the market was being changed ({order_id}) could not be confirmed cancelled. \
