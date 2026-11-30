@@ -167,7 +167,21 @@ async fn reconcile_inner<A: OrderApi>(api: &A, state: &RwLock<AppState>, alerter
         let label = s.configs.iter().find(|c| c.token_id == token).map(|c| c.label.clone());
         (stray, label.unwrap_or_else(|| format!("token {}…", token.get(..8).unwrap_or(token))))
     };
-    match api.cancel_many(&stray).await {
+    cancel_strays(api, state, alerter, token, &stray, &label).await
+}
+
+/// Cancel `stray`, the orders on `token`'s market (`label` in messages) that
+/// no leg tracks, and clear the market's mark once they are all confirmed
+/// gone (`checked_clean`). Returns how many it cancelled.
+async fn cancel_strays<A: OrderApi>(
+    api: &A,
+    state: &RwLock<AppState>,
+    alerter: &Alerter,
+    token: &str,
+    stray: &[String],
+    label: &str,
+) -> usize {
+    match api.cancel_many(stray).await {
         Ok(still_open) => {
             let n = stray.len() - still_open.len();
             if n > 0 {
