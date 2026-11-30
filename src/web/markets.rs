@@ -1276,7 +1276,7 @@ pub async fn start_farming(
 
     let newly_subscribed = match add_legs(&state.engine, &new_configs).await {
         Ok(tokens) => tokens,
-        Err(e) => return render_start_error(&format!("Failed to save markets.json: {e}")),
+        Err(e) => return render_start_error(&e),
     };
 
     if !newly_subscribed.is_empty() {
@@ -1293,33 +1293,48 @@ pub async fn start_farming(
 }
 
 /// Add a Start's legs, Idle, and save them; if the save fails nothing is
-/// added, so disk and memory never diverge. Returns the legs' tokens that no
-/// leg farmed before: the ones the feed must subscribe to.
-async fn add_legs(engine: &RwLock<AppState>, new_configs: &[MarketConfig]) -> eyre::Result<Vec<String>> {
+/// added, so disk and memory never diverge. A leg whose id another leg has
+/// (a saved one, or one earlier in this Start) gets a fresh id. Returns the
+/// legs' tokens that no leg farmed before: the ones the feed must subscribe to.
+async fn add_legs(engine: &RwLock<AppState>, new_configs: &[MarketConfig]) -> Result<Vec<String>, String> {
     let mut s = engine.write().await;
-    let newly_subscribed: Vec<String> = new_configs
-        .iter()
-        .map(|c| &c.token_id)
-        .filter(|t| !s.configs.iter().any(|c| &c.token_id == *t))
-        .cloned()
-        .collect();
+    // Under the write lock, so two Starts at once can't both take one id.
+    let mut legs: Vec<MarketConfig> = Vec::with_capacity(new_configs.len());
     for cfg in new_configs {
+        let taken = |id: &str| s.configs.iter().chain(&legs).any(|c| c.id == id);
+        let id = unique_id(&cfg.id, taken, new_config_id)
+            .ok_or("Could not pick an unused id for the new market — try again.")?;
+        legs.push(MarketConfig { id, ..cfg.clone() });
+    }
+    let newly_subscribed: Vec<String> =
+        legs.iter().map(|c| &c.token_id).filter(|t| !s.configs.iter().any(|c| &c.token_id == *t)).cloned().collect();
+    for cfg in &legs {
         s.order_status.insert(cfg.id.clone(), OrderStatus::Idle);
     }
-    s.configs.extend(new_configs.iter().cloned());
+    s.configs.extend(legs.iter().cloned());
     if let Err(e) = save_configs(&mut s) {
-        let new_ids: Vec<&str> = new_configs.iter().map(|c| c.id.as_str()).collect();
+        let new_ids: Vec<&str> = legs.iter().map(|c| c.id.as_str()).collect();
         s.configs.retain(|c| !new_ids.contains(&c.id.as_str()));
-        for cfg in new_configs {
+        for cfg in &legs {
             s.order_status.remove(&cfg.id);
         }
-        return Err(e);
+        return Err(format!("Failed to save markets.json: {e}"));
     }
     Ok(newly_subscribed)
 }
 
 fn new_config_id() -> String {
     format!("mar_{}_{}", Utc::now().timestamp(), rand_alpha(6))
+}
+
+/// Fresh ids [`unique_id`] tries before giving up. A random id is all but
+/// never taken, so running out means the generator is broken: no endless loop.
+const FRESH_ID_ATTEMPTS: usize = 8;
+
+/// `id`, or when `taken` says another leg has it, the first of up to
+/// [`FRESH_ID_ATTEMPTS`] ids from `fresh` that isn't taken; `None` if all are.
+fn unique_id(id: &str, taken: impl Fn(&str) -> bool, fresh: impl FnMut() -> String) -> Option<String> {
+    std::iter::once(id.to_string()).chain(std::iter::repeat_with(fresh).take(FRESH_ID_ATTEMPTS)).find(|id| !taken(id))
 }
 
 /// The canonical Polymarket URL for a market. Grouped markets live at
@@ -3179,7 +3194,7 @@ mod tests {
     mod start_ids {
         use rust_decimal_macros::dec;
 
-        use super::super::add_legs;
+        use super::super::{add_legs, new_config_id, unique_id, FRESH_ID_ATTEMPTS};
         use crate::engine::test_support::{env, leg, Env};
         use crate::types::{MarketConfig, OrderStatus};
 
@@ -3254,6 +3269,55 @@ mod tests {
             let want = vec!["a".to_string(), "b".into(), "c".into()];
             assert_eq!(ids(&e).await, want);
             assert_eq!(saved_ids(&e), want);
+        }
+
+        /// An unused id is kept without drawing a fresh one; a taken one is
+        /// replaced by the first fresh id that is free.
+        #[test]
+        fn a_taken_id_is_replaced_by_the_first_free_fresh_one() {
+            let mut drawn = 0;
+            let kept = unique_id(
+                "a",
+                |id| id == "x",
+                || {
+                    drawn += 1;
+                    "f".to_string()
+                },
+            );
+            assert_eq!((kept.as_deref(), drawn), (Some("a"), 0));
+
+            let mut fresh = ["a", "b", "c"].into_iter().map(String::from);
+            let picked = unique_id("a", |id| id == "a" || id == "b", || fresh.next().unwrap());
+            assert_eq!(picked.as_deref(), Some("c"));
+        }
+
+        /// A generator that only gives taken ids is tried a bounded number of
+        /// times, then the Start gets an error instead of a loop or a duplicate.
+        #[test]
+        fn a_generator_giving_only_taken_ids_gives_up() {
+            let mut drawn = 0;
+            let picked = unique_id(
+                "a",
+                |_| true,
+                || {
+                    drawn += 1;
+                    "a".to_string()
+                },
+            );
+            assert_eq!(picked, None);
+            assert_eq!(drawn, FRESH_ID_ATTEMPTS);
+        }
+
+        /// Unchanged: a fresh id keeps the format a Start's ids have always had.
+        #[test]
+        fn a_fresh_id_has_the_start_format() {
+            let id = new_config_id();
+            let parts: Vec<&str> = id.split('_').collect();
+            assert_eq!(parts.len(), 3, "{id}");
+            assert_eq!(parts[0], "mar");
+            assert!(parts[1].parse::<i64>().is_ok(), "{id}");
+            assert_eq!(parts[2].len(), 6, "{id}");
+            assert!(parts[2].bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()), "{id}");
         }
     }
 }
