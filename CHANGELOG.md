@@ -178,6 +178,8 @@ anything may change between releases.
   freed at once and could place again. Now it waits until Polymarket answers: the order that lands is tracked and
   cancelled until Polymarket confirms it, and the other side of a two-sided market doesn't go up on its strength.
   Removing a leg whose order is on its way keeps it, paused and saved; remove it again a moment later.
+- **An Edit of size or distance can no longer let the order with the old values go out after the new ones are
+  saved.**
 
 ## [0.1.1] - 2026-11-27
 
