@@ -1250,4 +1250,124 @@ mod book_message_tests {
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert_eq!(*api.cancelled.lock().unwrap(), vec!["0xorder".to_string()]);
     }
+
+    /// A BUY at 28¢ ($600 ahead) reaches Polymarket and its reply is held.
+    /// Returns what lets the reply land.
+    async fn placed_with_the_reply_held(e: &Env, api: &Arc<Fake>, n: &Arc<Notify>) -> Arc<Notify> {
+        let reply = Arc::new(Notify::new());
+        *api.place_gate.lock().unwrap() = Some(Arc::clone(&reply));
+        send(e, api, n, book_msg(dec!(0.30), dec!(600))).await;
+        assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.28)], "taken by Polymarket, the reply held");
+        reply
+    }
+
+    /// A BUY's reply is slow and the feed drops meanwhile: placing stops, the
+    /// books go, and the bulk cancel takes what the legs hold (nothing yet, the
+    /// leg is still placing). The reply lands during that cancel. With no book
+    /// nothing can check the order: it must come down at once (cancelling until
+    /// Polymarket confirms it), not rest as live until the feed is back.
+    #[tokio::test(start_paused = true)]
+    async fn an_order_that_lands_after_the_feed_dropped_is_cancelled_at_once() {
+        let (e, api, n) = (env(vec![protected_leg()]), Fake::new(dec!(0.01), dec!(0.01)), Arc::new(Notify::new()));
+        let reply = placed_with_the_reply_held(&e, &api, &n).await;
+        let requested = stop_for_disconnect(&mut *e.state.write().await);
+        assert!(requested.is_empty(), "the leg is still placing");
+        reply.notify_one(); // lands during the bulk cancel
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        cancel_after_disconnect(&*api, &e.state, &e.alerter, &requested).await;
+        assert_eq!(*api.cancelled.lock().unwrap(), vec!["0xorder".to_string()], "left resting, unwatched");
+        assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle), "freed once confirmed");
+    }
+
+    /// The same with the heartbeat lost: its sweep found nothing of ours yet,
+    /// and placing is paused. The book is still there and the order protected,
+    /// but it comes down like every other order. Polymarket being unreachable,
+    /// the cancel goes unconfirmed: the leg stays cancelling (nothing is placed
+    /// beside it) until a retry confirms it.
+    #[tokio::test(start_paused = true)]
+    async fn an_order_that_lands_after_the_heartbeat_was_lost_is_cancelled_at_once() {
+        let (e, api, n) = (env(vec![protected_leg()]), Fake::new(dec!(0.01), dec!(0.01)), Arc::new(Notify::new()));
+        let reply = placed_with_the_reply_held(&e, &api, &n).await;
+        e.state.write().await.heartbeat_paused = true;
+        api.verify.lock().unwrap().push_back(Err("Internal: error sending request".into()));
+        reply.notify_one();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(*api.cancelled.lock().unwrap(), vec!["0xorder".to_string()], "left resting while paused");
+        let held = e.state.read().await.order_status.get("a").cloned();
+        assert!(matches!(&held, Some(OrderStatus::Cancelling { order_id, .. }) if order_id == "0xorder"), "{held:?}");
+        assert!(placer::confirm_stuck_cancel(&*api, &e.state, &e.alerter, "a", "0xorder").await);
+        assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
+    }
+
+    /// The fake exchange, with a bulk cancel that never gets an answer.
+    struct NoBulkAnswer(Arc<Fake>);
+
+    impl OrderApi for NoBulkAnswer {
+        async fn sdk_tick(&self, t: &str) -> eyre::Result<Decimal> {
+            self.0.sdk_tick(t).await
+        }
+        async fn refresh_tick(&self, t: &str) -> eyre::Result<Decimal> {
+            self.0.refresh_tick(t).await
+        }
+        async fn place_buy(&self, t: &str, price: Decimal, shares: Decimal) -> eyre::Result<String> {
+            self.0.place_buy(t, price, shares).await
+        }
+        async fn cancel(&self, o: &str) -> eyre::Result<bool> {
+            self.0.cancel(o).await
+        }
+        async fn cancel_verified(&self, o: &str) -> eyre::Result<bool> {
+            self.0.cancel_verified(o).await
+        }
+        async fn open_orders(&self, t: &str) -> eyre::Result<Vec<String>> {
+            self.0.open_orders(t).await
+        }
+        async fn cancel_many(&self, _: &[String]) -> eyre::Result<Vec<String>> {
+            Err(eyre::eyre!("Internal: error sending request"))
+        }
+    }
+
+    /// The feed drops with the leg's order live, and the bulk cancel gets no
+    /// answer on any of its three tries: the order may still rest. With the
+    /// feed down there is no book to check it against, so it must be kept
+    /// cancelling, for the 30 s timer to retry it until Polymarket confirms it
+    /// gone, with no reconnect and no book.
+    #[tokio::test(start_paused = true)]
+    async fn an_order_the_disconnect_could_not_cancel_is_retried_until_confirmed() {
+        let (e, fake, _) = live_with_depth(vec![protected_leg()]).await;
+        let api = NoBulkAnswer(Arc::clone(&fake));
+        let requested = stop_for_disconnect(&mut *e.state.write().await);
+        assert_eq!(requested, vec!["o1".to_string()]);
+        cancel_after_disconnect(&api, &e.state, &e.alerter, &requested).await;
+        let held = e.state.read().await.order_status.get("a").cloned();
+        assert!(matches!(&held, Some(OrderStatus::Cancelling { order_id, .. }) if order_id == "o1"), "{held:?}");
+        // The timer, once the retry period has passed, with the feed still down.
+        if let Some(OrderStatus::Cancelling { since, .. }) = e.state.write().await.order_status.get_mut("a") {
+            *since -= placer::CANCEL_RETRY_AFTER + Duration::from_secs(1);
+        }
+        let stuck = placer::claim_stuck_cancels(&mut *e.state.write().await);
+        assert_eq!(stuck, vec![("a".to_string(), "o1".to_string())]);
+        assert!(placer::confirm_stuck_cancel(&api, &e.state, &e.alerter, "a", "o1").await);
+        let s = e.state.read().await;
+        assert_eq!(s.order_status.get("a"), Some(&OrderStatus::Idle));
+        assert!(s.feed_down && s.books.is_empty());
+        assert_eq!(*fake.cancelled.lock().unwrap(), vec!["o1".to_string()]);
+    }
+
+    /// A `book` with no bids at all: nothing is ahead of the live order at 28¢,
+    /// which needs $400 ahead, so it is pulled, not held for want of a best
+    /// bid. Unchanged next to it: a `book` with the bids ahead ($600) and no
+    /// asks keeps it.
+    #[tokio::test]
+    async fn a_book_with_no_bids_pulls_an_order_that_needs_depth_ahead() {
+        let (e, api, n) = live_with_depth(vec![protected_leg()]).await;
+        let mut no_asks = book_msg(dec!(0.30), dec!(600));
+        no_asks["asks"] = json!([]);
+        send(&e, &api, &n, no_asks).await;
+        assert!(api.cancelled.lock().unwrap().is_empty(), "protected, with no ask: kept");
+        let mut no_bids = book_msg(dec!(0.30), dec!(600));
+        no_bids["bids"] = json!([]);
+        send(&e, &api, &n, no_bids).await;
+        assert_eq!(*api.cancelled.lock().unwrap(), vec!["o1".to_string()], "held with nothing ahead");
+        assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
+    }
 }

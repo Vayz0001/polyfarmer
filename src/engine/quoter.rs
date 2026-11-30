@@ -359,6 +359,24 @@ mod tests {
         assert_eq!(evaluate(&cfg, &book, &OrderStatus::Idle, &[]), QuoteAction::Place { price: dec!(0.28) });
     }
 
+    /// No bids at all: nothing is ahead of a live order. One that needs depth
+    /// ahead is pulled. A leg with no minimum keeps its order, and a leg with
+    /// no order waits: there is no price to quote from.
+    #[test]
+    fn an_empty_bid_side_pulls_a_live_order_that_needs_depth_ahead() {
+        let book = TokenBook { best_bid: None, best_ask: Some(dec!(0.31)), ..Default::default() };
+        let cfg = config(dec!(0.02), dec!(400));
+        let live = OrderStatus::Live { order_id: "ord1".to_string(), price: dec!(0.28) };
+        assert_eq!(
+            ev(&cfg, &book, &live),
+            QuoteAction::Cancel { order_id: "ord1".to_string(), reason: CancelReason::DepthDropped }
+        );
+        assert_eq!(ev(&config(dec!(0.02), dec!(0)), &book, &live), QuoteAction::Hold, "no minimum");
+        for status in [OrderStatus::Idle, OrderStatus::Placing { price: dec!(0.28) }] {
+            assert_eq!(ev(&cfg, &book, &status), QuoteAction::Hold, "{status:?}");
+        }
+    }
+
     #[test]
     fn replaces_when_best_bid_moves_away() {
         // best_bid moved from 0.21 to 0.25 — our order at 0.19 is now too far out.
