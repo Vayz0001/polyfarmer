@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use chacha20poly1305::aead::Aead;
 use chacha20poly1305::{ChaCha20Poly1305, Key, KeyInit, Nonce};
-use eyre::{eyre, Result};
+use eyre::{eyre, Result, WrapErr};
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use rand::{RngExt, TryRng};
@@ -208,7 +208,7 @@ impl CredentialStore {
         if !self.master_path().exists() {
             // A fresh key could never decrypt the saved wallet; writing one would
             // turn a missing file into an unexplained decrypt error later.
-            if self.has_wallet() {
+            if self.wallet_exists()? {
                 return Err(eyre!(
                     "master.key is missing but wallet.enc exists in {}. Restore master.key from the same backup \
                      as wallet.enc, or delete wallet.enc and enter the wallet again in Settings.",
@@ -302,8 +302,16 @@ impl CredentialStore {
 
     // ── wallet credentials ──────────────────────────────────────────────────────
 
+    /// Whether a wallet may be saved: false only when wallet.enc is known to be
+    /// absent. If that can't be checked (e.g. no permission to look in the data
+    /// dir) a wallet may be there, and `load_wallet` reports the error.
     pub fn has_wallet(&self) -> bool {
-        self.wallet_path().exists()
+        !matches!(self.wallet_exists(), Ok(false))
+    }
+
+    fn wallet_exists(&self) -> Result<bool> {
+        let path = self.wallet_path();
+        path.try_exists().wrap_err_with(|| format!("can't check whether {} exists", path.display()))
     }
 
     /// Encrypt and store the wallet credentials.
@@ -320,7 +328,7 @@ impl CredentialStore {
 
     /// Load and decrypt the wallet credentials, if configured.
     pub fn load_wallet(&self) -> Result<Option<WalletCreds>> {
-        if !self.has_wallet() {
+        if !self.wallet_exists()? {
             return Ok(None);
         }
         let blob = fs::read(self.wallet_path())?;
