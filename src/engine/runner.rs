@@ -333,6 +333,7 @@ mod tests {
     #[tokio::test]
     async fn place_claims_an_idle_leg_and_sizes_at_claim_time() {
         let (e, api, n) = setup(vec![leg("a", dec!(0.01))]);
+        e.state.write().await.books.insert(TOKEN.into(), book_at(dec!(0.23), dec!(600)));
         e.state.write().await.configs[0].order_size = dec!(30); // edited after the decision
         run(&e, &api, &n, vec![d("a", QuoteAction::Place { price: dec!(0.20) })]).await;
         assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.20)]);
@@ -350,6 +351,7 @@ mod tests {
     #[tokio::test]
     async fn placement_calls_are_counted_until_they_end_whatever_the_outcome() {
         let (e, api, n) = setup(vec![leg("a", dec!(0.01)), leg("b", dec!(0.01)), leg("c", dec!(0.01))]);
+        e.state.write().await.books.insert(TOKEN.into(), book_at(dec!(0.23), dec!(600)));
         let answer = Arc::new(Notify::new());
         *api.place_gate.lock().unwrap() = Some(Arc::clone(&answer));
         api.script(Ok(()));
@@ -397,6 +399,7 @@ mod tests {
     async fn placements_that_do_not_land_live_do_not_nudge_the_engine() {
         for refusal in ["invalid order size", "Internal: error sending request", "not enough balance"] {
             let (e, api, n) = setup(vec![leg("a", dec!(0.01))]);
+            e.state.write().await.books.insert(TOKEN.into(), book_at(dec!(0.23), dec!(600)));
             api.script(Err(refusal));
             run(&e, &api, &n, vec![d("a", QuoteAction::Place { price: dec!(0.20) })]).await;
             assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle), "{refusal}");
@@ -404,6 +407,7 @@ mod tests {
         }
 
         let (e, api, n) = setup(vec![leg("a", dec!(0.01))]);
+        e.state.write().await.books.insert(TOKEN.into(), book_at(dec!(0.23), dec!(600)));
         let reply = Arc::new(Notify::new());
         *api.place_gate.lock().unwrap() = Some(Arc::clone(&reply));
         run(&e, &api, &n, vec![d("a", QuoteAction::Place { price: dec!(0.20) })]).await;
@@ -438,6 +442,7 @@ mod tests {
     #[tokio::test]
     async fn replace_cancels_then_hands_back_to_normal_placement() {
         let (e, api, n) = setup(vec![leg("a", dec!(0.01))]);
+        e.state.write().await.books.insert(TOKEN.into(), book_at(dec!(0.21), dec!(600)));
         e.state.write().await.order_status.insert("a".into(), live("o1", dec!(0.20)));
         run(&e, &api, &n, vec![d("a", QuoteAction::Replace { order_id: "o1".into(), new_price: dec!(0.18) })]).await;
         {
@@ -667,6 +672,29 @@ mod tests {
         assert_eq!(e.state.read().await.order_status.get("a"), None);
     }
 
+    /// The same race through the real decision step, on a book that still
+    /// backs the Place: the pause alone stops it. Nothing reaches Polymarket
+    /// and the leg is never claimed; once resumed, it places as decided.
+    #[tokio::test]
+    async fn a_place_decided_before_a_pause_sends_nothing_while_its_book_still_backs_it() {
+        let mut a = leg("a", dec!(0.01));
+        (a.distance, a.min_depth_between) = (dec!(0.02), dec!(400));
+        let (e, api, n) = setup(vec![a]);
+        e.state.write().await.books.insert(TOKEN.into(), book_at(dec!(0.30), dec!(500)));
+        let decide = |s: &mut AppState| crate::engine::pairing::decide(s, |_| true, tokio::time::Instant::now());
+        let decided = decide(&mut *e.state.write().await);
+        assert_eq!(decided[0].action, QuoteAction::Place { price: dec!(0.28) });
+        e.state.write().await.configs[0].paused = true; // the pause lands in between
+        run(&e, &api, &n, decided).await;
+        assert!(api.placed.lock().unwrap().is_empty());
+        assert_eq!(e.state.read().await.order_status.get("a"), None);
+
+        e.state.write().await.configs[0].paused = false; // resumed, on the same book
+        let fresh = decide(&mut *e.state.write().await);
+        run(&e, &api, &n, fresh).await;
+        assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.28)]);
+    }
+
     /// What happens while a placement's tick read is slow.
     #[derive(Debug, Clone, Copy)]
     enum Stop {
@@ -689,6 +717,7 @@ mod tests {
     /// free and the call is over, with no failure charged.
     async fn a_placement_stopped_during_its_tick_read_sends_nothing(stop: Stop) {
         let (e, api, n) = setup(vec![leg("a", dec!(0.01))]);
+        e.state.write().await.books.insert(TOKEN.into(), book_at(dec!(0.23), dec!(600)));
         let tick = Arc::new(Notify::new());
         *api.tick_gate.lock().unwrap() = Some(Arc::clone(&tick));
         execute(vec![d("a", QuoteAction::Place { price: dec!(0.20) })], &api, &e.state, &e.alerter, &n).await;
@@ -767,6 +796,11 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_placement_whose_token_went_unclear_during_its_tick_read_sends_nothing() {
         let (e, api, n) = setup(vec![leg("a", dec!(0.01)), leg("b", dec!(0.01))]);
+        {
+            let mut s = e.state.write().await;
+            s.books.insert(TOKEN.into(), book_at(dec!(0.23), dec!(600)));
+            s.configs[0].distance = dec!(0.013); // a quotes a cent above b
+        }
         let tick = Arc::new(Notify::new());
         *api.tick_gate.lock().unwrap() = Some(Arc::clone(&tick));
         execute(vec![d("b", QuoteAction::Place { price: dec!(0.20) })], &api, &e.state, &e.alerter, &n).await;
@@ -792,6 +826,7 @@ mod tests {
     #[tokio::test]
     async fn a_placement_still_allowed_after_a_slow_tick_read_is_sent_as_before() {
         let (e, api, n) = setup(vec![leg("a", dec!(0.01)), leg("b", dec!(0.01))]);
+        e.state.write().await.books.insert(TOKEN.into(), book_at(dec!(0.23), dec!(600)));
         let tick = Arc::new(Notify::new());
         *api.tick_gate.lock().unwrap() = Some(Arc::clone(&tick));
         execute(vec![d("a", QuoteAction::Place { price: dec!(0.20) })], &api, &e.state, &e.alerter, &n).await;

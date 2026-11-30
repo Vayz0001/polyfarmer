@@ -757,6 +757,16 @@ mod tests {
         use rust_decimal_macros::dec;
         use std::sync::Arc;
         let e = env(vec![leg("a", dec!(0.01))]);
+        {
+            // Best bid 23¢ with $690 of other bids: the leg quotes 20¢.
+            let mut book = crate::engine::orderbook::TokenBook {
+                best_bid: Some(dec!(0.23)),
+                best_ask: Some(dec!(0.24)),
+                ..Default::default()
+            };
+            book.bids.insert(dec!(0.23), dec!(3000));
+            e.state.write().await.books.insert(TOKEN.into(), book);
+        }
         let api = Fake::new(dec!(0.01), dec!(0.01));
         let answer = Arc::new(tokio::sync::Notify::new());
         *api.place_gate.lock().unwrap() = Some(Arc::clone(&answer)); // Polymarket is slow to answer

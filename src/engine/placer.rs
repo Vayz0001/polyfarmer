@@ -579,8 +579,8 @@ pub enum Outcome {
         tries: u32,
     },
     /// Something reset the slot while we were placing (pause, remove, reconnect),
-    /// or the last check before sending found placing stopped for the leg or its
-    /// market waiting on an open-orders check.
+    /// or the last check before sending found placing stopped for the leg, its
+    /// market waiting on an open-orders check, or no book for its token.
     Superseded,
 }
 
@@ -667,9 +667,15 @@ pub async fn run_place<A: OrderApi>(
     // feed, or began shutting down. Sent anyway, the order would be cancelled
     // as an orphan or rest on a stopped leg. A placement on this market that
     // went unclear meanwhile holds it, as at the claim, until its open orders
-    // are checked. Nothing is awaited between this and `place_buy`; a change
-    // after it (while the order library builds, signs and sends the order)
-    // takes the orphan path below.
+    // are checked. So does a token with no book: the feed dropped and came
+    // back during the read (a bulk cancel with no answer keeps the slot), and
+    // the price was checked against the book from before the drop. Nothing
+    // is awaited between this and `place_buy`. After it (while the order
+    // library builds, signs and sends the order) only a lost slot counts: the
+    // order that comes back is then cancelled as an orphan (below). A feed
+    // drop doesn't take the slot by itself; the bulk cancel run at the
+    // disconnect, before reconnecting, frees it only once Polymarket answers,
+    // so after one with no answer the order that comes back is tracked Live.
     {
         let mut s = state.write().await;
         let refused = if !owns(&s, &config_id, attempt) {
@@ -678,6 +684,8 @@ pub async fn run_place<A: OrderApi>(
             Some("placing stopped (paused, expired, removed, heartbeat, feed, shutting down or low balance)")
         } else if s.reconcile_tokens.contains(&token_id) {
             Some("its market waits on an open-orders check")
+        } else if !s.books.contains_key(&token_id) {
+            Some("no book for its token")
         } else {
             None
         };
@@ -910,6 +918,14 @@ mod tests {
         .await
     }
 
+    /// [`env`] with a book for the token, as the market feed keeps one for
+    /// every farmed token once its snapshot is in.
+    fn env_with_book(legs: Vec<MarketConfig>) -> Env {
+        let e = env(legs);
+        e.state.try_write().unwrap().books.insert(TOKEN.into(), crate::engine::orderbook::TokenBook::default());
+        e
+    }
+
     fn saved_ticks(e: &Env) -> Vec<Decimal> {
         let file = e.dir.join("markets.json");
         let legs: Vec<MarketConfig> = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
@@ -928,7 +944,7 @@ mod tests {
 
     #[tokio::test]
     async fn stale_order_library_tick_is_refreshed_and_the_order_placed() {
-        let e = env(vec![leg("a", dec!(0.001))]);
+        let e = env_with_book(vec![leg("a", dec!(0.001))]);
         let api = Fake::new(dec!(0.01), dec!(0.001));
         let out = attempt(&e, &api, "a", dec!(0.213), Instant::now()).await;
         assert_eq!(out, Some(Outcome::Placed));
@@ -942,7 +958,7 @@ mod tests {
 
     #[tokio::test]
     async fn matching_ticks_place_without_any_refresh() {
-        let e = env(vec![leg("a", dec!(0.01))]);
+        let e = env_with_book(vec![leg("a", dec!(0.01))]);
         let api = Fake::new(dec!(0.01), dec!(0.01));
         assert_eq!(attempt(&e, &api, "a", dec!(0.21), Instant::now()).await, Some(Outcome::Placed));
         assert_eq!(*api.refreshes.lock().unwrap(), 0, "no extra request in the normal case");
@@ -951,7 +967,7 @@ mod tests {
     #[tokio::test]
     async fn finer_tick_is_adopted_saved_and_the_order_placed() {
         // Config and library think 1¢; the library refetched 0.1¢ elsewhere.
-        let e = env(vec![leg("a", dec!(0.01)), leg("b", dec!(0.01))]);
+        let e = env_with_book(vec![leg("a", dec!(0.01)), leg("b", dec!(0.01))]);
         let api = Fake::new(dec!(0.001), dec!(0.001));
         assert_eq!(attempt(&e, &api, "a", dec!(0.21), Instant::now()).await, Some(Outcome::Placed));
         let s = e.state.read().await;
@@ -963,7 +979,7 @@ mod tests {
     #[tokio::test]
     async fn coarser_tick_rejected_by_the_exchange_requotes_without_a_failure() {
         // Everything local says 0.1¢, the market moved to 1¢: 0.213 is now invalid.
-        let e = env(vec![leg("a", dec!(0.001))]);
+        let e = env_with_book(vec![leg("a", dec!(0.001))]);
         let api = Fake::new(dec!(0.001), dec!(0.01));
         assert_eq!(attempt(&e, &api, "a", dec!(0.213), Instant::now()).await, Some(Outcome::Requote));
         let s = e.state.read().await;
@@ -994,7 +1010,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn rejections_back_off_and_the_leg_is_paused_not_removed_after_three() {
         use tokio::time::advance;
-        let e = env(vec![leg("a", dec!(0.01)), leg("keep", dec!(0.01))]);
+        let e = env_with_book(vec![leg("a", dec!(0.01)), leg("keep", dec!(0.01))]);
         let api = Fake::new(dec!(0.01), dec!(0.01));
         for _ in 0..3 {
             api.script(Err("Status: error(400 Bad Request) making POST call to /order with invalid amount"));
@@ -1032,7 +1048,7 @@ mod tests {
     async fn a_pause_for_an_order_under_the_minimum_says_so_plainly() {
         let mut a = leg("a", dec!(0.01));
         a.order_size = dec!(2);
-        let e = env(vec![a]);
+        let e = env_with_book(vec![a]);
         let api = Fake::new(dec!(0.01), dec!(0.01));
         let raw = r#"Status: error(400 Bad Request) making POST call to /order with {"error":"order 0x1 is invalid. Size (4.88) lower than the minimum: 5"}"#;
         for _ in 0..3 {
@@ -1078,7 +1094,7 @@ mod tests {
     /// pause or delete legs. One alert if it keeps happening.
     #[tokio::test(start_paused = true)]
     async fn an_outage_backs_off_without_counting() {
-        let e = env(vec![leg("a", dec!(0.01))]);
+        let e = env_with_book(vec![leg("a", dec!(0.01))]);
         let api = Fake::new(dec!(0.01), dec!(0.01));
         let errors = [
             "Internal: error sending request for url (https://clob.polymarket.com/order)",
@@ -1199,7 +1215,7 @@ mod tests {
     /// resumes.
     #[tokio::test(start_paused = true)]
     async fn an_unclear_placement_blocks_the_market_until_its_orders_are_checked() {
-        let e = env(vec![leg("a", dec!(0.01))]);
+        let e = env_with_book(vec![leg("a", dec!(0.01))]);
         let api = Fake::new(dec!(0.01), dec!(0.01));
         api.script(Err("placing the order timed out after 15s"));
         assert_eq!(attempt(&e, &api, "a", dec!(0.21), Instant::now()).await, Some(Outcome::Outage { tries: 1 }));
@@ -1273,7 +1289,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_success_clears_the_failure_count_and_the_delay() {
-        let e = env(vec![leg("a", dec!(0.01))]);
+        let e = env_with_book(vec![leg("a", dec!(0.01))]);
         let api = Fake::new(dec!(0.01), dec!(0.01));
         api.script(Err("Status: error(400 Bad Request) making POST call to /order with invalid"));
         assert_eq!(attempt(&e, &api, "a", dec!(0.21), Instant::now()).await, Some(Outcome::Failed { failures: 1 }));
@@ -1289,7 +1305,7 @@ mod tests {
     /// It is never a placement failure.
     #[tokio::test]
     async fn not_enough_balance_retries_once_then_pauses() {
-        let e = env(vec![leg("a", dec!(0.01))]);
+        let e = env_with_book(vec![leg("a", dec!(0.01))]);
         let api = Fake::new(dec!(0.01), dec!(0.01));
         let now = Instant::now();
         api.script(Err("not enough balance / allowance"));
@@ -1331,7 +1347,7 @@ mod tests {
     /// status.
     #[tokio::test(start_paused = true)]
     async fn a_late_second_refusal_still_pauses() {
-        let e = env(vec![leg("a", dec!(0.01))]);
+        let e = env_with_book(vec![leg("a", dec!(0.01))]);
         let api = Fake::new(dec!(0.01), dec!(0.01));
         api.script(Err("not enough balance / allowance"));
         assert_eq!(attempt(&e, &api, "a", dec!(0.21), Instant::now()).await, Some(Outcome::Settling));
@@ -1345,7 +1361,7 @@ mod tests {
     /// "first" one again (retry, not pause).
     #[tokio::test(start_paused = true)]
     async fn another_outcome_between_refusals_starts_over() {
-        let e = env(vec![leg("a", dec!(0.01))]);
+        let e = env_with_book(vec![leg("a", dec!(0.01))]);
         let api = Fake::new(dec!(0.01), dec!(0.01));
         api.script(Err("not enough balance / allowance"));
         assert_eq!(attempt(&e, &api, "a", dec!(0.21), Instant::now()).await, Some(Outcome::Settling));
@@ -1360,7 +1376,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_successful_place_forgets_an_earlier_low_balance() {
-        let e = env(vec![leg("a", dec!(0.01))]);
+        let e = env_with_book(vec![leg("a", dec!(0.01))]);
         let api = Fake::new(dec!(0.01), dec!(0.01));
         api.script(Err("not enough balance / allowance"));
         assert_eq!(attempt(&e, &api, "a", dec!(0.21), Instant::now()).await, Some(Outcome::Settling));
@@ -1565,7 +1581,7 @@ mod tests {
     /// back is cancelled as an orphan, never tracked, and the newer claim kept.
     #[tokio::test(start_paused = true)]
     async fn a_late_success_with_the_post_out_is_cancelled_as_an_orphan() {
-        let e = env(vec![leg("a", dec!(0.01))]);
+        let e = env_with_book(vec![leg("a", dec!(0.01))]);
         let api = Fake::new(dec!(0.01), dec!(0.01));
         let (outcome, new) = superseded_with_the_post_out(&e, &api).await;
         assert_eq!(outcome, Outcome::Superseded);
@@ -1581,7 +1597,7 @@ mod tests {
     /// rejected. No failure is charged and the newer claim is untouched.
     #[tokio::test(start_paused = true)]
     async fn a_late_failure_with_the_post_out_does_not_touch_a_newer_attempt() {
-        let e = env(vec![leg("a", dec!(0.01))]);
+        let e = env_with_book(vec![leg("a", dec!(0.01))]);
         let api = Fake::new(dec!(0.01), dec!(0.01));
         api.script(Err("upstream error 500"));
         let (outcome, new) = superseded_with_the_post_out(&e, &api).await;
@@ -1625,7 +1641,7 @@ mod tests {
     async fn a_tick_error_with_an_unchanged_tick_counts_as_a_failure() {
         // The exchange says "tick size" but the tick really is what we use:
         // treat it as a real failure so a broken leg cannot loop forever.
-        let e = env(vec![leg("a", dec!(0.01))]);
+        let e = env_with_book(vec![leg("a", dec!(0.01))]);
         let api = Fake::new(dec!(0.01), dec!(0.01));
         api.script(Err("invalid tick size for this market"));
         assert_eq!(attempt(&e, &api, "a", dec!(0.21), Instant::now()).await, Some(Outcome::Failed { failures: 1 }));
@@ -1649,7 +1665,7 @@ mod tests {
     /// told it would resume after a restart.
     #[tokio::test(start_paused = true)]
     async fn a_pause_after_rejections_that_cannot_be_saved_is_reported() {
-        let e = env(vec![leg("a", dec!(0.01))]);
+        let e = env_with_book(vec![leg("a", dec!(0.01))]);
         // Make the save fail: markets.json becomes a directory.
         let file = e.dir.join("markets.json");
         std::fs::remove_file(&file).unwrap();

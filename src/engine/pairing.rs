@@ -308,10 +308,11 @@ fn other_side(s: &AppState, c: &MarketConfig, now: Instant) -> OtherSide {
 /// so a book update or an Edit can come in between. Only reads the state: a
 /// refused claim leaves the rule's clocks and back-offs as the decision left
 /// them. A token with no book (just after a reconnect, before its snapshot)
-/// can't be re-checked; the claim's own checks (`placer::begin_place`) apply.
+/// can't be re-checked, and a decision made before the disconnect is as old as
+/// the outage: it doesn't stand. The snapshot, once in, is decided afresh.
 pub fn place_stands(s: &AppState, config_id: &str, price: Decimal, now: Instant) -> bool {
     let Some(c) = s.configs.iter().find(|c| c.id == config_id) else { return false };
-    let Some(book) = s.books.get(&c.token_id) else { return true };
+    let Some(book) = s.books.get(&c.token_id) else { return false };
     let status = s.order_status.get(config_id).cloned().unwrap_or_default();
     quoter::evaluate(c, book, &status, &own_orders(s, &c.token_id)) == QuoteAction::Place { price }
         && admits_place(s, c, now)

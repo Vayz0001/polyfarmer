@@ -104,6 +104,10 @@ anything may change between releases.
   began shutting down, the leg expired, or another order on the same market came back unclear, the order was still
   sent, then cancelled again or left resting on the stopped leg. The bot now checks again right before sending, and
   sends nothing.
+- **After the market feed reconnects, nothing is placed until the fresh order book arrives.** The bot allows placing
+  again as soon as the feed reconnects, a moment before each market's fresh book comes in. A placement decided before
+  the drop, or one already on its way when the feed dropped, could be sent in that gap at a price checked against the
+  old book. It now sends nothing, and the leg quotes again from the fresh book as soon as it arrives.
 
 ## [0.1.1] - 2026-11-27
 
