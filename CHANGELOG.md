@@ -144,6 +144,10 @@ anything may change between releases.
   starting bid outside the price range, or tick coarser than 0.1 used to load the leg active. Such a leg now loads paused
   with the reason; Edit fixes the distance, depth or limit, changing or turning off the limit fixes a bad starting bid,
   and a bad tick needs the market removed and added again.
+- **After the market feed reconnects, a side no longer goes up alone below 10¢ or above 90¢.** If one outcome's order
+  book came back before the other's, the bot counted the other side's order (being placed, or resting) as up and
+  placed this side, while the other side's own order was then refused for having no book. A side without its book now
+  doesn't count until the book is in.
 
 ## [0.1.1] - 2026-11-27
 
