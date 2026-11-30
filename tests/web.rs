@@ -1359,6 +1359,34 @@ async fn remove_after_the_startup_check_removes_the_leg_as_before() {
     assert!(!saved.contains("mar_leg"), "{saved}");
 }
 
+/// A placement on the leg's market came back unclear: an order nobody tracks
+/// may rest there until the order check finds and cancels it. Removing the
+/// market's last leg would drop the market from that check (and shutdown's,
+/// and the next start's), so the leg is kept, paused and saved, with a note.
+#[tokio::test]
+async fn remove_of_the_last_leg_of_a_market_waiting_on_an_order_check_keeps_it_paused() {
+    use polyfarmer::types::{EnginePhase, OrderStatus};
+    let (app, pw, engine, markets_file) = app_with_leg(OrderStatus::Idle);
+    {
+        let mut s = engine.write().await;
+        s.engine_phase = EnginePhase::Running;
+        s.configs[0].paused = true;
+        s.reconcile_tokens.insert("123".into());
+    }
+    let (body, trigger) = post_remove(&app, &pw).await;
+    let flash = "Will the test pass?'s market is waiting on an order check (a placement's answer was unclear), so \
+                 it was kept, paused, until the check is done. Remove it again in a moment.";
+    let event: serde_json::Value = serde_json::from_str(&trigger.expect("HX-Trigger header")).unwrap();
+    assert_eq!(event["pf-error"].as_str(), Some(flash));
+    assert!(body.contains("waiting on an order check"), "{body}");
+    let s = engine.read().await;
+    assert_eq!(s.farmed_tokens(), vec!["123".to_string()], "its market is still checked");
+    assert!(leg_of(&s, "mar_leg").paused, "kept, paused");
+    assert!(matches!(s.order_status.get("mar_leg"), Some(OrderStatus::Idle)));
+    let saved = std::fs::read_to_string(markets_file).unwrap();
+    assert!(saved.contains("mar_leg") && saved.contains("\"paused\": true"), "{saved}");
+}
+
 /// Resume after an auto-pause restarts the limit from today's best bid, so
 /// the leg quotes again instead of sitting over its old limit. A leg that
 /// wasn't paused, or has no limit, keeps its reference.
