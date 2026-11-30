@@ -22,8 +22,8 @@ anything may change between releases.
   at most.
 - **Shutdown waits for every order placement still in progress.** If a leg was paused, expired or removed while its
   order was being placed, shutdown didn't wait for that placement, so the order could land after the final cleanup and
-  stay on the book after the bot stopped. Shutdown now waits for it (up to 5 seconds), and the order it returns is
-  cancelled.
+  stay on the book after the bot stopped. Shutdown now waits for it (as long as a placement may take, up to 16
+  seconds), and the order it returns is cancelled.
 - **Live updates stop when you sign out.** An open page kept receiving alerts, status and the market's order book
   after you logged out, changed the password on another device, or the session expired. The streams now end within
   10 seconds, and the page goes to the login screen.
@@ -133,6 +133,12 @@ anything may change between releases.
   was waiting on an open-orders check, or when that side was being paused, expiring, auto-paused or pulled at the same
   moment; the first side then went up alone, and a side already up had its 30-second limit restarted. Now only a side
   that will actually stay up, or can actually place, counts.
+- **Shutdown cancels resting orders at once and doesn't report a clean stop while an order may still land.** It used
+  to wait only 5 seconds for an order placement still in progress (a placement may take 15), sweep, and report no
+  orders left, so an order Polymarket accepted after that sweep stayed on the book. It now cancels the orders it knows
+  about straight away, waits as long as a placement may take, cancels any order that landed meanwhile by its id, then
+  sweeps; if a placement is still unanswered or came back unclear, it says so in Activity and asks you to check your
+  open orders on Polymarket.
 
 ## [0.1.1] - 2026-11-27
 
