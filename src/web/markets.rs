@@ -2222,6 +2222,7 @@ fn finish_remove(s: &mut AppState, id: &str, order_id: Option<&str>) -> Removal 
         tracing::error!("Failed to save markets.json after remove: {}", e);
         return Removal::Kept(format!("Its order was cancelled, but saving failed: {e}"));
     }
+    s.fill_pause_unsaved.remove(id);
     Removal::Removed { unsubscribe }
 }
 
@@ -2394,6 +2395,8 @@ async fn set_paused(state: &WebState, legs: &[(String, Option<Decimal>)], pausin
                 s.pair_retry_at.remove(*id);
                 s.pair_pulls.remove(*id);
                 s.pair_alone_since.remove(*id);
+                // Saved unpaused just now: a fill's unsaved pause is not retried.
+                s.fill_pause_unsaved.remove(*id);
             }
         }
         // Pausing settles whatever each leg holds once saved: a live order is

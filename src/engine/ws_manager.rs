@@ -123,6 +123,11 @@ pub struct AppState {
     /// each fill pauses its leg and is reported once, however many paths learn
     /// of it. One id per fill, kept for the life of the process.
     pub fills_seen: HashSet<String>,
+    /// Legs paused for a fill whose pause couldn't be saved: the save is
+    /// retried when a fill is learned again (`placer::stop_for_fill`), while
+    /// the leg is still paused. Cleared once saved, on Resume and on Remove:
+    /// one entry per leg at most.
+    pub fill_pause_unsaved: HashSet<String>,
     /// Path to markets.json — saved by engine-side changes (auto-pause, tick change, pause after rejections)
     pub markets_file: PathBuf,
     /// How the dashboard writes markets.json (`storage::save_markets`).
@@ -205,6 +210,7 @@ impl AppState {
             next_attempt: 0,
             cancel_failures: HashMap::new(),
             fills_seen: HashSet::new(),
+            fill_pause_unsaved: HashSet::new(),
             markets_file,
             markets_writer: Arc::new(crate::storage::save_markets),
             heartbeat_paused: false,

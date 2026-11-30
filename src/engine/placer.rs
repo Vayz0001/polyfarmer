@@ -316,7 +316,8 @@ pub struct FillStop {
 /// down. The leg is freed (Idle) only while it still holds this very order,
 /// and the order's cancel retries end. Each fill is stopped and reported
 /// once (`AppState::fills_seen`): a path that learns of it later, perhaps
-/// after a Resume, changes nothing else and gets `None`.
+/// after a Resume, gets `None` and changes nothing else, except that a pause
+/// whose save failed is saved now ([`save_unsaved_fill_pause`]).
 pub fn stop_for_fill(s: &mut AppState, config_id: &str, order_id: &str) -> Option<FillStop> {
     let holds = matches!(s.order_status.get(config_id),
         Some(OrderStatus::Live { order_id: o, .. } | OrderStatus::Cancelling { order_id: o, .. }) if o == order_id);
@@ -327,6 +328,7 @@ pub fn stop_for_fill(s: &mut AppState, config_id: &str, order_id: &str) -> Optio
         s.cancel_failures.remove(config_id);
     }
     if !s.fills_seen.insert(order_id.to_string()) {
+        save_unsaved_fill_pause(s, config_id);
         return None;
     }
     let price = s.placed_orders.get(order_id).map(|o| o.price);
@@ -336,7 +338,33 @@ pub fn stop_for_fill(s: &mut AppState, config_id: &str, order_id: &str) -> Optio
     cfg.paused = true;
     let label = cfg.label.clone();
     let saved = save_markets(&s.markets_file, &s.configs);
+    if saved.is_ok() {
+        s.fill_pause_unsaved.remove(config_id);
+    } else {
+        s.fill_pause_unsaved.insert(config_id.to_string());
+    }
     Some(FillStop { label, price, saved: Some(saved) })
+}
+
+/// A fill is learned again for leg `config_id`, whose pause for a fill
+/// couldn't be saved then (`AppState::fill_pause_unsaved`): save it now,
+/// with no second alert, while the leg is still paused. Once resumed, the
+/// Resume stands (it saved the leg unpaused and cleared the entry).
+fn save_unsaved_fill_pause(s: &mut AppState, config_id: &str) {
+    if !s.fill_pause_unsaved.contains(config_id) {
+        return;
+    }
+    if !s.configs.iter().any(|c| c.id == config_id && c.paused) {
+        s.fill_pause_unsaved.remove(config_id);
+        return;
+    }
+    match save_markets(&s.markets_file, &s.configs) {
+        Ok(()) => {
+            s.fill_pause_unsaved.remove(config_id);
+            info!("Pause of leg {config_id} after its fill saved on a second try");
+        }
+        Err(e) => error!("Pause of leg {config_id} after its fill still could not be saved: {e}"),
+    }
 }
 
 /// Tell the owner about the fill [`stop_for_fill`] stopped a leg for.
