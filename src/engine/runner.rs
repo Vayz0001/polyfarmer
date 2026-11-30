@@ -716,6 +716,40 @@ mod tests {
         assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
     }
 
+    /// a's BUY at 28¢ is out, its reply slow, when its expiry passes; the
+    /// engine takes the expiry in (one alert), and an Edit then extends the
+    /// leg. No second BUY may go out before Polymarket answers the first,
+    /// and that one, once it lands, is cancelled.
+    #[tokio::test]
+    async fn an_expiry_and_extension_while_a_post_is_out_send_no_second_buy() {
+        async fn quote_pass(e: &Env, api: &Arc<Fake>, n: &Arc<Notify>) {
+            let decided = decide_now(&mut *e.state.write().await);
+            run(e, api, n, decided).await;
+        }
+        let mut a = leg("a", dec!(0.01));
+        (a.distance, a.min_depth_between) = (dec!(0.02), dec!(400));
+        let (e, api, n) = setup(vec![a]);
+        *api.keeps_book.lock().unwrap() = true;
+        e.state.write().await.books.insert(TOKEN.into(), book_at(dec!(0.30), dec!(500)));
+        let reply = Arc::new(Notify::new());
+        *api.place_gate.lock().unwrap() = Some(Arc::clone(&reply));
+        quote_pass(&e, &api, &n).await;
+        assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.28)], "taken by Polymarket, the reply held");
+        *api.place_gate.lock().unwrap() = None;
+        e.state.write().await.configs[0].expires_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+        for _ in 0..2 {
+            quote_pass(&e, &api, &n).await;
+        }
+        assert_eq!(alerts(&e).matches("Expired · leg a").count(), 1);
+        e.state.write().await.configs[0].expires_at = a_day_from_now();
+        quote_pass(&e, &api, &n).await;
+        assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.28)], "a second BUY went out beside the first");
+        reply.notify_one();
+        settle().await;
+        assert_eq!(*api.cancelled.lock().unwrap(), vec!["0xorder-1".to_string()], "cancelled once it landed");
+        assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
+    }
+
     /// End to end through the real decision step: a re-peg's new order goes
     /// through the depth check like any placement. Before, the replace placed at
     /// the new price straight after the cancel, even if the depth ahead had gone.

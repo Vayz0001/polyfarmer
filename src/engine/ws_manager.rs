@@ -1396,4 +1396,58 @@ mod book_message_tests {
         assert_eq!(*api.cancelled.lock().unwrap(), vec!["o1".to_string()], "held with nothing ahead");
         assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
     }
+
+    /// The fake exchange giving each order its own id, and a's BUY at 28¢
+    /// out with its reply held (later orders are answered at once). Returns
+    /// what lets the first reply land.
+    async fn first_buy_out(legs: Vec<MarketConfig>) -> (Env, Arc<Fake>, Arc<Notify>, Arc<Notify>) {
+        let (e, api, n) = (env(legs), Fake::new(dec!(0.01), dec!(0.01)), Arc::new(Notify::new()));
+        *api.keeps_book.lock().unwrap() = true;
+        let reply = placed_with_the_reply_held(&e, &api, &n).await;
+        *api.place_gate.lock().unwrap() = None;
+        (e, api, n, reply)
+    }
+
+    /// The first BUY lands after all: it is cancelled and the leg freed.
+    async fn the_first_lands_and_is_cancelled(e: &Env, api: &Fake, reply: &Notify) {
+        reply.notify_one();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(*api.cancelled.lock().unwrap(), vec!["0xorder-1".to_string()], "cancelled once it landed");
+        assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
+    }
+
+    /// a's BUY is out, its reply slow, when the feed drops. Nothing of ours
+    /// is live, and the bulk cancel is answered. Once the feed is back, its
+    /// snapshot must not send a second BUY before the first is answered.
+    #[tokio::test(start_paused = true)]
+    async fn a_reconnect_while_a_post_is_out_sends_no_second_buy() {
+        let (e, api, n, reply) = first_buy_out(vec![protected_leg()]).await;
+        let requested = stop_for_disconnect(&mut *e.state.write().await);
+        cancel_after_disconnect(&*api, &e.state, &e.alerter, &requested).await;
+        e.state.write().await.feed_down = false; // reconnected
+        send(&e, &api, &n, json!([book_msg(dec!(0.30), dec!(600))])).await;
+        assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.28)], "a second BUY went out beside the first");
+        the_first_lands_and_is_cancelled(&e, &api, &reply).await;
+    }
+
+    /// a's BUY is out, its reply slow, when a book update trips its
+    /// auto-pause; the owner resumes it from the new price. The next book
+    /// update must not send a second BUY before the first is answered.
+    #[tokio::test(start_paused = true)]
+    async fn an_auto_pause_and_resume_while_a_post_is_out_send_no_second_buy() {
+        let mut a = protected_leg();
+        (a.benchmark_bid, a.max_volatility) = (Some(dec!(0.30)), Some(dec!(0.05)));
+        let (e, api, n, reply) = first_buy_out(vec![a]).await;
+        send(&e, &api, &n, book_msg(dec!(0.36), dec!(600))).await;
+        assert!(e.state.read().await.configs[0].paused, "auto-paused");
+        send(&e, &api, &n, book_msg(dec!(0.36), dec!(600))).await; // a paused leg holds
+        {
+            let mut s = e.state.write().await; // Resume, from today's best bid
+            (s.configs[0].paused, s.configs[0].benchmark_bid) = (false, Some(dec!(0.36)));
+        }
+        send(&e, &api, &n, book_msg(dec!(0.36), dec!(600))).await;
+        assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.28)], "a second BUY went out beside the first");
+        assert_eq!(alerts(&e).matches("leg a").count(), 1, "one alert, the auto-pause's");
+        the_first_lands_and_is_cancelled(&e, &api, &reply).await;
+    }
 }
