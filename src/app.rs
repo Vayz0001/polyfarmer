@@ -1386,12 +1386,13 @@ mod shutdown_tests {
         assert!(!alerts.contains("couldn't confirm") && !alerts.contains("not confirmed"), "{alerts:?}");
     }
 
-    /// The order `a_post_out` lands.
-    const LANDED: &str = "0xorder-1";
+    /// The first order the fake exchange takes: the one `a_post_out` lands,
+    /// or one placed before the stop.
+    const FIRST_ORDER: &str = "0xorder-1";
 
-    /// How the first bulk cancel of [`LANDED`] is answered.
+    /// How the first bulk cancel of [`FIRST_ORDER`] is answered.
     #[derive(Debug)]
-    enum LandedCancel {
+    enum FirstCancel {
         /// Held until notified, then sent on.
         Held(Arc<Notify>),
         /// Never reaches Polymarket: the call fails.
@@ -1402,12 +1403,12 @@ mod shutdown_tests {
         NotConfirmed,
     }
 
-    /// The fake exchange, where the first bulk cancel of [`LANDED`] is
+    /// The fake exchange, where the first bulk cancel of [`FIRST_ORDER`] is
     /// answered as `first` says, and the listing doesn't show that order (a
     /// listing can lag a new order).
     struct SlowToList {
         fake: Arc<Fake>,
-        first: Mutex<Option<LandedCancel>>,
+        first: Mutex<Option<FirstCancel>>,
     }
 
     impl OrderApi for SlowToList {
@@ -1428,21 +1429,21 @@ mod shutdown_tests {
         }
         fn open_orders(&self, t: &str) -> impl Future<Output = Result<Vec<String>>> + Send {
             let listing = self.fake.open_orders(t);
-            async move { Ok(listing.await?.into_iter().filter(|id| id != LANDED).collect()) }
+            async move { Ok(listing.await?.into_iter().filter(|id| id != FIRST_ORDER).collect()) }
         }
         fn cancel_many(&self, ids: &[String]) -> impl Future<Output = Result<Vec<String>>> + Send {
-            let first = if ids.iter().any(|id| id == LANDED) { self.first.lock().unwrap().take() } else { None };
+            let first = if ids.iter().any(|id| id == FIRST_ORDER) { self.first.lock().unwrap().take() } else { None };
             let call = self.fake.cancel_many(ids);
             async move {
                 match first {
                     None => call.await,
-                    Some(LandedCancel::Held(gate)) => {
+                    Some(FirstCancel::Held(gate)) => {
                         gate.notified().await;
                         call.await
                     }
-                    Some(LandedCancel::Fails) => Err(eyre::eyre!("Internal: error sending request")),
-                    Some(LandedCancel::Unanswered) => std::future::pending().await,
-                    Some(LandedCancel::NotConfirmed) => Ok(ids.to_vec()),
+                    Some(FirstCancel::Fails) => Err(eyre::eyre!("Internal: error sending request")),
+                    Some(FirstCancel::Unanswered) => std::future::pending().await,
+                    Some(FirstCancel::NotConfirmed) => Ok(ids.to_vec()),
                 }
             }
         }
@@ -1455,7 +1456,7 @@ mod shutdown_tests {
     /// unanswered. The sweep now cancels it too.
     #[tokio::test(start_paused = true)]
     async fn a_landed_order_whose_cancel_is_unclear_is_cancelled_by_the_sweep_though_not_listed() {
-        for first in [LandedCancel::Fails, LandedCancel::Unanswered, LandedCancel::NotConfirmed] {
+        for first in [FirstCancel::Fails, FirstCancel::Unanswered, FirstCancel::NotConfirmed] {
             let label = format!("{first:?}");
             let e = env(vec![leg("a", dec!(0.01))]);
             let (fake, take) = a_post_out(&e).await;
@@ -1465,7 +1466,11 @@ mod shutdown_tests {
             take.notify_one(); // a's order lands during the wait
             tokio::time::timeout(Duration::from_secs(60), shutdown).await.unwrap().unwrap();
             assert!(api.first.lock().unwrap().is_none(), "{label}: the landed order was never cancelled by id");
-            assert_eq!(*fake.bulk_cancelled.lock().unwrap(), vec![LANDED.to_string()], "{label}: not cancelled again");
+            assert_eq!(
+                *fake.bulk_cancelled.lock().unwrap(),
+                vec![FIRST_ORDER.to_string()],
+                "{label}: not cancelled again"
+            );
             assert!(fake.open.lock().unwrap().get(TOKEN).is_none_or(|ids| ids.is_empty()), "{label}: left on the book");
         }
     }
@@ -1484,23 +1489,68 @@ mod shutdown_tests {
         fake.open.lock().unwrap().insert(OTHER_TOKEN.into(), vec!["0xstray".into()]);
         e.state.write().await.reconcile_tokens.insert(OTHER_TOKEN.into());
         let release = Arc::new(Notify::new());
-        let first = Mutex::new(Some(LandedCancel::Held(Arc::clone(&release))));
+        let first = Mutex::new(Some(FirstCancel::Held(Arc::clone(&release))));
         let api = Arc::new(SlowToList { fake: Arc::clone(&fake), first });
         let shutdown = shut_down(&e, &api);
         tokio::time::sleep(Duration::from_secs(1)).await;
         take.notify_one(); // a's order lands during the wait
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(api.first.lock().unwrap().is_none() && !shutdown.is_finished(), "the landed cancel is held");
-        {
-            // What Remove does to an Idle leg.
-            let mut s = e.state.write().await;
-            s.configs.retain(|c| c.id != "b");
-            s.order_status.remove("b");
-        }
+        remove_idle_leg(&e, "b").await;
         release.notify_one();
         tokio::time::timeout(Duration::from_secs(60), shutdown).await.unwrap().unwrap();
         assert!(fake.open.lock().unwrap().get(OTHER_TOKEN).is_none_or(|ids| ids.is_empty()), "left on the book");
-        assert_eq!(*fake.bulk_cancelled.lock().unwrap(), vec![LANDED.to_string(), "0xstray".to_string()]);
+        assert_eq!(*fake.bulk_cancelled.lock().unwrap(), vec![FIRST_ORDER.to_string(), "0xstray".to_string()]);
+    }
+
+    /// What the dashboard's Remove does to a leg with no order: it is gone
+    /// from the legs at once.
+    async fn remove_idle_leg(e: &Env, id: &str) {
+        let mut s = e.state.write().await;
+        s.configs.retain(|c| c.id != id);
+        s.order_status.remove(id);
+    }
+
+    /// As above, but b is removed during the settle wait, while a's POST is
+    /// still out. The sweep read its markets after that wait and left b's out;
+    /// it now reads them at the stop.
+    #[tokio::test(start_paused = true)]
+    async fn a_market_whose_leg_is_removed_during_the_settle_wait_is_still_swept() {
+        let mut b = leg("b", dec!(0.01));
+        b.token_id = OTHER_TOKEN.into();
+        let e = env(vec![leg("a", dec!(0.01)), b]);
+        let (api, take) = a_post_out(&e).await;
+        api.open.lock().unwrap().insert(OTHER_TOKEN.into(), vec!["0xstray".into()]);
+        e.state.write().await.reconcile_tokens.insert(OTHER_TOKEN.into());
+        let shutdown = shut_down(&e, &api);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!shutdown.is_finished(), "waits for a's POST");
+        remove_idle_leg(&e, "b").await;
+        take.notify_one(); // a's order lands during the wait
+        tokio::time::timeout(Duration::from_secs(60), shutdown).await.unwrap().unwrap();
+        assert!(api.open.lock().unwrap().get(OTHER_TOKEN).is_none_or(|ids| ids.is_empty()), "left on the book");
+        assert_eq!(*api.bulk_cancelled.lock().unwrap(), vec![FIRST_ORDER.to_string(), "0xstray".to_string()]);
+    }
+
+    /// Leg a's order rests when the stop comes and is cancelled at once, that
+    /// cancel gets no clear answer, and the sweep's listing doesn't show the
+    /// order. The sweep cancelled only what it listed, so the order rested
+    /// after exit. The sweep now cancels it too.
+    #[tokio::test(start_paused = true)]
+    async fn an_order_tracked_at_the_stop_whose_cancel_is_unclear_is_cancelled_by_the_sweep_though_not_listed() {
+        for first in [FirstCancel::Fails, FirstCancel::Unanswered, FirstCancel::NotConfirmed] {
+            let label = format!("{first:?}");
+            let e = env(vec![leg("a", dec!(0.01))]);
+            let fake = exchange();
+            let order_id = fake.place_buy(TOKEN, dec!(0.2), dec!(750)).await.unwrap();
+            e.state.write().await.order_status.insert("a".into(), OrderStatus::Live { order_id, price: dec!(0.2) });
+            let api = Arc::new(SlowToList { fake: Arc::clone(&fake), first: Mutex::new(Some(first)) });
+            tokio::time::timeout(Duration::from_secs(60), shut_down(&e, &api)).await.unwrap().unwrap();
+            assert!(api.first.lock().unwrap().is_none(), "{label}: never cancelled at the stop");
+            let sent = fake.bulk_cancelled.lock().unwrap().clone();
+            assert_eq!(sent, vec![FIRST_ORDER.to_string()], "{label}: not cancelled again");
+            assert!(fake.open.lock().unwrap().get(TOKEN).is_none_or(|ids| ids.is_empty()), "{label}: left on the book");
+        }
     }
 
     /// Unchanged: with no placement call out shutdown doesn't wait, and one
