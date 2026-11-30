@@ -873,6 +873,33 @@ mod tests {
         }
     }
 
+    /// A hand-edited size too large to divide by the price loads paused but
+    /// still listed: its row renders with no share count, as for an unknown price.
+    #[test]
+    fn a_paused_leg_with_a_size_too_large_to_size_shows_no_share_count() {
+        let c = MarketConfig {
+            id: "y".into(),
+            url: String::new(),
+            label: String::new(),
+            condition_id: "0xabc".into(),
+            token_id: "yes".into(),
+            token_label: String::new(),
+            tick_size: dec!(0.01),
+            distance: dec!(0.02),
+            min_depth_between: dec!(0),
+            order_size: Decimal::from_i128_with_scale(10_i128.pow(28), 0),
+            expires_at: Utc::now() + chrono::Duration::days(1),
+            paused: true,
+            benchmark_bid: None,
+            max_volatility: None,
+        };
+        // Best bid 12c - 2c = 10c: 1e28 / 0.10 is past Decimal::MAX.
+        let top = (Some(dec!(0.12)), Some(dec!(0.14)));
+        let row = leg_row(&c, 0, None, Some(&top), Some(dec!(4)), &HashMap::new());
+        assert_eq!((row.status_label, row.shares), ("Paused", None));
+        assert_eq!(shares_label(&c, Some(dec!(0.10)), None), None);
+    }
+
     #[test]
     fn score_follows_the_two_sided_rule() {
         // Yes at mid 50¢, bid 49¢ (1¢ off, zone 4¢): alone ((4−1)/4)² = 56%.
