@@ -1060,7 +1060,7 @@ mod shutdown_tests {
     use crate::engine::placer::{Fate, OrderApi};
     use crate::engine::quoter::QuoteAction;
     use crate::engine::runner;
-    use crate::engine::test_support::{alerts, env, leg, Env, Fake, TOKEN};
+    use crate::engine::test_support::{alerts, assert_paused_for_fill, env, leg, Env, Fake, TOKEN};
     use crate::types::OrderStatus;
     use eyre::Result;
     use rust_decimal::Decimal;
@@ -1225,6 +1225,77 @@ mod shutdown_tests {
         assert!(
             api.open_orders(TOKEN).await.unwrap().is_empty() && api.open_orders(OTHER_TOKEN).await.unwrap().is_empty()
         );
+    }
+
+    /// Leg a's resting order, which filled just before the stop.
+    async fn a_filled_order_rests(e: &Env, api: &Fake) -> String {
+        let order = api.place_buy(TOKEN, dec!(0.2), dec!(750)).await.unwrap();
+        let live = OrderStatus::Live { order_id: order.clone(), price: dec!(0.2) };
+        e.state.write().await.order_status.insert("a".into(), live);
+        api.fill(&order);
+        order
+    }
+
+    /// Whether leg `id` is paused in markets.json, as the next start reads it.
+    fn paused_on_disk(e: &Env, id: &str) -> bool {
+        let file = std::fs::read_to_string(e.dir.join("markets.json")).unwrap();
+        let saved: Vec<crate::types::MarketConfig> = serde_json::from_str(&file).unwrap();
+        saved.iter().any(|c| c.id == id && c.paused)
+    }
+
+    /// Leg a's order filled just before the stop, unseen by the order check:
+    /// shutdown's cancel is answered "order already matched". The leg is
+    /// paused in markets.json, with an "Order filled" alert, so the next start
+    /// doesn't quote it.
+    #[tokio::test(start_paused = true)]
+    async fn a_fill_shutdown_finds_pauses_the_leg_in_the_saved_file() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let api = exchange();
+        a_filled_order_rests(&e, &api).await;
+        shut_down(&e, &api).await.unwrap();
+        assert_paused_for_fill(&e, "a", OrderStatus::Idle, None).await;
+    }
+
+    /// The stop's cancel of a's order fails, so the sweep sends it again by
+    /// id and is answered that it filled; then the sweep's listing never
+    /// answers and the sweep runs out of time. The fill it learned still
+    /// pauses the leg in markets.json.
+    #[tokio::test(start_paused = true)]
+    async fn a_fill_the_sweep_learns_before_it_runs_out_of_time_still_pauses_the_leg() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let api = exchange();
+        let order = a_filled_order_rests(&e, &api).await;
+        api.bulk_script.lock().unwrap().push_back(Err("Internal: error sending request".into()));
+        *api.list_gate.lock().unwrap() = Some(Arc::new(Notify::new())); // never answers
+        shut_down(&e, &api).await.unwrap();
+        assert_eq!(*api.bulk_cancelled.lock().unwrap(), vec![order], "the sweep's cancel by id");
+        assert!(alerts(&e).contains("Shutdown couldn't confirm all orders are gone (no answer)"));
+        assert_paused_for_fill(&e, "a", OrderStatus::Idle, None).await;
+    }
+
+    /// The same fill learned twice: shutdown's cancel is answered while the
+    /// timer's retry of that order's cancel is still out, and the retry is
+    /// answered after. Shutdown saves the pause, and the owner gets one
+    /// "Order filled" alert.
+    #[tokio::test(start_paused = true)]
+    async fn a_fill_shutdown_and_a_cancel_retry_both_learn_is_reported_once() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let api = exchange();
+        let held = OrderStatus::Cancelling { order_id: "0xheld".into(), since: std::time::Instant::now() };
+        e.state.write().await.order_status.insert("a".into(), held);
+        api.fill("0xheld");
+        let answer = Arc::new(Notify::new());
+        *api.verify_gate.lock().unwrap() = Some(Arc::clone(&answer));
+        let retry = tokio::spawn({
+            let (api, state, alerter) = (Arc::clone(&api), Arc::clone(&e.state), Arc::clone(&e.alerter));
+            async move { crate::engine::placer::confirm_stuck_cancel(&*api, &state, &alerter, "a", "0xheld").await }
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        shut_down(&e, &api).await.unwrap();
+        assert!(paused_on_disk(&e, "a"), "saved by shutdown");
+        answer.notify_one();
+        assert!(retry.await.unwrap());
+        assert_paused_for_fill(&e, "a", OrderStatus::Idle, None).await;
     }
 
     /// The fake exchange, noting what the Activity feed held when each cancel

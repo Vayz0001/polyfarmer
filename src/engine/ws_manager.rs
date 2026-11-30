@@ -990,7 +990,7 @@ mod farmed_tokens_tests {
 mod book_message_tests {
     use super::*;
     use crate::engine::placer::Fate;
-    use crate::engine::test_support::{alerts, env, leg, Env, Fake, TOKEN};
+    use crate::engine::test_support::{alerts, assert_paused_for_fill, env, leg, Env, Fake, TOKEN};
     use rust_decimal::Decimal;
     use rust_decimal_macros::dec;
     use tokio::sync::Notify;
@@ -1403,6 +1403,71 @@ mod book_message_tests {
         let mut s = e.state.write().await;
         assert_eq!(s.order_status.get("a"), Some(&OrderStatus::Idle));
         assert!(placer::claim_stuck_cancels(&mut s).is_empty());
+    }
+
+    /// The feed drops: stop placing and run the disconnect's bulk cancel of
+    /// every order the legs hold, as the feed task does.
+    async fn disconnect(e: &Env, api: &impl OrderApi) {
+        let requested = stop_for_disconnect(&mut *e.state.write().await);
+        cancel_after_disconnect(api, &e.state, &e.alerter, &requested).await;
+    }
+
+    /// The leg's order filled, and the feed drops before the 30 s order check
+    /// sees it: the disconnect's bulk cancel is answered "order already
+    /// matched" for it. The leg must not quote again once the feed is back:
+    /// it is freed and paused (saved) with an "Order filled" alert.
+    #[tokio::test(start_paused = true)]
+    async fn a_disconnect_cancel_that_finds_the_order_filled_pauses_the_leg() {
+        let (e, api, _) = live_with_depth(vec![protected_leg()]).await;
+        api.fill("o1");
+        disconnect(&e, &*api).await;
+        assert_paused_for_fill(&e, "a", OrderStatus::Idle, None).await;
+    }
+
+    /// One answer for three legs: a's order filled, b's is cancelled, c's
+    /// stays open (refused, or missing from the answer) on all three tries.
+    /// a is paused for its fill; b is freed and c kept cancelling, as before.
+    #[tokio::test(start_paused = true)]
+    async fn a_mixed_disconnect_answer_pauses_only_the_filled_leg() {
+        let e = env(vec![leg("a", dec!(0.01)), leg("b", dec!(0.01)), leg("c", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        for (id, order) in [("a", "o1"), ("b", "o2"), ("c", "o3")] {
+            let live = OrderStatus::Live { order_id: order.into(), price: dec!(0.2) };
+            e.state.write().await.order_status.insert(id.into(), live);
+        }
+        api.fill("o1");
+        api.bulk_open.lock().unwrap().push("o3".into());
+        disconnect(&e, &*api).await;
+        assert_paused_for_fill(&e, "a", OrderStatus::Idle, None).await;
+        let s = e.state.read().await;
+        assert_eq!((s.order_status.get("b"), s.configs[1].paused), (Some(&OrderStatus::Idle), false));
+        let c = s.order_status.get("c").cloned();
+        assert!(matches!(&c, Some(OrderStatus::Cancelling { order_id, .. }) if order_id == "o3"), "{c:?}");
+        assert!(!s.configs[2].paused);
+        drop(s);
+        assert!(alerts(&e).contains("1 order(s) could not be confirmed cancelled after the disconnect"));
+    }
+
+    /// The first try answers that a's order filled and b's is still open;
+    /// the two retries for b fail. The fill learned on the first try still
+    /// pauses a; b is kept cancelling, as before.
+    #[tokio::test(start_paused = true)]
+    async fn a_fill_answered_before_the_disconnect_retries_fail_still_pauses_the_leg() {
+        let e = env(vec![leg("a", dec!(0.01)), leg("b", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        for (id, order) in [("a", "o1"), ("b", "o2")] {
+            let live = OrderStatus::Live { order_id: order.into(), price: dec!(0.2) };
+            e.state.write().await.order_status.insert(id.into(), live);
+        }
+        api.fill("o1");
+        api.bulk_open.lock().unwrap().push("o2".into());
+        for answer in [Ok(()), Err("Internal: error sending request"), Err("Internal: error sending request")] {
+            api.bulk_script.lock().unwrap().push_back(answer.map_err(str::to_string));
+        }
+        disconnect(&e, &*api).await;
+        assert_paused_for_fill(&e, "a", OrderStatus::Idle, None).await;
+        let b = e.state.read().await.order_status.get("b").cloned();
+        assert!(matches!(&b, Some(OrderStatus::Cancelling { order_id, .. }) if order_id == "o2"), "{b:?}");
     }
 
     /// A `book` with no bids at all: nothing is ahead of the live order at 28¢,
