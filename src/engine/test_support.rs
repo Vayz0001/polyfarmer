@@ -14,7 +14,7 @@ use rust_decimal_macros::dec;
 use tokio::sync::RwLock;
 
 use crate::engine::alerts::Alerter;
-use crate::engine::placer::{aligned, Fate, OrderApi};
+use crate::engine::placer::{aligned, Bulk, Fate, OrderApi};
 use crate::engine::ws_manager::AppState;
 use crate::storage::save_markets;
 use crate::types::{MarketConfig, OrderStatus};
@@ -301,18 +301,20 @@ impl OrderApi for Fake {
             listing
         }
     }
-    async fn cancel_many(&self, order_ids: &[String]) -> Result<Vec<String>> {
+    async fn cancel_many(&self, order_ids: &[String]) -> Result<Bulk> {
         if let Some(Err(e)) = self.bulk_script.lock().unwrap().pop_front() {
             return Err(eyre::eyre!(e));
         }
         let refused = self.bulk_open.lock().unwrap().clone();
         let still: Vec<String> = order_ids.iter().filter(|id| refused.contains(id)).cloned().collect();
+        // "order already matched"
+        let filled = order_ids.iter().filter(|id| !still.contains(id) && self.has_filled(id)).cloned().collect();
         let mut open = self.open.lock().unwrap();
         for ids in open.values_mut() {
             ids.retain(|id| !order_ids.contains(id) || still.contains(id));
         }
         self.bulk_cancelled.lock().unwrap().extend(order_ids.iter().cloned());
-        Ok(still)
+        Ok(Bulk { open: still, filled })
     }
 }
 

@@ -16,7 +16,7 @@ use std::str::FromStr;
 use std::time::Duration;
 use tracing::{error, info, warn};
 
-use crate::engine::placer::{Fate, OrderApi};
+use crate::engine::placer::{Bulk, Fate, OrderApi};
 
 const CLOB_URL: &str = "https://clob.polymarket.com";
 const POLYGON_CHAIN_ID: u64 = 137;
@@ -328,11 +328,12 @@ impl Executor {
     ///
     /// Returns the IDs that are **still open** (see [`still_open`]): callers must
     /// only treat the others as gone, or the bot would place over orders that are
-    /// still resting.
-    pub async fn cancel_orders(&self, order_ids: &[String]) -> Result<Vec<String>> {
+    /// still resting. Of the others, those that filled are named too
+    /// ([`bulk_answer`]).
+    pub async fn cancel_orders(&self, order_ids: &[String]) -> Result<Bulk> {
         if order_ids.is_empty() {
             info!("cancel_orders: nothing to cancel");
-            return Ok(Vec::new());
+            return Ok(Bulk::default());
         }
         info!("cancel_orders: cancelling {} orders", order_ids.len());
         let ids_ref: Vec<&str> = order_ids.iter().map(|s| s.as_str()).collect();
@@ -350,7 +351,7 @@ impl Executor {
                             warn!("Order {} NOT cancelled — reason: {}", id, reason);
                         }
                     }
-                    return Ok(still_open(order_ids, &response.canceled, &response.not_canceled));
+                    return Ok(bulk_answer(order_ids, &response.canceled, &response.not_canceled));
                 }
                 Err(e) => {
                     warn!("cancel_orders attempt {}/{}: {}", attempt, RETRY_ATTEMPTS, e);
@@ -591,7 +592,11 @@ pub async fn cancel_orders_for_tokens<A: OrderApi>(api: &A, token_ids: &[String]
     // its old orders may still be resting, and trading beside them is what
     // this check exists to prevent. The caller retries the whole start.
     let (all_ids, unlisted) = list_markets(api, token_ids).await;
-    let open = api.cancel_many(&all_ids).await?;
+    let Bulk { open, filled } = api.cancel_many(&all_ids).await?;
+    if !filled.is_empty() {
+        // No leg holds an order from before the start: none to pause.
+        warn!("cancel_orders_for_tokens: order(s) {filled:?} had filled");
+    }
     if unlisted > 0 {
         return Err(eyre::eyre!("could not list the open orders of {unlisted} market(s)"));
     }
@@ -644,13 +649,16 @@ enum SweepStage {
 ///
 /// Done once every market is listed and every cancel has answered, or every
 /// order sent is confirmed gone. Fails if one isn't (with a failed cancel's
-/// error, if any) or a market couldn't be listed.
+/// error, if any) or a market couldn't be listed. Each order an answer says
+/// filled goes in `fills` the moment it is answered, so the caller has it
+/// even if it gives up on the sweep.
 pub async fn shutdown_sweep<A: OrderApi>(
     api: &A,
     current: &[String],
     stop_only: &[String],
     maybe_open: &[String],
     gone: &[String],
+    fills: &mut Vec<String>,
 ) -> Result<()> {
     info!(
         "Shutdown sweep: {} order(s) by id, {} market(s) farmed now, {} only at the stop",
@@ -675,7 +683,10 @@ pub async fn shutdown_sweep<A: OrderApi>(
         tokio::select! {
             biased;
             Some((ids, answer)) = calls.next() => match answer {
-                Ok(open) => confirmed.extend(ids.into_iter().filter(|id| !open.contains(id))),
+                Ok(Bulk { open, filled }) => {
+                    fills.extend(filled);
+                    confirmed.extend(ids.into_iter().filter(|id| !open.contains(id)));
+                }
                 Err(e) => {
                     warn!("Shutdown sweep: cancelling {} order(s) failed: {e}", ids.len());
                     failure = Some(e);
@@ -767,6 +778,24 @@ pub fn still_open(
         .filter(|id| !canceled.contains(id) && !not_canceled.get(*id).is_some_and(|r| already_gone(r)))
         .cloned()
         .collect()
+}
+
+/// Which of `requested` a bulk cancel's refusals (`not_canceled`, id →
+/// reason) say filled ([`refusal_fate`]). One missing from the answer never is.
+fn filled_ids(requested: &[String], not_canceled: &HashMap<String, String>) -> Vec<String> {
+    requested
+        .iter()
+        .filter(|id| not_canceled.get(*id).is_some_and(|r| refusal_fate(r) == Fate::Filled))
+        .cloned()
+        .collect()
+}
+
+/// A bulk cancel's answer: the orders [`still_open`], and, apart from those,
+/// the ones that filled ([`filled_ids`]).
+fn bulk_answer(requested: &[String], canceled: &[String], not_canceled: &HashMap<String, String>) -> Bulk {
+    let filled = filled_ids(requested, not_canceled);
+    let open = still_open(requested, canceled, not_canceled).into_iter().filter(|id| !filled.contains(id)).collect();
+    Bulk { open, filled }
 }
 
 #[cfg(test)]
@@ -894,16 +923,16 @@ mod tests {
         let api = Fake::new(dec!(0.01), dec!(0.01));
         api.open.lock().unwrap().insert(TOKEN.into(), ids(&["listed", "gone", "landed-listed"]));
         let maybe_open = ids(&["landed-listed", "landed-unlisted", "gone"]);
-        shutdown_sweep(&*api, &tokens, &[], &maybe_open, &ids(&["gone"])).await.unwrap();
+        shutdown_sweep(&*api, &tokens, &[], &maybe_open, &ids(&["gone"]), &mut Vec::new()).await.unwrap();
         assert_eq!(*api.bulk_cancelled.lock().unwrap(), ids(&["landed-listed", "landed-unlisted", "listed"]));
 
         let api = Fake::new(dec!(0.01), dec!(0.01));
         *api.list_fails.lock().unwrap() = true;
-        assert!(shutdown_sweep(&*api, &tokens, &[], &ids(&["landed"]), &[]).await.is_err());
+        assert!(shutdown_sweep(&*api, &tokens, &[], &ids(&["landed"]), &[], &mut Vec::new()).await.is_err());
         assert_eq!(*api.bulk_cancelled.lock().unwrap(), ids(&["landed"]), "the listing failed");
 
         let api = Fake::new(dec!(0.01), dec!(0.01));
-        shutdown_sweep(&*api, &[], &[], &ids(&["landed"]), &[]).await.unwrap();
+        shutdown_sweep(&*api, &[], &[], &ids(&["landed"]), &[], &mut Vec::new()).await.unwrap();
         assert_eq!(*api.bulk_cancelled.lock().unwrap(), ids(&["landed"]), "no market left to list");
 
         let api = Fake::new(dec!(0.01), dec!(0.01));
@@ -946,6 +975,25 @@ mod tests {
         // e is missing from the answer: not known to be gone.
         assert_eq!(still_open(&requested, &canceled, &not_canceled), ids(&["d", "e"]));
         assert!(still_open(&[], &canceled, &not_canceled).is_empty());
+    }
+
+    /// A bulk answer names the filled orders apart from the rest: cancelled
+    /// now or already cancelled is gone, already matched or filled is filled,
+    /// refused otherwise or missing from the answer is still open, never filled.
+    #[test]
+    fn a_bulk_answer_tells_filled_orders_from_open_and_cancelled_ones() {
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let not_canceled: HashMap<String, String> = [
+            ("matched", "Order already matched"),
+            ("filled", "order already filled"),
+            ("cancelled", "Order already canceled"),
+            ("refused", "rate limited"),
+        ]
+        .map(|(id, why)| (id.to_string(), why.to_string()))
+        .into();
+        let requested = ids(&["now", "matched", "filled", "cancelled", "refused", "missing"]);
+        let answer = bulk_answer(&requested, &ids(&["now"]), &not_canceled);
+        assert_eq!(answer, Bulk { open: ids(&["refused", "missing"]), filled: ids(&["matched", "filled"]) });
     }
     use rust_decimal_macros::dec;
 

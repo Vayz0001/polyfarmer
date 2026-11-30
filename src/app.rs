@@ -4,7 +4,7 @@
 use crate::config::Config;
 use crate::engine::alerts::Alerter;
 use crate::engine::executor::{cancel_orders_for_tokens, shutdown_sweep, Executor, PLACE_LIMIT};
-use crate::engine::placer::OrderApi;
+use crate::engine::placer::{Bulk, OrderApi};
 use crate::engine::ws_manager::AppState;
 use crate::engine::{heartbeat, pairing, placer, runner, ws_manager};
 use crate::storage::load_markets;
@@ -346,11 +346,15 @@ async fn shut_down<A: OrderApi>(state: &RwLock<AppState>, api: &A, alerter: &Ale
     //    stopped, so nothing checks these orders' depth any more. Meanwhile,
     //    let placements already in flight land, so they're cancelled below.
     //    Read after the stop, not with it: a reply's Live write queued behind
-    //    the stop is then seen here.
-    let tracked = tracked_orders(&*state.read().await);
-    let mut problems = Vec::new();
+    //    the stop is then seen here. Each order's leg is read with it, for a
+    //    fill a cancel below may find (`fills`, paused at 5).
+    let (tracked, mut owners) = {
+        let s = state.read().await;
+        (tracked_orders(&s), s.order_owners())
+    };
+    let (mut problems, mut fills) = (Vec::new(), Vec::new());
     let (mut gone, still_placing) = tokio::join!(
-        cancel_tracked(api, &tracked, SHUTDOWN_CANCEL_LIMIT, &mut problems),
+        cancel_tracked(api, &tracked, SHUTDOWN_CANCEL_LIMIT, &mut problems, &mut fills),
         settle_placements(state, SHUTDOWN_SETTLE),
     );
     if still_placing > 0 {
@@ -378,10 +382,15 @@ async fn shut_down<A: OrderApi>(state: &RwLock<AppState>, api: &A, alerter: &Ale
 
     // 3. Cancel the orders that landed during the wait, by id, before the sweep
     //    lists anything: a listing that stalls would use up the sweep's time.
-    let landed: Vec<String> =
-        tracked_orders(&*state.read().await).into_iter().filter(|id| !tracked.contains(id)).collect();
+    let landed: Vec<String> = {
+        let s = state.read().await;
+        for (order_id, config_id) in s.order_owners() {
+            owners.entry(order_id).or_insert(config_id);
+        }
+        tracked_orders(&s).into_iter().filter(|id| !tracked.contains(id)).collect()
+    };
     if !landed.is_empty() {
-        gone.extend(cancel_tracked(api, &landed, SHUTDOWN_LANDED_LIMIT, &mut problems).await);
+        gone.extend(cancel_tracked(api, &landed, SHUTDOWN_LANDED_LIMIT, &mut problems, &mut fills).await);
     }
     let maybe_open: Vec<String> = tracked.into_iter().chain(landed).filter(|id| !gone.contains(id)).collect();
 
@@ -397,7 +406,7 @@ async fn shut_down<A: OrderApi>(state: &RwLock<AppState>, api: &A, alerter: &Ale
     //    removed since can't hold that back.
     let current = state.read().await.farmed_tokens();
     let stop_only: Vec<String> = stop_tokens.into_iter().filter(|token| !current.contains(token)).collect();
-    let sweep = shutdown_sweep(api, &current, &stop_only, &maybe_open, &gone);
+    let sweep = shutdown_sweep(api, &current, &stop_only, &maybe_open, &gone, &mut fills);
     match tokio::time::timeout(SHUTDOWN_CANCEL_LIMIT, sweep).await {
         Ok(Ok(())) if still_placing == 0 && unclear == 0 => {
             info!("Shutdown sweep: no open orders left on farmed markets")
@@ -416,24 +425,30 @@ async fn shut_down<A: OrderApi>(state: &RwLock<AppState>, api: &A, alerter: &Ale
         }
     }
 
-    // 5. Report, once every cancel is out.
+    // 5. Report, once every cancel is out. A leg whose order a cancel above
+    //    found filled is paused and saved, even if the sweep ran out of
+    //    time: the next start must not quote it.
     alerter.warn("Bot shutting down — cancelling open orders");
     for problem in problems {
         alerter.error(problem);
     }
+    placer::pause_for_fills(state, alerter, &fills, &owners).await;
 }
 
 /// A shutdown cancel of the orders `ids`, given up after `limit`. Returns the
 /// ones confirmed gone. Orders left unconfirmed are logged and go in `problems`
 /// (the report written at the end); a failed or unanswered cancel is logged.
+/// Orders found filled go in `fills`.
 async fn cancel_tracked<A: OrderApi>(
     api: &A,
     ids: &[String],
     limit: Duration,
     problems: &mut Vec<String>,
+    fills: &mut Vec<String>,
 ) -> Vec<String> {
     match tokio::time::timeout(limit, api.cancel_many(ids)).await {
-        Ok(Ok(open)) => {
+        Ok(Ok(Bulk { open, filled })) => {
+            fills.extend(filled);
             if !open.is_empty() {
                 error!("Shutdown: {} order(s) could not be cancelled: {:?}", open.len(), open);
                 problems.push(format!(
@@ -919,7 +934,7 @@ mod tests {
 
 #[cfg(test)]
 mod quote_loop_tests {
-    use crate::engine::placer::{Fate, OrderApi};
+    use crate::engine::placer::{Bulk, Fate, OrderApi};
     use crate::engine::test_support::{env, leg, Fake, TOKEN};
     use eyre::Result;
     use rust_decimal::Decimal;
@@ -967,7 +982,7 @@ mod quote_loop_tests {
             *self.listings.lock().unwrap().entry(t.to_string()).or_default() += 1;
             self.fake.open_orders(t)
         }
-        fn cancel_many(&self, ids: &[String]) -> impl Future<Output = Result<Vec<String>>> + Send {
+        fn cancel_many(&self, ids: &[String]) -> impl Future<Output = Result<Bulk>> + Send {
             self.fake.cancel_many(ids)
         }
     }
@@ -1057,7 +1072,7 @@ mod quote_loop_tests {
 mod shutdown_tests {
     use crate::engine::orderbook::TokenBook;
     use crate::engine::pairing::Decision;
-    use crate::engine::placer::{Fate, OrderApi};
+    use crate::engine::placer::{Bulk, Fate, OrderApi};
     use crate::engine::quoter::QuoteAction;
     use crate::engine::runner;
     use crate::engine::test_support::{alerts, assert_paused_for_fill, env, leg, Env, Fake, TOKEN};
@@ -1351,7 +1366,7 @@ mod shutdown_tests {
             self.note(format!("list {t}"));
             self.fake.open_orders(t)
         }
-        fn cancel_many(&self, ids: &[String]) -> impl Future<Output = Result<Vec<String>>> + Send {
+        fn cancel_many(&self, ids: &[String]) -> impl Future<Output = Result<Bulk>> + Send {
             self.note(format!("cancel {ids:?}"));
             self.fake.cancel_many(ids)
         }
@@ -1444,7 +1459,7 @@ mod shutdown_tests {
             let listing = self.fake.open_orders(t);
             async move { Ok(listing.await?.into_iter().chain(lagging).collect()) }
         }
-        fn cancel_many(&self, ids: &[String]) -> impl Future<Output = Result<Vec<String>>> + Send {
+        fn cancel_many(&self, ids: &[String]) -> impl Future<Output = Result<Bulk>> + Send {
             let again: Vec<String> = {
                 let open = self.fake.open.lock().unwrap();
                 let mut cancelled = self.cancelled.lock().unwrap();
@@ -1457,7 +1472,7 @@ mod shutdown_tests {
             let call = self.fake.cancel_many(ids);
             async move {
                 call.await?;
-                Ok(again)
+                Ok(again.into())
             }
         }
     }
@@ -1540,7 +1555,7 @@ mod shutdown_tests {
             let listing = self.fake.open_orders(t);
             async move { Ok(listing.await?.into_iter().filter(|id| id != FIRST_ORDER).collect()) }
         }
-        fn cancel_many(&self, ids: &[String]) -> impl Future<Output = Result<Vec<String>>> + Send {
+        fn cancel_many(&self, ids: &[String]) -> impl Future<Output = Result<Bulk>> + Send {
             let first = if ids.iter().any(|id| id == FIRST_ORDER) { self.first.lock().unwrap().take() } else { None };
             let call = self.fake.cancel_many(ids);
             async move {
@@ -1552,7 +1567,7 @@ mod shutdown_tests {
                     }
                     Some(FirstCancel::Fails) => Err(eyre::eyre!("Internal: error sending request")),
                     Some(FirstCancel::Unanswered) => std::future::pending().await,
-                    Some(FirstCancel::NotConfirmed) => Ok(ids.to_vec()),
+                    Some(FirstCancel::NotConfirmed) => Ok(ids.to_vec().into()),
                 }
             }
         }
@@ -1670,7 +1685,7 @@ mod shutdown_tests {
         fake.place_buy(TOKEN, dec!(0.2), dec!(750)).await.unwrap();
         let api = SlowToList { fake: Arc::clone(&fake), first: Mutex::new(Some(FirstCancel::NotConfirmed)) };
         let (tokens, maybe_open) = (vec![TOKEN.to_string()], vec![FIRST_ORDER.to_string()]);
-        super::shutdown_sweep(&api, &tokens, &[], &maybe_open, &[]).await.unwrap();
+        super::shutdown_sweep(&api, &tokens, &[], &maybe_open, &[], &mut Vec::new()).await.unwrap();
         assert!(api.first.lock().unwrap().is_none(), "cancelled by id first");
         assert_eq!(*fake.bulk_cancelled.lock().unwrap(), vec![FIRST_ORDER.to_string()], "not sent again");
         assert!(fake.open.lock().unwrap().get(TOKEN).is_none_or(|ids| ids.is_empty()), "left on the book");
@@ -1802,7 +1817,7 @@ mod shutdown_tests {
                 listing.await
             }
         }
-        fn cancel_many(&self, ids: &[String]) -> impl Future<Output = Result<Vec<String>>> + Send {
+        fn cancel_many(&self, ids: &[String]) -> impl Future<Output = Result<Bulk>> + Send {
             let (call, wait) = (self.api.cancel_many(ids), self.cancel);
             async move {
                 let answer = call.await;
@@ -1893,7 +1908,7 @@ mod shutdown_tests {
         fn open_orders(&self, t: &str) -> impl Future<Output = Result<Vec<String>>> + Send {
             self.fake.open_orders(t)
         }
-        fn cancel_many(&self, ids: &[String]) -> impl Future<Output = Result<Vec<String>>> + Send {
+        fn cancel_many(&self, ids: &[String]) -> impl Future<Output = Result<Bulk>> + Send {
             let (down, call) = (Instant::now() < self.until, self.fake.cancel_many(ids));
             async move {
                 if down {
@@ -2020,7 +2035,7 @@ mod shutdown_tests {
                 Ok(shown.filter(|id| !self.hidden || *id != self.watched).collect())
             }
         }
-        fn cancel_many(&self, ids: &[String]) -> impl Future<Output = Result<Vec<String>>> + Send {
+        fn cancel_many(&self, ids: &[String]) -> impl Future<Output = Result<Bulk>> + Send {
             self.calls.lock().unwrap().push(format!("cancel {ids:?}"));
             let down = Instant::now() < self.outage_ends;
             let answer =
@@ -2028,7 +2043,7 @@ mod shutdown_tests {
             let ids = ids.to_vec();
             async move {
                 if ids.is_empty() {
-                    return Ok(Vec::new()); // the executor sends nothing
+                    return Ok(Vec::new().into()); // the executor sends nothing
                 }
                 if down {
                     return Err(eyre::eyre!("Status: error(502) making DELETE call to /orders"));
@@ -2036,14 +2051,14 @@ mod shutdown_tests {
                 match answer {
                     Some(FirstCancel::Fails) => return Err(eyre::eyre!("Internal: error sending request")),
                     Some(FirstCancel::Unanswered) => return std::future::pending().await,
-                    Some(FirstCancel::NotConfirmed) => return Ok(ids),
+                    Some(FirstCancel::NotConfirmed) => return Ok(ids.into()),
                     Some(FirstCancel::Held(gate)) => gate.notified().await,
                     None => {}
                 }
                 let again = self.cancelled_again(&ids);
                 self.fake.cancel_many(&ids).await?;
                 tokio::time::sleep(self.reply).await;
-                Ok(again)
+                Ok(again.into())
             }
         }
     }

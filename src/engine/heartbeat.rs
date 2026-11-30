@@ -1,6 +1,6 @@
 use crate::engine::alerts::Alerter;
 use crate::engine::executor::Executor;
-use crate::engine::placer::OrderApi;
+use crate::engine::placer::{self, Bulk, OrderApi};
 use crate::engine::ws_manager::AppState;
 use crate::types::OrderStatus;
 use std::sync::Arc;
@@ -72,26 +72,32 @@ pub fn spawn(
 }
 
 /// The heartbeat was lost: stop placing and take down every order the legs
-/// hold, through the bulk cancel.
+/// hold, through the bulk cancel. An order it finds filled stops its leg
+/// (`placer::pause_for_fills`), whether Live or already Cancelling.
 async fn sweep_after_heartbeat_loss<A: OrderApi>(api: &A, state: &RwLock<AppState>, alerter: &Alerter) {
     // Include Cancelling — the in-flight cancel may not have
     // completed before the CLOB became unreachable; re-cancel is idempotent.
     // Pause placement first, in the same step as collecting the
     // orders, so nothing is placed while they're being cancelled.
-    let live_order_ids: Vec<String> = {
+    let (live_order_ids, owners): (Vec<String>, _) = {
         let mut s = state.write().await;
         s.heartbeat_paused = true;
-        s.order_status
+        let ids = s
+            .order_status
             .values()
             .filter_map(|status| match status {
                 OrderStatus::Live { order_id, .. } | OrderStatus::Cancelling { order_id, .. } => Some(order_id.clone()),
                 _ => None,
             })
-            .collect()
+            .collect();
+        (ids, s.order_owners())
     };
 
     match api.cancel_many(&live_order_ids).await {
-        Ok(still_open) => {
+        Ok(Bulk { open: still_open, filled }) => {
+            // Before the reset below, which would free a filled leg like one
+            // whose order was cancelled.
+            placer::pause_for_fills(state, alerter, &filled, &owners).await;
             // Live and confirmed gone → Idle. Live and still open →
             // Cancelling, so the bot never places over it and the 30s
             // timer keeps cancelling it (placer::confirm_stuck_cancel).

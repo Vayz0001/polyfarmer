@@ -2,7 +2,7 @@ use crate::engine::alerts::Alerter;
 use crate::engine::executor::Executor;
 use crate::engine::orderbook::TokenBook;
 use crate::engine::pairing;
-use crate::engine::placer::{self, OrderApi};
+use crate::engine::placer::{self, Bulk, OrderApi};
 use crate::engine::quoter::QuoteAction;
 use crate::engine::runner;
 use crate::types::{MarketConfig, OrderStatus, WsCommand, WsPriceChangeEvent};
@@ -243,6 +243,21 @@ impl AppState {
             .into_iter()
             .collect()
     }
+
+    /// The leg holding each order the legs hold (Live or Cancelling), by
+    /// order id. A sweep reads it with the orders it cancels, so a fill it
+    /// learns of stops the right leg even if that leg moves on meanwhile.
+    pub fn order_owners(&self) -> HashMap<String, String> {
+        self.order_status
+            .iter()
+            .filter_map(|(config_id, status)| match status {
+                OrderStatus::Live { order_id, .. } | OrderStatus::Cancelling { order_id, .. } => {
+                    Some((order_id.clone(), config_id.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 /// Spawn the WS manager.
@@ -410,7 +425,10 @@ pub fn spawn(
                 break;
             }
 
-            let live_order_ids = stop_for_disconnect(&mut *state.write().await);
+            let (live_order_ids, owners) = {
+                let mut s = state.write().await;
+                (stop_for_disconnect(&mut s), s.order_owners())
+            };
 
             warn!("WS disconnected: {} — cancelling {} bot orders", disconnect_reason, live_order_ids.len());
             let now = std::time::Instant::now();
@@ -424,7 +442,7 @@ pub fn spawn(
                 disconnect_alerted = true;
             }
 
-            cancel_after_disconnect(&*executor, &state, &alerter, &live_order_ids).await;
+            cancel_after_disconnect(&*executor, &state, &alerter, &live_order_ids, &owners).await;
 
             // Back to a short delay only after a connection that stayed up.
             backoff_ms = next_backoff_ms(backoff_ms, connected_at.elapsed());
@@ -506,21 +524,27 @@ fn stop_for_disconnect(s: &mut AppState) -> Vec<String> {
         .collect()
 }
 
-/// The disconnect's bulk cancel of `requested` (from [`stop_for_disconnect`]).
+/// The disconnect's bulk cancel of `requested` (from [`stop_for_disconnect`]),
+/// with `owners` read in the same step (`AppState::order_owners`). An order
+/// any try finds filled stops its leg (`placer::pause_for_fills`) before the
+/// reset, which would free that leg like one whose order was cancelled.
 async fn cancel_after_disconnect<A: OrderApi>(
     api: &A,
     state: &RwLock<AppState>,
     alerter: &Alerter,
     requested: &[String],
+    owners: &HashMap<String, String>,
 ) {
     // Retry up to 3 times — only orders confirmed gone are reset. Resetting one
     // that is still open would let the bot place a second order beside it.
     let mut remaining = requested.to_vec();
+    let mut filled = Vec::new();
     let mut answered = false;
     for attempt in 1u32..=3 {
         match api.cancel_many(&remaining).await {
-            Ok(open) => {
+            Ok(Bulk { open, filled: found }) => {
                 answered = true;
+                filled.extend(found);
                 remaining = open;
                 if remaining.is_empty() {
                     break;
@@ -534,6 +558,7 @@ async fn cancel_after_disconnect<A: OrderApi>(
         }
     }
 
+    placer::pause_for_fills(state, alerter, &filled, owners).await;
     if answered {
         let resolved = {
             let mut s = state.write().await;
@@ -1310,7 +1335,7 @@ mod book_message_tests {
         assert!(requested.is_empty(), "the leg is still placing");
         reply.notify_one(); // lands during the bulk cancel
         tokio::time::sleep(Duration::from_millis(60)).await;
-        cancel_after_disconnect(&*api, &e.state, &e.alerter, &requested).await;
+        cancel_after_disconnect(&*api, &e.state, &e.alerter, &requested, &HashMap::new()).await;
         assert_eq!(*api.cancelled.lock().unwrap(), vec!["0xorder".to_string()], "left resting, unwatched");
         assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle), "freed once confirmed");
     }
@@ -1360,7 +1385,7 @@ mod book_message_tests {
         async fn open_orders(&self, t: &str) -> eyre::Result<Vec<String>> {
             self.0.open_orders(t).await
         }
-        async fn cancel_many(&self, _: &[String]) -> eyre::Result<Vec<String>> {
+        async fn cancel_many(&self, _: &[String]) -> eyre::Result<Bulk> {
             Err(eyre::eyre!("Internal: error sending request"))
         }
     }
@@ -1376,7 +1401,7 @@ mod book_message_tests {
         let api = NoBulkAnswer(Arc::clone(&fake));
         let requested = stop_for_disconnect(&mut *e.state.write().await);
         assert_eq!(requested, vec!["o1".to_string()]);
-        cancel_after_disconnect(&api, &e.state, &e.alerter, &requested).await;
+        cancel_after_disconnect(&api, &e.state, &e.alerter, &requested, &HashMap::new()).await;
         let held = e.state.read().await.order_status.get("a").cloned();
         assert!(matches!(&held, Some(OrderStatus::Cancelling { order_id, .. }) if order_id == "o1"), "{held:?}");
         // The timer, once the retry period has passed, with the feed still down.
@@ -1398,7 +1423,7 @@ mod book_message_tests {
     async fn a_disconnect_cancel_that_is_answered_frees_the_leg() {
         let (e, api, _) = live_with_depth(vec![protected_leg()]).await;
         let requested = stop_for_disconnect(&mut *e.state.write().await);
-        cancel_after_disconnect(&*api, &e.state, &e.alerter, &requested).await;
+        cancel_after_disconnect(&*api, &e.state, &e.alerter, &requested, &HashMap::new()).await;
         assert_eq!(*api.bulk_cancelled.lock().unwrap(), vec!["o1".to_string()]);
         let mut s = e.state.write().await;
         assert_eq!(s.order_status.get("a"), Some(&OrderStatus::Idle));
@@ -1408,8 +1433,11 @@ mod book_message_tests {
     /// The feed drops: stop placing and run the disconnect's bulk cancel of
     /// every order the legs hold, as the feed task does.
     async fn disconnect(e: &Env, api: &impl OrderApi) {
-        let requested = stop_for_disconnect(&mut *e.state.write().await);
-        cancel_after_disconnect(api, &e.state, &e.alerter, &requested).await;
+        let (requested, owners) = {
+            let mut s = e.state.write().await;
+            (stop_for_disconnect(&mut s), s.order_owners())
+        };
+        cancel_after_disconnect(api, &e.state, &e.alerter, &requested, &owners).await;
     }
 
     /// The leg's order filled, and the feed drops before the 30 s order check
@@ -1533,7 +1561,7 @@ mod book_message_tests {
     async fn a_reconnect_while_a_post_is_out_sends_no_second_buy() {
         let (e, api, n, reply) = first_buy_out(vec![protected_leg()]).await;
         let requested = stop_for_disconnect(&mut *e.state.write().await);
-        cancel_after_disconnect(&*api, &e.state, &e.alerter, &requested).await;
+        cancel_after_disconnect(&*api, &e.state, &e.alerter, &requested, &HashMap::new()).await;
         e.state.write().await.feed_down = false; // reconnected
         send(&e, &api, &n, json!([book_msg(dec!(0.30), dec!(600))])).await;
         assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.28)], "a second BUY went out beside the first");
