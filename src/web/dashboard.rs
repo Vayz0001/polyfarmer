@@ -327,7 +327,9 @@ fn with_pair_wait(mut row: LegRow, wait: Option<PairWait>) -> LegRow {
 /// Shares behind a leg's USD size, as the engine would compute them
 /// (`Executor::shares_from_usd`: size / price, 2dp). Uses the live order's
 /// price when there is one; otherwise estimates the next bid from the book
-/// (best bid − distance, snapped down to a tick) and prefixes "~".
+/// (best bid − distance, snapped down to a tick) and prefixes "~". `None`
+/// (no count shown) without a usable price or when the size is too large to
+/// divide by it.
 fn shares_label(c: &MarketConfig, live_price: Option<Decimal>, best_bid: Option<Decimal>) -> Option<String> {
     let (price, estimated) = match (live_price, best_bid) {
         (Some(p), _) => (p, false),
@@ -337,7 +339,7 @@ fn shares_label(c: &MarketConfig, live_price: Option<Decimal>, best_bid: Option<
     if price <= dec!(0) {
         return None;
     }
-    let shares = (c.order_size / price).round_dp(0);
+    let shares = c.order_size.checked_div(price)?.round_dp(0);
     Some(format!("{}{shares} shares", if estimated { "~" } else { "" }))
 }
 
@@ -898,6 +900,10 @@ mod tests {
         let row = leg_row(&c, 0, None, Some(&top), Some(dec!(4)), &HashMap::new());
         assert_eq!((row.status_label, row.shares), ("Paused", None));
         assert_eq!(shares_label(&c, Some(dec!(0.10)), None), None);
+        // A size that still divides keeps its count.
+        let fits = MarketConfig { order_size: Decimal::from_i128_with_scale(10_i128.pow(27), 0), ..c };
+        let row = leg_row(&fits, 0, None, Some(&top), Some(dec!(4)), &HashMap::new());
+        assert_eq!(row.shares.as_deref(), Some("~10000000000000000000000000000 shares"));
     }
 
     #[test]
