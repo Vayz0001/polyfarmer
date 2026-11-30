@@ -23,6 +23,7 @@ use tokio::sync::RwLock;
 use tower_sessions::Session;
 
 use crate::cache::TtlCache;
+use crate::engine::alerts::Alerter;
 use crate::engine::executor::Executor;
 use crate::engine::placer::{Fate, OrderApi};
 use crate::engine::ws_manager::AppState;
@@ -1969,18 +1970,32 @@ async fn reply(state: &WebState, session: &Session, view: &str, flash: Option<St
 }
 
 /// Cancel `order_id`, which leg `id` holds as `Cancelling` (claimed by
-/// `placer::settle_unplaced`), and return the leg to Idle once confirmed off
-/// the book, if it still holds that cancel. Unconfirmed cancels stay
-/// `Cancelling`; the engine's 30s timer retries them (`placer::confirm_stuck_cancel`).
+/// `placer::settle_unplaced`), with the running engine's executor and
+/// alerter ([`settle_claimed`]). Nothing while the engine isn't running.
 async fn cancel_claimed(state: &WebState, id: &str, order_id: &str) {
-    if let Some((executor, _)) = state.engine_handle.get().await {
-        let confirmed = matches!(executor.cancel_order_verified(order_id).await, Ok(Fate::Gone | Fate::Filled));
-        if confirmed {
-            let mut s = state.engine.write().await;
-            if matches!(s.order_status.get(id), Some(OrderStatus::Cancelling { order_id: oid, .. }) if *oid == order_id)
-            {
-                s.order_status.insert(id.to_string(), OrderStatus::Idle);
-            }
+    let (Some((executor, _)), Some(alerter)) = (state.engine_handle.get().await, state.engine_handle.alerter().await)
+    else {
+        return;
+    };
+    settle_claimed(&state.engine, (&*executor, &alerter), id, order_id).await;
+}
+
+/// The cancel of a claimed order (see [`cancel_claimed`]), against any
+/// [`OrderApi`] so tests can stand in for Polymarket: the leg returns to Idle
+/// once its order is confirmed off the book, if it still holds that cancel.
+/// Unconfirmed cancels stay `Cancelling`; the engine's 30s timer retries them
+/// (`placer::confirm_stuck_cancel`).
+async fn settle_claimed<A: OrderApi>(
+    engine: &RwLock<AppState>,
+    (api, _alerter): (&A, &Alerter),
+    id: &str,
+    order_id: &str,
+) {
+    let confirmed = matches!(api.cancel_verified(order_id).await, Ok(Fate::Gone | Fate::Filled));
+    if confirmed {
+        let mut s = engine.write().await;
+        if matches!(s.order_status.get(id), Some(OrderStatus::Cancelling { order_id: oid, .. }) if *oid == order_id) {
+            s.order_status.insert(id.to_string(), OrderStatus::Idle);
         }
     }
 }
@@ -2009,8 +2024,9 @@ pub async fn remove_market(
         return reply(&state, &session, &form.view, Some(flash.into())).await;
     }
     // Set once at boot and never cleared, so one read serves the whole remove.
-    let handle = state.engine_handle.get().await;
-    match remove_leg(&state.engine, handle.as_ref().map(|(executor, _)| executor.as_ref()), &id).await {
+    let (handle, alerter) = (state.engine_handle.get().await, state.engine_handle.alerter().await);
+    let api = handle.as_ref().zip(alerter.as_deref()).map(|((executor, _), alerter)| (executor.as_ref(), alerter));
+    match remove_leg(&state.engine, api, &id).await {
         Removal::Missing => reply(&state, &session, &form.view, None).await,
         Removal::Kept(flash) => reply(&state, &session, &form.view, Some(flash)).await,
         Removal::Removed { unsubscribe } => {
@@ -2065,8 +2081,8 @@ enum Removal {
 
 /// The remove itself (see [`remove_market`]), against any [`OrderApi`] so
 /// tests can stand in for Polymarket. `api` is `None` while the engine isn't
-/// running.
-async fn remove_leg<A: OrderApi>(engine: &RwLock<AppState>, api: Option<&A>, id: &str) -> Removal {
+/// running; with it comes the engine's alerter.
+async fn remove_leg<A: OrderApi>(engine: &RwLock<AppState>, api: Option<(&A, &Alerter)>, id: &str) -> Removal {
     // 1. Pause in memory and take the leg's order, if any.
     let order_id = {
         let mut s = engine.write().await;
@@ -2111,7 +2127,7 @@ async fn remove_leg<A: OrderApi>(engine: &RwLock<AppState>, api: Option<&A>, id:
     // 2. Cancel it and confirm it is off the book.
     if let Some(order_id) = &order_id {
         let confirmed = match api {
-            Some(api) => api.cancel_verified(order_id).await,
+            Some((api, _)) => api.cancel_verified(order_id).await,
             None => Err(eyre::eyre!("the engine is not running")),
         };
         let off_book = |fate| if fate == Fate::Open { Err(eyre::eyre!("it is still live")) } else { Ok(()) };
@@ -2129,11 +2145,17 @@ async fn remove_leg<A: OrderApi>(engine: &RwLock<AppState>, api: Option<&A>, id:
     }
 
     // 3. Remove the leg, if it is still paused with no order.
-    let mut s = engine.write().await;
-    if let Some(order_id) = &order_id {
+    finish_remove(&mut *engine.write().await, id, order_id.as_deref())
+}
+
+/// The last step of a remove, under the engine's write lock, once the leg's
+/// order (`order_id`, if it held one) is confirmed off the book: free the leg
+/// of that order, then delete it if it is still paused with no order.
+fn finish_remove(s: &mut AppState, id: &str, order_id: Option<&str>) -> Removal {
+    if let Some(order_id) = order_id {
         // Only if the leg still holds that cancel: the state may have moved on
         // while it ran, and a newer order must not be overwritten.
-        crate::engine::placer::free_if_cancelling(&mut s, id, order_id);
+        crate::engine::placer::free_if_cancelling(s, id, order_id);
     }
     let Some(leg) = s.configs.iter().find(|c| c.id == id) else {
         return Removal::Missing;
@@ -2149,7 +2171,7 @@ async fn remove_leg<A: OrderApi>(engine: &RwLock<AppState>, api: Option<&A>, id:
     // Here, after the leg's own order is cancelled and under the lock that
     // deletes it: the market's other legs may have been removed while that
     // cancel ran.
-    if let Some(kept) = keep_for_order_check(&mut s, id) {
+    if let Some(kept) = keep_for_order_check(s, id) {
         return kept;
     }
     let removed: Vec<_> = s.configs.iter().filter(|c| c.id == id).cloned().collect();
@@ -2164,13 +2186,12 @@ async fn remove_leg<A: OrderApi>(engine: &RwLock<AppState>, api: Option<&A>, id:
         .map(|c| c.token_id.clone())
         .filter(|tid| !s.configs.iter().any(|c| &c.token_id == tid))
         .collect();
-    if let Err(e) = save_configs(&mut s) {
+    if let Err(e) = save_configs(s) {
         // Keep it (paused, no order) rather than lose it from the file.
         for c in &removed {
             s.order_status.insert(c.id.clone(), OrderStatus::Idle);
         }
         s.configs.extend(removed);
-        drop(s);
         tracing::error!("Failed to save markets.json after remove: {}", e);
         return Removal::Kept(format!("Its order was cancelled, but saving failed: {e}"));
     }
@@ -2983,8 +3004,8 @@ mod tests {
             let (fake, gate) = slow_cancel();
             let remove = tokio::spawn({
                 let state = Arc::clone(&e.state);
-                let fake = Arc::clone(&fake);
-                async move { remove_leg(&state, Some(fake.as_ref()), "a").await }
+                let (fake, alerter) = (Arc::clone(&fake), Arc::clone(&e.alerter));
+                async move { remove_leg(&state, Some((fake.as_ref(), &*alerter)), "a").await }
             });
             cancel_sent(&fake, "old").await;
             {
@@ -3017,8 +3038,8 @@ mod tests {
             let (fake, gate) = slow_cancel();
             let remove = tokio::spawn({
                 let state = Arc::clone(&e.state);
-                let fake = Arc::clone(&fake);
-                async move { remove_leg(&state, Some(fake.as_ref()), "a").await }
+                let (fake, alerter) = (Arc::clone(&fake), Arc::clone(&e.alerter));
+                async move { remove_leg(&state, Some((fake.as_ref(), &*alerter)), "a").await }
             });
             cancel_sent(&fake, "old").await;
             {
@@ -3045,7 +3066,7 @@ mod tests {
         async fn removing_a_leg_cancels_its_order_then_deletes_it() {
             let e = leg_with(live("old")).await;
             let fake = Fake::new(dec!(0.01), dec!(0.01));
-            let outcome = remove_leg(&e.state, Some(fake.as_ref()), "a").await;
+            let outcome = remove_leg(&e.state, Some((fake.as_ref(), &*e.alerter)), "a").await;
 
             assert!(
                 matches!(&outcome, Removal::Removed { unsubscribe } if unsubscribe == &[crate::engine::test_support::TOKEN]),
@@ -3065,7 +3086,7 @@ mod tests {
                 leg_with(OrderStatus::Cancelling { order_id: "old".into(), since: std::time::Instant::now() }).await;
             e.state.write().await.configs[0].paused = true;
             let fake = Fake::new(dec!(0.01), dec!(0.01));
-            let outcome = remove_leg(&e.state, Some(fake.as_ref()), "a").await;
+            let outcome = remove_leg(&e.state, Some((fake.as_ref(), &*e.alerter)), "a").await;
 
             assert!(matches!(outcome, Removal::Removed { .. }), "{outcome:?}");
             assert_eq!(*fake.cancelled.lock().unwrap(), vec!["old".to_string()]);
@@ -3080,7 +3101,7 @@ mod tests {
             let e = leg_with(live("old")).await;
             let fake = Fake::new(dec!(0.01), dec!(0.01));
             fake.verify.lock().unwrap().push_back(Err("checking order old timed out after 10s".into()));
-            let outcome = remove_leg(&e.state, Some(fake.as_ref()), "a").await;
+            let outcome = remove_leg(&e.state, Some((fake.as_ref(), &*e.alerter)), "a").await;
 
             assert!(
                 matches!(&outcome, Removal::Kept(flash) if flash.contains("Couldn't cancel its order on Polymarket")),
@@ -3110,7 +3131,7 @@ mod tests {
             }
             let fake = Fake::new(dec!(0.01), dec!(0.01));
             fake.open.lock().unwrap().insert(TOKEN.into(), vec!["0xstray".into()]);
-            let outcome = remove_leg(&e.state, Some(fake.as_ref()), "a").await;
+            let outcome = remove_leg(&e.state, Some((fake.as_ref(), &*e.alerter)), "a").await;
 
             let flash = "leg a's market is waiting on an order check (a placement's answer was unclear), so it was \
                          kept, paused, until the check is done. Remove it again in a moment.";
@@ -3127,7 +3148,7 @@ mod tests {
             crate::engine::placer::reconcile(fake.as_ref(), &e.state, &e.alerter, TOKEN).await;
             assert_eq!(*fake.bulk_cancelled.lock().unwrap(), vec!["0xstray".to_string()], "the check cancels it");
             assert!(e.state.read().await.reconcile_tokens.is_empty());
-            let outcome = remove_leg(&e.state, Some(fake.as_ref()), "a").await;
+            let outcome = remove_leg(&e.state, Some((fake.as_ref(), &*e.alerter)), "a").await;
             assert!(matches!(outcome, Removal::Removed { .. }), "{outcome:?}");
             assert!(e.state.read().await.configs.is_empty());
         }
@@ -3144,7 +3165,7 @@ mod tests {
                 s.reconcile_tokens.insert(TOKEN.into());
             }
             let fake = Fake::new(dec!(0.01), dec!(0.01));
-            let outcome = remove_leg(&e.state, Some(fake.as_ref()), "a").await;
+            let outcome = remove_leg(&e.state, Some((fake.as_ref(), &*e.alerter)), "a").await;
 
             assert!(matches!(&outcome, Removal::Removed { unsubscribe } if unsubscribe.is_empty()), "{outcome:?}");
             let s = e.state.read().await;
@@ -3170,11 +3191,11 @@ mod tests {
             let (fake, gate) = slow_cancel();
             let remove = tokio::spawn({
                 let state = Arc::clone(&e.state);
-                let fake = Arc::clone(&fake);
-                async move { remove_leg(&state, Some(fake.as_ref()), "a").await }
+                let (fake, alerter) = (Arc::clone(&fake), Arc::clone(&e.alerter));
+                async move { remove_leg(&state, Some((fake.as_ref(), &*alerter)), "a").await }
             });
             cancel_sent(&fake, "old").await;
-            let other = remove_leg(&e.state, Some(fake.as_ref()), "b").await;
+            let other = remove_leg(&e.state, Some((fake.as_ref(), &*e.alerter)), "b").await;
             assert!(matches!(other, Removal::Removed { .. }), "a is still on the market: {other:?}");
             gate.notify_one();
             let outcome = remove.await.unwrap();
@@ -3213,7 +3234,8 @@ mod tests {
                 s.order_status.insert("b".into(), OrderStatus::Idle);
                 s.reconcile_tokens.insert(TOKEN.into()); // b's placement came back unclear
             }
-            let other = remove_leg(&e.state, Some(Fake::new(dec!(0.01), dec!(0.01)).as_ref()), "b").await;
+            let other =
+                remove_leg(&e.state, Some((Fake::new(dec!(0.01), dec!(0.01)).as_ref(), &*e.alerter)), "b").await;
             assert!(matches!(other, Removal::Removed { .. }), "a is still on the market: {other:?}");
             let outcome = remove_marked_last_leg_with_its_order(&e).await;
             assert_kept_with_its_order_cancelled(&e, &outcome, "after b");
@@ -3225,7 +3247,7 @@ mod tests {
             let fake = Fake::new(dec!(0.01), dec!(0.01));
             *fake.keeps_book.lock().unwrap() = true;
             fake.open.lock().unwrap().insert(TOKEN.into(), vec!["old".into()]);
-            let outcome = remove_leg(&e.state, Some(fake.as_ref()), "a").await;
+            let outcome = remove_leg(&e.state, Some((fake.as_ref(), &*e.alerter)), "a").await;
             assert_eq!(*fake.cancelled.lock().unwrap(), vec!["old".to_string()], "cancelled at once: {outcome:?}");
             assert!(fake.open.lock().unwrap()[TOKEN].is_empty(), "off the book");
             outcome
@@ -3371,7 +3393,7 @@ mod tests {
         async fn a_leg_removed_while_its_post_is_out_keeps_its_order_tracked() {
             let (e, _state, api) = farming_a();
             let reply = placed_with_the_reply_held(&e, &api).await;
-            let outcome = remove_leg(&e.state, Some(api.as_ref()), "a").await;
+            let outcome = remove_leg(&e.state, Some((api.as_ref(), &*e.alerter)), "a").await;
             assert!(matches!(&outcome, Removal::Kept(flash) if flash.contains("on its way")), "{outcome:?}");
             assert!(crate::storage::load_markets(&e.dir.join("markets.json")).unwrap()[0].paused, "saved paused");
             api.verify.lock().unwrap().push_back(Ok(false)); // the first cancel isn't confirmed
@@ -3383,7 +3405,7 @@ mod tests {
                 "{held:?}"
             );
             assert!(placer::confirm_stuck_cancel(&*api, &e.state, &e.alerter, "a", "0xorder-1").await);
-            let outcome = remove_leg(&e.state, Some(api.as_ref()), "a").await;
+            let outcome = remove_leg(&e.state, Some((api.as_ref(), &*e.alerter)), "a").await;
             assert!(matches!(outcome, Removal::Removed { .. }), "{outcome:?}");
         }
 
@@ -3399,8 +3421,8 @@ mod tests {
             api.verify.lock().unwrap().push_back(Ok(false)); // its cancel isn't confirmed yet
             let held = e.state.write().await;
             let remove = tokio::spawn({
-                let (state, api) = (Arc::clone(&e.state), Arc::clone(&api));
-                async move { remove_leg(&state, Some(api.as_ref()), "a").await }
+                let (state, api, alerter) = (Arc::clone(&e.state), Arc::clone(&api), Arc::clone(&e.alerter));
+                async move { remove_leg(&state, Some((api.as_ref(), &*alerter)), "a").await }
             });
             tokio::time::sleep(Duration::from_millis(10)).await; // the Remove waits for the lock first
             reply.notify_one(); // then the answer, which lands right after the Remove's first step
@@ -3479,7 +3501,7 @@ mod tests {
         /// The tokens a Remove of leg `id` (no order) asks the feed to drop.
         async fn remove(e: &Env, id: &str) -> Vec<String> {
             let fake = Fake::new(dec!(0.01), dec!(0.01));
-            match remove_leg(&e.state, Some(fake.as_ref()), id).await {
+            match remove_leg(&e.state, Some((fake.as_ref(), &*e.alerter)), id).await {
                 Removal::Removed { unsubscribe } => unsubscribe,
                 other => panic!("{other:?}"),
             }
