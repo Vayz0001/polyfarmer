@@ -1251,6 +1251,25 @@ mod shutdown_tests {
         }
     }
 
+    /// An order that lands during the wait is cancelled by id before the sweep
+    /// lists anything. A listing that never answers uses up the sweep's time:
+    /// cancelled only after the listings, the order would rest after exit.
+    #[tokio::test(start_paused = true)]
+    async fn an_order_that_lands_during_the_wait_is_cancelled_before_a_stalled_listing() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let (api, take) = a_post_out(&e).await;
+        *api.list_gate.lock().unwrap() = Some(Arc::new(Notify::new())); // listings never answer
+        let started = Instant::now();
+        let shutdown = shut_down(&e, &api);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        take.notify_one(); // a's order lands during the wait
+        tokio::time::timeout(Duration::from_secs(60), shutdown).await.expect("inside the stop timeout").unwrap();
+        assert!(started.elapsed() < Duration::from_secs(60), "took {:?}", started.elapsed());
+        assert_eq!(*api.bulk_cancelled.lock().unwrap(), vec!["0xorder-1".to_string()], "the order that landed rests");
+        assert!(api.open.lock().unwrap().get(TOKEN).is_none_or(|ids| ids.is_empty()));
+        assert!(alerts(&e).contains("Shutdown couldn't confirm all orders are gone (no answer)"));
+    }
+
     /// Unchanged: with no placement call out shutdown doesn't wait, and one
     /// that ends within 5 s is waited for as before. The orders tracked are
     /// cancelled, then the sweep cancels any other order on the market, and
