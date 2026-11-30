@@ -545,25 +545,30 @@ pub async fn cancel_orders_for_tokens<A: OrderApi>(
         info!("cancel_orders_for_tokens: no tracked tokens, skipping");
         return Ok(());
     }
-    // `maybe_open` is cancelled by id while the markets are listed, neither
-    // waiting for the other: slow listings, or a slow answer to that cancel,
-    // could otherwise use up the caller's time limit before the one cancel
-    // below. What it confirms gone isn't sent again; the rest is.
-    let mut gone = gone.to_vec();
+    // `maybe_open` is cancelled by id while the markets are listed, and what
+    // the listings show is cancelled as soon as they are done, whatever that
+    // first cancel's answer: slow listings or a slow answer could otherwise
+    // use up the caller's time limit before the other cancel is sent. An id
+    // in the cancel by id is left out of the other, so no id is in two calls
+    // at once; those it doesn't confirm get one more cancel once it answers.
     let by_id: Vec<String> = maybe_open.iter().filter(|id| !gone.contains(id)).cloned().collect();
     let cancel_by_id = async {
         if by_id.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        match api.cancel_many(&by_id).await {
-            Ok(open) => by_id.iter().filter(|id| !open.contains(id)).cloned().collect(),
+        let unconfirmed: Vec<String> = match api.cancel_many(&by_id).await {
+            Ok(open) => by_id.iter().filter(|id| open.contains(id)).cloned().collect(),
             Err(e) => {
                 warn!("cancel_orders_for_tokens: cancelling {} order(s) by id failed: {e}", by_id.len());
-                Vec::new()
+                by_id.clone()
             }
+        };
+        if unconfirmed.is_empty() {
+            return Ok(Vec::new());
         }
+        api.cancel_many(&unconfirmed).await
     };
-    let list = async {
+    let list_and_cancel = async {
         info!("cancel_orders_for_tokens: checking {} tokens for open orders", token_ids.len());
         let mut listings = Vec::with_capacity(token_ids.len());
         for token_id in token_ids {
@@ -576,26 +581,20 @@ pub async fn cancel_orders_for_tokens<A: OrderApi>(
             }
             listings.push(listing);
         }
-        listings
+        // Cancel what was found, then fail if any market couldn't be listed:
+        // its old orders may still be resting, and trading beside them is what
+        // this check exists to prevent. The caller retries the whole start.
+        let (mut listed, unlisted) = gather_listings(listings);
+        listed.retain(|id| !gone.contains(id) && !by_id.contains(id));
+        (api.cancel_many(&listed).await, unlisted)
     };
-    let (confirmed, listings) = tokio::join!(cancel_by_id, list);
-    gone.extend(confirmed);
-    // Cancel what was found, then fail if any market couldn't be listed:
-    // its old orders may still be resting, and trading beside them is what
-    // this check exists to prevent. The caller retries the whole start.
-    let (mut all_ids, unlisted) = gather_listings(listings);
-    for id in maybe_open {
-        if !all_ids.contains(id) {
-            all_ids.push(id.clone());
-        }
-    }
-    all_ids.retain(|id| !gone.contains(id));
-    let open = api.cancel_many(&all_ids).await?;
+    let (by_id_open, (listed_open, unlisted)) = tokio::join!(cancel_by_id, list_and_cancel);
+    let open = listed_open?.len() + by_id_open?.len();
     if unlisted > 0 {
         return Err(eyre::eyre!("could not list the open orders of {unlisted} market(s)"));
     }
-    if !open.is_empty() {
-        return Err(eyre::eyre!("{} open order(s) could not be cancelled", open.len()));
+    if open > 0 {
+        return Err(eyre::eyre!("{open} open order(s) could not be cancelled"));
     }
     Ok(())
 }
