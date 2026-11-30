@@ -2095,9 +2095,6 @@ async fn remove_leg<A: OrderApi>(engine: &RwLock<AppState>, api: Option<&A>, id:
                 }
             });
         }
-        if let Some(kept) = keep_for_order_check(&mut s, id) {
-            return kept;
-        }
         match (s.order_status.get(id), api) {
             // Already being cancelled (say, by a pause whose cancel is unconfirmed).
             (Some(OrderStatus::Cancelling { order_id, .. }), _) => Some(order_id.clone()),
@@ -2148,8 +2145,9 @@ async fn remove_leg<A: OrderApi>(engine: &RwLock<AppState>, api: Option<&A>, id:
             leg.label
         ));
     }
-    // Again under this lock: the market's other legs may have been removed
-    // while the cancel ran.
+    // Here, after the leg's own order is cancelled and under the lock that
+    // deletes it: the market's other legs may have been removed while that
+    // cancel ran.
     if let Some(kept) = keep_for_order_check(&mut s, id) {
         return kept;
     }
