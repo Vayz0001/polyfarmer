@@ -3214,6 +3214,36 @@ mod tests {
             let outcome = remove_leg(&e.state, Some(api.as_ref()), "a").await;
             assert!(matches!(outcome, Removal::Removed { .. }), "{outcome:?}");
         }
+
+        /// The same Remove, with a's BUY answered just after the Remove has
+        /// paused a and called its placement off: the order that lands is
+        /// being cancelled when the Remove looks again. a is kept all the
+        /// same, and its pause is saved, so a restart doesn't bring it back
+        /// active.
+        #[tokio::test(start_paused = true)]
+        async fn a_leg_removed_while_its_post_is_answered_is_kept_paused_and_saved() {
+            let (e, _state, api) = farming_a();
+            let reply = placed_with_the_reply_held(&e, &api).await;
+            api.verify.lock().unwrap().push_back(Ok(false)); // its cancel isn't confirmed yet
+            let held = e.state.write().await;
+            let remove = tokio::spawn({
+                let (state, api) = (Arc::clone(&e.state), Arc::clone(&api));
+                async move { remove_leg(&state, Some(api.as_ref()), "a").await }
+            });
+            tokio::time::sleep(Duration::from_millis(10)).await; // the Remove waits for the lock first
+            reply.notify_one(); // then the answer, which lands right after the Remove's first step
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            drop(held);
+            let outcome = remove.await.unwrap();
+            let saved = crate::storage::load_markets(&e.dir.join("markets.json")).unwrap();
+            assert!(saved[0].paused, "kept, but saved active: {outcome:?}");
+            assert!(matches!(&outcome, Removal::Kept(flash) if flash.contains("on its way")), "{outcome:?}");
+            let s = e.state.read().await;
+            assert!(s.configs[0].paused);
+            assert!(
+                matches!(s.order_status.get("a"), Some(OrderStatus::Cancelling { order_id, .. }) if order_id == "0xorder-1")
+            );
+        }
     }
 
     /// The feed's subscriptions follow the legs as Remove and Start change

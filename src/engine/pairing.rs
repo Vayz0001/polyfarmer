@@ -1307,6 +1307,39 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// No's BUY is out when both legs are paused: its placement is called off
+    /// (its order is cancelled when it lands). The depth under No then goes,
+    /// and both are resumed before No's BUY is answered. No's placement won't
+    /// stay up, and No could not place now: Yes must not go up on its strength,
+    /// whichever leg comes first.
+    #[test]
+    fn a_side_whose_placement_was_called_off_does_not_let_the_other_go_up() {
+        let mut wrong = Vec::new();
+        for flip in [false, true] {
+            let mut s = state(dec!(100), dec!(100));
+            if flip {
+                s.configs.reverse();
+            }
+            let now = Instant::now();
+            placer::begin_place(&mut s, "n", dec!(0.03), now).expect("No's slot claimed");
+            for id in ["y", "n"] {
+                cfg(&mut s, id).paused = true; // Pause both, as the dashboard does
+                placer::settle_unplaced(&mut s, id);
+            }
+            s.books.insert("NO".into(), book(dec!(0.04), dec!(0.05), dec!(0)));
+            for id in ["y", "n"] {
+                cfg(&mut s, id).paused = false; // Resume both
+            }
+            let d = all(&mut s, now);
+            claim(&mut s, &d, now);
+            let y = status_of(&s, "y");
+            if y != OrderStatus::Idle || action_of(&d, "y") != QuoteAction::Hold {
+                wrong.push(format!("flip {flip}: Yes decided {:?}, now {y:?}", action_of(&d, "y")));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// A live side is up alone from the pass in which the other side's order
     /// starts coming down: its grace period runs from then, and its back-off
     /// isn't cleared as if both were up together, whichever leg comes first.
