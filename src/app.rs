@@ -3,7 +3,7 @@
 
 use crate::config::Config;
 use crate::engine::alerts::Alerter;
-use crate::engine::executor::Executor;
+use crate::engine::executor::{cancel_orders_for_tokens, Executor};
 use crate::engine::placer::OrderApi;
 use crate::engine::ws_manager::AppState;
 use crate::engine::{heartbeat, pairing, placer, runner, ws_manager};
@@ -221,7 +221,7 @@ pub async fn run() -> Result<()> {
 
         // ── Startup safety: cancel any open orders on tracked markets ─────────
         let startup_tokens: Vec<String> = state.read().await.farmed_tokens();
-        if let Err(e) = executor.cancel_orders_for_tokens(&startup_tokens).await {
+        if let Err(e) = cancel_orders_for_tokens(&*executor, &startup_tokens).await {
             error!("Startup cancel failed — refusing to trade with potentially open orders: {}", e);
             if !failure_alerted {
                 alerter.error(
@@ -309,12 +309,20 @@ pub async fn run() -> Result<()> {
     shutdown.wait().await;
     info!("Shutdown signal received — cancelling bot orders...");
     alerter.warn("Bot shutting down — cancelling open orders");
+    shut_down(&state, &*executor, &alerter, &stop_tx).await;
+    info!("Shutdown complete");
+    Ok(())
+}
 
+/// The shutdown sequence once the signal is in: refuse new placements, stop
+/// the engine's tasks, let placements in flight land, cancel every order
+/// tracked, then sweep every farmed market for any order left.
+async fn shut_down<A: OrderApi>(state: &RwLock<AppState>, api: &A, alerter: &Alerter, stop_tx: &watch::Sender<bool>) {
     // 1. Refuse new placements, then stop the engine's tasks.
     state.write().await.stopping = true;
     let _ = stop_tx.send(true);
     // 2. Let placements already in flight land, so they're cancelled below.
-    let still_placing = settle_placements(&state, SHUTDOWN_SETTLE).await;
+    let still_placing = settle_placements(state, SHUTDOWN_SETTLE).await;
     if still_placing > 0 {
         warn!("Shutdown: {still_placing} placement(s) still in flight — the final sweep catches them if they land");
     }
@@ -331,7 +339,7 @@ pub async fn run() -> Result<()> {
             })
             .collect()
     };
-    match tokio::time::timeout(SHUTDOWN_CANCEL_LIMIT, executor.cancel_orders(&live_order_ids)).await {
+    match tokio::time::timeout(SHUTDOWN_CANCEL_LIMIT, api.cancel_many(&live_order_ids)).await {
         Ok(Ok(open)) if open.is_empty() => {}
         Ok(Ok(open)) => {
             error!("Shutdown: {} order(s) could not be cancelled: {:?}", open.len(), open);
@@ -347,7 +355,7 @@ pub async fn run() -> Result<()> {
     // 4. Sweep every farmed market for any open order the list above missed:
     //    one that landed after it, or an orphan. Same check as at startup.
     let tokens: Vec<String> = state.read().await.farmed_tokens();
-    match tokio::time::timeout(SHUTDOWN_CANCEL_LIMIT, executor.cancel_orders_for_tokens(&tokens)).await {
+    match tokio::time::timeout(SHUTDOWN_CANCEL_LIMIT, cancel_orders_for_tokens(api, &tokens)).await {
         Ok(Ok(())) => info!("Shutdown sweep: no open orders left on farmed markets"),
         Ok(Err(e)) => {
             error!("Shutdown sweep failed: {e}");
@@ -358,9 +366,6 @@ pub async fn run() -> Result<()> {
             alerter.error("Shutdown couldn't confirm all orders are gone (no answer) — check Polymarket.");
         }
     }
-
-    info!("Shutdown complete");
-    Ok(())
 }
 
 // ── Boot helpers ────────────────────────────────────────────────────────────

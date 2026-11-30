@@ -15,6 +15,8 @@ use std::str::FromStr;
 use std::time::Duration;
 use tracing::{error, info, warn};
 
+use crate::engine::placer::OrderApi;
+
 const CLOB_URL: &str = "https://clob.polymarket.com";
 const POLYGON_CHAIN_ID: u64 = 137;
 const TERMINAL_CURSOR: &str = "LTE="; // base64("-1") — signals end of pagination
@@ -377,39 +379,6 @@ impl Executor {
         Ok(ids)
     }
 
-    /// On startup: fetch and cancel any open orders on the given token_ids.
-    /// Only touches bot-tracked tokens — manual orders on other markets are untouched.
-    pub async fn cancel_orders_for_tokens(&self, token_ids: &[String]) -> Result<()> {
-        if token_ids.is_empty() {
-            info!("cancel_orders_for_tokens: no tracked tokens, skipping");
-            return Ok(());
-        }
-        info!("cancel_orders_for_tokens: checking {} tokens for open orders", token_ids.len());
-        let mut listings = Vec::with_capacity(token_ids.len());
-        for token_id in token_ids {
-            let listing = self.fetch_open_order_ids(token_id).await;
-            match &listing {
-                Ok(ids) => info!("  token {}...: {} open orders", token_id.get(..8).unwrap_or(token_id), ids.len()),
-                Err(e) => {
-                    error!("Failed to fetch orders for token {}...: {}", token_id.get(..8).unwrap_or(token_id), e)
-                }
-            }
-            listings.push(listing);
-        }
-        // Cancel what was found, then fail if any market couldn't be listed:
-        // its old orders may still be resting, and trading beside them is what
-        // this check exists to prevent. The caller retries the whole start.
-        let (all_ids, unlisted) = gather_listings(listings);
-        let open = self.cancel_orders(&all_ids).await?;
-        if unlisted > 0 {
-            return Err(eyre::eyre!("could not list the open orders of {unlisted} market(s)"));
-        }
-        if !open.is_empty() {
-            return Err(eyre::eyre!("{} open order(s) could not be cancelled", open.len()));
-        }
-        Ok(())
-    }
-
     /// Connectivity + auth health check.
     /// Calls GET /api-keys (L2-authenticated) every 5s.
     /// This verifies both network reachability and that our credentials are still valid.
@@ -557,6 +526,40 @@ fn next_page(cursor: &str, pages: usize) -> Result<Option<String>> {
         return Err(eyre::eyre!("open orders still not exhausted after {MAX_ORDER_PAGES} pages"));
     }
     Ok(Some(cursor.to_string()))
+}
+
+/// On startup: fetch and cancel any open orders on the given token_ids.
+/// Only touches bot-tracked tokens — manual orders on other markets are untouched.
+/// Through [`OrderApi`], so the shutdown sweep runs against the test fake too.
+pub async fn cancel_orders_for_tokens<A: OrderApi>(api: &A, token_ids: &[String]) -> Result<()> {
+    if token_ids.is_empty() {
+        info!("cancel_orders_for_tokens: no tracked tokens, skipping");
+        return Ok(());
+    }
+    info!("cancel_orders_for_tokens: checking {} tokens for open orders", token_ids.len());
+    let mut listings = Vec::with_capacity(token_ids.len());
+    for token_id in token_ids {
+        let listing = api.open_orders(token_id).await;
+        match &listing {
+            Ok(ids) => info!("  token {}...: {} open orders", token_id.get(..8).unwrap_or(token_id), ids.len()),
+            Err(e) => {
+                error!("Failed to fetch orders for token {}...: {}", token_id.get(..8).unwrap_or(token_id), e)
+            }
+        }
+        listings.push(listing);
+    }
+    // Cancel what was found, then fail if any market couldn't be listed:
+    // its old orders may still be resting, and trading beside them is what
+    // this check exists to prevent. The caller retries the whole start.
+    let (all_ids, unlisted) = gather_listings(listings);
+    let open = api.cancel_many(&all_ids).await?;
+    if unlisted > 0 {
+        return Err(eyre::eyre!("could not list the open orders of {unlisted} market(s)"));
+    }
+    if !open.is_empty() {
+        return Err(eyre::eyre!("{} open order(s) could not be cancelled", open.len()));
+    }
+    Ok(())
 }
 
 /// All order IDs found across the markets' listings, and how many markets
