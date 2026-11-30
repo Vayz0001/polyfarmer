@@ -790,7 +790,7 @@ mod tests {
         for other in
             [OrderStatus::Placing { price: dec!(0.03) }, OrderStatus::Live { order_id: "o".into(), price: dec!(0.03) }]
         {
-            let mut s = state(dec!(100), dec!(0));
+            let mut s = state(dec!(100), dec!(100));
             s.order_status.insert("n".into(), other.clone());
             let d = all(&mut s, Instant::now());
             assert!(matches!(action_of(&d, "y"), QuoteAction::Place { .. }), "{other:?}");
@@ -1106,7 +1106,7 @@ mod tests {
 
     #[test]
     fn the_other_side_going_live_stops_the_clock() {
-        let mut s = state(dec!(100), dec!(0));
+        let mut s = state(dec!(100), dec!(100));
         live(&mut s, "y", dec!(0.94));
         let t0 = Instant::now();
         all(&mut s, t0);
