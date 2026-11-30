@@ -1874,13 +1874,13 @@ pub async fn edit_submit(
 
     let values = EditValues { order_size, distance, min_depth, max_volatility, expires_at, new_benchmark };
     let committed = commit_edit(&mut *state.engine.write().await, &id, &leg, &values);
-    let requote_order = match committed {
-        Ok(requote) => requote,
+    let claimed = match committed {
+        Ok(claimed) => claimed,
         Err(e) => return fail(e).await,
     };
 
-    if requote_order.is_some() {
-        cancel_leg_order(&state, &id).await;
+    if let Some(order_id) = claimed {
+        cancel_claimed(&state, &id, &order_id).await;
     }
     state.quote_nudge.notify_one();
 
@@ -1904,9 +1904,11 @@ const EDIT_STALE: &str = "This leg changed while you were editing — reload and
 
 /// The commit of an Edit, under the engine's write lock: apply `v` to leg `id`,
 /// validate and save, or change nothing and say why. `snapshot` is the leg as
-/// the Edit read it before the lock. `Some(())` when the order's size or
-/// distance changed, so the leg's order must be settled.
-fn commit_edit(s: &mut AppState, id: &str, snapshot: &MarketConfig, v: &EditValues) -> Result<Option<()>, String> {
+/// the Edit read it before the lock. When the order's size or distance
+/// changed, the leg's order is settled under the same lock
+/// (`placer::settle_unplaced`), so no order with the old values is sent once
+/// the new ones are saved: `Some` is a live order it claimed for cancelling.
+fn commit_edit(s: &mut AppState, id: &str, snapshot: &MarketConfig, v: &EditValues) -> Result<Option<String>, String> {
     let Some(cfg) = s.configs.iter_mut().find(|c| c.id == id) else {
         return Err("This market leg no longer exists.".into());
     };
@@ -1933,16 +1935,15 @@ fn commit_edit(s: &mut AppState, id: &str, snapshot: &MarketConfig, v: &EditValu
         return Err(e);
     }
     let quote_changed = old.order_size != v.order_size || old.distance != v.distance;
-    // Size or distance changed: settle whatever the leg holds once saved — a
-    // live order, or one still being placed with the old settings.
-    let requote = quote_changed.then_some(());
     if let Err(e) = save_configs(s) {
         if let Some(cfg) = s.configs.iter_mut().find(|c| c.id == id) {
             *cfg = old;
         }
         return Err(format!("Failed to save markets.json: {e}"));
     }
-    Ok(requote)
+    // Size or distance changed: settle whatever the leg holds once saved — a
+    // live order, or one still being placed with the old settings.
+    Ok(if quote_changed { crate::engine::placer::settle_unplaced(s, id) } else { None })
 }
 
 // ── Remove / pause / resume ─────────────────────────────────────────────────
@@ -1965,24 +1966,10 @@ async fn reply(state: &WebState, session: &Session, view: &str, flash: Option<St
     }
 }
 
-/// Cancel whatever order the leg holds *now* and return it to Idle once
-/// confirmed off the book. Read under the lock at this moment, not earlier: the
-/// caller saved `markets.json` in between, and the engine may have replaced the
-/// order meanwhile — that newer order is the one to cancel, and overwriting it
-/// would leave it resting untracked. A placement still in flight is called off
-/// (it sends nothing, or, if already past its last check before sending, its
-/// order is cancelled when it lands). Unconfirmed cancels stay `Cancelling`;
-/// the engine's 30s timer retries them (`placer::confirm_stuck_cancel`).
-async fn cancel_leg_order(state: &WebState, id: &str) {
-    let Some(order_id) = crate::engine::placer::settle_unplaced(&mut *state.engine.write().await, id) else {
-        return;
-    };
-    cancel_claimed(state, id, &order_id).await;
-}
-
 /// Cancel `order_id`, which leg `id` holds as `Cancelling` (claimed by
 /// `placer::settle_unplaced`), and return the leg to Idle once confirmed off
-/// the book, if it still holds that cancel.
+/// the book, if it still holds that cancel. Unconfirmed cancels stay
+/// `Cancelling`; the engine's 30s timer retries them (`placer::confirm_stuck_cancel`).
 async fn cancel_claimed(state: &WebState, id: &str, order_id: &str) {
     if let Some((executor, _)) = state.engine_handle.get().await {
         let confirmed = executor.cancel_order_verified(order_id).await.unwrap_or(false);
