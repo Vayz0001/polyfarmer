@@ -960,6 +960,7 @@ mod shutdown_tests {
     use crate::engine::quoter::QuoteAction;
     use crate::engine::runner;
     use crate::engine::test_support::{alerts, env, leg, Env, Fake, TOKEN};
+    use crate::types::OrderStatus;
     use rust_decimal_macros::dec;
     use std::sync::Arc;
     use std::time::Duration;
@@ -1040,5 +1041,36 @@ mod shutdown_tests {
         let (waited, alerts) = (started.elapsed(), alerts(&e));
         assert!(alerts.contains(&format!("1 {STILL_OUT}")), "reported clean after {waited:?}, alerts: {alerts:?}");
         assert!(waited >= Duration::from_secs(15), "gave up after {waited:?}");
+    }
+
+    /// Unchanged: with no placement call out shutdown doesn't wait, and one
+    /// that ends within 5 s is waited for as before. The orders tracked are
+    /// cancelled, then the sweep cancels any other order on the market, and
+    /// nothing more is reported.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_with_no_call_out_or_one_that_ends_within_5s_is_unchanged() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let api = exchange();
+        let id = api.place_buy(TOKEN, dec!(0.2), dec!(750)).await.unwrap();
+        e.state.write().await.order_status.insert("a".into(), OrderStatus::Live { order_id: id, price: dec!(0.2) });
+        api.open.lock().unwrap().entry(TOKEN.into()).or_default().push("0xstray".into()); // no leg tracks it
+        let started = Instant::now();
+        shut_down(&e, &api).await.unwrap();
+        assert!(started.elapsed() < Duration::from_millis(100), "waited {:?}", started.elapsed());
+        assert_eq!(*api.bulk_cancelled.lock().unwrap(), vec!["0xorder-1".to_string(), "0xstray".to_string()]);
+        assert!(api.open_orders(TOKEN).await.unwrap().is_empty());
+        assert!(!alerts(&e).contains(STILL_OUT));
+
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let (api, take) = a_post_out(&e).await;
+        let started = Instant::now();
+        let shutdown = shut_down(&e, &api);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        take.notify_one();
+        shutdown.await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2), "waited {:?}", started.elapsed());
+        assert_eq!(*api.bulk_cancelled.lock().unwrap(), vec!["0xorder-1".to_string()]);
+        assert!(api.open_orders(TOKEN).await.unwrap().is_empty());
+        assert!(!alerts(&e).contains(STILL_OUT));
     }
 }
