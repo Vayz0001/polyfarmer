@@ -1702,9 +1702,15 @@ async fn edit_template(
     let c = s.configs.iter().find(|c| c.id == id)?;
     let saved = TypedEdit {
         order_size: c.order_size.normalize().to_string(),
-        distance_cents: (c.distance * dec!(100)).normalize().to_string(),
+        // A hand-edited value too large to show in cents opens empty, to be
+        // typed again, so the drawer still opens to repair the leg.
+        distance_cents: c.distance.checked_mul(dec!(100)).map(|d| d.normalize().to_string()).unwrap_or_default(),
         min_depth_usd: c.min_depth_between.normalize().to_string(),
-        max_volatility_cents: c.max_volatility.map(|v| (v * dec!(100)).normalize().to_string()).unwrap_or_default(),
+        max_volatility_cents: c
+            .max_volatility
+            .and_then(|v| v.checked_mul(dec!(100)))
+            .map(|v| v.normalize().to_string())
+            .unwrap_or_default(),
         expires_choice: "keep".to_string(),
         expires_custom: String::new(),
         expires_custom_unit: "h".to_string(),
