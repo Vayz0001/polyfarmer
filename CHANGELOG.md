@@ -163,6 +163,12 @@ anything may change between releases.
   orders stayed marked as live and nothing retried them while the feed was down; they are now retried every 30 seconds
   until Polymarket confirms them gone. A market whose book shows no bids at all now pulls an order that needs depth
   ahead of it, instead of leaving it up.
+- **Shutdown's final cleanup no longer leaves an order behind when Polymarket is slow or its answers are unclear.** An
+  order whose cancel at shutdown wasn't confirmed is cancelled again at once, and again together with whatever the
+  market listings show the moment they are done, even when the listing doesn't show it yet. No cancel waits on
+  another's answer, so a slow, failed or missing answer can't hold one back past the cleanup's 20 seconds. Markets
+  removed or re-added during shutdown are still checked (markets farmed now first), and the cleanup ends as soon as
+  everything it sent is confirmed gone.
 
 ## [0.1.1] - 2026-11-27
 
