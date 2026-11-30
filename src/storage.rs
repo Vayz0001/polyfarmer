@@ -372,6 +372,120 @@ mod load_tests {
         assert_eq!(serde_json::to_string(&loaded).unwrap(), serde_json::to_string(&legs).unwrap());
     }
 
+    /// A distance, depth ahead or auto-pause limit outside the dashboard's
+    /// bounds, or a tick coarser than Polymarket's coarsest, would trade or
+    /// overflow the engine's price maths: each leg is loaded paused, says why,
+    /// and keeps its values. Edit has no tick field.
+    #[test]
+    fn values_outside_the_dashboard_bounds_are_loaded_paused() {
+        // (case, how the leg is changed, the problem described)
+        type Case = (&'static str, fn(&mut MarketConfig), &'static str);
+        let cases: [Case; 10] = [
+            (
+                "huge distance",
+                |c| c.distance = dec!(100000000000000000000000000),
+                "distance must be at most 0.5, got 100000000000000000000000000. Fix it in Edit, or remove it.",
+            ),
+            (
+                "distance just over",
+                |c| c.distance = dec!(0.51),
+                "distance must be at most 0.5, got 0.51. Fix it in Edit, or remove it.",
+            ),
+            (
+                "depth over",
+                |c| c.min_depth_between = dec!(100000001),
+                "min_depth_between must be at most 100000000, got 100000001. Fix it in Edit, or remove it.",
+            ),
+            (
+                "negative limit",
+                |c| c.max_volatility = Some(dec!(-1000000000000000000000000000)),
+                "max_volatility must be > 0, got -1000000000000000000000000000. Fix it in Edit, or remove it.",
+            ),
+            (
+                "zero limit",
+                |c| c.max_volatility = Some(dec!(0)),
+                "max_volatility must be > 0, got 0. Fix it in Edit, or remove it.",
+            ),
+            (
+                "limit over",
+                |c| c.max_volatility = Some(dec!(1.01)),
+                "max_volatility must be at most 1, got 1.01. Fix it in Edit, or remove it.",
+            ),
+            (
+                "huge benchmark",
+                |c| {
+                    c.max_volatility = Some(dec!(0.03));
+                    c.benchmark_bid = Some(dec!(1000000000000000000000000000));
+                },
+                "benchmark_bid must be between 0.0001 and 0.9999, got 1000000000000000000000000000. Fix it in Edit, \
+                 or remove it.",
+            ),
+            (
+                "benchmark of 1",
+                |c| {
+                    c.max_volatility = Some(dec!(0.03));
+                    c.benchmark_bid = Some(dec!(1));
+                },
+                "benchmark_bid must be between 0.0001 and 0.9999, got 1. Fix it in Edit, or remove it.",
+            ),
+            (
+                "benchmark of 0",
+                |c| {
+                    c.max_volatility = Some(dec!(0.03));
+                    c.benchmark_bid = Some(dec!(0));
+                },
+                "benchmark_bid must be between 0.0001 and 0.9999, got 0. Fix it in Edit, or remove it.",
+            ),
+            (
+                "huge tick",
+                |c| c.tick_size = dec!(1000000000000000000000000000),
+                "tick_size must be at most 0.1, got 1000000000000000000000000000. Remove it and add the market again.",
+            ),
+        ];
+        let mut loaded_active = Vec::new();
+        for (name, set, problem) in cases {
+            let path = std::env::temp_dir().join(format!("pf-markets-{}.json", uuid::Uuid::new_v4()));
+            let mut c = leg("x", "123", dec!(0.02));
+            c.benchmark_bid = Some(dec!(0.40));
+            set(&mut c);
+            save_markets(&path, std::slice::from_ref(&c)).unwrap();
+            let loaded = load_markets(&path).unwrap();
+            let _ = fs::remove_file(&path);
+            if !loaded[0].paused {
+                loaded_active.push(name);
+                continue;
+            }
+            assert_eq!(loaded[0].describe_problem(), Some(format!("Le Pen (YES): {problem}")), "{name}");
+            c.paused = true;
+            assert_eq!(serde_json::to_string(&loaded[0]).unwrap(), serde_json::to_string(&c).unwrap(), "{name}: kept");
+        }
+        assert!(loaded_active.is_empty(), "loaded active: {loaded_active:?}");
+    }
+
+    /// These bounds are inclusive, like the dashboard's: a leg exactly at each
+    /// cap, one with a limit just above 0 and benchmarks at the lowest and
+    /// highest price load exactly as saved. A benchmark is only read with a
+    /// limit set, so one left over with the limit off is not checked.
+    #[test]
+    fn legs_at_the_distance_depth_limit_benchmark_and_tick_bounds_load_exactly_as_saved() {
+        let path = std::env::temp_dir().join(format!("pf-markets-{}.json", uuid::Uuid::new_v4()));
+        let mut at_caps = leg("caps", "1", dec!(0.50));
+        at_caps.min_depth_between = dec!(100000000);
+        at_caps.max_volatility = Some(dec!(1.00));
+        at_caps.benchmark_bid = Some(dec!(0.9999));
+        at_caps.tick_size = dec!(0.1);
+        let mut tiny_limit = leg("tiny", "2", dec!(0.02));
+        tiny_limit.max_volatility = Some(dec!(0.0001));
+        tiny_limit.benchmark_bid = Some(dec!(0.0001));
+        let mut limit_off = leg("off", "3", dec!(0.02));
+        limit_off.benchmark_bid = Some(dec!(1000000000000000000000000000));
+        let legs = [at_caps, tiny_limit, limit_off];
+        save_markets(&path, &legs).unwrap();
+        let loaded = load_markets(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        assert_eq!(serde_json::to_string(&loaded).unwrap(), serde_json::to_string(&legs).unwrap());
+    }
+
     /// Valid legs load exactly as saved: auto-pause with its benchmark, no
     /// auto-pause, and a benchmark left over from a limit turned off in Edit.
     #[test]
