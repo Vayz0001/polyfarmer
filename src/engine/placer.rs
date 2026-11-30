@@ -1809,6 +1809,51 @@ mod tests {
         assert!(s.place_failures.is_empty() && s.place_retry_at.is_empty(), "no failure charged to it");
     }
 
+    /// Unchanged: a placement settled (a pause) while its POST is out, and
+    /// then refused, or answered unclearly, frees the leg with nothing
+    /// charged to it. An unclear answer still holds its market until its
+    /// open orders are checked.
+    #[tokio::test(start_paused = true)]
+    async fn a_settled_post_that_is_refused_frees_the_leg_with_nothing_charged() {
+        for refusal in [
+            "Status: error(400 Bad Request) making POST call to /order with invalid",
+            "not enough balance",
+            "Internal: error sending request",
+        ] {
+            let e = env_with_book(vec![leg("a", dec!(0.01))]);
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            api.script(Err(refusal));
+            let answer = Arc::new(tokio::sync::Notify::new());
+            *api.place_gate.lock().unwrap() = Some(Arc::clone(&answer));
+            let claimed = begin_place(&mut *e.state.write().await, "a", dec!(0.21), Instant::now()).unwrap();
+            let call = tokio::spawn(run_place(
+                Arc::clone(&api),
+                Arc::clone(&e.state),
+                Arc::clone(&e.alerter),
+                "a".into(),
+                claimed,
+                TOKEN.into(),
+                dec!(150),
+                dec!(0.21),
+                dec!(0.01),
+            ));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert!(!call.is_finished(), "the POST is out, its answer held");
+            {
+                let mut s = e.state.write().await;
+                s.configs[0].paused = true;
+                assert_eq!(settle_unplaced(&mut s, "a"), None);
+            }
+            answer.notify_one();
+            assert_eq!(call.await.unwrap(), Outcome::Superseded, "{refusal}");
+            let s = e.state.read().await;
+            assert_eq!(s.order_status.get("a"), Some(&OrderStatus::Idle), "{refusal}");
+            assert!(s.place_failures.is_empty() && s.place_retry_at.is_empty() && s.place_outage.is_empty());
+            assert!(s.low_balance_since.is_empty() && s.low_balance_paused.is_empty(), "{refusal}");
+            assert_eq!(s.reconcile_tokens.contains(TOKEN), is_transient(refusal), "{refusal}");
+        }
+    }
+
     /// Unchanged: the tick read before the POST finds the market moved to 1¢,
     /// where 21.3¢ doesn't fit. Nothing is sent; the leg re-quotes at once on
     /// the adopted tick, with no failure.
