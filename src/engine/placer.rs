@@ -1746,6 +1746,38 @@ mod tests {
         }
     }
 
+    /// A lookup that finds the order filled (MATCHED) pauses its leg even
+    /// while one of the bot's own sweeps runs: a sweep cancels orders, it
+    /// never fills one, and at shutdown nothing else would see this fill.
+    #[tokio::test(start_paused = true)]
+    async fn an_order_found_filled_pauses_its_leg_even_during_the_bots_own_sweep() {
+        type Sweep = (&'static str, fn(&mut AppState));
+        let sweeps: [Sweep; 3] = [
+            ("the feed dropped", |s| s.feed_down = true),
+            ("the heartbeat was lost", |s| s.heartbeat_paused = true),
+            ("shutting down", |s| s.stopping = true),
+        ];
+        for (sweep, starts) in sweeps {
+            let e = env(vec![leg("a", dec!(0.01))]);
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            let live = OrderStatus::Live { order_id: "o1".into(), price: dec!(0.2) };
+            e.state.write().await.order_status.insert("a".into(), live);
+            api.fill("o1");
+            let reply = Arc::new(tokio::sync::Notify::new());
+            *api.lookup_gate.lock().unwrap() = Some(Arc::clone(&reply));
+            let check = tokio::spawn({
+                let (api, state, alerter) = (Arc::clone(&api), Arc::clone(&e.state), Arc::clone(&e.alerter));
+                async move { reconcile(&*api, &state, &alerter, TOKEN).await }
+            });
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert_eq!(*api.looked_up.lock().unwrap(), vec!["o1".to_string()], "{sweep}: its lookup is out");
+            starts(&mut *e.state.write().await);
+            reply.notify_one();
+            check.await.unwrap();
+            assert_paused_for_fill(&e, "a", OrderStatus::Idle, None).await;
+        }
+    }
+
     /// A slow lookup doesn't hold the market's check: a placement there that
     /// goes unclear meanwhile still gets its own check two seconds later,
     /// which lists the market and cancels the order that landed.
@@ -2140,6 +2172,42 @@ mod tests {
         assert!(!s.placed_orders.contains_key("0xorder"));
     }
 
+    /// The leg moves on to a newer order while an old POST is out; the old
+    /// order lands, an orphan, and has filled at once: its cancel is answered
+    /// "order already matched". The leg is paused (saved) with an "Order
+    /// filled" alert; the newer order stays tracked, and the paused leg's
+    /// next decision takes it down.
+    #[tokio::test(start_paused = true)]
+    async fn an_orphan_that_filled_pauses_its_leg_and_its_newer_order_comes_down() {
+        use crate::engine::quoter::{DeactivateReason, QuoteAction};
+        let e = env_with_book(vec![leg("a", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        let answer = Arc::new(tokio::sync::Notify::new());
+        *api.place_gate.lock().unwrap() = Some(Arc::clone(&answer));
+        let old = begin_place(&mut *e.state.write().await, "a", dec!(0.21), Instant::now()).unwrap();
+        let call = tokio::spawn(run_place(
+            Arc::clone(&api),
+            Arc::clone(&e.state),
+            Arc::clone(&e.alerter),
+            "a".into(),
+            old,
+            TOKEN.into(),
+            dec!(150),
+            dec!(0.21),
+            dec!(0.01),
+        ));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let newer = OrderStatus::Live { order_id: "newer".into(), price: dec!(0.22) };
+        e.state.write().await.order_status.insert("a".into(), newer.clone());
+        api.fill("0xorder");
+        answer.notify_one();
+        assert_eq!(call.await.unwrap(), Outcome::Superseded);
+        assert_paused_for_fill(&e, "a", newer, None).await;
+        let next = crate::engine::pairing::decide(&mut *e.state.write().await, |_| true, Instant::now());
+        let down = QuoteAction::Deactivate { order_id: Some("newer".into()), reason: DeactivateReason::Paused };
+        assert_eq!(next[0].action, down);
+    }
+
     /// Unchanged: the slot is lost while the POST is out, and the POST is then
     /// rejected. No failure is charged and the newer claim is untouched.
     #[tokio::test(start_paused = true)]
@@ -2384,6 +2452,86 @@ mod tests {
         assert_eq!(stuck, vec![("a".to_string(), "ord1".to_string())]);
         assert!(confirm_stuck_cancel(&*api, &e.state, &e.alerter, "a", "ord1").await, "gone");
         assert_paused_for_fill(&e, "a", OrderStatus::Idle, None).await;
+    }
+
+    /// A stuck cancel's retry is out when the leg moves on to a newer order
+    /// (another path confirmed the old one gone), and the retry is answered
+    /// "order already matched". The fill still pauses the leg (saved, one
+    /// alert); the newer order stays tracked, for the paused leg to take down.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_stuck_cancel_that_finds_its_order_filled_pauses_the_leg_and_keeps_its_newer_order() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        cancelling(&mut *e.state.write().await, "a", "ord1", 31);
+        assert_eq!(claim_stuck_cancels(&mut *e.state.write().await).len(), 1);
+        let answer = Arc::new(tokio::sync::Notify::new());
+        *api.verify_gate.lock().unwrap() = Some(Arc::clone(&answer));
+        let retry = tokio::spawn({
+            let (api, state, alerter) = (Arc::clone(&api), Arc::clone(&e.state), Arc::clone(&e.alerter));
+            async move { confirm_stuck_cancel(&*api, &state, &alerter, "a", "ord1").await }
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let newer = OrderStatus::Live { order_id: "ord2".into(), price: dec!(0.22) };
+        e.state.write().await.order_status.insert("a".into(), newer.clone());
+        api.fill("ord1");
+        answer.notify_one();
+        assert!(retry.await.unwrap(), "gone");
+        assert_paused_for_fill(&e, "a", newer, None).await;
+    }
+
+    /// A cancel the owner was told can't be confirmed turns out filled: the
+    /// owner hears "Order filled", not "Cancel confirmed ... can quote
+    /// again", and the leg's retry count is cleared.
+    #[tokio::test]
+    async fn a_stuck_cancel_alerted_before_that_finds_its_order_filled_says_filled() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        cancelling(&mut *e.state.write().await, "a", "ord1", 31);
+        for _ in 0..CANCEL_ALERT_AFTER {
+            api.verify.lock().unwrap().push_back(Err("timeout".into()));
+            assert!(!confirm_stuck_cancel(&*api, &e.state, &e.alerter, "a", "ord1").await);
+        }
+        assert!(alerts(&e).contains("Can't confirm a cancel · leg a"));
+        api.fill("ord1");
+        assert!(confirm_stuck_cancel(&*api, &e.state, &e.alerter, "a", "ord1").await, "gone");
+        assert_paused_for_fill(&e, "a", OrderStatus::Idle, None).await;
+        assert!(!alerts(&e).contains("Cancel confirmed"), "{}", alerts(&e));
+        assert!(e.state.read().await.cancel_failures.is_empty());
+    }
+
+    /// If saving the pause for a fill fails, the leg is still paused now, and
+    /// the owner is told it would resume after a restart.
+    #[tokio::test]
+    async fn a_pause_for_a_fill_that_cannot_be_saved_is_reported() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        cancelling(&mut *e.state.write().await, "a", "ord1", 31);
+        api.fill("ord1");
+        // Make the save fail: markets.json becomes a directory.
+        let file = e.dir.join("markets.json");
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(confirm_stuck_cancel(&*api, &e.state, &e.alerter, "a", "ord1").await, "gone");
+        let s = e.state.read().await;
+        assert_eq!((s.order_status.get("a"), s.configs[0].paused), (Some(&OrderStatus::Idle), true));
+        drop(s);
+        let said = alerts(&e);
+        assert!(said.contains("'leg a' is paused but the pause could not be saved"), "{said}");
+        assert!(said.contains("Order filled · leg a"), "{said}");
+    }
+
+    /// Unchanged: a stuck cancel confirmed plainly ("canceled") frees the leg
+    /// and pauses nothing; no fill is reported.
+    #[tokio::test]
+    async fn a_stuck_cancel_confirmed_plainly_pauses_nothing() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        cancelling(&mut *e.state.write().await, "a", "ord1", 31);
+        assert!(confirm_stuck_cancel(&*api, &e.state, &e.alerter, "a", "ord1").await);
+        let s = e.state.read().await;
+        assert_eq!((s.order_status.get("a"), s.configs[0].paused), (Some(&OrderStatus::Idle), false));
+        drop(s);
+        assert!(!alerts(&e).contains("Order filled"));
     }
 
     #[tokio::test]

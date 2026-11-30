@@ -817,6 +817,121 @@ mod tests {
         assert!(api.placed.lock().unwrap().is_empty(), "no new BUY after the fill");
     }
 
+    /// The leg's order fills, and the depth ahead goes with it: the pull's
+    /// cancel is answered "order already matched". The leg is paused (saved)
+    /// with an "Order filled" alert at its price, is not told its order was
+    /// cancelled, and is not nudged to quote again.
+    #[tokio::test]
+    async fn a_pull_that_finds_its_order_filled_pauses_the_leg() {
+        let (e, api, n) = setup(vec![leg("a", dec!(0.01))]);
+        e.state.write().await.books.insert(TOKEN.into(), book_at(dec!(0.23), dec!(600)));
+        run(&e, &api, &n, vec![d("a", QuoteAction::Place { price: dec!(0.20) })]).await;
+        assert!(tokio::time::timeout(Duration::from_millis(50), n.notified()).await.is_ok(), "nudged on landing");
+        api.fill("0xorder");
+        let pull = QuoteAction::Cancel { order_id: "0xorder".into(), reason: CancelReason::DepthDropped };
+        run(&e, &api, &n, vec![d("a", pull)]).await;
+        assert_paused_for_fill(&e, "a", OrderStatus::Idle, Some("20")).await;
+        assert!(!alerts(&e).contains("Order cancelled"), "{}", alerts(&e));
+        assert!(tokio::time::timeout(Duration::from_millis(30), n.notified()).await.is_err(), "nudged after a fill");
+    }
+
+    /// The leg expires with its order up, and the order has filled: the
+    /// expiry's cancel is answered "order already matched". The leg is paused
+    /// (saved) with an "Order filled" alert, so extending it doesn't quote it
+    /// again before the owner resumes it.
+    #[tokio::test]
+    async fn an_expiry_that_finds_its_order_filled_pauses_the_leg() {
+        let (e, api, n) = expired().await;
+        api.fill("o1");
+        let decided = decide_now(&mut *e.state.write().await);
+        run(&e, &api, &n, decided).await;
+        assert_paused_for_fill(&e, "a", OrderStatus::Idle, None).await;
+        e.state.write().await.configs[0].expires_at = a_day_from_now();
+        assert_eq!(decide_now(&mut *e.state.write().await)[0].action, QuoteAction::Hold, "extended, not resumed");
+    }
+
+    /// a's BUY at 28¢ is out, its reply slow, when an Edit calls it off. It
+    /// lands having filled at once, so its cancel is answered "order already
+    /// matched". The leg is paused (saved) with an "Order filled" alert at
+    /// 28¢: it doesn't buy again with its new settings.
+    #[tokio::test]
+    async fn an_order_called_off_that_filled_as_it_landed_pauses_the_leg() {
+        let mut a = leg("a", dec!(0.01));
+        (a.distance, a.min_depth_between) = (dec!(0.02), dec!(400));
+        let (e, api, n) = setup(vec![a]);
+        *api.keeps_book.lock().unwrap() = true;
+        e.state.write().await.books.insert(TOKEN.into(), book_at(dec!(0.30), dec!(500)));
+        let reply = Arc::new(Notify::new());
+        *api.place_gate.lock().unwrap() = Some(Arc::clone(&reply));
+        let decided = decide_now(&mut *e.state.write().await);
+        run(&e, &api, &n, decided).await;
+        assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.28)], "taken by Polymarket, the reply held");
+        assert_eq!(placer::settle_unplaced(&mut *e.state.write().await, "a"), None, "called off, as an Edit does");
+        api.fill("0xorder-1");
+        reply.notify_one();
+        settle().await;
+        assert_paused_for_fill(&e, "a", OrderStatus::Idle, Some("28")).await;
+    }
+
+    /// The order check and a re-peg both learn of the same fill: the check's
+    /// lookup is out when the re-peg's cancel is answered "order already
+    /// matched". One "Order filled" alert, and a Resume made in between
+    /// stands: the lookup's late answer pauses nothing again.
+    #[tokio::test]
+    async fn a_fill_seen_by_a_re_peg_and_the_order_check_is_reported_once() {
+        let mut a = leg("a", dec!(0.01));
+        (a.distance, a.min_depth_between) = (dec!(0.02), dec!(400));
+        let (e, api, n) = setup(vec![a]);
+        {
+            let mut s = e.state.write().await;
+            s.books.insert(TOKEN.into(), book_at(dec!(0.30), dec!(500)));
+            s.order_status.insert("a".into(), live("o1", dec!(0.25))); // 5¢ below: re-peg to 28¢
+        }
+        api.fill("o1");
+        let reply = Arc::new(Notify::new());
+        *api.lookup_gate.lock().unwrap() = Some(Arc::clone(&reply));
+        let check = tokio::spawn({
+            let (api, state, alerter) = (Arc::clone(&api), Arc::clone(&e.state), Arc::clone(&e.alerter));
+            async move { placer::reconcile(&*api, &state, &alerter, TOKEN).await }
+        });
+        settle().await;
+        assert_eq!(*api.looked_up.lock().unwrap(), vec!["o1".to_string()], "the check's lookup is out");
+        let repeg = decide_now(&mut *e.state.write().await);
+        run(&e, &api, &n, repeg).await;
+        e.state.write().await.configs[0].paused = false; // Resume, as the dashboard's does
+        reply.notify_one();
+        check.await.unwrap();
+        assert_eq!(alerts(&e).matches("Order filled · leg a").count(), 1, "{}", alerts(&e));
+        let s = e.state.read().await;
+        assert_eq!((s.order_status.get("a"), s.configs[0].paused), (Some(&OrderStatus::Idle), false), "resumed");
+    }
+
+    /// Unchanged: a cancel confirmed plainly ("canceled") on a pull, a re-peg
+    /// and an expiry frees the leg as before; nothing is paused or saved, and
+    /// no fill is reported.
+    #[tokio::test]
+    async fn plainly_confirmed_cancels_free_the_leg_and_pause_nothing() {
+        let (e, api, n) = setup(vec![leg("a", dec!(0.01))]);
+        e.state.write().await.order_status.insert("a".into(), live("o1", dec!(0.2)));
+        let pull = QuoteAction::Cancel { order_id: "o1".into(), reason: CancelReason::DepthDropped };
+        run(&e, &api, &n, vec![d("a", pull)]).await;
+        e.state.write().await.order_status.insert("a".into(), live("o2", dec!(0.2)));
+        run(&e, &api, &n, vec![d("a", QuoteAction::Replace { order_id: "o2".into(), new_price: dec!(0.18) })]).await;
+        {
+            let mut s = e.state.write().await;
+            s.configs[0].expires_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+            s.order_status.insert("a".into(), live("o3", dec!(0.2)));
+        }
+        let expiry = QuoteAction::Deactivate { order_id: Some("o3".into()), reason: DeactivateReason::Expired };
+        run(&e, &api, &n, vec![d("a", expiry)]).await;
+        assert_eq!(*api.cancelled.lock().unwrap(), ["o1", "o2", "o3"].map(String::from));
+        let s = e.state.read().await;
+        assert_eq!((s.order_status.get("a"), s.configs[0].paused), (Some(&OrderStatus::Idle), false));
+        drop(s);
+        assert!(!saved_leg(&e).paused);
+        assert!(!alerts(&e).contains("Order filled"), "{}", alerts(&e));
+    }
+
     /// Two legs on one outcome. Leg a's order is being cancelled, and
     /// Polymarket doesn't confirm it gone yet: it still rests in the book. It is
     /// ours, so it is no protection for leg b. Before, a leg being cancelled
