@@ -3,7 +3,7 @@
 
 use crate::config::Config;
 use crate::engine::alerts::Alerter;
-use crate::engine::executor::{cancel_orders_for_tokens, Executor, PLACE_LIMIT};
+use crate::engine::executor::{cancel_orders_for_tokens, shutdown_sweep, Executor, PLACE_LIMIT};
 use crate::engine::placer::OrderApi;
 use crate::engine::ws_manager::AppState;
 use crate::engine::{heartbeat, pairing, placer, runner, ws_manager};
@@ -233,7 +233,7 @@ pub async fn run() -> Result<()> {
 
         // ── Startup safety: cancel any open orders on tracked markets ─────────
         let startup_tokens: Vec<String> = state.read().await.farmed_tokens();
-        if let Err(e) = cancel_orders_for_tokens(&*executor, &startup_tokens, &[], &[]).await {
+        if let Err(e) = cancel_orders_for_tokens(&*executor, &startup_tokens).await {
             error!("Startup cancel failed — refusing to trade with potentially open orders: {}", e);
             if !failure_alerted {
                 alerter.error(
@@ -387,19 +387,17 @@ async fn shut_down<A: OrderApi>(state: &RwLock<AppState>, api: &A, alerter: &Ale
 
     // 4. Sweep every market farmed at the stop or now (one added again since
     //    can hold an old order) for any open order missed so far: an orphan,
-    //    or one a cancel above didn't confirm. Same check as at startup, except
+    //    or one a cancel above didn't confirm. Like the check at startup, except
     //    that an order confirmed gone above isn't cancelled again should a
     //    listing that lags still show it (the answer to that second cancel can
-    //    be unclear, and read as an order not cancelled), and that an order
-    //    held at the stop or landed since and not confirmed gone is cancelled
-    //    first, by id, even if the listing doesn't show it yet.
-    let mut tokens = state.read().await.farmed_tokens();
-    for token in stop_tokens {
-        if !tokens.contains(&token) {
-            tokens.push(token);
-        }
-    }
-    let sweep = cancel_orders_for_tokens(api, &tokens, &maybe_open, &gone);
+    //    be unclear, and read as an order not cancelled), that an order held at
+    //    the stop or landed since and not confirmed gone is cancelled at once,
+    //    by id, even if the listing doesn't show it yet, and that the markets
+    //    farmed now are listed and cancelled first: a stalled listing of one
+    //    removed since can't hold that back.
+    let current = state.read().await.farmed_tokens();
+    let stop_only: Vec<String> = stop_tokens.into_iter().filter(|token| !current.contains(token)).collect();
+    let sweep = shutdown_sweep(api, &current, &stop_only, &maybe_open, &gone);
     match tokio::time::timeout(SHUTDOWN_CANCEL_LIMIT, sweep).await {
         Ok(Ok(())) if still_placing == 0 && unclear == 0 => {
             info!("Shutdown sweep: no open orders left on farmed markets")
@@ -1574,7 +1572,7 @@ mod shutdown_tests {
         fake.place_buy(TOKEN, dec!(0.2), dec!(750)).await.unwrap();
         let api = SlowToList { fake: Arc::clone(&fake), first: Mutex::new(Some(FirstCancel::NotConfirmed)) };
         let (tokens, maybe_open) = (vec![TOKEN.to_string()], vec![FIRST_ORDER.to_string()]);
-        super::cancel_orders_for_tokens(&api, &tokens, &maybe_open, &[]).await.unwrap();
+        super::shutdown_sweep(&api, &tokens, &[], &maybe_open, &[]).await.unwrap();
         assert!(api.first.lock().unwrap().is_none(), "cancelled by id first");
         assert_eq!(*fake.bulk_cancelled.lock().unwrap(), vec![FIRST_ORDER.to_string()], "not sent again");
         assert!(fake.open.lock().unwrap().get(TOKEN).is_none_or(|ids| ids.is_empty()), "left on the book");
@@ -1760,7 +1758,9 @@ mod shutdown_tests {
         tokio::time::timeout(Duration::from_secs(60), shut_down(&e, &api)).await.unwrap().unwrap();
         assert!(fake.open.lock().unwrap().get(OTHER_TOKEN).is_none_or(|ids| ids.is_empty()), "left on the book");
         let sent = fake.bulk_cancelled.lock().unwrap().clone();
-        assert_eq!(sent, vec![FIRST_ORDER.to_string(), FIRST_ORDER.to_string(), "0xlost".to_string()]);
+        // a's order is still unconfirmed when b's market is listed: it goes in that cancel too.
+        let a = FIRST_ORDER.to_string();
+        assert_eq!(sent, vec![a.clone(), a.clone(), "0xlost".to_string(), a]);
     }
 
     /// The fake exchange, where every bulk cancel fails at once, without
@@ -2170,7 +2170,7 @@ mod shutdown_tests {
 
     /// Startup's check on `tokens` through `api`: its result, and every call it made.
     async fn startup(api: Scripted, tokens: &[String]) -> (std::result::Result<(), String>, Vec<String>) {
-        let result = super::cancel_orders_for_tokens(&api, tokens, &[], &[]).await.map_err(|e| e.to_string());
+        let result = super::cancel_orders_for_tokens(&api, tokens).await.map_err(|e| e.to_string());
         let calls = api.calls.lock().unwrap().clone();
         (result, calls)
     }
