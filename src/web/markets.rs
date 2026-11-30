@@ -3187,6 +3187,62 @@ mod tests {
             assert_eq!(s.farmed_tokens(), vec![TOKEN.to_string()], "its market is still checked");
             assert!(saved(&e).contains("\"id\": \"a\"") && saved(&e).contains("\"paused\": true"), "{}", saved(&e));
         }
+
+        /// a is the last leg on a market waiting on an order check, and holds
+        /// an order of its own (live, or a cancel still unconfirmed). Remove
+        /// cancels that order at once, as it always has, and only then keeps
+        /// a, paused and saved, for the check.
+        #[tokio::test]
+        async fn the_last_leg_of_a_market_waiting_on_an_order_check_has_its_own_order_cancelled_at_once() {
+            let cancelling = OrderStatus::Cancelling { order_id: "old".into(), since: std::time::Instant::now() };
+            for status in [live("old"), cancelling] {
+                let e = leg_with(status.clone()).await;
+                e.state.write().await.reconcile_tokens.insert(TOKEN.into());
+                let outcome = remove_marked_last_leg_with_its_order(&e).await;
+                assert_kept_with_its_order_cancelled(&e, &outcome, &format!("{status:?}"));
+            }
+        }
+
+        /// The same, reached the other way round: b, the other leg on the
+        /// market, is removed first (a is still there, so b goes), then a.
+        #[tokio::test]
+        async fn a_leg_left_last_on_a_market_waiting_on_an_order_check_has_its_own_order_cancelled_at_once() {
+            let e = env(vec![leg("a", dec!(0.01)), leg("b", dec!(0.01))]);
+            {
+                let mut s = e.state.write().await;
+                s.order_status.insert("a".into(), live("old"));
+                s.order_status.insert("b".into(), OrderStatus::Idle);
+                s.reconcile_tokens.insert(TOKEN.into()); // b's placement came back unclear
+            }
+            let other = remove_leg(&e.state, Some(Fake::new(dec!(0.01), dec!(0.01)).as_ref()), "b").await;
+            assert!(matches!(other, Removal::Removed { .. }), "a is still on the market: {other:?}");
+            let outcome = remove_marked_last_leg_with_its_order(&e).await;
+            assert_kept_with_its_order_cancelled(&e, &outcome, "after b");
+        }
+
+        /// Removes a, whose order "old" rests on a Polymarket that keeps its
+        /// book; returns the outcome once the cancel has been checked.
+        async fn remove_marked_last_leg_with_its_order(e: &Env) -> Removal {
+            let fake = Fake::new(dec!(0.01), dec!(0.01));
+            *fake.keeps_book.lock().unwrap() = true;
+            fake.open.lock().unwrap().insert(TOKEN.into(), vec!["old".into()]);
+            let outcome = remove_leg(&e.state, Some(fake.as_ref()), "a").await;
+            assert_eq!(*fake.cancelled.lock().unwrap(), vec!["old".to_string()], "cancelled at once: {outcome:?}");
+            assert!(fake.open.lock().unwrap()[TOKEN].is_empty(), "off the book");
+            outcome
+        }
+
+        fn assert_kept_with_its_order_cancelled(e: &Env, outcome: &Removal, case: &str) {
+            assert!(
+                matches!(outcome, Removal::Kept(f) if f.contains("waiting on an order check")),
+                "{case}: {outcome:?}"
+            );
+            let s = e.state.try_read().unwrap();
+            assert!(s.configs.iter().any(|c| c.id == "a" && c.paused), "{case}: kept, paused");
+            assert_eq!(s.order_status.get("a"), Some(&OrderStatus::Idle), "{case}: its order is gone");
+            assert_eq!(s.farmed_tokens(), vec![TOKEN.to_string()], "{case}: its market is still checked");
+            assert!(saved(e).contains("\"id\": \"a\"") && saved(e).contains("\"paused\": true"), "{case}");
+        }
     }
 
     /// A placement whose BUY may be on its way to Polymarket keeps its leg
