@@ -327,18 +327,25 @@ pub async fn run() -> Result<()> {
 
 /// The shutdown sequence once the signal is in: refuse new placements, stop
 /// the engine's tasks, cancel every order tracked while placements in flight
-/// land, cancel the ones that landed, sweep every farmed market for any order
-/// left, then report. Alerts are written to a file, synchronously, so they come
-/// last: a stalled write can hold up the report, never a cancel.
+/// land, cancel the ones that landed, sweep every market farmed at the stop
+/// for any order left, then report. Alerts are written to a file,
+/// synchronously, so they come last: a stalled write can hold up the report,
+/// never a cancel.
 async fn shut_down<A: OrderApi>(state: &RwLock<AppState>, api: &A, alerter: &Alerter, stop_tx: &watch::Sender<bool>) {
-    // 1. Refuse new placements, then stop the engine's tasks.
-    state.write().await.stopping = true;
+    // 1. Refuse new placements, then stop the engine's tasks. The orders the
+    //    legs hold and the markets they farm are read in the same step: a leg
+    //    removed from the dashboard from here on can't take its market out of
+    //    the sweep.
+    let (tracked, tokens) = {
+        let mut s = state.write().await;
+        s.stopping = true;
+        (tracked_orders(&s), s.farmed_tokens())
+    };
     let _ = stop_tx.send(true);
 
     // 2. Cancel everything tracked at once: the feed and the quote loop have
     //    stopped, so nothing checks these orders' depth any more. Meanwhile,
     //    let placements already in flight land, so they're cancelled below.
-    let tracked = tracked_orders(&*state.read().await);
     let mut problems = Vec::new();
     let (mut gone, still_placing) = tokio::join!(
         cancel_tracked(api, &tracked, SHUTDOWN_CANCEL_LIMIT, &mut problems),
@@ -369,25 +376,21 @@ async fn shut_down<A: OrderApi>(state: &RwLock<AppState>, api: &A, alerter: &Ale
 
     // 3. Cancel the orders that landed during the wait, by id, before the sweep
     //    lists anything: a listing that stalls would use up the sweep's time.
-    //    The sweep's markets are read now too: a leg removed from the
-    //    dashboard while this cancel runs must not take its market out of it.
-    let (landed, tokens): (Vec<String>, Vec<String>) = {
-        let s = state.read().await;
-        (tracked_orders(&s).into_iter().filter(|id| !tracked.contains(id)).collect(), s.farmed_tokens())
-    };
+    let landed: Vec<String> =
+        tracked_orders(&*state.read().await).into_iter().filter(|id| !tracked.contains(id)).collect();
     if !landed.is_empty() {
         gone.extend(cancel_tracked(api, &landed, SHUTDOWN_LANDED_LIMIT, &mut problems).await);
     }
-    let landed_open: Vec<String> = landed.into_iter().filter(|id| !gone.contains(id)).collect();
+    let maybe_open: Vec<String> = tracked.into_iter().chain(landed).filter(|id| !gone.contains(id)).collect();
 
-    // 4. Sweep every farmed market for any open order missed so far: an orphan,
-    //    or one a cancel above didn't confirm. Same check as at startup, except
-    //    that an order confirmed gone above isn't cancelled again should a
-    //    listing that lags still show it (the answer to that second cancel can
-    //    be unclear, and read as an order not cancelled), and that an order
-    //    that landed and wasn't confirmed gone is cancelled even if the listing
-    //    doesn't show it yet.
-    let sweep = cancel_orders_for_tokens(api, &tokens, &landed_open, &gone);
+    // 4. Sweep every market farmed at the stop for any open order missed so
+    //    far: an orphan, or one a cancel above didn't confirm. Same check as at
+    //    startup, except that an order confirmed gone above isn't cancelled
+    //    again should a listing that lags still show it (the answer to that
+    //    second cancel can be unclear, and read as an order not cancelled), and
+    //    that an order held at the stop or landed since and not confirmed gone
+    //    is cancelled even if the listing doesn't show it yet.
+    let sweep = cancel_orders_for_tokens(api, &tokens, &maybe_open, &gone);
     match tokio::time::timeout(SHUTDOWN_CANCEL_LIMIT, sweep).await {
         Ok(Ok(())) if still_placing == 0 && unclear == 0 => {
             info!("Shutdown sweep: no open orders left on farmed markets")
