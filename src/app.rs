@@ -187,7 +187,7 @@ pub async fn run() -> Result<()> {
             Err(e) => {
                 // A store read error (e.g. corrupt master.key) is not something
                 // the user can fix from the dashboard — fail loudly.
-                return Err(eyre::eyre!("Failed to read wallet store: {}", e));
+                return Err(e.wrap_err("Failed to read wallet store"));
             }
         };
 
