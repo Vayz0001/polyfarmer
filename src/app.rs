@@ -338,6 +338,17 @@ async fn shut_down<A: OrderApi>(state: &RwLock<AppState>, api: &A, alerter: &Ale
              Polymarket after the bot stops. Check your open orders on Polymarket."
         ));
     }
+    // A placement that came back unclear (a timeout, a network error) and wasn't
+    // checked clean before the stop: Polymarket may still take its order after
+    // the sweep. Once stopping, `placer::reconcile` keeps that mark.
+    let unclear = state.read().await.reconcile_tokens.len();
+    if unclear > 0 {
+        error!("Shutdown: {unclear} market(s) with an unclear placement — its order may land after the final sweep");
+        alerter.error(format!(
+            "Shutting down with {unclear} market(s) where an order placement went unclear — an order may land on \
+             Polymarket after the bot stops. Check your open orders on Polymarket."
+        ));
+    }
 
     // 3. Cancel everything tracked. Include Cancelling — the in-flight cancel
     //    may not have completed before shutdown.
@@ -368,8 +379,13 @@ async fn shut_down<A: OrderApi>(state: &RwLock<AppState>, api: &A, alerter: &Ale
     //    one that landed after it, or an orphan. Same check as at startup.
     let tokens: Vec<String> = state.read().await.farmed_tokens();
     match tokio::time::timeout(SHUTDOWN_CANCEL_LIMIT, cancel_orders_for_tokens(api, &tokens)).await {
-        Ok(Ok(())) if still_placing == 0 => info!("Shutdown sweep: no open orders left on farmed markets"),
-        Ok(Ok(())) => warn!("Shutdown sweep: no open orders found, but {still_placing} placement(s) may land after it"),
+        Ok(Ok(())) if still_placing == 0 && unclear == 0 => {
+            info!("Shutdown sweep: no open orders left on farmed markets")
+        }
+        Ok(Ok(())) => warn!(
+            "Shutdown sweep: no open orders found, but an order may land after it ({still_placing} placement(s) in \
+             flight, {unclear} market(s) unclear)"
+        ),
         Ok(Err(e)) => {
             error!("Shutdown sweep failed: {e}");
             alerter.error(format!("Shutdown couldn't confirm all orders are gone ({e}) — check Polymarket."));

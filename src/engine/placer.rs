@@ -109,8 +109,8 @@ const RECONCILE_AFTER_UNCLEAR: Duration = Duration::from_secs(2);
 /// cancel failed, or a leftover of a removed leg. (The startup check does the
 /// same for every farmed market.) Never touches a market while a placement on
 /// it is in flight, so an order that is just landing isn't mistaken for a
-/// stray one. Clears the market's "check before placing" mark once it's clean.
-/// Returns how many orders it cancelled.
+/// stray one. Clears the market's "check before placing" mark once it's clean
+/// (`checked_clean`). Returns how many orders it cancelled.
 pub async fn reconcile<A: OrderApi>(api: &A, state: &RwLock<AppState>, alerter: &Alerter, token: &str) -> usize {
     {
         let mut s = state.write().await;
@@ -159,7 +159,7 @@ async fn reconcile_inner<A: OrderApi>(api: &A, state: &RwLock<AppState>, alerter
             .collect();
         let stray: Vec<String> = open.into_iter().filter(|id| !tracked.contains(id.as_str())).collect();
         if stray.is_empty() {
-            s.reconcile_tokens.remove(token);
+            checked_clean(&mut s, token);
             return 0;
         }
         let label = s.configs.iter().find(|c| c.token_id == token).map(|c| c.label.clone());
@@ -175,7 +175,7 @@ async fn reconcile_inner<A: OrderApi>(api: &A, state: &RwLock<AppState>, alerter
                 ));
             }
             if still_open.is_empty() {
-                state.write().await.reconcile_tokens.remove(token);
+                checked_clean(&mut *state.write().await, token);
             } else {
                 warn!(
                     "Order check on '{label}': {} order(s) still open — retrying on the next check",
@@ -188,6 +188,16 @@ async fn reconcile_inner<A: OrderApi>(api: &A, state: &RwLock<AppState>, alerter
             warn!("Order check on '{label}': cancelling {} untracked order(s) failed: {e}", stray.len());
             0
         }
+    }
+}
+
+/// A market's open orders were found clean: clear its "check before placing"
+/// mark. Not once shutting down: an order of the unclear placement that lands
+/// after this listing has no later check to catch it, so the mark stays for
+/// shutdown to report (`app::shut_down`).
+fn checked_clean(s: &mut AppState, token: &str) {
+    if !s.stopping {
+        s.reconcile_tokens.remove(token);
     }
 }
 
