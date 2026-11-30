@@ -128,6 +128,11 @@ anything may change between releases.
 - **Overview, Markets and a leg's Edit drawer no longer fail to load on absurd saved values.** A hand-edited
   `markets.json` with a distance, tick or auto-pause limit far out of range broke those pages. The value now shows as a
   dash (or an empty field in Edit) and the share estimate is left out.
+- **Below 10¢ or above 90¢, a side no longer goes up next to one that can't.** Polymarket only rewards both sides
+  together there, so a leg waits for the other side. It used to count the other side as ready when that side's market
+  was waiting on an open-orders check, or when that side was being paused, expiring, auto-paused or pulled at the same
+  moment; the first side then went up alone, and a side already up had its 30-second limit restarted. Now only a side
+  that will actually stay up, or can actually place, counts.
 
 ## [0.1.1] - 2026-11-27
 
