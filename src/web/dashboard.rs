@@ -41,16 +41,27 @@ pub(super) fn cents(p: Decimal) -> String {
     format!("{:.1}", p * dec!(100))
 }
 
+/// [`cents`] for a saved value that may be out of range (a hand-edited
+/// markets.json): `None` when it is too large to show.
+fn checked_cents(p: Decimal) -> Option<String> {
+    p.checked_mul(dec!(100)).map(|c| format!("{c:.1}"))
+}
+
 /// "Auto-pauses if the best bid reaches 26.0¢ or 36.0¢": the limit either way
-/// from the reference it is measured from (if known).
+/// from the reference it is measured from (if known). Names no price when a
+/// saved value is too large to show.
 fn auto_pause_title(limit: Decimal, reference: Option<Decimal>) -> String {
-    match reference {
-        Some(r) if r - limit > dec!(0) => {
-            format!("Auto-pauses if the best bid reaches {}¢ or {}¢", cents(r - limit), cents(r + limit))
-        }
-        Some(r) => format!("Auto-pauses if the best bid reaches {}¢", cents(r + limit)),
-        None => format!("Auto-pauses if the best bid moves {}¢ either way", cents(limit)),
-    }
+    let title = match reference {
+        Some(r) => r.checked_sub(limit).zip(r.checked_add(limit)).and_then(|(lo, hi)| {
+            if lo > dec!(0) {
+                Some(format!("Auto-pauses if the best bid reaches {}¢ or {}¢", checked_cents(lo)?, checked_cents(hi)?))
+            } else {
+                Some(format!("Auto-pauses if the best bid reaches {}¢", checked_cents(hi)?))
+            }
+        }),
+        None => checked_cents(limit).map(|l| format!("Auto-pauses if the best bid moves {l}¢ either way")),
+    };
+    title.unwrap_or_else(|| "Auto-pause is on, but its saved limit is too large to show.".to_string())
 }
 
 /// Weight in [0, 1] → rounded whole percent ("53%"). Decimal's `{:.0}`
@@ -328,12 +339,20 @@ fn with_pair_wait(mut row: LegRow, wait: Option<PairWait>) -> LegRow {
 /// (`Executor::shares_from_usd`: size / price, 2dp). Uses the live order's
 /// price when there is one; otherwise estimates the next bid from the book
 /// (best bid − distance, snapped down to a tick) and prefixes "~". `None`
-/// (no count shown) without a usable price or when the size is too large to
-/// divide by it.
+/// (no count shown) without a usable price or when the saved values are too
+/// large to compute it.
 fn shares_label(c: &MarketConfig, live_price: Option<Decimal>, best_bid: Option<Decimal>) -> Option<String> {
     let (price, estimated) = match (live_price, best_bid) {
         (Some(p), _) => (p, false),
-        (None, Some(bb)) => (crate::engine::orderbook::TokenBook::snap_to_tick(bb - c.distance, c.tick_size), true),
+        (None, Some(bb)) => {
+            let raw = bb.checked_sub(c.distance)?;
+            // `snap_to_tick` divides by the tick unchecked; a zero tick it
+            // returns as is.
+            if c.tick_size != dec!(0) {
+                raw.checked_div(c.tick_size)?;
+            }
+            (crate::engine::orderbook::TokenBook::snap_to_tick(raw, c.tick_size), true)
+        }
         _ => return None,
     };
     if price <= dec!(0) {
@@ -415,13 +434,16 @@ fn leg_row(
         scoring: is_scoring,
         // A no-break space keeps "below bid" together, so a narrow column
         // wraps as "1.0¢ / below bid" rather than three lines.
-        peg: format!("{}¢ below\u{a0}bid", cents(c.distance)),
+        peg: checked_cents(c.distance).map_or_else(|| "—".to_string(), |d| format!("{d}¢ below\u{a0}bid")),
         size: usd(c.order_size),
         shares: shares_label(c, live.as_ref().map(|(_, p)| *p), top.and_then(|(b, _)| *b)),
         min_depth: if c.min_depth_between > dec!(0) { usd(c.min_depth_between) } else { "—".to_string() },
         expires: until(c.expires_at),
         expires_title: c.expires_at.format("%b %-d, %Y %H:%M UTC").to_string(),
-        auto_pause: c.max_volatility.map(|v| (format!("{}¢", cents(v)), auto_pause_title(v, c.benchmark_bid))),
+        auto_pause: c.max_volatility.map(|v| {
+            let limit = checked_cents(v).map_or_else(|| "—".to_string(), |l| format!("{l}¢"));
+            (limit, auto_pause_title(v, c.benchmark_bid))
+        }),
         token_id: c.token_id.clone(),
         mid_value: mid,
         raw_weight,
