@@ -245,7 +245,10 @@ async fn repeg<A: OrderApi>(
 }
 
 /// Paused, expired or auto-paused: alert once, then cancel the order the leg
-/// holds (or settle a placement in flight). An auto-pause is saved first.
+/// holds (or settle a placement in flight). An auto-pause is saved first. A
+/// decision the leg has moved past since it was made (resumed after an
+/// auto-pause, extended after an expiry) only finishes the cancel already
+/// claimed for its order: it pauses, saves, settles and alerts nothing.
 async fn deactivate<A: OrderApi>(
     api: &Arc<A>,
     state: &Arc<RwLock<AppState>>,
@@ -258,10 +261,39 @@ async fn deactivate<A: OrderApi>(
         let s = state.read().await;
         s.configs.iter().find(|c| c.id == config_id).map(|c| c.label.clone()).unwrap_or_else(|| config_id.clone())
     };
+    // Auto-pause so the bot doesn't re-place while the market is swinging.
+    let saved = match reason {
+        DeactivateReason::Volatility => placer::auto_pause(state, &config_id).await,
+        DeactivateReason::Paused | DeactivateReason::Expired => None,
+    };
+
+    // Mark Cancelling now, so later book events hold instead of alerting again.
+    // Claim the decided order if the leg still holds it; otherwise settle what
+    // it holds now: an in-flight placement is freed (it sends nothing, or, if
+    // already past its last check before sending, cancels its own order), one
+    // that landed meanwhile is cancelled — never left untracked.
+    let (stands, target) = {
+        let mut s = state.write().await;
+        if superseded(&s, &config_id, &reason) {
+            // Finish only a cancel already claimed for the decided order (an
+            // auto-pause claims it at decision time): whatever else the leg
+            // holds now belongs to the resumed or extended leg.
+            let claimed = order_id.filter(|oid| {
+                matches!(s.order_status.get(&config_id), Some(OrderStatus::Cancelling { order_id: o, .. }) if o == oid)
+            });
+            (false, claimed)
+        } else {
+            let target = match &order_id {
+                Some(oid) if placer::begin_cancel(&mut s, &config_id, oid) => Some(oid.clone()),
+                _ => placer::settle_unplaced(&mut s, &config_id),
+            };
+            (true, target)
+        }
+    };
     match reason {
+        _ if !stands => info!("{reason:?} of '{label}' not carried out: the leg was resumed or extended since"),
         DeactivateReason::Volatility => {
-            // Auto-pause so the bot doesn't re-place while the market is swinging.
-            if let Some((_, Err(e))) = placer::auto_pause(state, &config_id).await {
+            if let Some((_, Err(e))) = saved {
                 error!("Failed to save markets after volatility pause of '{label}': {e}");
                 alerter.error(format!(
                     "Auto-pause of '{label}' could not be saved: {e}\nIt is paused now but would resume after a restart."
@@ -277,23 +309,22 @@ async fn deactivate<A: OrderApi>(
             alerter.info(format!("Expired · {label}\nOrder cancelled — edit the leg to extend it"));
         }
     }
-
-    // Mark Cancelling now, so later book events hold instead of alerting again.
-    // Claim the decided order if the leg still holds it; otherwise settle what
-    // it holds now: an in-flight placement is freed (it sends nothing, or, if
-    // already past its last check before sending, cancels its own order), one
-    // that landed meanwhile is cancelled — never left untracked.
-    let target = {
-        let mut s = state.write().await;
-        match &order_id {
-            Some(oid) if placer::begin_cancel(&mut s, &config_id, oid) => Some(oid.clone()),
-            _ => placer::settle_unplaced(&mut s, &config_id),
-        }
-    };
     if let Some(oid) = target {
         let (api, state) = (Arc::clone(api), Arc::clone(state));
         tokio::spawn(async move { placer::cancel_deactivated(&*api, &state, &config_id, &oid).await });
     }
+}
+
+/// The leg has moved past a deactivation decided for it: resumed since an
+/// auto-pause (the decision step paused it, and only a Resume unpauses it) or
+/// extended since an expiry. A pause, or a leg removed since, is carried out
+/// as decided.
+fn superseded(s: &AppState, config_id: &str, reason: &DeactivateReason) -> bool {
+    s.configs.iter().find(|c| c.id == config_id).is_some_and(|c| match reason {
+        DeactivateReason::Volatility => !c.paused,
+        DeactivateReason::Expired => c.expires_at > chrono::Utc::now(),
+        DeactivateReason::Paused => false,
+    })
 }
 
 #[cfg(test)]
