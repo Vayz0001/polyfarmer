@@ -1762,6 +1762,61 @@ mod shutdown_tests {
         assert_eq!(sent, vec![FIRST_ORDER.to_string(), FIRST_ORDER.to_string(), "0xlost".to_string()]);
     }
 
+    /// The fake exchange, where every bulk cancel fails at once, without
+    /// reaching Polymarket, until `until` (an outage answered with 5xx).
+    struct Outage {
+        fake: Arc<Fake>,
+        until: Instant,
+    }
+
+    impl OrderApi for Outage {
+        fn sdk_tick(&self, t: &str) -> impl Future<Output = Result<Decimal>> + Send {
+            self.fake.sdk_tick(t)
+        }
+        fn refresh_tick(&self, t: &str) -> impl Future<Output = Result<Decimal>> + Send {
+            self.fake.refresh_tick(t)
+        }
+        fn place_buy(&self, t: &str, price: Decimal, shares: Decimal) -> impl Future<Output = Result<String>> + Send {
+            self.fake.place_buy(t, price, shares)
+        }
+        fn cancel(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
+            self.fake.cancel(o)
+        }
+        fn cancel_verified(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
+            self.fake.cancel_verified(o)
+        }
+        fn open_orders(&self, t: &str) -> impl Future<Output = Result<Vec<String>>> + Send {
+            self.fake.open_orders(t)
+        }
+        fn cancel_many(&self, ids: &[String]) -> impl Future<Output = Result<Vec<String>>> + Send {
+            let (down, call) = (Instant::now() < self.until, self.fake.cancel_many(ids));
+            async move {
+                if down {
+                    return Err(eyre::eyre!("Status: error(502) making DELETE call to /orders"));
+                }
+                call.await
+            }
+        }
+    }
+
+    /// Leg a's order rests when the stop comes, and is listed. Polymarket's
+    /// cancels fail at once for the first 3 s (an outage), and the listing
+    /// takes 7 s. The cancel at the stop, the sweep's cancel by id and its
+    /// retry all failed inside those 3 s, and the cancel of what was listed
+    /// left the order out (it was the cancel by id's): it rested after exit.
+    #[tokio::test(start_paused = true)]
+    async fn a_listed_order_whose_cancels_fail_in_a_short_outage_is_cancelled_after_the_listings() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let fake = exchange();
+        let order_id = fake.place_buy(TOKEN, dec!(0.2), dec!(750)).await.unwrap();
+        e.state.write().await.order_status.insert("a".into(), OrderStatus::Live { order_id, price: dec!(0.2) });
+        let outage = Outage { fake: Arc::clone(&fake), until: Instant::now() + Duration::from_secs(3) };
+        let api = Arc::new(Slow { api: outage, list: Duration::from_secs(7), cancel: Duration::ZERO });
+        tokio::time::timeout(Duration::from_secs(60), shut_down(&e, &api)).await.unwrap().unwrap();
+        assert!(fake.open.lock().unwrap().get(TOKEN).is_none_or(|ids| ids.is_empty()), "left on the book");
+        assert_eq!(*fake.bulk_cancelled.lock().unwrap(), vec![FIRST_ORDER.to_string()]);
+    }
+
     /// Unchanged: with no placement call out shutdown doesn't wait, and one
     /// that ends within 5 s is waited for as before. The orders tracked are
     /// cancelled, then the sweep cancels any other order on the market, and
