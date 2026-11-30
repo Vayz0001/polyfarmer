@@ -1064,6 +1064,7 @@ mod shutdown_tests {
     use eyre::Result;
     use rust_decimal::Decimal;
     use rust_decimal_macros::dec;
+    use std::collections::VecDeque;
     use std::future::Future;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -1815,6 +1816,363 @@ mod shutdown_tests {
         tokio::time::timeout(Duration::from_secs(60), shut_down(&e, &api)).await.unwrap().unwrap();
         assert!(fake.open.lock().unwrap().get(TOKEN).is_none_or(|ids| ids.is_empty()), "left on the book");
         assert_eq!(*fake.bulk_cancelled.lock().unwrap(), vec![FIRST_ORDER.to_string()]);
+    }
+
+    /// The fake exchange for the sweep's timing cases. Each bulk cancel that
+    /// holds `watched` is answered by the next of `answers`, as
+    /// [`FirstCancel`] says, and like any other once they are used up. A
+    /// cancel that reaches Polymarket is done at once and answered after
+    /// `reply`; until `outage_ends` every cancel fails at once, without
+    /// reaching it (a 5xx outage). A listing takes `list`, never answers for
+    /// `stalled`, fails for `unlistable`, and doesn't show `watched` if
+    /// `hidden`. With `lagging`, a listing still shows the orders cancelled,
+    /// and a cancel of one already cancelled gets an unclear answer.
+    struct Scripted {
+        fake: Arc<Fake>,
+        watched: String,
+        answers: Mutex<VecDeque<FirstCancel>>,
+        reply: Duration,
+        outage_ends: Instant,
+        list: Duration,
+        stalled: Option<String>,
+        unlistable: Option<String>,
+        hidden: bool,
+        lagging: bool,
+        /// (market, order) cancelled so far, for `lagging`.
+        cancelled: Mutex<Vec<(String, String)>>,
+        /// Every listing and bulk cancel, as called.
+        calls: Mutex<Vec<String>>,
+    }
+
+    /// [`Scripted`] with [`FIRST_ORDER`] watched and nothing slow or failing.
+    fn scripted(fake: &Arc<Fake>, answers: impl IntoIterator<Item = FirstCancel>) -> Scripted {
+        Scripted {
+            fake: Arc::clone(fake),
+            watched: FIRST_ORDER.into(),
+            answers: Mutex::new(answers.into_iter().collect()),
+            reply: Duration::ZERO,
+            outage_ends: Instant::now(),
+            list: Duration::ZERO,
+            stalled: None,
+            unlistable: None,
+            hidden: false,
+            lagging: false,
+            cancelled: Mutex::new(Vec::new()),
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    impl Scripted {
+        /// Notes the orders a cancel that reaches Polymarket takes off the
+        /// book. Returns those it had cancelled already, for `lagging`.
+        fn cancelled_again(&self, ids: &[String]) -> Vec<String> {
+            if !self.lagging {
+                return Vec::new();
+            }
+            let open = self.fake.open.lock().unwrap();
+            let mut cancelled = self.cancelled.lock().unwrap();
+            let again = ids.iter().filter(|id| cancelled.iter().any(|(_, c)| c == *id)).cloned().collect();
+            for (market, listed) in open.iter() {
+                cancelled.extend(listed.iter().filter(|id| ids.contains(id)).map(|id| (market.clone(), id.clone())));
+            }
+            again
+        }
+    }
+
+    impl OrderApi for Scripted {
+        fn sdk_tick(&self, t: &str) -> impl Future<Output = Result<Decimal>> + Send {
+            self.fake.sdk_tick(t)
+        }
+        fn refresh_tick(&self, t: &str) -> impl Future<Output = Result<Decimal>> + Send {
+            self.fake.refresh_tick(t)
+        }
+        fn place_buy(&self, t: &str, price: Decimal, shares: Decimal) -> impl Future<Output = Result<String>> + Send {
+            self.fake.place_buy(t, price, shares)
+        }
+        fn cancel(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
+            self.fake.cancel(o)
+        }
+        fn cancel_verified(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
+            self.fake.cancel_verified(o)
+        }
+        fn open_orders(&self, t: &str) -> impl Future<Output = Result<Vec<String>>> + Send {
+            self.calls.lock().unwrap().push(format!("list {t}"));
+            let (stalled, fails) = (self.stalled.as_deref() == Some(t), self.unlistable.as_deref() == Some(t));
+            let lagging: Vec<String> =
+                self.cancelled.lock().unwrap().iter().filter(|(m, _)| m == t).map(|(_, id)| id.clone()).collect();
+            let listing = self.fake.open_orders(t);
+            async move {
+                if stalled {
+                    return std::future::pending().await;
+                }
+                tokio::time::sleep(self.list).await;
+                if fails {
+                    return Err(eyre::eyre!("Internal: error sending request"));
+                }
+                let shown = listing.await?.into_iter().chain(lagging);
+                Ok(shown.filter(|id| !self.hidden || *id != self.watched).collect())
+            }
+        }
+        fn cancel_many(&self, ids: &[String]) -> impl Future<Output = Result<Vec<String>>> + Send {
+            self.calls.lock().unwrap().push(format!("cancel {ids:?}"));
+            let down = Instant::now() < self.outage_ends;
+            let answer =
+                if !down && ids.contains(&self.watched) { self.answers.lock().unwrap().pop_front() } else { None };
+            let ids = ids.to_vec();
+            async move {
+                if ids.is_empty() {
+                    return Ok(Vec::new()); // the executor sends nothing
+                }
+                if down {
+                    return Err(eyre::eyre!("Status: error(502) making DELETE call to /orders"));
+                }
+                match answer {
+                    Some(FirstCancel::Fails) => return Err(eyre::eyre!("Internal: error sending request")),
+                    Some(FirstCancel::Unanswered) => return std::future::pending().await,
+                    Some(FirstCancel::NotConfirmed) => return Ok(ids),
+                    Some(FirstCancel::Held(gate)) => gate.notified().await,
+                    None => {}
+                }
+                let again = self.cancelled_again(&ids);
+                self.fake.cancel_many(&ids).await?;
+                tokio::time::sleep(self.reply).await;
+                Ok(again)
+            }
+        }
+    }
+
+    /// Every order left on the fake exchange's book.
+    fn left_on_book(fake: &Fake) -> Vec<String> {
+        fake.open.lock().unwrap().values().flatten().cloned().collect()
+    }
+
+    /// Legs a and b, on two markets.
+    fn two_legs() -> Env {
+        let mut b = leg("b", dec!(0.01));
+        b.token_id = OTHER_TOKEN.into();
+        env(vec![leg("a", dec!(0.01)), b])
+    }
+
+    /// The fake exchange, where leg a's order ([`FIRST_ORDER`]) rests.
+    async fn a_resting(e: &Env) -> Arc<Fake> {
+        let fake = exchange();
+        let order_id = fake.place_buy(TOKEN, dec!(0.2), dec!(750)).await.unwrap();
+        e.state.write().await.order_status.insert("a".into(), OrderStatus::Live { order_id, price: dec!(0.2) });
+        fake
+    }
+
+    /// Case 8: leg a's order rests, and its cancels at the stop and by id
+    /// fail. An order no leg tracks rests on b's market. Each listing takes
+    /// 6.5 s and each cancel's answer 8 s (the cancel is done at once).
+    async fn a_slow_answer_to_the_cancel_of_a_listed_stray(hidden: bool) {
+        let e = two_legs();
+        let fake = a_resting(&e).await;
+        fake.open.lock().unwrap().insert(OTHER_TOKEN.into(), vec!["0xlost".into()]);
+        let api = Arc::new(Scripted {
+            list: Duration::from_millis(6500),
+            reply: Duration::from_secs(8),
+            hidden,
+            ..scripted(&fake, [FirstCancel::Fails, FirstCancel::Fails])
+        });
+        tokio::time::timeout(Duration::from_secs(60), shut_down(&e, &api)).await.unwrap().unwrap();
+        assert_eq!(left_on_book(&fake), Vec::<String>::new(), "hidden: {hidden}");
+        let alerts = alerts(&e);
+        assert!(alerts.contains("Shutdown couldn't confirm all orders are gone (no answer)"), "{alerts:?}");
+    }
+
+    /// Case 8, a's order listed. The sweep left it out of the cancel of what
+    /// it listed (13 s) and sent it again only after that cancel's answer
+    /// (21 s), past its 20 s: the order rested after exit. It now goes in
+    /// that cancel.
+    #[tokio::test(start_paused = true)]
+    async fn an_unconfirmed_listed_order_goes_in_the_cancel_of_a_listed_stray_not_after_its_answer() {
+        a_slow_answer_to_the_cancel_of_a_listed_stray(false).await;
+    }
+
+    /// Case 8, a's order not listed (a listing can lag a new order): as above.
+    #[tokio::test(start_paused = true)]
+    async fn an_unconfirmed_unlisted_order_goes_in_the_cancel_of_a_listed_stray_not_after_its_answer() {
+        a_slow_answer_to_the_cancel_of_a_listed_stray(true).await;
+    }
+
+    /// Case 7, a's order not listed. Polymarket's cancels fail at once for
+    /// the first 3 s (an outage) and the listing takes 7 s: the cancels at
+    /// the stop and by id fail. Cancelling only what was listed left the
+    /// order resting after exit; it now goes in the cancel sent once the
+    /// listing is done.
+    #[tokio::test(start_paused = true)]
+    async fn an_unlisted_order_whose_cancels_fail_in_a_short_outage_is_cancelled_after_the_listings() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let fake = a_resting(&e).await;
+        let api = Arc::new(Scripted {
+            outage_ends: Instant::now() + Duration::from_secs(3),
+            list: Duration::from_secs(7),
+            hidden: true,
+            ..scripted(&fake, [])
+        });
+        tokio::time::timeout(Duration::from_secs(60), shut_down(&e, &api)).await.unwrap().unwrap();
+        assert_eq!(left_on_book(&fake), Vec::<String>::new());
+        assert!(!alerts(&e).contains("couldn't confirm"), "{}", alerts(&e));
+    }
+
+    /// An order can be in two cancels at once. The landed order's cancel
+    /// fails; the sweep's cancel of it by id is held on its way, and the
+    /// cancel sent once a's market is listed (5 s) gets there first and is
+    /// confirmed. The held one then gets a second cancel's unclear answer
+    /// while b's market (its leg removed during the wait) is still listed.
+    /// One answer doesn't undo another: the sweep is clean.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_unclear_answer_to_a_second_cancel_does_not_undo_a_confirmed_one() {
+        let e = two_legs();
+        let (fake, take) = a_post_out(&e).await;
+        let held = Arc::new(Notify::new());
+        let api = Arc::new(Scripted {
+            list: Duration::from_secs(5),
+            lagging: true,
+            ..scripted(&fake, [FirstCancel::Fails, FirstCancel::Held(Arc::clone(&held))])
+        });
+        let shutdown = shut_down(&e, &api);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        remove_idle_leg(&e, "b").await;
+        take.notify_one(); // a's order lands during the wait
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        held.notify_one();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!shutdown.is_finished(), "b's market is still listed");
+        tokio::time::timeout(Duration::from_secs(60), shutdown).await.unwrap().unwrap();
+        assert_eq!(left_on_book(&fake), Vec::<String>::new());
+        let alerts = alerts(&e);
+        assert!(!alerts.contains("couldn't confirm") && !alerts.contains("not confirmed"), "{alerts:?}");
+    }
+
+    /// A listing can lag a cancel. a's cancel at the stop fails, the sweep's
+    /// cancel by id confirms it, and the listing after that still shows it.
+    /// It isn't sent again (the unclear answer would read as not cancelled).
+    #[tokio::test(start_paused = true)]
+    async fn an_order_the_sweep_confirmed_gone_is_not_sent_again_when_a_lagging_listing_shows_it() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let fake = a_resting(&e).await;
+        let api =
+            Arc::new(Scripted { list: Duration::from_secs(1), lagging: true, ..scripted(&fake, [FirstCancel::Fails]) });
+        tokio::time::timeout(Duration::from_secs(60), shut_down(&e, &api)).await.unwrap().unwrap();
+        assert_eq!(*fake.bulk_cancelled.lock().unwrap(), vec![FIRST_ORDER.to_string()], "sent again");
+        let alerts = alerts(&e);
+        assert!(!alerts.contains("couldn't confirm") && !alerts.contains("not confirmed"), "{alerts:?}");
+    }
+
+    /// a's order rests and is listed; its cancel at the stop fails, and the
+    /// sweep's cancel by id is never answered. The sweep left the order out
+    /// of the cancel of what was listed and waited for that answer until its
+    /// 20 s ran out: the order rested after exit. It now goes in that
+    /// cancel, and once all is confirmed the sweep is done, clean.
+    #[tokio::test(start_paused = true)]
+    async fn a_cancel_by_id_with_no_answer_does_not_hold_up_a_sweep_that_confirmed_everything() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let fake = a_resting(&e).await;
+        let api = Arc::new(scripted(&fake, [FirstCancel::Fails, FirstCancel::Unanswered]));
+        let started = Instant::now();
+        tokio::time::timeout(Duration::from_secs(60), shut_down(&e, &api)).await.unwrap().unwrap();
+        assert_eq!(left_on_book(&fake), Vec::<String>::new());
+        assert!(started.elapsed() < Duration::from_secs(1), "took {:?}", started.elapsed());
+        let alerts = alerts(&e);
+        assert!(!alerts.contains("couldn't confirm") && !alerts.contains("not confirmed"), "{alerts:?}");
+    }
+
+    /// b's market can't be listed, a's order isn't listed, and its cancels at
+    /// the stop and by id fail. It still goes in the cancel sent once the
+    /// listings are done, and the market not listed is reported.
+    #[tokio::test(start_paused = true)]
+    async fn a_market_that_cannot_be_listed_does_not_hold_back_an_unconfirmed_order() {
+        let e = two_legs();
+        let fake = a_resting(&e).await;
+        let api = Arc::new(Scripted {
+            hidden: true,
+            unlistable: Some(OTHER_TOKEN.into()),
+            ..scripted(&fake, [FirstCancel::Fails, FirstCancel::Fails])
+        });
+        tokio::time::timeout(Duration::from_secs(60), shut_down(&e, &api)).await.unwrap().unwrap();
+        assert_eq!(left_on_book(&fake), Vec::<String>::new());
+        let alerts = alerts(&e);
+        assert!(alerts.contains("couldn't confirm all orders are gone (could not list the open orders of 1 market(s))"));
+    }
+
+    /// An outage over every cancel: Polymarket's cancels fail at once for
+    /// 10 s, and the listing takes 7 s. a's order rests (as before) and
+    /// shutdown says so; the sweep is never reported clean.
+    #[tokio::test(start_paused = true)]
+    async fn an_outage_over_every_cancel_of_the_sweep_is_reported_not_swept_clean() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let fake = a_resting(&e).await;
+        let api = Arc::new(Scripted {
+            outage_ends: Instant::now() + Duration::from_secs(10),
+            list: Duration::from_secs(7),
+            ..scripted(&fake, [])
+        });
+        tokio::time::timeout(Duration::from_secs(60), shut_down(&e, &api)).await.unwrap().unwrap();
+        assert_eq!(left_on_book(&fake), vec![FIRST_ORDER.to_string()]);
+        let alerts = alerts(&e);
+        assert!(alerts.contains("Shutdown couldn't confirm all orders are gone (Status: error(502)"), "{alerts:?}");
+    }
+
+    /// Leg b is removed during the wait and its market's listing then never
+    /// answers. An order no leg tracks rests on a's market. The sweep listed
+    /// every market before its one cancel of what it found, so that stalled
+    /// listing held the cancel back and the order rested after exit. The
+    /// markets farmed now are listed, and what they show cancelled, first.
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_listing_of_a_market_removed_during_shutdown_does_not_hold_up_a_listed_stray() {
+        let e = two_legs();
+        let (fake, take) = a_post_out(&e).await;
+        fake.open.lock().unwrap().entry(TOKEN.into()).or_default().push("0xstray".into());
+        let api = Arc::new(Scripted { stalled: Some(OTHER_TOKEN.into()), ..scripted(&fake, []) });
+        let shutdown = shut_down(&e, &api);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        remove_idle_leg(&e, "b").await;
+        take.notify_one(); // a's order lands during the wait
+        tokio::time::timeout(Duration::from_secs(60), shutdown).await.unwrap().unwrap();
+        assert_eq!(left_on_book(&fake), Vec::<String>::new());
+        assert!(alerts(&e).contains("(no answer)"), "b's market never listed");
+    }
+
+    /// Unchanged: startup lists each market in turn, then sends one cancel
+    /// of all it found (even of nothing). The cancel's error, then a market
+    /// not listed, then an order not cancelled is what fails it.
+    #[tokio::test]
+    async fn startup_lists_each_market_then_cancels_what_it_found_and_fails_as_before() {
+        let tokens = [TOKEN.to_string(), OTHER_TOKEN.to_string()];
+        let book = |orders: bool| {
+            let fake = Fake::new(dec!(0.01), dec!(0.01));
+            if orders {
+                let mut open = fake.open.lock().unwrap();
+                open.insert(TOKEN.into(), vec!["x".into()]);
+                open.insert(OTHER_TOKEN.into(), vec!["y".into()]);
+            }
+            fake
+        };
+        let calls =
+            |cancel: &str| vec![format!("list {TOKEN}"), format!("list {OTHER_TOKEN}"), format!("cancel {cancel}")];
+        let unlistable = Some(OTHER_TOKEN.to_string());
+        let not_confirmed = || Scripted { watched: "x".into(), ..scripted(&book(true), [FirstCancel::NotConfirmed]) };
+
+        assert_eq!(startup(scripted(&book(true), []), &tokens).await, (Ok(()), calls(r#"["x", "y"]"#)));
+        assert_eq!(startup(scripted(&book(false), []), &tokens).await, (Ok(()), calls("[]")));
+        let outage = Instant::now() + Duration::from_secs(1);
+        let down = Scripted { unlistable: unlistable.clone(), outage_ends: outage, ..scripted(&book(true), []) };
+        let failed = Err("Status: error(502) making DELETE call to /orders".to_string());
+        assert_eq!(startup(down, &tokens).await, (failed, calls(r#"["x"]"#)));
+        let unlisted = Scripted { unlistable, ..not_confirmed() };
+        let failed = Err("could not list the open orders of 1 market(s)".to_string());
+        assert_eq!(startup(unlisted, &tokens).await, (failed, calls(r#"["x"]"#)));
+        let failed = Err("2 open order(s) could not be cancelled".to_string());
+        assert_eq!(startup(not_confirmed(), &tokens).await, (failed, calls(r#"["x", "y"]"#)));
+        assert_eq!(startup(scripted(&book(true), []), &[]).await, (Ok(()), vec![]), "no market farmed");
+    }
+
+    /// Startup's check on `tokens` through `api`: its result, and every call it made.
+    async fn startup(api: Scripted, tokens: &[String]) -> (std::result::Result<(), String>, Vec<String>) {
+        let result = super::cancel_orders_for_tokens(&api, tokens, &[], &[]).await.map_err(|e| e.to_string());
+        let calls = api.calls.lock().unwrap().clone();
+        (result, calls)
     }
 
     /// Unchanged: with no placement call out shutdown doesn't wait, and one
