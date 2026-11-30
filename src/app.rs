@@ -1671,6 +1671,71 @@ mod shutdown_tests {
         assert_eq!(*api.bulk_cancelled.lock().unwrap(), vec![FIRST_ORDER.to_string(), "0xold".to_string()]);
     }
 
+    /// `api`, where every listing takes `list` and every bulk cancel's answer
+    /// takes `cancel` (the cancel itself is done at once).
+    struct Slow<A> {
+        api: A,
+        list: Duration,
+        cancel: Duration,
+    }
+
+    impl<A: OrderApi> OrderApi for Slow<A> {
+        fn sdk_tick(&self, t: &str) -> impl Future<Output = Result<Decimal>> + Send {
+            self.api.sdk_tick(t)
+        }
+        fn refresh_tick(&self, t: &str) -> impl Future<Output = Result<Decimal>> + Send {
+            self.api.refresh_tick(t)
+        }
+        fn place_buy(&self, t: &str, price: Decimal, shares: Decimal) -> impl Future<Output = Result<String>> + Send {
+            self.api.place_buy(t, price, shares)
+        }
+        fn cancel(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
+            self.api.cancel(o)
+        }
+        fn cancel_verified(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
+            self.api.cancel_verified(o)
+        }
+        fn open_orders(&self, t: &str) -> impl Future<Output = Result<Vec<String>>> + Send {
+            let (listing, wait) = (self.api.open_orders(t), self.list);
+            async move {
+                tokio::time::sleep(wait).await;
+                listing.await
+            }
+        }
+        fn cancel_many(&self, ids: &[String]) -> impl Future<Output = Result<Vec<String>>> + Send {
+            let (call, wait) = (self.api.cancel_many(ids), self.cancel);
+            async move {
+                let answer = call.await;
+                tokio::time::sleep(wait).await;
+                answer
+            }
+        }
+    }
+
+    /// Leg a's order is held at the stop and its cancel fails. An order no
+    /// leg tracks (a placement whose reply was lost) rests on b's market. Each
+    /// listing takes 7 s and each cancel's answer 8 s. The sweep waited for
+    /// its cancel by id before listing, so its 20 s ran out before the cancel
+    /// of what it listed and the untracked order rested after exit.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_cancel_by_id_does_not_hold_up_the_sweeps_listings() {
+        let mut b = leg("b", dec!(0.01));
+        b.token_id = OTHER_TOKEN.into();
+        let e = env(vec![leg("a", dec!(0.01)), b]);
+        let fake = exchange();
+        let order_id = fake.place_buy(TOKEN, dec!(0.2), dec!(750)).await.unwrap();
+        e.state.write().await.order_status.insert("a".into(), OrderStatus::Live { order_id, price: dec!(0.2) });
+        fake.open.lock().unwrap().insert(OTHER_TOKEN.into(), vec!["0xlost".into()]);
+        let api = Arc::new(Slow {
+            api: SlowToList { fake: Arc::clone(&fake), first: Mutex::new(Some(FirstCancel::Fails)) },
+            list: Duration::from_secs(7),
+            cancel: Duration::from_secs(8),
+        });
+        tokio::time::timeout(Duration::from_secs(60), shut_down(&e, &api)).await.unwrap().unwrap();
+        assert!(fake.open.lock().unwrap().get(OTHER_TOKEN).is_none_or(|ids| ids.is_empty()), "left on the book");
+        assert_eq!(*fake.bulk_cancelled.lock().unwrap(), vec![FIRST_ORDER.to_string(), "0xlost".to_string()]);
+    }
+
     /// Unchanged: with no placement call out shutdown doesn't wait, and one
     /// that ends within 5 s is waited for as before. The orders tracked are
     /// cancelled, then the sweep cancels any other order on the market, and
