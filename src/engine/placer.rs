@@ -18,7 +18,9 @@
 //!
 //! It also holds the cancel and auto-pause steps both callers share: a leg is
 //! freed (back to Idle, so it may quote again) only once Polymarket confirms
-//! its old order is gone, and an auto-pause is saved under the state lock.
+//! its old order is gone, a leg whose order is found filled is paused instead
+//! (it buys nothing until the owner resumes it), and an auto-pause is saved
+//! under the state lock.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -222,7 +224,9 @@ async fn reconcile_inner<A: OrderApi>(
 /// order, so a newer one is never dropped, and never while one of the bot's
 /// own sweeps runs. A listing can lag an order just placed, so the listing
 /// alone frees nothing; a lookup that finds the order resting, or that fails,
-/// changes nothing (the next check asks again).
+/// changes nothing (the next check asks again). One Polymarket says filled
+/// (MATCHED) stops its leg as any fill does ([`pause_for_fill`]), sweep or
+/// not: a sweep cancels orders, it never fills one.
 async fn pause_gone<A: OrderApi>(
     api: &A,
     state: &RwLock<AppState>,
@@ -232,7 +236,11 @@ async fn pause_gone<A: OrderApi>(
     let looked = futures_util::future::join_all(unlisted.iter().map(|(_, order_id)| api.order_gone(order_id))).await;
     for ((config_id, order_id), looked) in unlisted.into_iter().zip(looked) {
         match looked {
-            Ok(Fate::Gone | Fate::Filled) => {}
+            Ok(Fate::Gone) => {}
+            Ok(Fate::Filled) => {
+                pause_for_fill(state, alerter, &config_id, &order_id).await;
+                continue;
+            }
             Ok(Fate::Open) => {
                 info!("Order {order_id} is not listed yet but rests on Polymarket — kept");
                 continue;
@@ -272,6 +280,73 @@ async fn pause_gone<A: OrderApi>(
              when ready.",
             cents(price)
         ));
+    }
+}
+
+/// What [`stop_for_fill`] did, for its alert ([`report_fill`]).
+struct FillStop {
+    label: String,
+    /// The order's price, while `AppState::placed_orders` still has it.
+    price: Option<Decimal>,
+    /// The save of the pause; `None` when the leg was removed (nothing to pause).
+    saved: Option<Result<()>>,
+}
+
+/// Order `order_id` of leg `config_id` filled: stop the leg, under the
+/// caller's lock. After a fill a leg buys nothing until the owner resumes
+/// it, so it is paused and saved even if it has moved on to a newer order;
+/// that order stays tracked, and the paused leg's next decision takes it
+/// down. The leg is freed (Idle) only while it still holds this very order,
+/// and the order's cancel retries end. Each fill is stopped and reported
+/// once (`AppState::fills_seen`): a path that learns of it later, perhaps
+/// after a Resume, changes nothing else and gets `None`.
+fn stop_for_fill(s: &mut AppState, config_id: &str, order_id: &str) -> Option<FillStop> {
+    let holds = matches!(s.order_status.get(config_id),
+        Some(OrderStatus::Live { order_id: o, .. } | OrderStatus::Cancelling { order_id: o, .. }) if o == order_id);
+    if holds {
+        s.order_status.insert(config_id.to_string(), OrderStatus::Idle);
+    }
+    if s.cancel_failures.get(config_id).is_some_and(|(o, _)| o == order_id) {
+        s.cancel_failures.remove(config_id);
+    }
+    if !s.fills_seen.insert(order_id.to_string()) {
+        return None;
+    }
+    let price = s.placed_orders.get(order_id).map(|o| o.price);
+    let Some(cfg) = s.configs.iter_mut().find(|c| c.id == config_id) else {
+        return Some(FillStop { label: config_id.to_string(), price, saved: None });
+    };
+    cfg.paused = true;
+    let label = cfg.label.clone();
+    let saved = save_markets(&s.markets_file, &s.configs);
+    Some(FillStop { label, price, saved: Some(saved) })
+}
+
+/// Tell the owner about the fill [`stop_for_fill`] stopped a leg for.
+fn report_fill(alerter: &Alerter, order_id: &str, stop: FillStop) {
+    let FillStop { label, price, saved } = stop;
+    let at = price.map(|p| format!(" @ {}", cents(p))).unwrap_or_default();
+    let Some(saved) = saved else {
+        warn!("Order {order_id} of removed leg {label} filled");
+        alerter.warn(format!("Order filled · {label}: BUY{at} filled."));
+        return;
+    };
+    warn!("Order {order_id} of '{label}' filled — leg paused");
+    if let Err(e) = &saved {
+        error!("Could not save the pause of '{label}' after its order {order_id} filled: {e}");
+        alerter.error(format!(
+            "'{label}' is paused but the pause could not be saved: {e}\nIt would resume after a restart."
+        ));
+    }
+    alerter.warn(format!("Order filled · {label}: BUY{at} filled. The leg is paused: resume it when ready."));
+}
+
+/// Leg `config_id`'s order `order_id` filled: stop the leg
+/// ([`stop_for_fill`], under the state lock), then tell the owner.
+pub async fn pause_for_fill(state: &RwLock<AppState>, alerter: &Alerter, config_id: &str, order_id: &str) {
+    let stop = stop_for_fill(&mut *state.write().await, config_id, order_id);
+    if let Some(stop) = stop {
+        report_fill(alerter, order_id, stop);
     }
 }
 
@@ -406,12 +481,21 @@ pub fn free_if_cancelling(s: &mut AppState, config_id: &str, order_id: &str) -> 
 /// The leg goes back to Idle only once the cancel is confirmed. If it can't be
 /// confirmed the leg stays Cancelling and the timer retries it
 /// ([`confirm_stuck_cancel`]); freeing it anyway would let the quoter forget an
-/// order that may still be resting while the leg shows as paused.
-pub async fn cancel_deactivated<A: OrderApi>(api: &A, state: &RwLock<AppState>, config_id: &str, order_id: &str) {
-    if confirmed_gone(api, order_id).await != Fate::Open {
-        free_if_cancelling(&mut *state.write().await, config_id, order_id);
-    } else {
-        warn!("Cancel of order {order_id} not confirmed — the timer will retry it");
+/// order that may still be resting while the leg shows as paused. An order
+/// found filled stops the leg instead ([`pause_for_fill`]).
+pub async fn cancel_deactivated<A: OrderApi>(
+    api: &A,
+    state: &RwLock<AppState>,
+    alerter: &Alerter,
+    config_id: &str,
+    order_id: &str,
+) {
+    match confirmed_gone(api, order_id).await {
+        Fate::Gone => {
+            free_if_cancelling(&mut *state.write().await, config_id, order_id);
+        }
+        Fate::Filled => pause_for_fill(state, alerter, config_id, order_id).await,
+        Fate::Open => warn!("Cancel of order {order_id} not confirmed — the timer will retry it"),
     }
 }
 
@@ -434,7 +518,9 @@ pub fn claim_stuck_cancels(s: &mut AppState) -> Vec<(String, String)> {
 /// Retry a stuck cancel. Only a confirmed cancel frees the leg; otherwise it
 /// stays Cancelling (no new order is placed for it) and, after
 /// [`CANCEL_ALERT_AFTER`] tries, the user is told once. Resetting it without
-/// confirmation could leave the old order resting beside a new one.
+/// confirmation could leave the old order resting beside a new one. An order
+/// found filled stops the leg instead ([`pause_for_fill`]), with no "Cancel
+/// confirmed": the leg can't quote again until it is resumed.
 /// Returns whether the order is confirmed gone.
 pub async fn confirm_stuck_cancel<A: OrderApi>(
     api: &A,
@@ -443,7 +529,12 @@ pub async fn confirm_stuck_cancel<A: OrderApi>(
     config_id: &str,
     order_id: &str,
 ) -> bool {
-    let gone = confirmed_gone(api, order_id).await != Fate::Open;
+    let fate = confirmed_gone(api, order_id).await;
+    if fate == Fate::Filled {
+        pause_for_fill(state, alerter, config_id, order_id).await;
+        return true;
+    }
+    let gone = fate == Fate::Gone;
     let mut s = state.write().await;
     let label = s.configs.iter().find(|c| c.id == config_id).map(|c| c.label.clone());
     let alerted_before = matches!(s.cancel_failures.get(config_id),
@@ -502,16 +593,28 @@ The leg can quote again.",
     false
 }
 
-/// Cancel an order placed after its leg moved on (the "orphan" of a Replace or
-/// placement that lost a race), and alert if Polymarket doesn't confirm it.
-pub async fn cancel_orphan<A: OrderApi>(api: &A, alerter: &Alerter, order_id: &str) {
+/// Cancel an order placed after its leg `config_id` moved on (the "orphan" of
+/// a Replace or placement that lost a race), and alert if Polymarket doesn't
+/// confirm it. One found filled stops the leg ([`pause_for_fill`]): it was
+/// the leg's BUY all the same.
+pub async fn cancel_orphan<A: OrderApi>(
+    api: &A,
+    state: &RwLock<AppState>,
+    alerter: &Alerter,
+    config_id: &str,
+    order_id: &str,
+) {
     warn!("Cancelling orphan order {order_id}");
-    if confirmed_gone(api, order_id).await == Fate::Open {
-        error!("Could not confirm cancel of orphan order {order_id}");
-        alerter.error(format!(
-            "An order placed while the market was being changed ({order_id}) could not be confirmed cancelled. \
-             Check your open orders on Polymarket."
-        ));
+    match confirmed_gone(api, order_id).await {
+        Fate::Gone => {}
+        Fate::Filled => pause_for_fill(state, alerter, config_id, order_id).await,
+        Fate::Open => {
+            error!("Could not confirm cancel of orphan order {order_id}");
+            alerter.error(format!(
+                "An order placed while the market was being changed ({order_id}) could not be confirmed cancelled. \
+                 Check your open orders on Polymarket."
+            ));
+        }
     }
 }
 
@@ -887,7 +990,7 @@ pub async fn run_place<A: OrderApi>(
                 drop(s);
                 warn!("State changed during placement — cancelling orphan {order_id}");
                 // Verified (checks Polymarket on an ambiguous reply), one alert text.
-                cancel_orphan(&*api, &alerter, &order_id).await;
+                cancel_orphan(&*api, &state, &alerter, &config_id, &order_id).await;
                 return Outcome::Superseded;
             }
             s.placed_orders.insert(order_id.clone(), PlacedOrder { token_id, price, usd: sent_usd, released_at: None });
@@ -925,7 +1028,7 @@ pub async fn run_place<A: OrderApi>(
                 } else {
                     info!("Order {order_id} landed after its placement was called off — cancelling it");
                 }
-                cancel_deactivated(&*api, &state, &config_id, &order_id).await;
+                cancel_deactivated(&*api, &state, &alerter, &config_id, &order_id).await;
                 return Outcome::Superseded;
             }
             let (label, token_label) = names(&s, &config_id);
@@ -1712,7 +1815,7 @@ mod tests {
         assert_eq!(*api.looked_up.lock().unwrap(), vec!["0xorder-1".to_string()], "its lookup is out");
         assert_eq!(*api.bulk_cancelled.lock().unwrap(), vec!["stray".to_string()], "not held up by the lookup");
         assert!(begin_cancel(&mut *e.state.write().await, "a", "0xorder-1"));
-        cancel_deactivated(&*api, &e.state, "a", "0xorder-1").await;
+        cancel_deactivated(&*api, &e.state, &e.alerter, "a", "0xorder-1").await;
         assert_eq!(attempt(&e, &api, "a", dec!(0.22), Instant::now()).await, Some(Outcome::Placed));
 
         reply.notify_one();
@@ -2225,6 +2328,31 @@ mod tests {
         assert_eq!(next[0].action, down);
     }
 
+    /// Unchanged: an orphan whose cancel is confirmed plainly ("canceled")
+    /// leaves its leg as it is: nothing is paused, saved or said.
+    #[tokio::test]
+    async fn an_orphan_cancelled_plainly_pauses_nothing() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        cancel_orphan(&*api, &e.state, &e.alerter, "a", "orph").await;
+        assert!(!e.state.read().await.configs[0].paused);
+        assert!(alerts(&e).is_empty(), "{}", alerts(&e));
+    }
+
+    /// A fill found for a leg removed meanwhile is still reported, with no
+    /// leg to pause: nothing is saved, and the alert doesn't speak of a pause.
+    #[tokio::test]
+    async fn a_fill_of_a_removed_leg_is_reported_and_saves_nothing() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        e.state.write().await.configs.clear(); // removed from the dashboard, not saved yet
+        api.fill("orph");
+        cancel_orphan(&*api, &e.state, &e.alerter, "a", "orph").await;
+        let said = alerts(&e);
+        assert!(said.contains("Order filled · a: BUY filled.") && !said.contains("paused"), "{said}");
+        assert_eq!(saved_ticks(&e).len(), 1, "markets.json untouched");
+    }
+
     /// Unchanged: the slot is lost while the POST is out, and the POST is then
     /// rejected. No failure is charged and the newer claim is untouched.
     #[tokio::test(start_paused = true)]
@@ -2388,14 +2516,14 @@ mod tests {
         // Network failure: the order may still rest, so the leg stays Cancelling.
         cancelling(&mut *e.state.write().await, "a", "ord1", 0);
         api.verify.lock().unwrap().push_back(Err("connection reset".into()));
-        cancel_deactivated(&*api, &e.state, "a", "ord1").await;
+        cancel_deactivated(&*api, &e.state, &e.alerter, "a", "ord1").await;
         assert!(matches!(e.state.read().await.order_status.get("a"), Some(OrderStatus::Cancelling { .. })));
         // Confirmed: freed.
-        cancel_deactivated(&*api, &e.state, "a", "ord1").await;
+        cancel_deactivated(&*api, &e.state, &e.alerter, "a", "ord1").await;
         assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
         // A confirmation for an order the leg no longer tracks changes nothing.
         cancelling(&mut *e.state.write().await, "a", "ord2", 0);
-        cancel_deactivated(&*api, &e.state, "a", "ord1").await;
+        cancel_deactivated(&*api, &e.state, &e.alerter, "a", "ord1").await;
         assert!(matches!(e.state.read().await.order_status.get("a"),
             Some(OrderStatus::Cancelling { order_id, .. }) if order_id == "ord2"));
     }
@@ -2406,7 +2534,7 @@ mod tests {
         let api = Fake::new(dec!(0.01), dec!(0.01));
         *api.verify_hangs.lock().unwrap() = true;
         cancelling(&mut *e.state.write().await, "a", "ord1", 0);
-        cancel_deactivated(&*api, &e.state, "a", "ord1").await; // returns after the 20 s bound
+        cancel_deactivated(&*api, &e.state, &e.alerter, "a", "ord1").await; // returns after the 20 s bound
         assert!(matches!(e.state.read().await.order_status.get("a"), Some(OrderStatus::Cancelling { .. })));
         assert!(!confirm_stuck_cancel(&*api, &e.state, &e.alerter, "a", "ord1").await);
         assert!(matches!(e.state.read().await.order_status.get("a"), Some(OrderStatus::Cancelling { .. })));
@@ -2625,11 +2753,11 @@ mod tests {
     async fn an_orphan_is_cancelled_and_an_unconfirmed_one_is_reported() {
         let e = env(vec![leg("a", dec!(0.01))]);
         let api = Fake::new(dec!(0.01), dec!(0.01));
-        cancel_orphan(&*api, &e.alerter, "orph1").await;
+        cancel_orphan(&*api, &e.state, &e.alerter, "a", "orph1").await;
         assert_eq!(*api.cancelled.lock().unwrap(), vec!["orph1".to_string()]);
         assert!(!alerts(&e).contains("could not be confirmed"));
         api.verify.lock().unwrap().push_back(Ok(false));
-        cancel_orphan(&*api, &e.alerter, "orph2").await;
+        cancel_orphan(&*api, &e.state, &e.alerter, "a", "orph2").await;
         assert!(alerts(&e).contains("(orph2) could not be confirmed cancelled"));
     }
 

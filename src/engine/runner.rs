@@ -109,7 +109,9 @@ fn names(s: &AppState, config_id: &str) -> Option<(String, String, rust_decimal:
 /// timer retries them (`placer::confirm_stuck_cancel`). A leg freed after a
 /// cancel for lost depth gets a nudge, as after a re-peg, so it quotes again
 /// at once where depth allows (an order the best bid moved into is pulled
-/// this way, not re-pegged, when it is no longer protected).
+/// this way, not re-pegged, when it is no longer protected). An order found
+/// filled stops the leg instead (`placer::pause_for_fill`): no "cancelled"
+/// alert and no nudge.
 async fn cancel<A: OrderApi>(
     api: &Arc<A>,
     state: &Arc<RwLock<AppState>>,
@@ -129,7 +131,7 @@ async fn cancel<A: OrderApi>(
     let (api, state, alerter, nudge) = (Arc::clone(api), Arc::clone(state), Arc::clone(alerter), Arc::clone(nudge));
     tokio::spawn(async move {
         match api.cancel_verified(&order_id).await {
-            Ok(Fate::Gone | Fate::Filled) => {
+            Ok(Fate::Gone) => {
                 if let Some((label, token_label, size)) = leg {
                     let why = reason.describe();
                     alerter.info(format!("Order cancelled · {label}\n${size} of {token_label} — {why}"));
@@ -139,6 +141,7 @@ async fn cancel<A: OrderApi>(
                     nudge.notify_one();
                 }
             }
+            Ok(Fate::Filled) => placer::pause_for_fill(&state, &alerter, &config_id, &order_id).await,
             Ok(Fate::Open) => {
                 warn!("Order {order_id} still on the book after a verified cancel — the timer retries it");
                 alerter.warn(format!("Order {order_id} cancel unconfirmed (still live) — will retry via 30s timer"));
@@ -160,7 +163,8 @@ const REPEG_TICK_RETRY: std::time::Duration = std::time::Duration::from_secs(10)
 /// hand the leg back to the decision path: Idle, marked as a re-peg (the
 /// "Order replaced" alert), and a nudge so the engine decides — and places —
 /// straight away. One re-peg per leg at a time; a failed tick read waits
-/// [`REPEG_TICK_RETRY`] before the next.
+/// [`REPEG_TICK_RETRY`] before the next. An old order found filled stops the
+/// leg instead (`placer::pause_for_fill`): nothing is re-placed.
 #[allow(clippy::too_many_arguments)]
 async fn replace<A: OrderApi>(
     api: &Arc<A>,
@@ -223,7 +227,7 @@ async fn repeg<A: OrderApi>(
         return;
     }
     match api.cancel_verified(order_id).await {
-        Ok(Fate::Gone | Fate::Filled) => {
+        Ok(Fate::Gone) => {
             let freed = {
                 let mut s = state.write().await;
                 let freed = placer::free_if_cancelling(&mut s, config_id, order_id);
@@ -237,6 +241,7 @@ async fn repeg<A: OrderApi>(
                 nudge.notify_one();
             }
         }
+        Ok(Fate::Filled) => placer::pause_for_fill(state, alerter, config_id, order_id).await,
         // Still on the book, or unknown: stay Cancelling; the timer retries
         // until Polymarket confirms, and nothing is placed beside it.
         Ok(Fate::Open) => warn!("Replace: {order_id} still on the book after a verified cancel — the timer retries it"),
@@ -313,8 +318,8 @@ async fn deactivate<A: OrderApi>(
         }
     }
     if let Some(oid) = target {
-        let (api, state) = (Arc::clone(api), Arc::clone(state));
-        tokio::spawn(async move { placer::cancel_deactivated(&*api, &state, &config_id, &oid).await });
+        let (api, state, alerter) = (Arc::clone(api), Arc::clone(state), Arc::clone(alerter));
+        tokio::spawn(async move { placer::cancel_deactivated(&*api, &state, &alerter, &config_id, &oid).await });
     }
 }
 

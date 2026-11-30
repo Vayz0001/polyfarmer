@@ -221,13 +221,13 @@ impl Executor {
                     });
 
                     if let Some(reason) = keyed_reason {
-                        // "already canceled or matched" means the order is gone — treat as success.
-                        if reason.contains("already canceled") || reason.contains("already matched") {
+                        let fate = refusal_fate(reason);
+                        if fate == Fate::Open {
+                            warn!("Order {} NOT cancelled — reason: {}", order_id, reason);
+                        } else {
                             info!("Order {} already gone ({})", order_id, reason);
-                            return Ok(Fate::Gone);
                         }
-                        warn!("Order {} NOT cancelled — reason: {}", order_id, reason);
-                        return Ok(Fate::Open);
+                        return Ok(fate);
                     }
 
                     // Ambiguous response — Polymarket sometimes returns not_canceled
@@ -521,6 +521,22 @@ fn is_off_book(status: &OrderStatusType) -> bool {
     matches!(status, OrderStatusType::Matched | OrderStatusType::Canceled)
 }
 
+/// What a cancel refusal (Polymarket's `not_canceled` reason) says became of
+/// the order, whatever the case. "order already matched" (or "filled") is a
+/// fill, unless the words also speak of a cancel: then it can't be told, and
+/// a lookup decides. "already canceled" is gone, "not found or already
+/// canceled" too. Anything else leaves it open.
+fn refusal_fate(reason: &str) -> Fate {
+    let r = reason.to_ascii_lowercase();
+    if (r.contains("already matched") || r.contains("already filled")) && !r.contains("cancel") {
+        Fate::Filled
+    } else if r.contains("already canceled") || r.contains("already cancelled") {
+        Fate::Gone
+    } else {
+        Fate::Open
+    }
+}
+
 /// What a GET /order status says became of the order: MATCHED is a fill,
 /// CANCELED gone, anything else still resting ([`is_off_book`]).
 fn status_fate(status: &OrderStatusType) -> Fate {
@@ -785,6 +801,41 @@ mod verify_tests {
             OrderStatusType::Unknown("SOMETHING_NEW".into()),
         ] {
             assert!(!is_off_book(&s), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn a_status_is_a_fill_only_when_matched() {
+        assert_eq!(status_fate(&OrderStatusType::Matched), Fate::Filled);
+        assert_eq!(status_fate(&OrderStatusType::Canceled), Fate::Gone);
+        for s in [
+            OrderStatusType::Live,
+            OrderStatusType::Delayed,
+            OrderStatusType::Unmatched,
+            OrderStatusType::Unknown("SOMETHING_NEW".into()),
+        ] {
+            assert_eq!(status_fate(&s), Fate::Open, "{s:?}");
+        }
+    }
+
+    /// Polymarket's refusals, whatever the case: a fill only when they say
+    /// matched (or filled) and nothing of a cancel; words that speak of both
+    /// are left to the lookup that follows an unclear answer.
+    #[test]
+    fn a_cancel_refusal_is_a_fill_only_when_it_says_matched() {
+        for r in ["order already matched", "Order already matched", "ORDER ALREADY MATCHED", "Order already filled"] {
+            assert_eq!(refusal_fate(r), Fate::Filled, "{r}");
+        }
+        for r in [
+            "Order already canceled",
+            "order already cancelled",
+            "Order not found or already canceled",
+            "order already canceled or matched",
+        ] {
+            assert_eq!(refusal_fate(r), Fate::Gone, "{r}");
+        }
+        for r in ["Order not found", "rate limited", "", "order already matched, can't cancel"] {
+            assert_eq!(refusal_fate(r), Fate::Open, "{r}");
         }
     }
 }

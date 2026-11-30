@@ -119,6 +119,10 @@ pub struct AppState {
     /// Unconfirmed cancel retries per leg: (order id, failed tries). The count
     /// restarts whenever the leg is cancelling a different order.
     pub cancel_failures: HashMap<String, (String, u32)>,
+    /// Orders found filled whose leg was stopped for it (`placer::pause_for_fill`):
+    /// each fill pauses its leg and is reported once, however many paths learn
+    /// of it. One id per fill, kept for the life of the process.
+    pub fills_seen: HashSet<String>,
     /// Path to markets.json — saved by engine-side changes (auto-pause, tick change, pause after rejections)
     pub markets_file: PathBuf,
     /// How the dashboard writes markets.json (`storage::save_markets`).
@@ -200,6 +204,7 @@ impl AppState {
             placing_usd: HashMap::new(),
             next_attempt: 0,
             cancel_failures: HashMap::new(),
+            fills_seen: HashSet::new(),
             markets_file,
             markets_writer: Arc::new(crate::storage::save_markets),
             heartbeat_paused: false,
