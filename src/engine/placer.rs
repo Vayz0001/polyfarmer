@@ -777,6 +777,7 @@ pub async fn run_place<A: OrderApi>(
             s.place_retry_at.remove(&config_id);
             s.low_balance_since.remove(&config_id);
             s.place_outage.remove(&config_id);
+            let replaced = s.repegging.remove(&config_id);
             if pull {
                 let (label, _) = names(&s, &config_id);
                 drop(s);
@@ -788,7 +789,6 @@ pub async fn run_place<A: OrderApi>(
                 cancel_deactivated(&*api, &state, &config_id, &order_id).await;
                 return Outcome::Superseded;
             }
-            let replaced = s.repegging.remove(&config_id);
             let (label, token_label) = names(&s, &config_id);
             drop(s);
             alerter.info(format!(
