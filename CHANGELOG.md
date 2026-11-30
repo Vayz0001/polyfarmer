@@ -120,6 +120,8 @@ anything may change between releases.
   example, a permission problem), the bot treated the wallet as missing: it waited for a wallet instead of reporting the
   error, and Remove didn't wait for the startup check. It now reports the error, and Remove waits as it does with a
   wallet saved. A wallet that really isn't there is handled as before.
+- **The Markets table no longer crashes on a paused leg with a size too large to count in shares.** Such a leg now
+  shows its dollar size with no share count, as when the price is unknown, instead of breaking the page.
 
 ## [0.1.1] - 2026-11-27
 
