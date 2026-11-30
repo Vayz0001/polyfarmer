@@ -167,8 +167,10 @@ pub struct AppState {
     /// the order reached Polymarket (`placer::reconcile`). Shutdown reports any
     /// left (`app::shut_down`).
     pub reconcile_tokens: HashSet<String>,
-    /// Tokens being checked right now (one check per token at a time).
-    pub reconciling: HashSet<String>,
+    /// Tokens being checked right now (one check per token at a time), each
+    /// with whether its check still covers every unclear placement there
+    /// (`placer::Check`). An entry lives exactly as long as its check.
+    pub reconciling: HashMap<String, placer::Check>,
     /// Legs with a re-peg in progress (one at a time per leg, `engine::runner`).
     pub repegging_now: HashSet<String>,
     /// A re-peg's tick read failed: no new re-peg for this leg until then.
@@ -208,7 +210,7 @@ impl AppState {
             stopping: false,
             placements_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             reconcile_tokens: HashSet::new(),
-            reconciling: HashSet::new(),
+            reconciling: HashMap::new(),
             repegging_now: HashSet::new(),
             repeg_retry_at: HashMap::new(),
         }

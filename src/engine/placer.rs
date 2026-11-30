@@ -110,13 +110,15 @@ const RECONCILE_AFTER_UNCLEAR: Duration = Duration::from_secs(2);
 /// same for every farmed market.) Never touches a market while a placement on
 /// it is in flight, so an order that is just landing isn't mistaken for a
 /// stray one. Clears the market's "check before placing" mark once it's clean
-/// (`checked_clean`). Returns how many orders it cancelled.
+/// (`checked_clean`), unless a placement there went unclear after the check
+/// began. Returns how many orders it cancelled.
 pub async fn reconcile<A: OrderApi>(api: &A, state: &RwLock<AppState>, alerter: &Alerter, token: &str) -> usize {
     {
         let mut s = state.write().await;
-        if s.heartbeat_paused || !s.reconciling.insert(token.to_string()) {
+        if s.heartbeat_paused || s.reconciling.contains_key(token) {
             return 0; // Polymarket unreachable, or already being checked
         }
+        s.reconciling.insert(token.to_string(), Check::Covers);
     }
     let cancelled = reconcile_inner(api, state, alerter, token).await;
     state.write().await.reconciling.remove(token);
@@ -191,12 +193,23 @@ async fn reconcile_inner<A: OrderApi>(api: &A, state: &RwLock<AppState>, alerter
     }
 }
 
+/// A running open-orders check on one token (`AppState::reconciling`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Check {
+    /// No placement on the token went unclear since the check began.
+    Covers,
+    /// A placement there went unclear after the check began: its listing may
+    /// be from before that order landed, so the mark is left to a later check.
+    Outdated,
+}
+
 /// A market's open orders were found clean: clear its "check before placing"
-/// mark. Not once shutting down: an order of the unclear placement that lands
-/// after this listing has no later check to catch it, so the mark stays for
-/// shutdown to report (`app::shut_down`).
+/// mark, if this check still covers every unclear placement there. Not once
+/// shutting down: an order of the unclear placement that lands after this
+/// listing has no later check to catch it, so the mark stays for shutdown to
+/// report (`app::shut_down`).
 fn checked_clean(s: &mut AppState, token: &str) {
-    if !s.stopping {
+    if !s.stopping && s.reconciling.get(token) == Some(&Check::Covers) {
         s.reconcile_tokens.remove(token);
     }
 }
@@ -763,7 +776,13 @@ pub async fn run_place<A: OrderApi>(
             // places again, so an order that did land isn't left untracked
             // beside a second one.
             if is_transient(&msg) {
-                state.write().await.reconcile_tokens.insert(token_id.clone());
+                {
+                    let mut s = state.write().await;
+                    s.reconcile_tokens.insert(token_id.clone());
+                    if let Some(check) = s.reconciling.get_mut(&token_id) {
+                        *check = Check::Outdated;
+                    }
+                }
                 let (api, state, alerter, token) =
                     (Arc::clone(&api), Arc::clone(&state), Arc::clone(&alerter), token_id.clone());
                 tokio::spawn(async move {
@@ -1260,6 +1279,112 @@ mod tests {
         assert!(e.state.read().await.reconcile_tokens.is_empty());
         let later = Instant::now() + Duration::from_secs(60);
         assert_eq!(attempt(&e, &api, "a", dec!(0.21), later).await, Some(Outcome::Placed));
+    }
+
+    /// Starts an open-orders check on the token whose listing is taken now
+    /// and whose reply is held until the returned gate is notified.
+    async fn check_with_the_listing_held(
+        e: &Env,
+        api: &Arc<Fake>,
+    ) -> (tokio::task::JoinHandle<usize>, Arc<tokio::sync::Notify>) {
+        let list = Arc::new(tokio::sync::Notify::new());
+        *api.list_gate.lock().unwrap() = Some(Arc::clone(&list));
+        let check = tokio::spawn({
+            let (api, state, alerter) = (Arc::clone(api), Arc::clone(&e.state), Arc::clone(&e.alerter));
+            async move { reconcile(&*api, &state, &alerter, TOKEN).await }
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!check.is_finished(), "the listing is taken, its reply held");
+        *api.list_gate.lock().unwrap() = None;
+        (check, list)
+    }
+
+    /// A routine check lists the market (nothing open) and its reply is slow.
+    /// Meanwhile leg a's placement times out, and its order lands after that
+    /// listing. The older listing must not clear the newer mark: leg b stays
+    /// blocked until a check that began after the unclear placement settles
+    /// it, and that check cancels the order.
+    #[tokio::test(start_paused = true)]
+    async fn an_older_listing_does_not_clear_a_newer_unclear_placement() {
+        let e = env_with_book(vec![leg("a", dec!(0.01)), leg("b", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        let (check, list) = check_with_the_listing_held(&e, &api).await;
+        api.script(Err("placing the order timed out after 15s"));
+        assert_eq!(attempt(&e, &api, "a", dec!(0.21), Instant::now()).await, Some(Outcome::Outage { tries: 1 }));
+        api.open.lock().unwrap().insert(TOKEN.into(), vec!["landed-anyway".into()]);
+        list.notify_one();
+        assert_eq!(check.await.unwrap(), 0, "its listing was from before the order");
+        assert!(e.state.read().await.reconcile_tokens.contains(TOKEN), "the newer mark is kept");
+        assert_eq!(attempt(&e, &api, "b", dec!(0.21), Instant::now()).await, None, "b stays blocked");
+        // The check the unclear placement scheduled began after it: it settles it.
+        tokio::time::sleep(RECONCILE_AFTER_UNCLEAR + Duration::from_millis(50)).await;
+        assert_eq!(*api.bulk_cancelled.lock().unwrap(), vec!["landed-anyway".to_string()]);
+        assert!(e.state.read().await.reconcile_tokens.is_empty());
+        assert_eq!(attempt(&e, &api, "b", dec!(0.21), Instant::now()).await, Some(Outcome::Placed));
+    }
+
+    /// The same with the market already marked when the check began: leg a
+    /// was released (a reconnect) while its POST was out, and that POST times
+    /// out during the listing. That is a newer unclear placement than the one
+    /// the check began after, and the older listing must not clear it either.
+    #[tokio::test(start_paused = true)]
+    async fn an_older_listing_does_not_clear_a_mark_renewed_during_it() {
+        let e = env_with_book(vec![leg("a", dec!(0.01)), leg("b", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        api.script(Err("placing the order timed out after 15s"));
+        let accept = Arc::new(tokio::sync::Notify::new());
+        *api.accept_gate.lock().unwrap() = Some(Arc::clone(&accept));
+        let a1 = begin_place(&mut *e.state.write().await, "a", dec!(0.21), Instant::now()).unwrap();
+        let post = tokio::spawn(run_place(
+            Arc::clone(&api),
+            Arc::clone(&e.state),
+            Arc::clone(&e.alerter),
+            "a".into(),
+            a1,
+            TOKEN.into(),
+            dec!(150),
+            dec!(0.21),
+            dec!(0.01),
+        ));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!post.is_finished(), "a's POST is out");
+        *api.accept_gate.lock().unwrap() = None;
+        {
+            let mut s = e.state.write().await;
+            s.order_status.insert("a".into(), OrderStatus::Idle);
+            s.reconcile_tokens.insert(TOKEN.into()); // an earlier placement there went unclear
+        }
+        let (check, list) = check_with_the_listing_held(&e, &api).await;
+        accept.notify_one();
+        assert_eq!(post.await.unwrap(), Outcome::Superseded);
+        api.open.lock().unwrap().insert(TOKEN.into(), vec!["landed-anyway".into()]);
+        list.notify_one();
+        assert_eq!(check.await.unwrap(), 0, "its listing was from before the order");
+        assert!(e.state.read().await.reconcile_tokens.contains(TOKEN), "the renewed mark is kept");
+        assert_eq!(attempt(&e, &api, "b", dec!(0.21), Instant::now()).await, None, "b stays blocked");
+        tokio::time::sleep(RECONCILE_AFTER_UNCLEAR + Duration::from_millis(50)).await;
+        assert_eq!(*api.bulk_cancelled.lock().unwrap(), vec!["landed-anyway".to_string()]);
+        assert!(e.state.read().await.reconcile_tokens.is_empty());
+        assert_eq!(attempt(&e, &api, "b", dec!(0.21), Instant::now()).await, Some(Outcome::Placed));
+    }
+
+    /// Unchanged: a check that a newer unclear placement made out of date still
+    /// cancels the strays its listing found. Only the mark is left to a later
+    /// check.
+    #[tokio::test(start_paused = true)]
+    async fn an_outdated_check_still_cancels_the_strays_it_found_but_keeps_the_mark() {
+        let e = env_with_book(vec![leg("a", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        api.open.lock().unwrap().insert(TOKEN.into(), vec!["old-stray".into()]);
+        let (check, list) = check_with_the_listing_held(&e, &api).await;
+        api.script(Err("placing the order timed out after 15s"));
+        assert_eq!(attempt(&e, &api, "a", dec!(0.21), Instant::now()).await, Some(Outcome::Outage { tries: 1 }));
+        list.notify_one();
+        assert_eq!(check.await.unwrap(), 1);
+        assert_eq!(*api.bulk_cancelled.lock().unwrap(), vec!["old-stray".to_string()]);
+        let s = e.state.read().await;
+        assert!(s.reconcile_tokens.contains(TOKEN), "a's placement is still to be checked");
+        assert!(s.reconciling.is_empty(), "the check slot is freed");
     }
 
     #[test]
