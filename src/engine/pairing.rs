@@ -5,11 +5,12 @@
 //! still be filled. Each leg is quoted on its own by [`quoter::evaluate`]; this
 //! module looks at the market's legs together and, in that range only:
 //!
-//! * lets a leg **place** only when the other side is up too (live, being
-//!   placed, or placing in the same pass), so both go up together;
-//! * **pulls** a leg that has been up alone (no live order on the other side)
-//!   for [`PAIR_GRACE`], which rides out re-pegs and placements in flight. Its
-//!   own cancels and re-places don't restart that clock;
+//! * lets a leg **place** only when the other side is up too (live or being
+//!   placed, and not coming down in the same pass; or placing in the same
+//!   pass), so both go up together;
+//! * **pulls** a leg that has been up alone (no live order on the other side
+//!   that stays up) for [`PAIR_GRACE`], which rides out re-pegs and placements
+//!   in flight. Its own cancels and re-places don't restart that clock;
 //! * after a pull, holds that leg back for a growing delay (30 s doubling to
 //!   10 min, reset once both sides are live together or the midpoint is well
 //!   inside 10–90¢), so a side that keeps failing can't drive a
@@ -250,10 +251,12 @@ fn overdue(s: &AppState, id: &str, now: Instant) -> bool {
 }
 
 /// A partner with no order that would place one now — on its own terms and
-/// under this rule (not held back, not overdue).
+/// under this rule (not held back, not overdue), and with its claim taken: not
+/// while its market waits on an open-orders check (`placer::begin_place`).
 fn could_place(s: &AppState, p: &MarketConfig, now: Instant) -> bool {
     let idle = matches!(s.order_status.get(&p.id), None | Some(OrderStatus::Idle));
     idle && !s.heartbeat_paused
+        && !s.reconcile_tokens.contains(&p.token_id)
         && !s.place_retry_at.get(&p.id).is_some_and(|at| now < *at)
         && !held_back(s, &p.id, now)
         && !overdue(s, &p.id, now)
@@ -286,13 +289,49 @@ fn pull(s: &mut AppState, id: &str, wait: PairWait, now: Instant) {
     s.pair_wait.insert(id.to_string(), wait);
 }
 
+/// A partner's order, live or being placed, that stays up through this pass:
+/// its own decision isn't a cancel or a deactivation (paused, expired,
+/// auto-paused, depth gone under it) and this rule isn't pulling it. Read from
+/// the state as the pass found it, so the answer is the same whichever leg
+/// [`decide`] takes first.
+fn stays_up(s: &AppState, p: &MarketConfig, status: &OrderStatus, now: Instant) -> bool {
+    keeps_its_order(s, p, status) && !(matches!(status, OrderStatus::Live { .. }) && pulled(s, p, now))
+}
+
+/// `p`'s own decision leaves its order up (or re-pegs it). One with no book
+/// gets no decision this pass.
+fn keeps_its_order(s: &AppState, p: &MarketConfig, status: &OrderStatus) -> bool {
+    s.books.get(&p.token_id).is_none_or(|b| {
+        let own = own_orders(s, &p.token_id);
+        !matches!(quoter::evaluate(p, b, status, &own), QuoteAction::Cancel { .. } | QuoteAction::Deactivate { .. })
+    })
+}
+
+/// What [`gate`] does with `p`'s live order, which its own decision keeps,
+/// without recording anything: pulls it (`true`) when, outside 10–90¢, it has
+/// been up alone past the grace period (a clock a Place decision started counts
+/// once the order is up; a stale one restarts) and no live order opposite stays
+/// on its own terms. Such an order has `p`'s live one opposite it, so this rule
+/// keeps it up too: its own decision is all there is to read.
+fn pulled(s: &AppState, p: &MarketConfig, now: Instant) -> bool {
+    let late = s.pair_alone_since.get(&p.id).is_some_and(|c| {
+        now.saturating_duration_since(c.since) >= PAIR_GRACE && now.saturating_duration_since(c.last) < PAIR_STALE
+    });
+    late && s.books.contains_key(&p.token_id)
+        && midpoint(s, p).is_some_and(|m| !single_sided_allowed(m))
+        && !partners(s, p).any(
+            |q| matches!(s.order_status.get(&q.id), Some(st @ OrderStatus::Live { .. }) if keeps_its_order(s, q, st)),
+        )
+}
+
 /// The other outcome's legs, as the two-sided rule sees them.
 struct OtherSide {
     /// A leg farms it.
     farmed: bool,
-    /// One of them has a live order.
+    /// One of them has a live order that stays up this pass.
     live: bool,
-    /// One of them is up or about to be: live, being placed, or would place now.
+    /// One of them is up or about to be: live or being placed and staying so,
+    /// or would place now.
     ready: bool,
 }
 
@@ -301,11 +340,12 @@ fn other_side(s: &AppState, c: &MarketConfig, now: Instant) -> OtherSide {
     for p in partners(s, c) {
         side.farmed = true;
         match s.order_status.get(&p.id) {
-            Some(OrderStatus::Live { .. }) => {
-                side.live = true;
-                side.ready = true;
+            Some(st @ OrderStatus::Live { .. }) => {
+                let up = stays_up(s, p, st, now);
+                side.live |= up;
+                side.ready |= up;
             }
-            Some(OrderStatus::Placing { .. }) => side.ready = true,
+            Some(st @ OrderStatus::Placing { .. }) => side.ready |= stays_up(s, p, st, now),
             _ => side.ready |= could_place(s, p, now),
         }
     }
