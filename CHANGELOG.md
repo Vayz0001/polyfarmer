@@ -152,6 +152,11 @@ anything may change between releases.
   came back unclear, the bot blocks that market until an open-orders check settles it. A check that had started just
   before (so it couldn't see the new order) could finish empty and lift the block, letting another leg there place
   before the order was found. Only a check that began after the unclear placement lifts the block now.
+- **A Resume or an extension is no longer undone by an auto-pause or expiry the bot had just decided.** If you resumed
+  an auto-paused leg, or extended an expiring one, in the moment before the bot carried that decision out, it paused
+  the leg again and saved that (so it stayed paused after a restart), or cancelled the leg's order or the one it placed
+  since. The resumed or extended leg now keeps running with its order, and no false alert is sent; only a cancel the
+  auto-pause had already started still finishes.
 
 ## [0.1.1] - 2026-11-27
 
