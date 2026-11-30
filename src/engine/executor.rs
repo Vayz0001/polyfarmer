@@ -545,29 +545,41 @@ pub async fn cancel_orders_for_tokens<A: OrderApi>(
         info!("cancel_orders_for_tokens: no tracked tokens, skipping");
         return Ok(());
     }
-    // `maybe_open` is cancelled by id before anything is listed: slow
-    // listings could use up the caller's time limit before the one cancel
-    // below. What this confirms gone isn't sent again; the rest is.
+    // `maybe_open` is cancelled by id while the markets are listed, neither
+    // waiting for the other: slow listings, or a slow answer to that cancel,
+    // could otherwise use up the caller's time limit before the one cancel
+    // below. What it confirms gone isn't sent again; the rest is.
     let mut gone = gone.to_vec();
     let by_id: Vec<String> = maybe_open.iter().filter(|id| !gone.contains(id)).cloned().collect();
-    if !by_id.is_empty() {
-        match api.cancel_many(&by_id).await {
-            Ok(open) => gone.extend(by_id.into_iter().filter(|id| !open.contains(id))),
-            Err(e) => warn!("cancel_orders_for_tokens: cancelling {} order(s) by id failed: {e}", by_id.len()),
+    let cancel_by_id = async {
+        if by_id.is_empty() {
+            return Vec::new();
         }
-    }
-    info!("cancel_orders_for_tokens: checking {} tokens for open orders", token_ids.len());
-    let mut listings = Vec::with_capacity(token_ids.len());
-    for token_id in token_ids {
-        let listing = api.open_orders(token_id).await;
-        match &listing {
-            Ok(ids) => info!("  token {}...: {} open orders", token_id.get(..8).unwrap_or(token_id), ids.len()),
+        match api.cancel_many(&by_id).await {
+            Ok(open) => by_id.iter().filter(|id| !open.contains(id)).cloned().collect(),
             Err(e) => {
-                error!("Failed to fetch orders for token {}...: {}", token_id.get(..8).unwrap_or(token_id), e)
+                warn!("cancel_orders_for_tokens: cancelling {} order(s) by id failed: {e}", by_id.len());
+                Vec::new()
             }
         }
-        listings.push(listing);
-    }
+    };
+    let list = async {
+        info!("cancel_orders_for_tokens: checking {} tokens for open orders", token_ids.len());
+        let mut listings = Vec::with_capacity(token_ids.len());
+        for token_id in token_ids {
+            let listing = api.open_orders(token_id).await;
+            match &listing {
+                Ok(ids) => info!("  token {}...: {} open orders", token_id.get(..8).unwrap_or(token_id), ids.len()),
+                Err(e) => {
+                    error!("Failed to fetch orders for token {}...: {}", token_id.get(..8).unwrap_or(token_id), e)
+                }
+            }
+            listings.push(listing);
+        }
+        listings
+    };
+    let (confirmed, listings) = tokio::join!(cancel_by_id, list);
+    gone.extend(confirmed);
     // Cancel what was found, then fail if any market couldn't be listed:
     // its old orders may still be resting, and trading beside them is what
     // this check exists to prevent. The caller retries the whole start.
