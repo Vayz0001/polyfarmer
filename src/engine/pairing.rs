@@ -290,18 +290,21 @@ fn pull(s: &mut AppState, id: &str, wait: PairWait, now: Instant) {
 }
 
 /// A partner's order, live or being placed, that stays up through this pass:
-/// its own decision isn't a cancel or a deactivation (paused, expired,
-/// auto-paused, depth gone under it) and this rule isn't pulling it. Read from
-/// the state as the pass found it, so the answer is the same whichever leg
-/// [`decide`] takes first.
+/// its token has a book, its own decision isn't a cancel or a deactivation
+/// (paused, expired, auto-paused, depth gone under it) and this rule isn't
+/// pulling it. Read from the state as the pass found it, so the answer is the
+/// same whichever leg [`decide`] takes first.
 fn stays_up(s: &AppState, p: &MarketConfig, status: &OrderStatus, now: Instant) -> bool {
     keeps_its_order(s, p, status) && !(matches!(status, OrderStatus::Live { .. }) && pulled(s, p, now))
 }
 
 /// `p`'s own decision leaves its order up (or re-pegs it). One with no book
-/// gets no decision this pass.
+/// (just after a reconnect, before its snapshot) gets no decision and can't
+/// be evaluated: a placement there sends nothing (`placer::run_place`), and a
+/// live order there may be coming down for depth, volatility or expiry, or be
+/// gone already after a bulk cancel with no answer. It doesn't count.
 fn keeps_its_order(s: &AppState, p: &MarketConfig, status: &OrderStatus) -> bool {
-    s.books.get(&p.token_id).is_none_or(|b| {
+    s.books.get(&p.token_id).is_some_and(|b| {
         let own = own_orders(s, &p.token_id);
         !matches!(quoter::evaluate(p, b, status, &own), QuoteAction::Cancel { .. } | QuoteAction::Deactivate { .. })
     })
@@ -1407,6 +1410,145 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Unchanged once the missing book is in: in the pass its snapshot starts,
+    /// a side being placed or live lets the other go up, and a live pair keeps
+    /// no clock or back-off, whichever leg comes first. A snapshot coming a
+    /// moment after the other's costs nothing.
+    #[test]
+    fn once_its_book_is_in_a_side_being_placed_or_live_counts_as_up_again() {
+        for flip in [false, true] {
+            for order in [
+                OrderStatus::Placing { price: dec!(0.03) },
+                OrderStatus::Live { order_id: "ord-n".into(), price: dec!(0.03) },
+            ] {
+                let mut s = state(dec!(100), dec!(100));
+                if flip {
+                    s.configs.reverse();
+                }
+                s.order_status.insert("n".into(), order.clone());
+                s.books.remove("NO");
+                let t0 = Instant::now();
+                all(&mut s, t0);
+                s.books.insert("NO".into(), book(dec!(0.04), dec!(0.05), dec!(100)));
+                let t1 = t0 + Duration::from_secs(1);
+                let d = all(&mut s, t1);
+                claim(&mut s, &d, t1);
+                assert_eq!(action_of(&d, "y"), QuoteAction::Place { price: dec!(0.94) }, "{order:?}, flip {flip}");
+                assert_eq!(status_of(&s, "y"), OrderStatus::Placing { price: dec!(0.94) }, "{order:?}, flip {flip}");
+                assert!(!s.pair_wait.contains_key("y"), "{order:?}, flip {flip}");
+            }
+
+            let mut s = state(dec!(100), dec!(100));
+            if flip {
+                s.configs.reverse();
+            }
+            live(&mut s, "y", dec!(0.94));
+            live(&mut s, "n", dec!(0.03));
+            s.pair_pulls.insert("y".into(), 2);
+            s.books.remove("NO");
+            let t0 = Instant::now();
+            assert_eq!(action_of(&all(&mut s, t0), "y"), QuoteAction::Hold, "flip {flip}");
+            s.books.insert("NO".into(), book(dec!(0.04), dec!(0.05), dec!(100)));
+            let d = all(&mut s, t0 + Duration::from_secs(1));
+            assert_eq!((action_of(&d, "y"), action_of(&d, "n")), (QuoteAction::Hold, QuoteAction::Hold), "flip {flip}");
+            assert!(s.pair_alone_since.is_empty() && s.pair_pulls.is_empty() && s.pair_retry_at.is_empty());
+            assert_eq!(action_of(&all(&mut s, t0 + PAIR_GRACE), "y"), QuoteAction::Hold, "flip {flip}: not pulled");
+        }
+    }
+
+    /// Unchanged: well inside 10–90¢, and at the edges with no back-off, a
+    /// side with no book holds nothing back, whichever leg comes first.
+    #[test]
+    fn well_inside_or_at_the_edge_a_side_with_no_book_holds_nothing_back() {
+        for (bid, price) in [(dec!(0.50), dec!(0.49)), (dec!(0.89), dec!(0.88))] {
+            for order in [
+                OrderStatus::Placing { price: dec!(0.03) },
+                OrderStatus::Live { order_id: "ord-n".into(), price: dec!(0.03) },
+            ] {
+                for flip in [false, true] {
+                    let mut s = state(dec!(100), dec!(100));
+                    if flip {
+                        s.configs.reverse();
+                    }
+                    s.books.insert("YES".into(), book(bid, bid + dec!(0.01), dec!(100)));
+                    s.books.remove("NO");
+                    s.order_status.insert("n".into(), order.clone());
+                    let now = Instant::now();
+                    let d = all(&mut s, now);
+                    claim(&mut s, &d, now);
+                    let case = format!("{price}, {order:?}, flip {flip}");
+                    assert_eq!(action_of(&d, "y"), QuoteAction::Place { price }, "{case}");
+                    assert_eq!(status_of(&s, "y"), OrderStatus::Placing { price }, "{case}");
+                }
+            }
+        }
+    }
+
+    /// The whole flow, through the runner and the placer against a fake
+    /// exchange: No's placement is in its tick read when the feed drops, the
+    /// bulk cancel gets no answer (every status kept), and the feed comes back
+    /// with Yes's snapshot first. Yes must not be sent: No's placement, with no
+    /// book, sends nothing, so Yes would rest alone. Once No's snapshot is in,
+    /// both go up together. Either leg order.
+    #[tokio::test]
+    async fn a_reconnect_with_one_snapshot_in_sends_no_side_alone() {
+        use crate::engine::runner;
+        use crate::engine::test_support::{env, Fake};
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+
+        for flip in [false, true] {
+            let mut legs = vec![leg("y", "YES", CID), leg("n", "NO", CID)];
+            if flip {
+                legs.reverse();
+            }
+            let (e, api, nudge) = (env(legs), Fake::new(dec!(0.01), dec!(0.01)), Arc::new(Notify::new()));
+            let yes = || book(dec!(0.95), dec!(0.96), dec!(100));
+            let no = || book(dec!(0.04), dec!(0.05), dec!(100));
+            {
+                let mut s = e.state.write().await;
+                s.books.insert("YES".into(), yes());
+                s.books.insert("NO".into(), no());
+            }
+            let tick = Arc::new(Notify::new());
+            *api.tick_gate.lock().unwrap() = Some(Arc::clone(&tick));
+            let d = decide(&mut *e.state.write().await, |c| c.id == "n", Instant::now());
+            runner::execute(d, &api, &e.state, &e.alerter, &nudge).await;
+            let started = tokio::time::timeout(Duration::from_secs(5), api.tick_entered.notified()).await;
+            assert!(started.is_ok(), "flip {flip}: No's placement never reached its tick read");
+            *api.tick_gate.lock().unwrap() = None;
+            {
+                let mut s = e.state.write().await;
+                (s.feed_down, s.ws_connected) = (true, false);
+                s.books.clear();
+                s.snapshotted.clear();
+            }
+            {
+                let mut s = e.state.write().await;
+                (s.feed_down, s.ws_connected) = (false, true);
+                s.books.insert("YES".into(), yes());
+            }
+            let d = decide(&mut *e.state.write().await, |_| true, Instant::now());
+            runner::execute(d, &api, &e.state, &e.alerter, &nudge).await;
+            tick.notify_one();
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let sent = api.placed.lock().unwrap().clone();
+            assert!(sent.is_empty(), "flip {flip}: sent {sent:?} with No's book still missing");
+            {
+                let s = e.state.read().await;
+                assert_eq!((status_of(&s, "y"), status_of(&s, "n")), (OrderStatus::Idle, OrderStatus::Idle));
+            }
+
+            e.state.write().await.books.insert("NO".into(), no());
+            let d = decide(&mut *e.state.write().await, |_| true, Instant::now());
+            runner::execute(d, &api, &e.state, &e.alerter, &nudge).await;
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let mut placed = api.placed.lock().unwrap().clone();
+            placed.sort();
+            assert_eq!(placed, vec![dec!(0.03), dec!(0.94)], "flip {flip}: both go up together");
+        }
     }
 
     /// Unchanged: a healthy pair goes up together and stays up past the grace
