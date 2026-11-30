@@ -524,7 +524,10 @@ struct KpisTemplate {
     running: bool,
     balance: Option<String>,
     in_orders: String,
-    live_legs: usize,
+    /// Our bids that may be on the book: live, or being cancelled.
+    bids: usize,
+    /// Of `bids`, those whose cancel Polymarket hasn't confirmed yet.
+    cancelling: usize,
     portfolio_value: Option<String>,
     rewards_today: Option<String>,
     rewards_yesterday: Option<String>,
@@ -535,11 +538,17 @@ struct KpisTemplate {
 /// GET /overview/kpis — account numbers (lazy: balance / value / today's
 /// rewards are network reads, each cached).
 pub async fn overview_kpis(State(state): State<WebState>) -> Html<String> {
-    let (in_orders, live_legs) = {
+    let (in_orders, bids, cancelling) = {
         let s = state.engine.read().await;
-        s.configs.iter().fold((dec!(0), 0), |(sum, n), c| match s.order_status.get(&c.id) {
-            Some(OrderStatus::Live { .. }) => (sum + c.order_size, n + 1),
-            _ => (sum, n),
+        s.configs.iter().fold((dec!(0), 0, 0), |(sum, n, k), c| match s.order_status.get(&c.id) {
+            Some(OrderStatus::Live { .. }) => (sum + c.order_size, n + 1, k),
+            // Only a confirmed cancel counts as cancelled: until then the order
+            // may still rest, at what it was sent for (an Edit may have changed
+            // the leg's size since), or at the leg's size with no such record.
+            Some(OrderStatus::Cancelling { order_id, .. }) => {
+                (sum + s.placed_orders.get(order_id).map_or(c.order_size, |o| o.usd), n + 1, k + 1)
+            }
+            _ => (sum, n, k),
         })
     };
     let executor = state.engine_handle.get().await.map(|(e, _)| e);
@@ -573,7 +582,8 @@ pub async fn overview_kpis(State(state): State<WebState>) -> Html<String> {
         running: executor.is_some(),
         balance: balance.map(usd),
         in_orders: usd(in_orders),
-        live_legs,
+        bids,
+        cancelling,
         portfolio_value: value.map(usd),
         rewards_today: today.map(|t| format!("${t:.2}")),
         rewards_yesterday: yesterday_payout_swr(&state).map(|y| format!("${y:.2}")),
@@ -1064,5 +1074,105 @@ mod tests {
         assert_eq!(usd(dec!(2.675)), "$2.68", "half away from zero, not truncated");
         assert_eq!(usd(dec!(0.004)), "$0.00");
         assert_eq!(usd(dec!(1500)), "$1.5k");
+    }
+
+    /// The Overview's "Resting in orders" card, rendered by its handler for
+    /// these legs in these states with these orders on record: (amount, the
+    /// line under it).
+    async fn resting_card(
+        legs: Vec<MarketConfig>,
+        statuses: Vec<(&str, OrderStatus)>,
+        placed: Vec<(&str, crate::engine::ws_manager::PlacedOrder)>,
+    ) -> (String, String) {
+        use std::sync::Arc;
+        let e = crate::engine::test_support::env(legs);
+        {
+            let mut s = e.state.write().await;
+            for (id, st) in statuses {
+                s.order_status.insert(id.into(), st);
+            }
+            for (id, o) in placed {
+                s.placed_orders.insert(id.into(), o);
+            }
+        }
+        let store = crate::creds::CredentialStore::open(e.dir.join("data")).unwrap();
+        let Html(html) = overview_kpis(State(WebState::new(Arc::new(store), Arc::clone(&e.state)))).await;
+        let card = html.split("Resting in orders</div>").nth(1).unwrap();
+        let field = |class: &str| {
+            let after = card.split(&format!("<div class=\"{class}\">")).nth(1).unwrap();
+            after.split("</div>").next().unwrap().trim().to_string()
+        };
+        (field("v"), field("s"))
+    }
+
+    fn placed(price: Decimal, usd: Decimal) -> crate::engine::ws_manager::PlacedOrder {
+        crate::engine::ws_manager::PlacedOrder {
+            token_id: crate::engine::test_support::TOKEN.into(),
+            price,
+            usd,
+            released_at: None,
+        }
+    }
+
+    fn cancelling(order_id: &str) -> OrderStatus {
+        OrderStatus::Cancelling { order_id: order_id.into(), since: std::time::Instant::now() }
+    }
+
+    /// Only a confirmed cancel counts as cancelled: a paused leg whose cancel
+    /// Polymarket hasn't confirmed may still have its order on the book, at
+    /// what it was sent for (here less than the leg's size, which an Edit
+    /// changed since).
+    #[tokio::test]
+    async fn a_bid_being_cancelled_still_counts_as_resting_in_orders() {
+        let mut a = crate::engine::test_support::leg("a", dec!(0.01));
+        a.paused = true;
+        let card =
+            resting_card(vec![a], vec![("a", cancelling("o1"))], vec![("o1", placed(dec!(0.40), dec!(99.99)))]).await;
+        assert_eq!(card, ("$99.99".to_string(), "1 bid, 1 being cancelled".to_string()));
+    }
+
+    /// A cancel with no record of what its order was sent for still counts,
+    /// at the leg's size, as a live bid does.
+    #[tokio::test]
+    async fn a_bid_being_cancelled_with_no_record_counts_at_the_leg_size() {
+        let a = crate::engine::test_support::leg("a", dec!(0.01));
+        let card = resting_card(vec![a], vec![("a", cancelling("o1"))], vec![]).await;
+        assert_eq!(card, ("$150.00".to_string(), "1 bid, 1 being cancelled".to_string()));
+    }
+
+    /// Live bids beside one being cancelled: all are summed and counted.
+    #[tokio::test]
+    async fn live_bids_and_one_being_cancelled_add_up() {
+        let legs = vec![
+            crate::engine::test_support::leg("a", dec!(0.01)),
+            crate::engine::test_support::leg("b", dec!(0.01)),
+            crate::engine::test_support::leg("c", dec!(0.01)),
+        ];
+        let live = |id: &str| OrderStatus::Live { order_id: id.into(), price: dec!(0.49) };
+        let statuses = vec![("a", live("o1")), ("b", live("o2")), ("c", cancelling("o3"))];
+        let card = resting_card(legs, statuses, vec![("o3", placed(dec!(0.40), dec!(99.99)))]).await;
+        assert_eq!(card, ("$399.99".to_string(), "3 bids, 1 being cancelled".to_string()));
+    }
+
+    /// Unchanged: live bids count at the leg's size with the old wording, and
+    /// nothing else counts: a placement in flight, no order, or an order whose
+    /// cancel was confirmed (no leg holds it) that is still on record.
+    #[tokio::test]
+    async fn resting_in_orders_without_a_cancel_reads_as_before() {
+        let leg = |id: &str| crate::engine::test_support::leg(id, dec!(0.01));
+        let live = |id: &str| OrderStatus::Live { order_id: id.into(), price: dec!(0.49) };
+        let card = resting_card(vec![leg("a"), leg("b")], vec![("a", live("o1")), ("b", live("o2"))], vec![]).await;
+        assert_eq!(card, ("$300.00".to_string(), "2 live bids".to_string()));
+        let card = resting_card(vec![leg("a")], vec![("a", live("o1"))], vec![]).await;
+        assert_eq!(card, ("$150.00".to_string(), "1 live bid".to_string()));
+        let mut released = placed(dec!(0.40), dec!(99.99));
+        released.released_at = Some(tokio::time::Instant::now());
+        let card = resting_card(
+            vec![leg("a"), leg("b"), leg("c")],
+            vec![("a", OrderStatus::Placing { price: dec!(0.49) }), ("b", OrderStatus::Idle)],
+            vec![("gone", released)],
+        )
+        .await;
+        assert_eq!(card, ("$0.00".to_string(), "0 live bids".to_string()));
     }
 }
