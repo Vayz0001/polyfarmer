@@ -23,6 +23,7 @@ use tokio::sync::RwLock;
 use tower_sessions::Session;
 
 use crate::cache::TtlCache;
+use crate::engine::alerts::Alerter;
 use crate::engine::executor::Executor;
 use crate::engine::placer::{Fate, OrderApi};
 use crate::engine::ws_manager::AppState;
@@ -1969,19 +1970,39 @@ async fn reply(state: &WebState, session: &Session, view: &str, flash: Option<St
 }
 
 /// Cancel `order_id`, which leg `id` holds as `Cancelling` (claimed by
-/// `placer::settle_unplaced`), and return the leg to Idle once confirmed off
-/// the book, if it still holds that cancel. Unconfirmed cancels stay
-/// `Cancelling`; the engine's 30s timer retries them (`placer::confirm_stuck_cancel`).
+/// `placer::settle_unplaced`), with the running engine's executor and
+/// alerter ([`settle_claimed`]). Nothing while the engine isn't running.
 async fn cancel_claimed(state: &WebState, id: &str, order_id: &str) {
-    if let Some((executor, _)) = state.engine_handle.get().await {
-        let confirmed = matches!(executor.cancel_order_verified(order_id).await, Ok(Fate::Gone | Fate::Filled));
-        if confirmed {
-            let mut s = state.engine.write().await;
+    let (Some((executor, _)), Some(alerter)) = (state.engine_handle.get().await, state.engine_handle.alerter().await)
+    else {
+        return;
+    };
+    settle_claimed(&state.engine, (&*executor, &alerter), id, order_id).await;
+}
+
+/// The cancel of a claimed order (see [`cancel_claimed`]), against any
+/// [`OrderApi`] so tests can stand in for Polymarket: the leg returns to Idle
+/// once its order is confirmed off the book, if it still holds that cancel.
+/// Unconfirmed cancels stay `Cancelling`; the engine's 30s timer retries them
+/// (`placer::confirm_stuck_cancel`). An order found filled stops the leg
+/// instead (`placer::pause_for_fill`): paused and saved, an Edit's new values
+/// kept, and the owner told.
+async fn settle_claimed<A: OrderApi>(
+    engine: &RwLock<AppState>,
+    (api, alerter): (&A, &Alerter),
+    id: &str,
+    order_id: &str,
+) {
+    match api.cancel_verified(order_id).await {
+        Ok(Fate::Gone) => {
+            let mut s = engine.write().await;
             if matches!(s.order_status.get(id), Some(OrderStatus::Cancelling { order_id: oid, .. }) if *oid == order_id)
             {
                 s.order_status.insert(id.to_string(), OrderStatus::Idle);
             }
         }
+        Ok(Fate::Filled) => crate::engine::placer::pause_for_fill(engine, alerter, id, order_id).await,
+        Ok(Fate::Open) | Err(_) => {}
     }
 }
 
@@ -2009,8 +2030,9 @@ pub async fn remove_market(
         return reply(&state, &session, &form.view, Some(flash.into())).await;
     }
     // Set once at boot and never cleared, so one read serves the whole remove.
-    let handle = state.engine_handle.get().await;
-    match remove_leg(&state.engine, handle.as_ref().map(|(executor, _)| executor.as_ref()), &id).await {
+    let (handle, alerter) = (state.engine_handle.get().await, state.engine_handle.alerter().await);
+    let api = handle.as_ref().zip(alerter.as_deref()).map(|((executor, _), alerter)| (executor.as_ref(), alerter));
+    match remove_leg(&state.engine, api, &id).await {
         Removal::Missing => reply(&state, &session, &form.view, None).await,
         Removal::Kept(flash) => reply(&state, &session, &form.view, Some(flash)).await,
         Removal::Removed { unsubscribe } => {
@@ -2065,8 +2087,8 @@ enum Removal {
 
 /// The remove itself (see [`remove_market`]), against any [`OrderApi`] so
 /// tests can stand in for Polymarket. `api` is `None` while the engine isn't
-/// running.
-async fn remove_leg<A: OrderApi>(engine: &RwLock<AppState>, api: Option<&A>, id: &str) -> Removal {
+/// running; with it comes the engine's alerter.
+async fn remove_leg<A: OrderApi>(engine: &RwLock<AppState>, api: Option<(&A, &Alerter)>, id: &str) -> Removal {
     // 1. Pause in memory and take the leg's order, if any.
     let order_id = {
         let mut s = engine.write().await;
@@ -2109,11 +2131,13 @@ async fn remove_leg<A: OrderApi>(engine: &RwLock<AppState>, api: Option<&A>, id:
     };
 
     // 2. Cancel it and confirm it is off the book.
+    let mut filled = false;
     if let Some(order_id) = &order_id {
         let confirmed = match api {
-            Some(api) => api.cancel_verified(order_id).await,
+            Some((api, _)) => api.cancel_verified(order_id).await,
             None => Err(eyre::eyre!("the engine is not running")),
         };
+        filled = matches!(confirmed, Ok(Fate::Filled));
         let off_book = |fate| if fate == Fate::Open { Err(eyre::eyre!("it is still live")) } else { Ok(()) };
         if let Err(why) = confirmed.and_then(off_book) {
             tracing::warn!("Remove {id}: could not confirm cancel of {order_id}: {why}");
@@ -2128,12 +2152,37 @@ async fn remove_leg<A: OrderApi>(engine: &RwLock<AppState>, api: Option<&A>, id:
         }
     }
 
-    // 3. Remove the leg, if it is still paused with no order.
-    let mut s = engine.write().await;
-    if let Some(order_id) = &order_id {
+    // 3. Remove the leg, if it is still paused with no order. A fill the
+    //    cancel found changes nothing about that: a deleted leg can't buy, so
+    //    the fill is only reported; a leg kept (resumed meanwhile, or held for
+    //    an order check) is stopped for it like any fill.
+    let (removal, fill) = {
+        let mut s = engine.write().await;
+        let label = s.configs.iter().find(|c| c.id == id).map(|c| c.label.clone());
+        let removal = finish_remove(&mut s, id, order_id.as_deref());
+        let fill = match (order_id.as_deref().filter(|_| filled), &removal, label) {
+            (Some(order_id), Removal::Removed { .. }, Some(label)) => {
+                crate::engine::placer::removed_leg_fill(&mut s, &label, order_id)
+            }
+            (Some(order_id), ..) => crate::engine::placer::stop_for_fill(&mut s, id, order_id),
+            (None, ..) => None,
+        };
+        (removal, fill)
+    };
+    if let (Some(stop), Some((_, alerter)), Some(order_id)) = (fill, api, order_id.as_deref()) {
+        crate::engine::placer::report_fill(alerter, order_id, stop);
+    }
+    removal
+}
+
+/// The last step of a remove, under the engine's write lock, once the leg's
+/// order (`order_id`, if it held one) is confirmed off the book: free the leg
+/// of that order, then delete it if it is still paused with no order.
+fn finish_remove(s: &mut AppState, id: &str, order_id: Option<&str>) -> Removal {
+    if let Some(order_id) = order_id {
         // Only if the leg still holds that cancel: the state may have moved on
         // while it ran, and a newer order must not be overwritten.
-        crate::engine::placer::free_if_cancelling(&mut s, id, order_id);
+        crate::engine::placer::free_if_cancelling(s, id, order_id);
     }
     let Some(leg) = s.configs.iter().find(|c| c.id == id) else {
         return Removal::Missing;
@@ -2149,7 +2198,7 @@ async fn remove_leg<A: OrderApi>(engine: &RwLock<AppState>, api: Option<&A>, id:
     // Here, after the leg's own order is cancelled and under the lock that
     // deletes it: the market's other legs may have been removed while that
     // cancel ran.
-    if let Some(kept) = keep_for_order_check(&mut s, id) {
+    if let Some(kept) = keep_for_order_check(s, id) {
         return kept;
     }
     let removed: Vec<_> = s.configs.iter().filter(|c| c.id == id).cloned().collect();
@@ -2164,16 +2213,16 @@ async fn remove_leg<A: OrderApi>(engine: &RwLock<AppState>, api: Option<&A>, id:
         .map(|c| c.token_id.clone())
         .filter(|tid| !s.configs.iter().any(|c| &c.token_id == tid))
         .collect();
-    if let Err(e) = save_configs(&mut s) {
+    if let Err(e) = save_configs(s) {
         // Keep it (paused, no order) rather than lose it from the file.
         for c in &removed {
             s.order_status.insert(c.id.clone(), OrderStatus::Idle);
         }
         s.configs.extend(removed);
-        drop(s);
         tracing::error!("Failed to save markets.json after remove: {}", e);
         return Removal::Kept(format!("Its order was cancelled, but saving failed: {e}"));
     }
+    s.fill_pause_unsaved.remove(id);
     Removal::Removed { unsubscribe }
 }
 
@@ -2346,6 +2395,8 @@ async fn set_paused(state: &WebState, legs: &[(String, Option<Decimal>)], pausin
                 s.pair_retry_at.remove(*id);
                 s.pair_pulls.remove(*id);
                 s.pair_alone_since.remove(*id);
+                // Saved unpaused just now: a fill's unsaved pause is not retried.
+                s.fill_pause_unsaved.remove(*id);
             }
         }
         // Pausing settles whatever each leg holds once saved: a live order is
@@ -2890,6 +2941,240 @@ mod tests {
         }
     }
 
+    /// What an Edit, a Pause or a group Pause does with a leg's order: claim
+    /// it under the lock that saves the change, then cancel it
+    /// (`cancel_claimed`, here against the fake exchange).
+    mod settle {
+        use rust_decimal_macros::dec;
+
+        use super::super::{commit_edit, save_configs, settle_claimed, EditValues};
+        use crate::engine::placer::settle_unplaced;
+        use crate::engine::test_support::{alerts, assert_paused_for_fill, env, leg, Env, Fake, TOKEN};
+        use crate::engine::ws_manager::PlacedOrder;
+        use crate::types::{MarketConfig, OrderStatus};
+
+        /// Legs `ids`, each holding a live order "o-{id}" at 40¢ that the engine placed.
+        async fn live(ids: &[&str]) -> Env {
+            let e = env(ids.iter().map(|id| leg(id, dec!(0.01))).collect());
+            let mut s = e.state.write().await;
+            for id in ids {
+                let order = format!("o-{id}");
+                s.order_status.insert(id.to_string(), OrderStatus::Live { order_id: order.clone(), price: dec!(0.4) });
+                let placed =
+                    PlacedOrder { token_id: TOKEN.into(), price: dec!(0.4), usd: dec!(150), released_at: None };
+                s.placed_orders.insert(order, placed);
+            }
+            drop(s);
+            e
+        }
+
+        /// An Edit of leg a's size to $100, committed as `edit_submit` does:
+        /// saved, and its order claimed.
+        async fn edit_size(e: &Env) -> String {
+            let mut s = e.state.write().await;
+            let was = s.configs[0].clone();
+            let values = EditValues {
+                order_size: dec!(100),
+                distance: was.distance,
+                min_depth: was.min_depth_between,
+                max_volatility: was.max_volatility,
+                expires_at: None,
+                new_benchmark: None,
+            };
+            commit_edit(&mut s, "a", &was, &values).unwrap().unwrap()
+        }
+
+        /// A Pause of legs `ids`, as `set_paused` does: paused and saved, then
+        /// each leg's order claimed.
+        async fn pause(e: &Env, ids: &[&str]) -> Vec<(String, String)> {
+            let mut s = e.state.write().await;
+            for c in s.configs.iter_mut().filter(|c| ids.contains(&c.id.as_str())) {
+                c.paused = true;
+            }
+            save_configs(&mut s).unwrap();
+            ids.iter().filter_map(|id| settle_unplaced(&mut s, id).map(|o| (id.to_string(), o))).collect()
+        }
+
+        async fn settle(e: &Env, api: &Fake, id: &str, order_id: &str) {
+            settle_claimed(&e.state, (api, &*e.alerter), id, order_id).await;
+        }
+
+        fn saved(e: &Env) -> Vec<MarketConfig> {
+            serde_json::from_str(&std::fs::read_to_string(e.dir.join("markets.json")).unwrap()).unwrap()
+        }
+
+        /// Unchanged: an Edit's or a group Pause's claimed order confirmed
+        /// cancelled frees each leg; the Edit's values and the pause are kept,
+        /// and nothing is said about a fill.
+        #[tokio::test]
+        async fn a_claimed_order_cancelled_plainly_frees_the_leg() {
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            let e = live(&["a"]).await;
+            let order = edit_size(&e).await;
+            settle(&e, &api, "a", &order).await;
+            let s = e.state.read().await;
+            assert_eq!((s.order_status.get("a"), s.configs[0].paused), (Some(&OrderStatus::Idle), false));
+            drop(s);
+            assert_eq!((saved(&e)[0].order_size, saved(&e)[0].paused), (dec!(100), false));
+            assert!(!alerts(&e).contains("Order filled"));
+
+            let e = live(&["a", "b"]).await;
+            for (id, order) in pause(&e, &["a", "b"]).await {
+                settle(&e, &api, &id, &order).await;
+            }
+            let s = e.state.read().await;
+            for (i, id) in ["a", "b"].into_iter().enumerate() {
+                assert_eq!((s.order_status.get(id), s.configs[i].paused), (Some(&OrderStatus::Idle), true), "{id}");
+            }
+            drop(s);
+            assert!(saved(&e).iter().all(|c| c.paused));
+            assert!(!alerts(&e).contains("Order filled"));
+        }
+
+        /// Unchanged: a claimed cancel not confirmed (still open, or the call
+        /// failed) keeps the leg cancelling for the engine's timer to retry,
+        /// and a confirmation for an order the leg no longer holds changes
+        /// nothing.
+        #[tokio::test]
+        async fn an_unconfirmed_or_stale_settle_leaves_the_leg_as_it_is() {
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            let e = live(&["a"]).await;
+            assert_eq!(pause(&e, &["a"]).await, vec![("a".to_string(), "o-a".to_string())]);
+            api.verify.lock().unwrap().push_back(Ok(false));
+            api.verify.lock().unwrap().push_back(Err("Internal: error sending request".into()));
+            for _ in 0..2 {
+                settle(&e, &api, "a", "o-a").await;
+                let held = e.state.read().await.order_status.get("a").cloned();
+                assert!(
+                    matches!(&held, Some(OrderStatus::Cancelling { order_id, .. }) if order_id == "o-a"),
+                    "{held:?}"
+                );
+            }
+            let newer = OrderStatus::Cancelling { order_id: "o-new".into(), since: std::time::Instant::now() };
+            e.state.write().await.order_status.insert("a".into(), newer.clone());
+            settle(&e, &api, "a", "o-a").await;
+            assert_eq!(e.state.read().await.order_status.get("a"), Some(&newer));
+            assert!(!alerts(&e).contains("Order filled"));
+        }
+
+        /// An Edit's claimed order turns out filled: its cancel is answered
+        /// "order already matched". The leg is paused (saved) with the Edit's
+        /// values kept and one "Order filled" alert, so it doesn't quote again.
+        #[tokio::test]
+        async fn an_edit_whose_order_filled_pauses_the_leg_and_keeps_the_edit() {
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            let e = live(&["a"]).await;
+            let order = edit_size(&e).await;
+            api.fill(&order);
+            settle(&e, &api, "a", &order).await;
+            assert_paused_for_fill(&e, "a", OrderStatus::Idle, Some("40")).await;
+            assert_eq!((e.state.read().await.configs[0].order_size, saved(&e)[0].order_size), (dec!(100), dec!(100)));
+        }
+
+        /// A group Pause where one leg's claimed order turns out filled: that
+        /// leg is already paused, and the owner is told of the fill, once. The
+        /// other leg's plain cancel says nothing of a fill. (A Pause of one
+        /// leg runs the same steps.)
+        #[tokio::test]
+        async fn a_pause_whose_order_filled_reports_the_fill_once() {
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            let e = live(&["a", "b"]).await;
+            api.fill("o-a");
+            for (id, order) in pause(&e, &["a", "b"]).await {
+                settle(&e, &api, &id, &order).await;
+            }
+            assert_paused_for_fill(&e, "a", OrderStatus::Idle, Some("40")).await;
+            assert!(!alerts(&e).contains("Order filled · leg b"), "{}", alerts(&e));
+            let s = e.state.read().await;
+            assert_eq!((s.order_status.get("b"), s.configs[1].paused), (Some(&OrderStatus::Idle), true));
+        }
+    }
+
+    /// A fill's pause that couldn't be saved must not be lost when the fill
+    /// is learned again: a restart would read the leg unpaused and buy.
+    mod unsaved_fill_pause {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use rust_decimal_macros::dec;
+        use tokio::sync::Notify;
+        use tokio::task::JoinHandle;
+
+        use super::super::{remove_leg, set_paused, Removal};
+        use crate::creds::CredentialStore;
+        use crate::engine::placer::reconcile;
+        use crate::engine::test_support::{alerts, env, leg, Env, Fake, TOKEN};
+        use crate::types::{MarketConfig, OrderStatus};
+        use crate::web::WebState;
+
+        fn saved(e: &Env) -> Vec<MarketConfig> {
+            serde_json::from_str(&std::fs::read_to_string(e.dir.join("markets.json")).unwrap()).unwrap()
+        }
+
+        /// Leg a's order "old" filled. The order check's lookup of it is out
+        /// (its reply held) when a Remove's cancel finds the fill while
+        /// markets.json can't be written (the disk is full): the remove can't
+        /// save, so the leg is kept, paused in memory, and its pause isn't
+        /// saved either. Then the file can be written again, as it was.
+        /// Returns the env, the held reply and the order check.
+        async fn fill_pause_not_saved() -> (Env, Arc<Notify>, JoinHandle<usize>) {
+            let e = env(vec![leg("a", dec!(0.01))]);
+            let live = OrderStatus::Live { order_id: "old".into(), price: dec!(0.4) };
+            e.state.write().await.order_status.insert("a".into(), live);
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            api.fill("old");
+            let reply = Arc::new(Notify::new());
+            *api.lookup_gate.lock().unwrap() = Some(Arc::clone(&reply));
+            let check = tokio::spawn({
+                let (api, state, alerter) = (Arc::clone(&api), Arc::clone(&e.state), Arc::clone(&e.alerter));
+                async move { reconcile(&*api, &state, &alerter, TOKEN).await }
+            });
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while api.looked_up.lock().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let file = e.dir.join("markets.json");
+            let before = std::fs::read_to_string(&file).unwrap();
+            std::fs::remove_file(&file).unwrap();
+            std::fs::create_dir(&file).unwrap();
+            let outcome = remove_leg(&e.state, Some((api.as_ref(), &*e.alerter)), "a").await;
+            assert!(matches!(&outcome, Removal::Kept(f) if f.contains("saving failed")), "{outcome:?}");
+            assert!(alerts(&e).contains("'leg a' is paused but the pause could not be saved"), "{}", alerts(&e));
+            std::fs::remove_dir(&file).unwrap();
+            std::fs::write(&file, before).unwrap();
+            (e, reply, check)
+        }
+
+        /// Once the file can be written again, the order check's late answer
+        /// (MATCHED) saves the pause. The owner was told of the fill once.
+        #[tokio::test]
+        async fn a_fill_pause_that_could_not_be_saved_is_saved_when_the_fill_is_seen_again() {
+            let (e, reply, check) = fill_pause_not_saved().await;
+            reply.notify_one();
+            check.await.unwrap();
+            assert!(saved(&e).iter().any(|c| c.id == "a" && c.paused), "the pause is saved now");
+            assert_eq!(alerts(&e).matches("Order filled · leg a").count(), 1, "{}", alerts(&e));
+        }
+
+        /// The same, but the owner resumes the leg before the fill is seen
+        /// again: the Resume stands, in memory and in markets.json.
+        #[tokio::test]
+        async fn a_resume_before_the_fill_is_seen_again_stands() {
+            let (e, reply, check) = fill_pause_not_saved().await;
+            let store = CredentialStore::open(e.dir.join("data")).unwrap();
+            let web = WebState::new(Arc::new(store), Arc::clone(&e.state));
+            set_paused(&web, &[("a".into(), None)], false).await.unwrap();
+            reply.notify_one();
+            check.await.unwrap();
+            assert!(!e.state.read().await.configs[0].paused, "paused again after the Resume");
+            assert!(saved(&e).iter().any(|c| c.id == "a" && !c.paused), "saved unpaused");
+            assert_eq!(alerts(&e).matches("Order filled · leg a").count(), 1, "{}", alerts(&e));
+        }
+    }
+
     #[cfg(unix)]
     mod startup_check {
         use std::sync::Arc;
@@ -2936,7 +3221,7 @@ mod tests {
         use tokio::sync::Notify;
 
         use super::super::{remove_leg, Removal};
-        use crate::engine::test_support::{env, leg, Env, Fake, TOKEN};
+        use crate::engine::test_support::{alerts, assert_paused_for_fill, env, leg, Env, Fake, TOKEN};
         use crate::types::OrderStatus;
 
         fn live(order_id: &str) -> OrderStatus {
@@ -2983,8 +3268,8 @@ mod tests {
             let (fake, gate) = slow_cancel();
             let remove = tokio::spawn({
                 let state = Arc::clone(&e.state);
-                let fake = Arc::clone(&fake);
-                async move { remove_leg(&state, Some(fake.as_ref()), "a").await }
+                let (fake, alerter) = (Arc::clone(&fake), Arc::clone(&e.alerter));
+                async move { remove_leg(&state, Some((fake.as_ref(), &*alerter)), "a").await }
             });
             cancel_sent(&fake, "old").await;
             {
@@ -3017,8 +3302,8 @@ mod tests {
             let (fake, gate) = slow_cancel();
             let remove = tokio::spawn({
                 let state = Arc::clone(&e.state);
-                let fake = Arc::clone(&fake);
-                async move { remove_leg(&state, Some(fake.as_ref()), "a").await }
+                let (fake, alerter) = (Arc::clone(&fake), Arc::clone(&e.alerter));
+                async move { remove_leg(&state, Some((fake.as_ref(), &*alerter)), "a").await }
             });
             cancel_sent(&fake, "old").await;
             {
@@ -3045,7 +3330,7 @@ mod tests {
         async fn removing_a_leg_cancels_its_order_then_deletes_it() {
             let e = leg_with(live("old")).await;
             let fake = Fake::new(dec!(0.01), dec!(0.01));
-            let outcome = remove_leg(&e.state, Some(fake.as_ref()), "a").await;
+            let outcome = remove_leg(&e.state, Some((fake.as_ref(), &*e.alerter)), "a").await;
 
             assert!(
                 matches!(&outcome, Removal::Removed { unsubscribe } if unsubscribe == &[crate::engine::test_support::TOKEN]),
@@ -3057,6 +3342,60 @@ mod tests {
             assert!(!saved(&e).contains("\"id\": \"a\""), "{}", saved(&e));
         }
 
+        /// The leg's order filled before Remove's cancel reached it: answered
+        /// "order already matched". Nothing is left to cancel and a deleted leg
+        /// can't buy, so it is deleted as before, and the owner is told of the
+        /// fill once (no pause to speak of).
+        #[tokio::test]
+        async fn a_remove_whose_order_filled_deletes_the_leg_and_reports_the_fill() {
+            let e = leg_with(live("old")).await;
+            let fake = Fake::new(dec!(0.01), dec!(0.01));
+            fake.fill("old");
+            let outcome = remove_leg(&e.state, Some((fake.as_ref(), &*e.alerter)), "a").await;
+            assert!(matches!(outcome, Removal::Removed { .. }), "{outcome:?}");
+            assert!(e.state.read().await.configs.is_empty());
+            assert!(!saved(&e).contains("\"id\": \"a\""), "{}", saved(&e));
+            let said = alerts(&e);
+            assert_eq!(said.matches("Order filled · leg a: BUY filled.").count(), 1, "{said}");
+            assert!(!said.contains("The leg is paused"), "{said}");
+        }
+
+        /// Resumed in another tab while Remove's cancel ran, and the order
+        /// turns out filled. The guard wins as before: the resumed leg is kept.
+        /// The fill then pauses it (saved) with one "Order filled" alert, so it
+        /// doesn't quote again until it is resumed once more.
+        #[tokio::test]
+        async fn a_leg_resumed_during_its_remove_whose_order_filled_is_kept_and_paused() {
+            let e = leg_with(live("old")).await;
+            let (fake, gate) = slow_cancel();
+            let remove = tokio::spawn({
+                let state = Arc::clone(&e.state);
+                let (fake, alerter) = (Arc::clone(&fake), Arc::clone(&e.alerter));
+                async move { remove_leg(&state, Some((fake.as_ref(), &*alerter)), "a").await }
+            });
+            cancel_sent(&fake, "old").await;
+            e.state.write().await.configs[0].paused = false; // Resume, as set_paused(false) does
+            fake.fill("old");
+            gate.notify_one();
+            let outcome = remove.await.unwrap();
+            assert!(
+                matches!(&outcome, Removal::Kept(flash) if flash.contains("was resumed while it was being removed")),
+                "{outcome:?}"
+            );
+            assert_paused_for_fill(&e, "a", OrderStatus::Idle, None).await;
+        }
+
+        /// Unchanged: a remove whose cancel is confirmed plainly says nothing
+        /// about a fill.
+        #[tokio::test]
+        async fn a_plain_remove_reports_no_fill() {
+            let e = leg_with(live("old")).await;
+            let fake = Fake::new(dec!(0.01), dec!(0.01));
+            let outcome = remove_leg(&e.state, Some((fake.as_ref(), &*e.alerter)), "a").await;
+            assert!(matches!(outcome, Removal::Removed { .. }), "{outcome:?}");
+            assert!(!alerts(&e).contains("Order filled"), "{}", alerts(&e));
+        }
+
         /// A pause whose cancel is still unconfirmed left the leg Cancelling:
         /// removing it cancels that order and deletes the leg.
         #[tokio::test]
@@ -3065,7 +3404,7 @@ mod tests {
                 leg_with(OrderStatus::Cancelling { order_id: "old".into(), since: std::time::Instant::now() }).await;
             e.state.write().await.configs[0].paused = true;
             let fake = Fake::new(dec!(0.01), dec!(0.01));
-            let outcome = remove_leg(&e.state, Some(fake.as_ref()), "a").await;
+            let outcome = remove_leg(&e.state, Some((fake.as_ref(), &*e.alerter)), "a").await;
 
             assert!(matches!(outcome, Removal::Removed { .. }), "{outcome:?}");
             assert_eq!(*fake.cancelled.lock().unwrap(), vec!["old".to_string()]);
@@ -3080,7 +3419,7 @@ mod tests {
             let e = leg_with(live("old")).await;
             let fake = Fake::new(dec!(0.01), dec!(0.01));
             fake.verify.lock().unwrap().push_back(Err("checking order old timed out after 10s".into()));
-            let outcome = remove_leg(&e.state, Some(fake.as_ref()), "a").await;
+            let outcome = remove_leg(&e.state, Some((fake.as_ref(), &*e.alerter)), "a").await;
 
             assert!(
                 matches!(&outcome, Removal::Kept(flash) if flash.contains("Couldn't cancel its order on Polymarket")),
@@ -3110,7 +3449,7 @@ mod tests {
             }
             let fake = Fake::new(dec!(0.01), dec!(0.01));
             fake.open.lock().unwrap().insert(TOKEN.into(), vec!["0xstray".into()]);
-            let outcome = remove_leg(&e.state, Some(fake.as_ref()), "a").await;
+            let outcome = remove_leg(&e.state, Some((fake.as_ref(), &*e.alerter)), "a").await;
 
             let flash = "leg a's market is waiting on an order check (a placement's answer was unclear), so it was \
                          kept, paused, until the check is done. Remove it again in a moment.";
@@ -3127,7 +3466,7 @@ mod tests {
             crate::engine::placer::reconcile(fake.as_ref(), &e.state, &e.alerter, TOKEN).await;
             assert_eq!(*fake.bulk_cancelled.lock().unwrap(), vec!["0xstray".to_string()], "the check cancels it");
             assert!(e.state.read().await.reconcile_tokens.is_empty());
-            let outcome = remove_leg(&e.state, Some(fake.as_ref()), "a").await;
+            let outcome = remove_leg(&e.state, Some((fake.as_ref(), &*e.alerter)), "a").await;
             assert!(matches!(outcome, Removal::Removed { .. }), "{outcome:?}");
             assert!(e.state.read().await.configs.is_empty());
         }
@@ -3144,7 +3483,7 @@ mod tests {
                 s.reconcile_tokens.insert(TOKEN.into());
             }
             let fake = Fake::new(dec!(0.01), dec!(0.01));
-            let outcome = remove_leg(&e.state, Some(fake.as_ref()), "a").await;
+            let outcome = remove_leg(&e.state, Some((fake.as_ref(), &*e.alerter)), "a").await;
 
             assert!(matches!(&outcome, Removal::Removed { unsubscribe } if unsubscribe.is_empty()), "{outcome:?}");
             let s = e.state.read().await;
@@ -3170,11 +3509,11 @@ mod tests {
             let (fake, gate) = slow_cancel();
             let remove = tokio::spawn({
                 let state = Arc::clone(&e.state);
-                let fake = Arc::clone(&fake);
-                async move { remove_leg(&state, Some(fake.as_ref()), "a").await }
+                let (fake, alerter) = (Arc::clone(&fake), Arc::clone(&e.alerter));
+                async move { remove_leg(&state, Some((fake.as_ref(), &*alerter)), "a").await }
             });
             cancel_sent(&fake, "old").await;
-            let other = remove_leg(&e.state, Some(fake.as_ref()), "b").await;
+            let other = remove_leg(&e.state, Some((fake.as_ref(), &*e.alerter)), "b").await;
             assert!(matches!(other, Removal::Removed { .. }), "a is still on the market: {other:?}");
             gate.notify_one();
             let outcome = remove.await.unwrap();
@@ -3213,7 +3552,8 @@ mod tests {
                 s.order_status.insert("b".into(), OrderStatus::Idle);
                 s.reconcile_tokens.insert(TOKEN.into()); // b's placement came back unclear
             }
-            let other = remove_leg(&e.state, Some(Fake::new(dec!(0.01), dec!(0.01)).as_ref()), "b").await;
+            let other =
+                remove_leg(&e.state, Some((Fake::new(dec!(0.01), dec!(0.01)).as_ref(), &*e.alerter)), "b").await;
             assert!(matches!(other, Removal::Removed { .. }), "a is still on the market: {other:?}");
             let outcome = remove_marked_last_leg_with_its_order(&e).await;
             assert_kept_with_its_order_cancelled(&e, &outcome, "after b");
@@ -3225,7 +3565,7 @@ mod tests {
             let fake = Fake::new(dec!(0.01), dec!(0.01));
             *fake.keeps_book.lock().unwrap() = true;
             fake.open.lock().unwrap().insert(TOKEN.into(), vec!["old".into()]);
-            let outcome = remove_leg(&e.state, Some(fake.as_ref()), "a").await;
+            let outcome = remove_leg(&e.state, Some((fake.as_ref(), &*e.alerter)), "a").await;
             assert_eq!(*fake.cancelled.lock().unwrap(), vec!["old".to_string()], "cancelled at once: {outcome:?}");
             assert!(fake.open.lock().unwrap()[TOKEN].is_empty(), "off the book");
             outcome
@@ -3371,7 +3711,7 @@ mod tests {
         async fn a_leg_removed_while_its_post_is_out_keeps_its_order_tracked() {
             let (e, _state, api) = farming_a();
             let reply = placed_with_the_reply_held(&e, &api).await;
-            let outcome = remove_leg(&e.state, Some(api.as_ref()), "a").await;
+            let outcome = remove_leg(&e.state, Some((api.as_ref(), &*e.alerter)), "a").await;
             assert!(matches!(&outcome, Removal::Kept(flash) if flash.contains("on its way")), "{outcome:?}");
             assert!(crate::storage::load_markets(&e.dir.join("markets.json")).unwrap()[0].paused, "saved paused");
             api.verify.lock().unwrap().push_back(Ok(false)); // the first cancel isn't confirmed
@@ -3383,7 +3723,7 @@ mod tests {
                 "{held:?}"
             );
             assert!(placer::confirm_stuck_cancel(&*api, &e.state, &e.alerter, "a", "0xorder-1").await);
-            let outcome = remove_leg(&e.state, Some(api.as_ref()), "a").await;
+            let outcome = remove_leg(&e.state, Some((api.as_ref(), &*e.alerter)), "a").await;
             assert!(matches!(outcome, Removal::Removed { .. }), "{outcome:?}");
         }
 
@@ -3399,8 +3739,8 @@ mod tests {
             api.verify.lock().unwrap().push_back(Ok(false)); // its cancel isn't confirmed yet
             let held = e.state.write().await;
             let remove = tokio::spawn({
-                let (state, api) = (Arc::clone(&e.state), Arc::clone(&api));
-                async move { remove_leg(&state, Some(api.as_ref()), "a").await }
+                let (state, api, alerter) = (Arc::clone(&e.state), Arc::clone(&api), Arc::clone(&e.alerter));
+                async move { remove_leg(&state, Some((api.as_ref(), &*alerter)), "a").await }
             });
             tokio::time::sleep(Duration::from_millis(10)).await; // the Remove waits for the lock first
             reply.notify_one(); // then the answer, which lands right after the Remove's first step
@@ -3479,7 +3819,7 @@ mod tests {
         /// The tokens a Remove of leg `id` (no order) asks the feed to drop.
         async fn remove(e: &Env, id: &str) -> Vec<String> {
             let fake = Fake::new(dec!(0.01), dec!(0.01));
-            match remove_leg(&e.state, Some(fake.as_ref()), id).await {
+            match remove_leg(&e.state, Some((fake.as_ref(), &*e.alerter)), id).await {
                 Removal::Removed { unsubscribe } => unsubscribe,
                 other => panic!("{other:?}"),
             }

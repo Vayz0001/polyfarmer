@@ -12,6 +12,7 @@ use tokio::sync::{broadcast, mpsc, Notify, RwLock};
 
 use crate::cache::TtlCache;
 use crate::creds::CredentialStore;
+use crate::engine::alerts::Alerter;
 use crate::engine::executor::Executor;
 use crate::engine::ws_manager::AppState;
 use crate::rewards::lp_rank::{self, LpRank};
@@ -129,6 +130,9 @@ pub struct EngineHandle {
 struct EngineHandleInner {
     executor: Arc<Executor>,
     ws_cmd_tx: mpsc::Sender<WsCommand>,
+    /// The engine's own alerter, for what a dashboard action learns about an
+    /// order (a fill its cancel finds), so the Activity feed has one writer.
+    alerter: Arc<Alerter>,
 }
 
 impl EngineHandle {
@@ -138,8 +142,13 @@ impl EngineHandle {
 
     /// Called once by the boot task, right after the executor and WS channel
     /// exist (see `app.rs`).
-    pub async fn set(&self, executor: Arc<Executor>, ws_cmd_tx: mpsc::Sender<WsCommand>) {
-        *self.inner.write().await = Some(EngineHandleInner { executor, ws_cmd_tx });
+    pub async fn set(&self, executor: Arc<Executor>, ws_cmd_tx: mpsc::Sender<WsCommand>, alerter: Arc<Alerter>) {
+        *self.inner.write().await = Some(EngineHandleInner { executor, ws_cmd_tx, alerter });
+    }
+
+    /// The engine's alerter, set with the executor: `None` until `Running`.
+    pub async fn alerter(&self) -> Option<Arc<Alerter>> {
+        self.inner.read().await.as_ref().map(|h| Arc::clone(&h.alerter))
     }
 
     /// Clones both handles out in one lock acquisition; the guard is dropped

@@ -301,7 +301,7 @@ async fn pause_gone<A: OrderApi>(
 }
 
 /// What [`stop_for_fill`] did, for its alert ([`report_fill`]).
-struct FillStop {
+pub struct FillStop {
     label: String,
     /// The order's price, while `AppState::placed_orders` still has it.
     price: Option<Decimal>,
@@ -316,8 +316,9 @@ struct FillStop {
 /// down. The leg is freed (Idle) only while it still holds this very order,
 /// and the order's cancel retries end. Each fill is stopped and reported
 /// once (`AppState::fills_seen`): a path that learns of it later, perhaps
-/// after a Resume, changes nothing else and gets `None`.
-fn stop_for_fill(s: &mut AppState, config_id: &str, order_id: &str) -> Option<FillStop> {
+/// after a Resume, gets `None` and changes nothing else, except that a pause
+/// whose save failed is saved now ([`save_unsaved_fill_pause`]).
+pub fn stop_for_fill(s: &mut AppState, config_id: &str, order_id: &str) -> Option<FillStop> {
     let holds = matches!(s.order_status.get(config_id),
         Some(OrderStatus::Live { order_id: o, .. } | OrderStatus::Cancelling { order_id: o, .. }) if o == order_id);
     if holds {
@@ -327,6 +328,7 @@ fn stop_for_fill(s: &mut AppState, config_id: &str, order_id: &str) -> Option<Fi
         s.cancel_failures.remove(config_id);
     }
     if !s.fills_seen.insert(order_id.to_string()) {
+        save_unsaved_fill_pause(s, config_id);
         return None;
     }
     let price = s.placed_orders.get(order_id).map(|o| o.price);
@@ -336,11 +338,37 @@ fn stop_for_fill(s: &mut AppState, config_id: &str, order_id: &str) -> Option<Fi
     cfg.paused = true;
     let label = cfg.label.clone();
     let saved = save_markets(&s.markets_file, &s.configs);
+    if saved.is_ok() {
+        s.fill_pause_unsaved.remove(config_id);
+    } else {
+        s.fill_pause_unsaved.insert(config_id.to_string());
+    }
     Some(FillStop { label, price, saved: Some(saved) })
 }
 
+/// A fill is learned again for leg `config_id`, whose pause for a fill
+/// couldn't be saved then (`AppState::fill_pause_unsaved`): save it now,
+/// with no second alert, while the leg is still paused. Once resumed, the
+/// Resume stands (it saved the leg unpaused and cleared the entry).
+fn save_unsaved_fill_pause(s: &mut AppState, config_id: &str) {
+    if !s.fill_pause_unsaved.contains(config_id) {
+        return;
+    }
+    if !s.configs.iter().any(|c| c.id == config_id && c.paused) {
+        s.fill_pause_unsaved.remove(config_id);
+        return;
+    }
+    match save_markets(&s.markets_file, &s.configs) {
+        Ok(()) => {
+            s.fill_pause_unsaved.remove(config_id);
+            info!("Pause of leg {config_id} after its fill saved on a second try");
+        }
+        Err(e) => error!("Pause of leg {config_id} after its fill still could not be saved: {e}"),
+    }
+}
+
 /// Tell the owner about the fill [`stop_for_fill`] stopped a leg for.
-fn report_fill(alerter: &Alerter, order_id: &str, stop: FillStop) {
+pub fn report_fill(alerter: &Alerter, order_id: &str, stop: FillStop) {
     let FillStop { label, price, saved } = stop;
     let at = price.map(|p| format!(" @ {}", cents(p))).unwrap_or_default();
     let Some(saved) = saved else {
@@ -356,6 +384,14 @@ fn report_fill(alerter: &Alerter, order_id: &str, stop: FillStop) {
         ));
     }
     alerter.warn(format!("Order filled · {label}: BUY{at} filled. The leg is paused: resume it when ready."));
+}
+
+/// The dashboard removed leg `label` while its order `order_id` filled: no
+/// leg is left to pause. The fill is noted (`AppState::fills_seen`), so it is
+/// reported once ([`report_fill`]); `None` if it already was.
+pub fn removed_leg_fill(s: &mut AppState, label: &str, order_id: &str) -> Option<FillStop> {
+    let price = s.placed_orders.get(order_id).map(|o| o.price);
+    s.fills_seen.insert(order_id.to_string()).then(|| FillStop { label: label.to_string(), price, saved: None })
 }
 
 /// Leg `config_id`'s order `order_id` filled: stop the leg

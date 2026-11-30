@@ -258,7 +258,7 @@ pub async fn run() -> Result<()> {
 
     // Make the authenticated executor + WS command sender reachable from web
     // handlers (market add/remove/pause, reward reads) — see web/state.rs.
-    engine_handle.set(Arc::clone(&executor), ws_cmd_tx.clone()).await;
+    engine_handle.set(Arc::clone(&executor), ws_cmd_tx.clone(), Arc::clone(&alerter)).await;
 
     ws_manager::spawn(
         Arc::clone(&state),

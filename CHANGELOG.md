@@ -201,6 +201,11 @@ anything may change between releases.
   heartbeat to Polymarket was lost, or the bot shut down, a filled order in that cancel's answer read as cancelled: the
   leg quoted again once the feed or heartbeat was back, or on the next start. Now its leg is paused (saved) with an
   "Order filled" alert, like a fill seen by a single cancel.
+- **A dashboard Edit, Pause or Remove that finds the order already filled says so.** When their cancel found the leg's
+  order filled, the dashboard read it as a plain cancel: an edited leg bought again with its new values, and Pause and
+  Remove said nothing. Now you get an "Order filled" alert; an edited leg is paused (saved, new values kept) and a
+  removed leg is still removed. If a fill's pause can't be saved, it is saved the next time that fill is seen, unless
+  you resumed the leg meanwhile.
 
 ## [0.1.1] - 2026-11-27
 
