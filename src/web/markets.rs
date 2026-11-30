@@ -24,7 +24,7 @@ use tower_sessions::Session;
 
 use crate::cache::TtlCache;
 use crate::engine::executor::Executor;
-use crate::engine::placer::OrderApi;
+use crate::engine::placer::{Fate, OrderApi};
 use crate::engine::ws_manager::AppState;
 use crate::rewards::gamma_resolve::{self, MarketRef};
 use crate::rewards::{market_data, market_flow, markets_browse};
@@ -1974,7 +1974,7 @@ async fn reply(state: &WebState, session: &Session, view: &str, flash: Option<St
 /// `Cancelling`; the engine's 30s timer retries them (`placer::confirm_stuck_cancel`).
 async fn cancel_claimed(state: &WebState, id: &str, order_id: &str) {
     if let Some((executor, _)) = state.engine_handle.get().await {
-        let confirmed = executor.cancel_order_verified(order_id).await.unwrap_or(false);
+        let confirmed = matches!(executor.cancel_order_verified(order_id).await, Ok(Fate::Gone | Fate::Filled));
         if confirmed {
             let mut s = state.engine.write().await;
             if matches!(s.order_status.get(id), Some(OrderStatus::Cancelling { order_id: oid, .. }) if *oid == order_id)
@@ -2114,7 +2114,8 @@ async fn remove_leg<A: OrderApi>(engine: &RwLock<AppState>, api: Option<&A>, id:
             Some(api) => api.cancel_verified(order_id).await,
             None => Err(eyre::eyre!("the engine is not running")),
         };
-        if let Err(why) = confirmed.and_then(|gone| if gone { Ok(()) } else { Err(eyre::eyre!("it is still live")) }) {
+        let off_book = |fate| if fate == Fate::Open { Err(eyre::eyre!("it is still live")) } else { Ok(()) };
+        if let Err(why) = confirmed.and_then(off_book) {
             tracing::warn!("Remove {id}: could not confirm cancel of {order_id}: {why}");
             let flash = match persist_configs(engine).await {
                 Ok(()) => format!(

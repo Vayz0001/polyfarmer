@@ -192,6 +192,11 @@ anything may change between releases.
   last leg before that check ran took the market out of every check (also after a restart), so such an order could rest
   unwatched. Remove now cancels the leg's own order as usual and keeps the leg, paused, until the check is done; remove
   it again a moment later.
+- **A fill the bot first learns of from its own cancel now pauses the leg too.** Polymarket answers a cancel of a
+  filled order "order already matched"; the bot read that as a plain cancel and bought again. Now a re-peg, a depth
+  pull, an expiry or pause, an order called off as it lands, a cancel retry, an orphan's cancel, or the order check
+  that finds an order filled pauses the leg (saved) with an "Order filled" alert, and nothing more is bought until you
+  resume it. Each fill is reported once.
 
 ## [0.1.1] - 2026-11-27
 
