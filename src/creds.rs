@@ -574,4 +574,45 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn no_wallet_file_is_no_wallet() {
+        let dir = temp_dir();
+        let store = CredentialStore::open(&dir).unwrap();
+        assert!(!store.has_wallet());
+        assert!(store.load_wallet().unwrap().is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Without search permission on the data dir, whether wallet.enc exists
+    /// can't be told. That is not "no wallet": the engine must report it
+    /// instead of waiting for a wallet, and Remove must wait as it does with a
+    /// wallet saved.
+    #[cfg(unix)]
+    #[test]
+    fn a_wallet_that_cannot_be_checked_is_not_no_wallet() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir();
+        let store = CredentialStore::open(&dir).unwrap();
+        store.set_wallet("0xprivkey", "0xWalletAddr").unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o600)).unwrap();
+        if dir.join("wallet.enc").try_exists().is_ok() {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let _ = fs::remove_dir_all(&dir);
+            eprintln!("skipped: permissions aren't enforced for this user (root?)");
+            return;
+        }
+
+        let has_wallet = store.has_wallet();
+        let loaded = store.load_wallet().map(|w| w.is_some());
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(
+            has_wallet && loaded.is_err(),
+            "may hold a wallet, and loading it is an error: has_wallet {has_wallet}, load_wallet {loaded:?}"
+        );
+        let Err(e) = loaded else { return };
+        assert!(format!("{e:#}").contains("wallet.enc"), "names the file: {e:#}");
+    }
 }
