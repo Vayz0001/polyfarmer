@@ -951,3 +951,94 @@ mod quote_loop_tests {
         tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
     }
 }
+
+#[cfg(test)]
+mod shutdown_tests {
+    use crate::engine::orderbook::TokenBook;
+    use crate::engine::pairing::Decision;
+    use crate::engine::placer::OrderApi;
+    use crate::engine::quoter::QuoteAction;
+    use crate::engine::runner;
+    use crate::engine::test_support::{alerts, env, leg, Env, Fake, TOKEN};
+    use rust_decimal_macros::dec;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::{watch, Notify};
+    use tokio::task::JoinHandle;
+    use tokio::time::Instant;
+
+    /// What shutdown says when a placement may still land after it.
+    const STILL_OUT: &str = "order placement(s) still in progress";
+
+    /// A fake exchange that keeps its book: an order is listed from the moment
+    /// it is taken until a cancel of it is confirmed.
+    fn exchange() -> Arc<Fake> {
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        *api.keeps_book.lock().unwrap() = true;
+        api
+    }
+
+    /// Leg "a" sends a BUY at 20¢ that Polymarket is slow to take: the order
+    /// is not on the book until the returned gate is notified.
+    async fn a_post_out(e: &Env) -> (Arc<Fake>, Arc<Notify>) {
+        // Best bid 23¢ with $690 of other bids: the leg quotes 20¢.
+        let mut book = TokenBook { best_bid: Some(dec!(0.23)), best_ask: Some(dec!(0.24)), ..Default::default() };
+        book.bids.insert(dec!(0.23), dec!(3000));
+        e.state.write().await.books.insert(TOKEN.into(), book);
+        let api = exchange();
+        let take = Arc::new(Notify::new());
+        *api.accept_gate.lock().unwrap() = Some(Arc::clone(&take));
+        let place = Decision {
+            config_id: "a".into(),
+            action: QuoteAction::Place { price: dec!(0.2) },
+            token_id: TOKEN.into(),
+            tick_size: dec!(0.01),
+        };
+        runner::execute(vec![place], &api, &e.state, &e.alerter, &Arc::new(Notify::new())).await;
+        tokio::time::sleep(Duration::from_millis(10)).await; // the POST is out
+        assert!(api.placed.lock().unwrap().is_empty(), "not taken yet");
+        (api, take)
+    }
+
+    /// The shutdown sequence, on its own task.
+    fn shut_down(e: &Env, api: &Arc<Fake>) -> JoinHandle<()> {
+        let (state, api, alerter) = (Arc::clone(&e.state), Arc::clone(api), Arc::clone(&e.alerter));
+        tokio::spawn(async move {
+            let (stop_tx, _stop_rx) = watch::channel(false);
+            super::shut_down(&state, &*api, &alerter, &stop_tx).await;
+        })
+    }
+
+    /// The executor gives a POST 15 s. Shutdown waited 5 s for one still out,
+    /// swept the market (nothing on it yet) and reported it clean; Polymarket
+    /// took the order at 10 s and it stayed on the book after the bot exited.
+    /// Shutdown now waits for the call, and the order it gets is cancelled.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_waits_for_a_post_out_past_5s_and_cancels_the_order_it_gets() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let (api, take) = a_post_out(&e).await;
+        let shutdown = shut_down(&e, &api);
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        take.notify_one(); // Polymarket takes the order, inside the 15 s limit
+        tokio::time::timeout(Duration::from_secs(60), shutdown).await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await; // anything the call still does
+        assert_eq!(api.open_orders(TOKEN).await.unwrap(), Vec::<String>::new(), "left on the book after shutdown");
+        assert_eq!(*api.bulk_cancelled.lock().unwrap(), vec!["0xorder-1".to_string()]);
+        assert!(!alerts(&e).contains(STILL_OUT));
+    }
+
+    /// A call still out when the wait ends (the fake's POST has no time limit
+    /// of its own) can put an order on the book after the final sweep.
+    /// Shutdown says so, after waiting at least the executor's 15 s limit,
+    /// instead of reporting a clean sweep.
+    #[tokio::test(start_paused = true)]
+    async fn a_placement_still_out_when_the_wait_ends_is_reported_not_swept_clean() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let (api, _take) = a_post_out(&e).await;
+        let started = Instant::now();
+        tokio::time::timeout(Duration::from_secs(60), shut_down(&e, &api)).await.expect("never waits forever").unwrap();
+        let (waited, alerts) = (started.elapsed(), alerts(&e));
+        assert!(alerts.contains(&format!("1 {STILL_OUT}")), "reported clean after {waited:?}, alerts: {alerts:?}");
+        assert!(waited >= Duration::from_secs(15), "gave up after {waited:?}");
+    }
+}
