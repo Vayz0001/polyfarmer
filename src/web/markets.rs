@@ -2919,7 +2919,7 @@ mod tests {
 
         use super::super::{commit_edit, save_configs, settle_claimed, EditValues};
         use crate::engine::placer::settle_unplaced;
-        use crate::engine::test_support::{alerts, env, leg, Env, Fake, TOKEN};
+        use crate::engine::test_support::{alerts, assert_paused_for_fill, env, leg, Env, Fake, TOKEN};
         use crate::engine::ws_manager::PlacedOrder;
         use crate::types::{MarketConfig, OrderStatus};
 
@@ -3026,6 +3026,38 @@ mod tests {
             assert_eq!(e.state.read().await.order_status.get("a"), Some(&newer));
             assert!(!alerts(&e).contains("Order filled"));
         }
+
+        /// An Edit's claimed order turns out filled: its cancel is answered
+        /// "order already matched". The leg is paused (saved) with the Edit's
+        /// values kept and one "Order filled" alert, so it doesn't quote again.
+        #[tokio::test]
+        async fn an_edit_whose_order_filled_pauses_the_leg_and_keeps_the_edit() {
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            let e = live(&["a"]).await;
+            let order = edit_size(&e).await;
+            api.fill(&order);
+            settle(&e, &api, "a", &order).await;
+            assert_paused_for_fill(&e, "a", OrderStatus::Idle, Some("40")).await;
+            assert_eq!((e.state.read().await.configs[0].order_size, saved(&e)[0].order_size), (dec!(100), dec!(100)));
+        }
+
+        /// A group Pause where one leg's claimed order turns out filled: that
+        /// leg is already paused, and the owner is told of the fill, once. The
+        /// other leg's plain cancel says nothing of a fill. (A Pause of one
+        /// leg runs the same steps.)
+        #[tokio::test]
+        async fn a_pause_whose_order_filled_reports_the_fill_once() {
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            let e = live(&["a", "b"]).await;
+            api.fill("o-a");
+            for (id, order) in pause(&e, &["a", "b"]).await {
+                settle(&e, &api, &id, &order).await;
+            }
+            assert_paused_for_fill(&e, "a", OrderStatus::Idle, Some("40")).await;
+            assert!(!alerts(&e).contains("Order filled · leg b"), "{}", alerts(&e));
+            let s = e.state.read().await;
+            assert_eq!((s.order_status.get("b"), s.configs[1].paused), (Some(&OrderStatus::Idle), true));
+        }
     }
 
     #[cfg(unix)]
@@ -3074,7 +3106,7 @@ mod tests {
         use tokio::sync::Notify;
 
         use super::super::{remove_leg, Removal};
-        use crate::engine::test_support::{alerts, env, leg, Env, Fake, TOKEN};
+        use crate::engine::test_support::{alerts, assert_paused_for_fill, env, leg, Env, Fake, TOKEN};
         use crate::types::OrderStatus;
 
         fn live(order_id: &str) -> OrderStatus {
@@ -3193,6 +3225,49 @@ mod tests {
             let s = e.state.read().await;
             assert!(s.configs.is_empty() && !s.order_status.contains_key("a"));
             assert!(!saved(&e).contains("\"id\": \"a\""), "{}", saved(&e));
+        }
+
+        /// The leg's order filled before Remove's cancel reached it: answered
+        /// "order already matched". Nothing is left to cancel and a deleted leg
+        /// can't buy, so it is deleted as before, and the owner is told of the
+        /// fill once (no pause to speak of).
+        #[tokio::test]
+        async fn a_remove_whose_order_filled_deletes_the_leg_and_reports_the_fill() {
+            let e = leg_with(live("old")).await;
+            let fake = Fake::new(dec!(0.01), dec!(0.01));
+            fake.fill("old");
+            let outcome = remove_leg(&e.state, Some((fake.as_ref(), &*e.alerter)), "a").await;
+            assert!(matches!(outcome, Removal::Removed { .. }), "{outcome:?}");
+            assert!(e.state.read().await.configs.is_empty());
+            assert!(!saved(&e).contains("\"id\": \"a\""), "{}", saved(&e));
+            let said = alerts(&e);
+            assert_eq!(said.matches("Order filled · leg a: BUY filled.").count(), 1, "{said}");
+            assert!(!said.contains("The leg is paused"), "{said}");
+        }
+
+        /// Resumed in another tab while Remove's cancel ran, and the order
+        /// turns out filled. The guard wins as before: the resumed leg is kept.
+        /// The fill then pauses it (saved) with one "Order filled" alert, so it
+        /// doesn't quote again until it is resumed once more.
+        #[tokio::test]
+        async fn a_leg_resumed_during_its_remove_whose_order_filled_is_kept_and_paused() {
+            let e = leg_with(live("old")).await;
+            let (fake, gate) = slow_cancel();
+            let remove = tokio::spawn({
+                let state = Arc::clone(&e.state);
+                let (fake, alerter) = (Arc::clone(&fake), Arc::clone(&e.alerter));
+                async move { remove_leg(&state, Some((fake.as_ref(), &*alerter)), "a").await }
+            });
+            cancel_sent(&fake, "old").await;
+            e.state.write().await.configs[0].paused = false; // Resume, as set_paused(false) does
+            fake.fill("old");
+            gate.notify_one();
+            let outcome = remove.await.unwrap();
+            assert!(
+                matches!(&outcome, Removal::Kept(flash) if flash.contains("was resumed while it was being removed")),
+                "{outcome:?}"
+            );
+            assert_paused_for_fill(&e, "a", OrderStatus::Idle, None).await;
         }
 
         /// Unchanged: a remove whose cancel is confirmed plainly says nothing
