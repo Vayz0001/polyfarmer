@@ -990,8 +990,11 @@ mod shutdown_tests {
     use crate::engine::runner;
     use crate::engine::test_support::{alerts, env, leg, Env, Fake, TOKEN};
     use crate::types::OrderStatus;
+    use eyre::Result;
+    use rust_decimal::Decimal;
     use rust_decimal_macros::dec;
-    use std::sync::Arc;
+    use std::future::Future;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use tokio::sync::{watch, Notify};
     use tokio::task::JoinHandle;
@@ -1125,6 +1128,104 @@ mod shutdown_tests {
         assert_eq!(*api.bulk_cancelled.lock().unwrap(), vec!["0xorder-1".to_string()], "the order that landed");
         let alerts = alerts(&e);
         assert!(alerts.contains(&format!("1 {UNCLEAR}")), "reported clean, alerts: {alerts:?}");
+    }
+
+    /// Leg b's order rests on its market when the stop comes. The feed and
+    /// the quote loop stop with the engine, so nothing checks its depth any
+    /// more: its cancel goes out at once, not after leg a's slow placement.
+    #[tokio::test(start_paused = true)]
+    async fn a_resting_order_is_cancelled_at_once_not_after_a_slow_placement() {
+        let mut b = leg("b", dec!(0.01));
+        b.token_id = OTHER_TOKEN.into();
+        let e = env(vec![leg("a", dec!(0.01)), b]);
+        let (api, take) = a_post_out(&e).await;
+        api.open.lock().unwrap().insert(OTHER_TOKEN.into(), vec!["0xresting".into()]);
+        let resting = OrderStatus::Live { order_id: "0xresting".into(), price: dec!(0.2) };
+        e.state.write().await.order_status.insert("b".into(), resting);
+        let shutdown = shut_down(&e, &api);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let sent = api.bulk_cancelled.lock().unwrap().clone();
+        assert_eq!(sent, vec!["0xresting".to_string()], "while a's POST is out");
+        take.notify_one(); // a's order lands during the wait
+        shutdown.await.unwrap();
+        assert_eq!(*api.bulk_cancelled.lock().unwrap(), vec!["0xresting".to_string(), "0xorder-1".to_string()]);
+        assert!(
+            api.open_orders(TOKEN).await.unwrap().is_empty() && api.open_orders(OTHER_TOKEN).await.unwrap().is_empty()
+        );
+    }
+
+    /// The fake exchange, noting what the Activity feed held when each cancel
+    /// and each listing was sent.
+    struct Recording {
+        fake: Arc<Fake>,
+        alerts_file: std::path::PathBuf,
+        calls: Mutex<Vec<(String, String)>>,
+    }
+
+    impl Recording {
+        fn note(&self, call: String) {
+            let alerts = std::fs::read_to_string(&self.alerts_file).unwrap_or_default();
+            self.calls.lock().unwrap().push((call, alerts));
+        }
+    }
+
+    impl OrderApi for Recording {
+        fn sdk_tick(&self, t: &str) -> impl Future<Output = Result<Decimal>> + Send {
+            self.fake.sdk_tick(t)
+        }
+        fn refresh_tick(&self, t: &str) -> impl Future<Output = Result<Decimal>> + Send {
+            self.fake.refresh_tick(t)
+        }
+        fn place_buy(&self, t: &str, price: Decimal, shares: Decimal) -> impl Future<Output = Result<String>> + Send {
+            self.fake.place_buy(t, price, shares)
+        }
+        fn cancel(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
+            self.fake.cancel(o)
+        }
+        fn cancel_verified(&self, o: &str) -> impl Future<Output = Result<bool>> + Send {
+            self.fake.cancel_verified(o)
+        }
+        fn open_orders(&self, t: &str) -> impl Future<Output = Result<Vec<String>>> + Send {
+            self.note(format!("list {t}"));
+            self.fake.open_orders(t)
+        }
+        fn cancel_many(&self, ids: &[String]) -> impl Future<Output = Result<Vec<String>>> + Send {
+            self.note(format!("cancel {ids:?}"));
+            self.fake.cancel_many(ids)
+        }
+    }
+
+    /// Alerts are written to a file, synchronously: a stalled write blocks
+    /// whatever comes after it. Every cancel and listing of the shutdown goes
+    /// out before any of its alerts is written (a placement still out, a
+    /// market left unclear, "Bot shutting down"), so a stalled alerts file
+    /// can hold up the report, never a cancel.
+    #[tokio::test(start_paused = true)]
+    async fn every_cancel_goes_out_before_any_shutdown_alert_is_written() {
+        let mut b = leg("b", dec!(0.01));
+        b.token_id = OTHER_TOKEN.into();
+        let e = env(vec![leg("a", dec!(0.01)), b]);
+        let (fake, _take) = a_post_out(&e).await; // never answered: still out when the wait ends
+        fake.open.lock().unwrap().insert(OTHER_TOKEN.into(), vec!["0xresting".into(), "0xstray".into()]);
+        {
+            let mut s = e.state.write().await;
+            let resting = OrderStatus::Live { order_id: "0xresting".into(), price: dec!(0.2) };
+            s.order_status.insert("b".into(), resting);
+            s.reconcile_tokens.insert(OTHER_TOKEN.into()); // a placement there came back unclear
+        }
+        let api = Recording { fake, alerts_file: e.dir.join("alerts.json"), calls: Mutex::new(Vec::new()) };
+        let (stop_tx, _stop_rx) = watch::channel(false);
+        super::shut_down(&e.state, &api, &e.alerter, &stop_tx).await;
+
+        let calls = api.calls.lock().unwrap().clone();
+        assert!(calls.iter().any(|(call, _)| call.contains("0xstray")), "swept: {calls:?}");
+        for (call, written) in &calls {
+            assert!(written.is_empty(), "`{call}` sent after alerts were written: {written:?}");
+        }
+        let alerts = alerts(&e);
+        for report in [STILL_OUT, UNCLEAR, "Bot shutting down"] {
+            assert!(alerts.contains(report), "{report} not reported: {alerts:?}");
+        }
     }
 
     /// Unchanged: with no placement call out shutdown doesn't wait, and one
