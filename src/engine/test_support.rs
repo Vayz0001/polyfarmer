@@ -17,7 +17,7 @@ use crate::engine::alerts::Alerter;
 use crate::engine::placer::{aligned, OrderApi};
 use crate::engine::ws_manager::AppState;
 use crate::storage::save_markets;
-use crate::types::MarketConfig;
+use crate::types::{MarketConfig, OrderStatus};
 
 pub(crate) const TOKEN: &str = "20006732765674855733524007935991362439352594042415161039767275461950712817548";
 
@@ -82,6 +82,10 @@ pub(crate) struct Fake {
     /// When set, `order_gone` takes its answer when it is called and waits
     /// for this before it replies.
     pub(crate) lookup_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// Orders that filled ([`Fake::fill`]). Polymarket answers a cancel of
+    /// one with `not_canceled: {id: "order already matched"}`, and GET
+    /// /order with status MATCHED.
+    pub(crate) filled: Mutex<Vec<String>>,
 }
 
 impl Fake {
@@ -110,6 +114,7 @@ impl Fake {
             looked_up: Mutex::new(Vec::new()),
             lookups: Mutex::new(VecDeque::new()),
             lookup_gate: Mutex::new(None),
+            filled: Mutex::new(Vec::new()),
         })
     }
     pub(crate) fn script(&self, r: std::result::Result<(), &str>) {
@@ -156,6 +161,13 @@ impl Fake {
         for ids in self.open.lock().unwrap().values_mut() {
             ids.retain(|id| id != order_id);
         }
+    }
+    /// The order fills on Polymarket, with no cancel from the bot: it leaves
+    /// the book, and a cancel of it from then on is answered as for a
+    /// matched order.
+    pub(crate) fn fill(&self, order_id: &str) {
+        self.take_off_book(order_id);
+        self.filled.lock().unwrap().push(order_id.to_string());
     }
     /// With `keeps_book`, a cancelled order leaves the book.
     fn unlist(&self, order_id: &str) {
@@ -218,6 +230,8 @@ impl OrderApi for Fake {
         match reply {
             Some(Ok(false)) => Ok(false),
             Some(Err(e)) => Err(eyre::eyre!(e)),
+            // "order already matched", which the executor reads as gone.
+            None if self.filled.lock().unwrap().iter().any(|id| id == o) => Ok(true),
             Some(Ok(true)) | None => {
                 self.unlist(o);
                 Ok(true)
@@ -307,6 +321,24 @@ pub(crate) fn env(legs: Vec<MarketConfig>) -> Env {
 }
 pub(crate) fn alerts(e: &Env) -> String {
     std::fs::read_to_string(e.dir.join("alerts.json")).unwrap_or_default()
+}
+
+/// Leg `id` was stopped for a fill of its order: it holds `status` (Idle once
+/// freed, or a newer order it still tracks), is paused in memory and in the
+/// saved markets.json, and one "Order filled" alert went out, with the
+/// order's price in cents (`price`) when it is known.
+pub(crate) async fn assert_paused_for_fill(e: &Env, id: &str, status: OrderStatus, price: Option<&str>) {
+    let s = e.state.read().await;
+    let leg = s.configs.iter().find(|c| c.id == id).map(|c| (c.label.clone(), c.paused));
+    let (label, paused) = leg.unwrap();
+    assert_eq!((s.order_status.get(id), paused), (Some(&status), true), "status, and paused");
+    drop(s);
+    let saved: Vec<MarketConfig> =
+        serde_json::from_str(&std::fs::read_to_string(e.dir.join("markets.json")).unwrap()).unwrap();
+    assert!(saved.iter().any(|c| c.id == id && c.paused), "the pause is saved");
+    let at = price.map(|p| format!(" @ {p}¢")).unwrap_or_default();
+    let said = format!("Order filled · {label}: BUY{at} filled. The leg is paused: resume it when ready.");
+    assert_eq!(alerts(e).matches(&said).count(), 1, "{said:?} once in {}", alerts(e));
 }
 
 mod tests {

@@ -2370,6 +2370,22 @@ mod tests {
         assert!(alerts(&e).contains("Cancel confirmed · leg a"));
     }
 
+    /// A cancel went unconfirmed (the leg stays Cancelling) and the order
+    /// filled meanwhile. The timer's retry is answered "order already
+    /// matched": the leg must not quote again. It is freed and paused (saved)
+    /// with an "Order filled" alert.
+    #[tokio::test]
+    async fn a_stuck_cancel_that_finds_its_order_filled_pauses_the_leg() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        cancelling(&mut *e.state.write().await, "a", "ord1", 31);
+        api.fill("ord1");
+        let stuck = claim_stuck_cancels(&mut *e.state.write().await);
+        assert_eq!(stuck, vec![("a".to_string(), "ord1".to_string())]);
+        assert!(confirm_stuck_cancel(&*api, &e.state, &e.alerter, "a", "ord1").await, "gone");
+        assert_paused_for_fill(&e, "a", OrderStatus::Idle, None).await;
+    }
+
     #[tokio::test]
     async fn a_cancel_resolved_elsewhere_or_for_a_new_order_restarts_the_count() {
         let e = env(vec![leg("a", dec!(0.01))]);

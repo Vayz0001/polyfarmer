@@ -792,6 +792,31 @@ mod tests {
         assert!(alerts(&e).contains("Order replaced · leg a"));
     }
 
+    /// The leg's order fills, and the book moves before the 30 s order check
+    /// sees it: the re-peg's cancel is answered "order already matched". The
+    /// leg must not buy again: it is freed and paused (saved) with an "Order
+    /// filled" alert, and the engine places nothing for it.
+    #[tokio::test]
+    async fn a_re_peg_that_finds_its_order_filled_pauses_the_leg_and_buys_nothing() {
+        let mut a = leg("a", dec!(0.01));
+        (a.distance, a.min_depth_between) = (dec!(0.02), dec!(400));
+        let (e, api, n) = setup(vec![a]);
+        {
+            let mut s = e.state.write().await;
+            s.books.insert(TOKEN.into(), book_at(dec!(0.30), dec!(500)));
+            s.order_status.insert("a".into(), live("o1", dec!(0.25))); // 5¢ below: re-peg to 28¢
+        }
+        api.fill("o1");
+        let decide = |s: &mut AppState| crate::engine::pairing::decide(s, |_| true, tokio::time::Instant::now());
+        let repeg = decide(&mut *e.state.write().await);
+        assert!(matches!(repeg[0].action, QuoteAction::Replace { new_price, .. } if new_price == dec!(0.28)));
+        run(&e, &api, &n, repeg).await;
+        let next = decide(&mut *e.state.write().await);
+        run(&e, &api, &n, next).await;
+        assert_paused_for_fill(&e, "a", OrderStatus::Idle, None).await;
+        assert!(api.placed.lock().unwrap().is_empty(), "no new BUY after the fill");
+    }
+
     /// Two legs on one outcome. Leg a's order is being cancelled, and
     /// Polymarket doesn't confirm it gone yet: it still rests in the book. It is
     /// ours, so it is no protection for leg b. Before, a leg being cancelled
