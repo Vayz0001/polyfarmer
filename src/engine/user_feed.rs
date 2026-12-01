@@ -83,13 +83,51 @@ impl<A: OrderApi + FillLookup> Feed<A> {
         }
     }
 
-    /// Not acted on yet: a reported fill changes nothing, as on main.
+    /// Order `order_id` matched: stop the leg that placed it
+    /// ([`placer::pause_for_match`]), and take down what is left of an order
+    /// it still held live ([`placer::cancel_deactivated`], on its own task).
+    /// An order no leg placed (the other side of our trade, one placed by
+    /// hand) is only logged.
     async fn on_match(&self, order_id: String) {
-        debug!("User channel: order {order_id} matched");
+        let leg = {
+            let s = self.state.read().await;
+            s.order_owners().remove(&order_id).or_else(|| s.order_legs.get(&order_id).map(|o| o.config_id.clone()))
+        };
+        let Some(leg) = leg else {
+            debug!("User channel: order {order_id} matched, and no leg placed it");
+            return;
+        };
+        if placer::pause_for_match(&self.state, &self.alerter, &leg, &order_id).await {
+            let (api, state, alerter) = (Arc::clone(&self.api), Arc::clone(&self.state), Arc::clone(&self.alerter));
+            tokio::spawn(async move { placer::cancel_deactivated(&*api, &state, &alerter, &leg, &order_id).await });
+        }
     }
 
-    /// Not done yet: nothing is looked up.
-    pub async fn resync(&self) {}
+    /// Look up each order placed recently (`AppState::order_legs`) not yet
+    /// known filled, a few at a time and off the state lock, and stop the
+    /// leg of each found matched: Polymarket doesn't replay a fill that
+    /// happened while the channel was down. A failed lookup is logged; the
+    /// next (re)connect asks again, and the cancel and order-check paths
+    /// still learn of a fill on their own.
+    pub async fn resync(&self) {
+        let ids: Vec<String> = {
+            let s = self.state.read().await;
+            s.order_legs.keys().filter(|id| !s.fills_seen.contains(*id)).cloned().collect()
+        };
+        let mut looked = futures_util::stream::iter(ids)
+            .map(|id| async move {
+                let matched = self.api.matched(&id).await;
+                (id, matched)
+            })
+            .buffer_unordered(LOOKUPS_AT_ONCE);
+        while let Some((id, matched)) = looked.next().await {
+            match matched {
+                Ok(true) => self.on_match(id).await,
+                Ok(false) => {}
+                Err(e) => warn!("User channel: couldn't look order {id} up after connecting: {e}"),
+            }
+        }
+    }
 }
 
 /// One event from the channel, with only what is read of it.

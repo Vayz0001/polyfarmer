@@ -35,6 +35,7 @@ use tracing::{error, info, warn};
 
 use crate::engine::alerts::Alerter;
 use crate::engine::executor::Executor;
+use crate::engine::user_feed;
 use crate::engine::ws_manager::{AppState, PlacedOrder, MAX_PLACE_FAILURES};
 use crate::storage::save_markets;
 use crate::types::{MarketConfig, OrderStatus};
@@ -407,6 +408,29 @@ pub async fn pause_for_fill(state: &RwLock<AppState>, alerter: &Alerter, config_
     if let Some(stop) = stop {
         report_fill(alerter, order_id, stop);
     }
+}
+
+/// Leg `config_id`'s order `order_id` matched, in part or in full, as the
+/// user channel reports it (`engine::user_feed`): what is left of it may
+/// still rest. The leg is stopped as for any fill (paused, saved, one
+/// alert: [`stop_for_fill`]'s rules), but the order stays tracked: one the
+/// leg still holds live is claimed for cancelling, and `true` tells the
+/// caller to take it down ([`cancel_deactivated`]: the leg is freed once
+/// Polymarket confirms it off the book, the timer retries a cancel left
+/// unconfirmed). A newer order the leg holds is left to the paused leg's
+/// next decision, as after any fill.
+pub async fn pause_for_match(state: &RwLock<AppState>, alerter: &Alerter, config_id: &str, order_id: &str) -> bool {
+    let (stop, claimed) = {
+        let mut s = state.write().await;
+        let live = matches!(s.order_status.get(config_id),
+            Some(OrderStatus::Live { order_id: o, .. }) if o == order_id);
+        let claimed = live && begin_cancel(&mut s, config_id, order_id);
+        (pause_leg(&mut s, config_id, order_id), claimed)
+    };
+    if let Some(stop) = stop {
+        report_fill(alerter, order_id, stop);
+    }
+    claimed
 }
 
 /// [`pause_for_fill`] for each order of `filled` (a bulk cancel's fills), on
@@ -1066,6 +1090,7 @@ pub async fn run_place<A: OrderApi>(
             let mut s = state.write().await;
             let still_ours = owns(&s, &config_id, attempt)
                 && matches!(s.order_status.get(&config_id), Some(OrderStatus::Placing { price: p }) if *p == price);
+            user_feed::note_order(&mut s, &order_id, &config_id, Instant::now());
             if !still_ours {
                 drop(s);
                 warn!("State changed during placement — cancelling orphan {order_id}");
