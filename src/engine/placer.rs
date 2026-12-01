@@ -22,6 +22,7 @@
 //! (it buys nothing until the owner resumes it), and an auto-pause is saved
 //! under the state lock.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -35,6 +36,7 @@ use tracing::{error, info, warn};
 
 use crate::engine::alerts::Alerter;
 use crate::engine::executor::Executor;
+use crate::engine::user_feed;
 use crate::engine::ws_manager::{AppState, PlacedOrder, MAX_PLACE_FAILURES};
 use crate::storage::save_markets;
 use crate::types::{MarketConfig, OrderStatus};
@@ -307,6 +309,8 @@ pub struct FillStop {
     price: Option<Decimal>,
     /// The save of the pause; `None` when the leg was removed (nothing to pause).
     saved: Option<Result<()>>,
+    /// An earlier fill of the same order was told already.
+    again: bool,
 }
 
 /// Order `order_id` of leg `config_id` filled: stop the leg, under the
@@ -314,10 +318,12 @@ pub struct FillStop {
 /// it, so it is paused and saved even if it has moved on to a newer order;
 /// that order stays tracked, and the paused leg's next decision takes it
 /// down. The leg is freed (Idle) only while it still holds this very order,
-/// and the order's cancel retries end. Each fill is stopped and reported
-/// once (`AppState::fills_seen`): a path that learns of it later, perhaps
-/// after a Resume, gets `None` and changes nothing else, except that a pause
-/// whose save failed is saved now ([`save_unsaved_fill_pause`]).
+/// and the order's cancel retries end. The order was found filled whole
+/// ([`Fill::Whole`]): stopped and reported once (`AppState::fills_seen`),
+/// and only if no fill of it was recorded before. A path that learns of it
+/// later, perhaps after a Resume, gets `None` and changes nothing else,
+/// except that a pause whose save failed is saved now
+/// ([`save_unsaved_fill_pause`]).
 pub fn stop_for_fill(s: &mut AppState, config_id: &str, order_id: &str) -> Option<FillStop> {
     let holds = matches!(s.order_status.get(config_id),
         Some(OrderStatus::Live { order_id: o, .. } | OrderStatus::Cancelling { order_id: o, .. }) if o == order_id);
@@ -327,13 +333,86 @@ pub fn stop_for_fill(s: &mut AppState, config_id: &str, order_id: &str) -> Optio
     if s.cancel_failures.get(config_id).is_some_and(|(o, _)| o == order_id) {
         s.cancel_failures.remove(config_id);
     }
-    if !s.fills_seen.insert(order_id.to_string()) {
+    pause_leg(s, config_id, order_id, &Fill::Whole)
+}
+
+/// A report that one of our orders filled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fill {
+    /// It matched in these trades (the user channel, a lookup): each one
+    /// not recorded yet is a fill.
+    Trades(Vec<String>),
+    /// It filled and is off the book ("order already matched", MATCHED),
+    /// with no trade named: a fill only if none of the order was recorded.
+    Whole,
+}
+
+/// The fills recorded for one of our orders (`AppState::fills_seen`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OrderFills {
+    trades: HashSet<String>,
+    /// It was found filled whole before any trade of it was recorded: that
+    /// report covered every trade of it, so a trade reported later is none.
+    whole: bool,
+}
+
+impl OrderFills {
+    /// Record `fill`: whether it is a fill not recorded yet.
+    fn record(&mut self, fill: &Fill) -> bool {
+        match fill {
+            Fill::Whole => {
+                let first = !self.whole && self.trades.is_empty();
+                self.whole |= first;
+                first
+            }
+            Fill::Trades(_) if self.whole => false,
+            Fill::Trades(trades) => {
+                let mut new = false;
+                for t in trades {
+                    new |= self.trades.insert(t.clone());
+                }
+                new
+            }
+        }
+    }
+
+    /// Found filled whole: nothing more of it can fill.
+    pub fn whole(&self) -> bool {
+        self.whole
+    }
+
+    /// Trade `trade` of it was recorded as a fill.
+    pub fn has_trade(&self, trade: &str) -> bool {
+        self.trades.contains(trade)
+    }
+
+    /// An order found filled whole, as a test sets one up.
+    #[cfg(test)]
+    pub fn filled_whole() -> Self {
+        Self { trades: HashSet::new(), whole: true }
+    }
+}
+
+/// Record `fill` of order `order_id` (`AppState::fills_seen`): whether it
+/// is a fill not recorded yet, and whether an earlier fill of the order was.
+fn record_fill(s: &mut AppState, order_id: &str, fill: &Fill) -> (bool, bool) {
+    let fills = s.fills_seen.entry(order_id.to_string()).or_default();
+    let again = !fills.trades.is_empty();
+    (fills.record(fill), again)
+}
+
+/// The pause [`stop_for_fill`] makes, whatever the leg holds: once per fill
+/// ([`record_fill`]), the leg paused and saved, even if it was resumed
+/// since an earlier fill of the same order.
+fn pause_leg(s: &mut AppState, config_id: &str, order_id: &str, fill: &Fill) -> Option<FillStop> {
+    let (new, again) = record_fill(s, order_id, fill);
+    if !new {
         save_unsaved_fill_pause(s, config_id);
         return None;
     }
     let price = s.placed_orders.get(order_id).map(|o| o.price);
     let Some(cfg) = s.configs.iter_mut().find(|c| c.id == config_id) else {
-        return Some(FillStop { label: config_id.to_string(), price, saved: None });
+        return Some(FillStop { label: config_id.to_string(), price, saved: None, again });
     };
     cfg.paused = true;
     let label = cfg.label.clone();
@@ -343,7 +422,7 @@ pub fn stop_for_fill(s: &mut AppState, config_id: &str, order_id: &str) -> Optio
     } else {
         s.fill_pause_unsaved.insert(config_id.to_string());
     }
-    Some(FillStop { label, price, saved: Some(saved) })
+    Some(FillStop { label, price, saved: Some(saved), again })
 }
 
 /// A fill is learned again for leg `config_id`, whose pause for a fill
@@ -369,21 +448,23 @@ fn save_unsaved_fill_pause(s: &mut AppState, config_id: &str) {
 
 /// Tell the owner about the fill [`stop_for_fill`] stopped a leg for.
 pub fn report_fill(alerter: &Alerter, order_id: &str, stop: FillStop) {
-    let FillStop { label, price, saved } = stop;
+    let FillStop { label, price, saved, again } = stop;
     let at = price.map(|p| format!(" @ {}", cents(p))).unwrap_or_default();
+    // A second fill of an order says so: the alert is not the same one twice.
+    let filled = if again { "filled again" } else { "filled" };
     let Some(saved) = saved else {
-        warn!("Order {order_id} of removed leg {label} filled");
-        alerter.warn(format!("Order filled · {label}: BUY{at} filled."));
+        warn!("Order {order_id} of removed leg {label} {filled}");
+        alerter.warn(format!("Order filled · {label}: BUY{at} {filled}."));
         return;
     };
-    warn!("Order {order_id} of '{label}' filled — leg paused");
+    warn!("Order {order_id} of '{label}' {filled} — leg paused");
     if let Err(e) = &saved {
         error!("Could not save the pause of '{label}' after its order {order_id} filled: {e}");
         alerter.error(format!(
             "'{label}' is paused but the pause could not be saved: {e}\nIt would resume after a restart."
         ));
     }
-    alerter.warn(format!("Order filled · {label}: BUY{at} filled. The leg is paused: resume it when ready."));
+    alerter.warn(format!("Order filled · {label}: BUY{at} {filled}. The leg is paused: resume it when ready."));
 }
 
 /// The dashboard removed leg `label` while its order `order_id` filled: no
@@ -391,7 +472,8 @@ pub fn report_fill(alerter: &Alerter, order_id: &str, stop: FillStop) {
 /// reported once ([`report_fill`]); `None` if it already was.
 pub fn removed_leg_fill(s: &mut AppState, label: &str, order_id: &str) -> Option<FillStop> {
     let price = s.placed_orders.get(order_id).map(|o| o.price);
-    s.fills_seen.insert(order_id.to_string()).then(|| FillStop { label: label.to_string(), price, saved: None })
+    let (new, again) = record_fill(s, order_id, &Fill::Whole);
+    new.then(|| FillStop { label: label.to_string(), price, saved: None, again })
 }
 
 /// Leg `config_id`'s order `order_id` filled: stop the leg
@@ -401,6 +483,36 @@ pub async fn pause_for_fill(state: &RwLock<AppState>, alerter: &Alerter, config_
     if let Some(stop) = stop {
         report_fill(alerter, order_id, stop);
     }
+}
+
+/// Leg `config_id`'s order `order_id` matched in `trades`, in part or in
+/// full, as the user channel reports it (`engine::user_feed`): what is left
+/// of it may still rest. Each trade not recorded yet is a fill, and stops
+/// the leg as any fill does (paused, saved, one alert per fill: even a leg
+/// resumed after an earlier fill of the same order), but the order stays
+/// tracked: one the leg still holds live is claimed for cancelling, and
+/// `true` tells the caller to take it down ([`cancel_deactivated`]: the leg
+/// is freed once Polymarket confirms it off the book, the timer retries a
+/// cancel left unconfirmed). A newer order the leg holds is left to the
+/// paused leg's next decision, as after any fill.
+pub async fn pause_for_match(
+    state: &RwLock<AppState>,
+    alerter: &Alerter,
+    config_id: &str,
+    order_id: &str,
+    trades: Vec<String>,
+) -> bool {
+    let (stop, claimed) = {
+        let mut s = state.write().await;
+        let live = matches!(s.order_status.get(config_id),
+            Some(OrderStatus::Live { order_id: o, .. }) if o == order_id);
+        let claimed = live && begin_cancel(&mut s, config_id, order_id);
+        (pause_leg(&mut s, config_id, order_id, &Fill::Trades(trades)), claimed)
+    };
+    if let Some(stop) = stop {
+        report_fill(alerter, order_id, stop);
+    }
+    claimed
 }
 
 /// [`pause_for_fill`] for each order of `filled` (a bulk cancel's fills), on
@@ -1060,14 +1172,23 @@ pub async fn run_place<A: OrderApi>(
             let mut s = state.write().await;
             let still_ours = owns(&s, &config_id, attempt)
                 && matches!(s.order_status.get(&config_id), Some(OrderStatus::Placing { price: p }) if *p == price);
+            // A fill the user channel reported before this reply gave us the
+            // order's id stops the leg now, and the order comes down.
+            let early = user_feed::note_order(&mut s, &order_id, &config_id, Instant::now());
             if !still_ours {
+                let stop = early.and_then(|trades| pause_leg(&mut s, &config_id, &order_id, &Fill::Trades(trades)));
                 drop(s);
+                if let Some(stop) = stop {
+                    report_fill(&alerter, &order_id, stop);
+                }
                 warn!("State changed during placement — cancelling orphan {order_id}");
                 // Verified (checks Polymarket on an ambiguous reply), one alert text.
                 cancel_orphan(&*api, &state, &alerter, &config_id, &order_id).await;
                 return Outcome::Superseded;
             }
             s.placed_orders.insert(order_id.clone(), PlacedOrder { token_id, price, usd: sent_usd, released_at: None });
+            let filled_first = early.is_some();
+            let stop = early.and_then(|trades| pause_leg(&mut s, &config_id, &order_id, &Fill::Trades(trades)));
             // Called off while the order was on its way (paused, edited,
             // removed...), or the feed dropped or the heartbeat was lost
             // meanwhile, and their sweep takes our orders down: nothing can
@@ -1076,7 +1197,7 @@ pub async fn run_place<A: OrderApi>(
             // then the timer retries it (`confirm_stuck_cancel`).
             let called_off = s.cancel_on_landing.remove(&config_id);
             let feed_lost = s.feed_down || s.heartbeat_paused;
-            let pull = called_off || feed_lost;
+            let pull = called_off || feed_lost || filled_first;
             let status = if pull {
                 OrderStatus::Cancelling { order_id: order_id.clone(), since: std::time::Instant::now() }
             } else {
@@ -1093,13 +1214,16 @@ pub async fn run_place<A: OrderApi>(
             if pull {
                 let (label, _) = names(&s, &config_id);
                 drop(s);
+                if let Some(stop) = stop {
+                    report_fill(&alerter, &order_id, stop);
+                }
                 if feed_lost {
                     warn!("Order {order_id} landed while the feed or the heartbeat was down — cancelling it");
                     alerter.warn(format!(
                         "Order pulled · {label}\nIt reached Polymarket after the market feed dropped or the \
                          heartbeat was lost, while every order is being taken down. Cancelling it."
                     ));
-                } else {
+                } else if called_off {
                     info!("Order {order_id} landed after its placement was called off — cancelling it");
                 }
                 cancel_deactivated(&*api, &state, &alerter, &config_id, &order_id).await;
@@ -1349,6 +1473,43 @@ mod tests {
         assert!(matches!(s.order_status.get("a"), Some(OrderStatus::Live { .. })));
         assert!(!s.place_failures.contains_key("a"), "a tick refresh is not a failure");
         assert_eq!(s.configs[0].tick_size, dec!(0.001), "config was already right");
+    }
+
+    /// A fill is one per trade: the same trade told again is none, another
+    /// trade of the same order is one. An order found filled whole with
+    /// nothing recorded is one fill, which covers every trade of it told
+    /// later; found filled whole after a trade was told, it is none.
+    #[test]
+    fn a_fill_is_recorded_once_per_trade_or_once_whole() {
+        let trades = |t: &[&str]| Fill::Trades(t.iter().map(|t| t.to_string()).collect());
+        let mut told = OrderFills::default();
+        assert!(told.record(&trades(&["t1"])));
+        assert!(!told.record(&trades(&["t1"])), "the same trade again");
+        assert!(told.record(&trades(&["t1", "t2"])), "a new trade of the same order");
+        assert!(!told.record(&Fill::Whole), "a cancel's 'already matched' after the channel told it");
+        assert!(told.record(&trades(&["t3"])));
+
+        let mut whole = OrderFills::default();
+        assert!(whole.record(&Fill::Whole));
+        assert!(!whole.record(&Fill::Whole));
+        assert!(!whole.record(&trades(&["t1"])), "the channel's late report of what the cancel found");
+        assert!(whole.whole());
+    }
+
+    /// Each order a placement gets back, kept or an orphan, is remembered
+    /// with its leg: a fill the user channel reports after the leg let go of
+    /// it still stops that leg (`user_feed`).
+    #[tokio::test(start_paused = true)]
+    async fn a_placed_order_and_an_orphan_are_remembered_with_their_leg() {
+        let leg_of = |s: &AppState, order: &str| s.order_legs.get(order).map(|o| o.config_id.clone());
+        let e = env_with_book(vec![leg("a", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        assert_eq!(attempt(&e, &api, "a", dec!(0.21), Instant::now()).await, Some(Outcome::Placed));
+        assert_eq!(leg_of(&*e.state.read().await, "0xorder").as_deref(), Some("a"));
+
+        let e = env_with_book(vec![leg("a", dec!(0.01))]);
+        assert_eq!(superseded_with_the_post_out(&e, &api).await.0, Outcome::Superseded);
+        assert_eq!(leg_of(&*e.state.read().await, "0xorder").as_deref(), Some("a"), "the orphan too");
     }
 
     #[tokio::test]
