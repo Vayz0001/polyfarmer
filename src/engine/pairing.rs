@@ -23,6 +23,7 @@
 //! neither acts nor forgets: a price flickering across 90¢ can't keep resetting
 //! it. Pure decision logic: no I/O.
 
+use crate::engine::executor::Executor;
 use crate::engine::orderbook::TokenBook;
 use crate::engine::quoter::{self, CancelReason, DeactivateReason, QuoteAction, ZoneInput};
 use crate::engine::ws_manager::{AppState, PlacedOrder};
@@ -111,7 +112,16 @@ pub fn decide(s: &mut AppState, select: impl Fn(&MarketConfig) -> bool, now: Ins
     // An order no leg holds any more (cancel confirmed, filled, leg removed),
     // whichever path let go of it, may still show in the feed's book: it is
     // kept until the book has no bids at its price, for RELEASED_ORDER_LIMIT
-    // at most, and only while a leg farms its token.
+    // at most, and only while a leg farms its token. With the reward zone in
+    // play it also shows in the other outcome's book, as an ask the zone must
+    // not take for someone else's (`evaluate_leg`), and the two books needn't
+    // drop it in the same update: kept until both show it gone.
+    let mirrors: HashMap<String, Vec<String>> = s
+        .configs
+        .iter()
+        .filter(|c| zone_terms(s, c, now).is_some())
+        .map(|c| (c.token_id.clone(), partners(s, c).map(|p| p.token_id.clone()).collect()))
+        .collect();
     let held = held_orders(&s.order_status);
     let books = &s.books;
     s.placed_orders.retain(|order_id, o| {
@@ -119,9 +129,10 @@ pub fn decide(s: &mut AppState, select: impl Fn(&MarketConfig) -> bool, now: Ins
             return true;
         }
         let since = *o.released_at.get_or_insert(now);
+        let mirrored = mirrors.get(&o.token_id).is_some_and(|others| others.iter().any(|t| mirror_shown(books, t, o)));
         tokens.contains(&o.token_id)
             && now.saturating_duration_since(since) < RELEASED_ORDER_LIMIT
-            && !gone_from_book(books, o)
+            && (!gone_from_book(books, o) || mirrored)
     });
 
     let mut out = Vec::new();
@@ -228,7 +239,8 @@ fn held_orders(statuses: &HashMap<String, OrderStatus>) -> HashSet<&str> {
 /// exchange takes shares to two decimals. A leg holding an order with no such
 /// record (the engine records each with its status) counts it at its size.
 /// Also ones no leg holds any more (cancel confirmed) that the feed's book may
-/// still show, for whichever leg quotes on `token` (see [`decide`]): those
+/// still show (or, with the reward zone in play, the other outcome's book, as
+/// an ask), for whichever leg quotes on `token` (see [`decide`]): those
 /// [`decide`] stamped released, and one let go of since the last pass, which
 /// the next pass stamps (a claim between the two must count it as ours too).
 /// Inside [`decide`], which stamps every one no leg holds first, both are the
@@ -259,6 +271,15 @@ pub fn own_orders(s: &AppState, token: &str) -> Vec<(Decimal, Decimal)> {
 /// proves nothing either.
 fn gone_from_book(books: &HashMap<String, TokenBook>, o: &PlacedOrder) -> bool {
     books.get(&o.token_id).is_some_and(|book| !book.bids.contains_key(&o.price))
+}
+
+/// The other outcome's book, `token`, still shows `o` as the ask it makes
+/// there: at 1 - its price, at least as many shares as the order had. No book
+/// shows nothing: no zone is worked out from it.
+fn mirror_shown(books: &HashMap<String, TokenBook>, token: &str, o: &PlacedOrder) -> bool {
+    let Some(book) = books.get(token) else { return false };
+    let Ok(shares) = Executor::shares_from_usd(o.usd, o.price) else { return false };
+    book.asks.get(&(Decimal::ONE - o.price)).is_some_and(|level| *level >= shares)
 }
 
 /// The legs farming the other outcome of `c`'s market.
