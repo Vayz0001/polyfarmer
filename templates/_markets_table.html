@@ -29,6 +29,7 @@
         <div class="mkt-title">
           <a class="name" id="mkt-{{ row.condition_id }}-name" href="/markets/view?slug={{ row.slug }}" title="{{ row.label }}">{{ row.label }}</a>
           <a class="ext" id="mkt-{{ row.condition_id }}-ext" href="{{ row.url }}" target="_blank" rel="noopener noreferrer" title="Open on Polymarket"><svg class="i sm"><use href="#i-ext"/></svg></a>
+          <button type="button" class="ext copy" id="mkt-{{ row.condition_id }}-copy" data-copy="{{ row.url }}" title="Copy Polymarket link" aria-label="Copy Polymarket link"><svg class="i sm"><use href="#i-copy"/></svg></button>
         </div>
         <div class="mkt-sub">
           {% if let Some(ms) = row.max_spread %}zone {{ ms }} · {% endif %}{{ row.legs.len() }} leg{% if row.legs.len() != 1 %}s{% endif %}

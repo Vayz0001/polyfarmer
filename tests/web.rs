@@ -3393,12 +3393,18 @@ async fn the_strip_has_the_search_box_on_every_page() {
         assert_eq!(status, StatusCode::OK, "{path}");
         let strip = page.split("class=\"strip\"").nth(1).and_then(|s| s.split("<main").next()).unwrap_or("");
         assert!(
-            strip.contains(r#"<form class="qbar" id="pf-search" action="/markets/resolve" method="get" role="search">"#),
+            strip
+                .contains(r#"<form class="qbar" id="pf-search" action="/markets/resolve" method="get" role="search">"#),
             "{path}: {strip}"
         );
-        assert!(strip.contains(r#"name="url""#) && strip.contains(r#"placeholder="Paste a link, slug or search markets""#));
+        assert!(
+            strip.contains(r#"name="url""#) && strip.contains(r#"placeholder="Paste a link, slug or search markets""#)
+        );
         assert!(strip.contains(r#"id="pf-search-paste""#) && strip.contains(">Paste</button>"), "{path}");
-        assert!(strip.find("pf-search").unwrap_or(usize::MAX) < strip.find("pf-bell").unwrap_or(0), "box left of the bell");
+        assert!(
+            strip.find("pf-search").unwrap_or(usize::MAX) < strip.find("pf-bell").unwrap_or(0),
+            "box left of the bell"
+        );
         assert!(strip.contains(r#"aria-label="Alerts" title="Alerts""#), "{path}: bell keeps its name");
         assert!(!strip.contains("</svg>Alerts<"), "{path}: no visible Alerts text");
     }

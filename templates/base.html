@@ -14,6 +14,7 @@
 </head>
 <body>
   {% include "_icons.html" %}
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true"><symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></symbol></svg>
   <div class="app">
     <aside class="sidebar">
       <a class="brand" href="/"><svg class="logo"><use href="#i-logo"/></svg>Polyfarmer</a>
@@ -41,7 +42,14 @@
         <div id="status-strip" hx-get="/status/strip" hx-trigger="load, pf:state from:body, every 10s" hx-swap="innerHTML">
           <div class="strip-items"><span class="skel" style="width:280px"></span></div>
         </div>
-        <button type="button" class="bell" id="pf-bell" aria-label="Alerts"><svg class="i sm"><use href="#i-bell"/></svg>Alerts<span class="badge-count" id="pf-bell-count" hidden>0</span></button>
+        <form class="qbar" id="pf-search" action="/markets/resolve" method="get" role="search">
+          <svg class="i sm"><use href="#i-search"/></svg>
+          <input type="text" name="url" id="pf-search-q" placeholder="Paste a link, slug or search markets" aria-label="Open a market link or search markets" autocomplete="off" spellcheck="false" required />
+          <kbd aria-hidden="true">/</kbd>
+          <button type="button" class="qbar-paste" id="pf-search-paste" title="Open the link on your clipboard">Paste</button>
+          <div class="qhint" id="pf-search-hint" hidden></div>
+        </form>
+        <button type="button" class="bell" id="pf-bell" aria-label="Alerts" title="Alerts"><svg class="i sm"><use href="#i-bell"/></svg><span class="badge-count" id="pf-bell-count" hidden>0</span></button>
       </div>
       <main class="page">
         {% block content %}{% endblock %}

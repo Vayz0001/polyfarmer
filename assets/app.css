@@ -101,9 +101,39 @@ button, input, select { font: inherit; color: inherit; }
 .strip-item { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); font-size: 12px; }
 .strip-item b { color: var(--fg); font-weight: 550; }
 .strip-sep { width: 1px; height: 16px; background: var(--line-2); }
-.bell { position: relative; display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; border-radius: var(--r-sm); border: 1px solid var(--line-2); background: var(--panel); color: var(--fg-2); cursor: pointer; font-size: 12px; }
+.bell { position: relative; flex: none; display: inline-grid; place-items: center; width: 28px; height: 28px; padding: 0; border-radius: var(--r-sm); border: 1px solid var(--line-2); background: var(--panel); color: var(--fg-2); cursor: pointer; }
 .bell:hover, .bell.active { border-color: var(--accent-line); color: var(--fg); }
 .badge-count { min-width: 16px; height: 16px; padding: 0 4px; display: inline-grid; place-items: center; border-radius: 8px; background: var(--ask-solid); color: #fff; font: 600 10px/1 var(--mono); }
+.bell .badge-count { position: absolute; top: -6px; right: -7px; }
+.bell .badge-count[hidden] { display: none; }
+
+/* Top-strip market box: paste a link or slug, or type words to search. */
+.qbar { position: relative; flex: none; display: flex; align-items: center; width: 340px; height: 28px; border: 1px solid var(--line-2); border-radius: var(--r-sm); background: var(--panel); }
+.qbar:focus-within { border-color: var(--accent-line); }
+.qbar > .i { margin: 0 6px 0 9px; color: var(--muted); }
+.qbar input { flex: 1; min-width: 0; height: 100%; border: 0; background: transparent; color: var(--fg); font: inherit; font-size: 12.5px; outline: none; }
+.qbar input::placeholder { color: var(--faint); }
+.qbar kbd { font: 11px var(--mono); color: var(--faint); border: 1px solid var(--line-2); border-radius: 4px; padding: 0 5px; margin-right: 6px; }
+.qbar:focus-within kbd { display: none; }
+.qbar-paste { flex: none; height: 100%; border: 0; border-left: 1px solid var(--line-2); border-radius: 0 var(--r-sm) var(--r-sm) 0; background: var(--panel-2); color: var(--fg-2); padding: 0 10px; font-size: 12px; font-weight: 550; cursor: pointer; }
+.qbar-paste:hover { background: var(--hover); color: var(--fg); }
+.qbar-paste:focus-visible { outline: 2px solid var(--accent-line); outline-offset: 1px; }
+.qhint { position: absolute; top: calc(100% + 6px); left: -1px; right: -1px; padding: 6px; border: 1px solid var(--line-2); border-radius: var(--r-sm); background: var(--panel); box-shadow: 0 8px 24px rgb(0 0 0 / .35); font-size: 12px; color: var(--muted); }
+.qhint[hidden] { display: none; }
+.qhint .row { display: flex; justify-content: space-between; gap: 8px; padding: 6px 8px; border-radius: 6px; }
+.qhint .row.go { background: var(--hover); color: var(--fg); cursor: pointer; }
+.qhint .row b { font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.qhint .row > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.qhint .key { flex: none; color: var(--faint); }
+
+/* Copy-link buttons next to "open on Polymarket" links. */
+.copy { position: relative; }
+.btn.square { width: 30px; padding: 0; }
+button.ext { padding: 0; border: 0; background: none; cursor: pointer; }
+.copy.copied { color: var(--bid); }
+.copy[data-note]::after { content: attr(data-note); position: absolute; bottom: calc(100% + 6px); left: 50%; transform: translateX(-50%); padding: 3px 8px; border-radius: 6px; background: var(--panel-2); border: 1px solid var(--line-2); color: var(--fg); font: 550 11.5px var(--sans); white-space: nowrap; pointer-events: none; z-index: 5; }
+.copy-fallback { position: absolute; z-index: 60; width: 320px; padding: 6px; border: 1px solid var(--line-2); border-radius: var(--r-sm); background: var(--panel); box-shadow: 0 8px 24px rgb(0 0 0 / .35); font-size: 12px; color: var(--muted); }
+.copy-fallback input { width: 100%; margin-top: 4px; }
 
 .page { padding: 20px 24px 64px; max-width: 1480px; width: 100%; }
 .page-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; margin-bottom: 16px; }
@@ -475,6 +505,10 @@ details.adv summary:hover { color: var(--fg); }
   .page { padding: 16px 16px 56px; }
   .grid.side-main { grid-template-columns: minmax(0, 1fr); }
   #markets-panel td.mkt > * { max-width: 180px; }
+  /* The status items give way (clipped) so the search box and bell always fit. */
+  .strip { gap: 10px; padding: 0 16px; }
+  .strip-items { gap: 12px; }
+  .qbar { width: 280px; }
   #browse-table td.mkt > * { max-width: 200px; }
   #browse-table :is(th, td) { padding-left: 6px; padding-right: 6px; }
 }

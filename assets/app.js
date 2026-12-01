@@ -1049,6 +1049,110 @@
     if (sel.value === "custom") { var n = $(".exp-custom input", f); if (n) n.focus(); }
   });
 
+  // ── top-strip market box ────────────────────────────────────────────────
+  // The server decides what the text opens (/markets/resolve); this only
+  // previews it, with no request per keystroke. Mirrors read_pasted in
+  // src/web/markets.rs closely enough for a hint.
+  var SLUG_RE = /^[A-Za-z0-9_-]{1,200}$/;
+  function knownTitle(slug) {
+    var a = $$("a[href][title]").filter(function (el) { return el.getAttribute("href") === "/markets/view?slug=" + slug; })[0];
+    return a ? a.getAttribute("title") : "";
+  }
+  function readBox(text) {
+    var t = text.trim();
+    if (!t) return null;
+    try {
+      var u = new URL(t);
+      if (/^https?:$/.test(u.protocol) && u.host && /^\/markets\/view\/?$/.test(u.pathname)) {
+        var s = u.searchParams.get("slug") || "";
+        return SLUG_RE.test(s) ? { slug: s, friend: u.host !== location.host } : null;
+      }
+    } catch (e) { /* not an absolute URL */ }
+    if (/\s/.test(t) || !(SLUG_RE.test(t) || /^[A-Za-z][A-Za-z0-9+.-]*:|[\/.]/.test(t))) return { words: t };
+    if (SLUG_RE.test(t)) return { slug: t };
+    var segs = t.split(/[?#]/)[0].split("/").filter(Boolean);
+    var last = segs[segs.length - 1] || "";
+    return /polymarket\.com/i.test(t) && SLUG_RE.test(last) ? { slug: last } : null;
+  }
+  function initSearch() {
+    var form = $("#pf-search"); if (!form) return;
+    var box = $("#pf-search-q", form), hint = $("#pf-search-hint", form), paste = $("#pf-search-paste", form);
+    function go() { if (box.value.trim()) form.submit(); }
+    function show(html) { hint.innerHTML = html; hint.hidden = !html; }
+    function preview() {
+      var r = readBox(box.value);
+      if (!r) return show("");
+      if (r.words) return show('<div class="row go"><span>Search markets for “<b>' + esc(r.words) + '</b>”</span><span class="key">Enter</span></div>');
+      var title = knownTitle(r.slug);
+      var label = title ? "Open <b>" + esc(title) + "</b>" : "Open market <b>" + esc(r.slug) + "</b>";
+      show('<div class="row go"><span>' + label + '</span><span class="key">Enter</span></div>' +
+        (r.friend ? '<div class="row"><span>from a friend’s link · kept only the market</span></div>' : ""));
+    }
+    function pasteHint() { box.focus(); show('<div class="row"><span>Press Ctrl+V (long-press on touch) to paste</span></div>'); }
+    box.addEventListener("input", preview);
+    box.addEventListener("focus", preview);
+    box.addEventListener("blur", function () { show(""); });
+    box.addEventListener("keydown", function (e) { if (e.key === "Escape") { show(""); box.blur(); } });
+    // mousedown, not click: the box would lose focus (and the hint) first.
+    hint.addEventListener("mousedown", function (e) { e.preventDefault(); if (e.target.closest(".row.go")) go(); });
+    paste.addEventListener("click", function () {
+      // Only on https or localhost; elsewhere, or if refused, the user pastes by hand.
+      if (!(navigator.clipboard && navigator.clipboard.readText)) return pasteHint();
+      navigator.clipboard.readText().then(function (text) {
+        if (!text.trim()) return pasteHint();
+        box.value = text.trim();
+        go();
+      }).catch(pasteHint);
+    });
+    document.addEventListener("keydown", function (e) {
+      if (e.key !== "/" || e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return;
+      var t = e.target;
+      if (t.closest && t.closest("input, textarea, select, [contenteditable]:not([contenteditable=false])")) return;
+      e.preventDefault();
+      box.focus();
+    });
+  }
+
+  // ── copy a Polymarket link ──────────────────────────────────────────────
+  function copyNote(btn, note) {
+    btn.setAttribute("data-note", note);
+    clearTimeout(btn._copyTimer);
+    btn._copyTimer = setTimeout(function () { btn.removeAttribute("data-note"); btn.classList.remove("copied"); $("use", btn).setAttribute("href", "#i-copy"); }, 1500);
+  }
+  // Plain http is not a secure context: no navigator.clipboard there.
+  function copyByCommand(text) {
+    var ta = document.createElement("textarea");
+    ta.value = text; ta.setAttribute("readonly", ""); ta.style.position = "fixed"; ta.style.opacity = "0";
+    document.body.appendChild(ta); ta.select();
+    var ok = false;
+    try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+    ta.remove();
+    return ok;
+  }
+  // Last resort: show the link selected, for Ctrl+C.
+  function copyByHand(btn, text) {
+    var old = $(".copy-fallback"); if (old) old.remove();
+    var box = document.createElement("div");
+    box.className = "copy-fallback";
+    box.innerHTML = "Press Ctrl+C<input class=\"input\" readonly />";
+    var input = $("input", box); input.value = text;
+    var r = btn.getBoundingClientRect();
+    box.style.left = Math.max(8, Math.min(r.left + scrollX, innerWidth - 336)) + "px";
+    box.style.top = r.bottom + scrollY + 6 + "px";
+    document.body.appendChild(box);
+    input.addEventListener("blur", function () { box.remove(); });
+    input.focus(); input.select();
+  }
+  function copied(btn) { btn.classList.add("copied"); $("use", btn).setAttribute("href", "#i-check"); copyNote(btn, "Copied"); }
+  document.addEventListener("click", function (e) {
+    var btn = e.target.closest && e.target.closest("button[data-copy]"); if (!btn) return;
+    var text = btn.getAttribute("data-copy");
+    var fallback = function () { if (copyByCommand(text)) copied(btn); else copyByHand(btn, text); };
+    if (navigator.clipboard && navigator.clipboard.writeText && window.isSecureContext) {
+      navigator.clipboard.writeText(text).then(function () { copied(btn); }, fallback);
+    } else fallback();
+  });
+
   // ── boot ────────────────────────────────────────────────────────────────
   function boot() {
     syncPrefSegs();
@@ -1060,6 +1164,7 @@
     initStreams();
     syncExpiry();
     initPicker();
+    initSearch();
     startedToast();
     PF.relTime();
     PF.localTimes();
