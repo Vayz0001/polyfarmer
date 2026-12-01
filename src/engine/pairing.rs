@@ -2762,7 +2762,9 @@ mod tests {
             }
             let (e, api, nudge) = (env(legs), Fake::new(dec!(0.01), dec!(0.01)), Arc::new(Notify::new()));
             *api.keeps_book.lock().unwrap() = true;
-            zone_on(&mut *e.state.write().await, ZCID, five_cents()).await;
+            e.state.write().await.zone_fallback.insert(ZCID.to_ascii_lowercase());
+            let cache = Arc::clone(&e.state.read().await.zone_cache);
+            read_terms_of(&cache, &[ZCID], five_cents()).await;
             // Yes at its target 49¢ ($150 ahead). No's target 47¢ has $60:
             // No at 45¢, the highest price in its zone with $100 ahead.
             pair_update(&e, &api, &nudge, &yes(dec!(150)), &no(dec!(60))).await;
@@ -2816,7 +2818,7 @@ mod tests {
             }
             if others_on {
                 s.zone_fallback.insert(ZCID.to_ascii_lowercase());
-                read_terms_of(&s, &[ZCID, ZCID2], five_cents()).await;
+                read_terms_of(&s.zone_cache, &[ZCID, ZCID2], five_cents()).await;
             }
             s
         };

@@ -18,7 +18,7 @@ use crate::engine::alerts::Alerter;
 use crate::engine::placer::{aligned, Bulk, Fate, OrderApi};
 use crate::engine::user_feed::FillLookup;
 use crate::engine::ws_manager::AppState;
-use crate::engine::zone_data::{RewardTerms, ZoneSource};
+use crate::engine::zone_data::{RewardTerms, ZoneCache, ZoneSource};
 use crate::storage::save_markets;
 use crate::types::{MarketConfig, OrderStatus};
 
@@ -391,13 +391,14 @@ impl ZoneSource for Program {
 /// The cache has just read market `cid`'s reward terms: `terms`. Whether the
 /// market's reward-zone fallback is on is up to `AppState::zone_fallback`.
 pub(crate) async fn read_terms(s: &AppState, cid: &str, terms: RewardTerms) {
-    read_terms_of(s, &[cid], terms).await;
+    read_terms_of(&s.zone_cache, &[cid], terms).await;
 }
 
-/// [`read_terms`] for several markets at once: a refresh forgets every
-/// market it leaves out.
-pub(crate) async fn read_terms_of(s: &AppState, cids: &[&str], terms: RewardTerms) {
-    s.zone_cache.refresh(&Program(terms), cids).await;
+/// [`read_terms`] for several markets at once (a refresh forgets every
+/// market it leaves out), straight into the cache: no state lock needs to
+/// be held while it runs.
+pub(crate) async fn read_terms_of(cache: &ZoneCache, cids: &[&str], terms: RewardTerms) {
+    cache.refresh(&Program(terms), cids).await;
 }
 
 /// Collects what a logger writes.
