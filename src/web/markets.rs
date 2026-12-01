@@ -3159,6 +3159,21 @@ mod tests {
     }
 
     #[test]
+    fn a_single_word_without_a_hyphen_searches_and_a_hyphenated_one_is_a_slug() {
+        assert_eq!(read_pasted("bitcoin"), Ok(Pasted::Search("bitcoin".into())));
+        assert_eq!(read_pasted(" Trump "), Ok(Pasted::Search("Trump".into())));
+        assert_eq!(read_pasted("le_pen"), Ok(Pasted::Search("le_pen".into())));
+        assert_eq!(
+            read_pasted("will-x-happen"),
+            Ok(Pasted::PolymarketUrl("https://polymarket.com/event/will-x-happen".into()))
+        );
+        assert_eq!(
+            read_pasted("http://friends-box:8080/markets/view?slug=bitcoin"),
+            Ok(Pasted::DashboardSlug("bitcoin".into()))
+        );
+    }
+
+    #[test]
     fn search_redirect_escapes_the_query() {
         assert_eq!(browse_search_path("a b&c=d/é"), "/markets/browse?q=a%20b%26c%3Dd%2F%C3%A9");
         assert_eq!(browse_search_path("x".repeat(500).as_str()).len(), "/markets/browse?q=".len() + 200);
