@@ -2,8 +2,9 @@
 //!
 //! While a market's midpoint is under 10¢ or over 90¢, Polymarket only rewards
 //! liquidity on *both* outcomes: a bid on one side alone scores nothing but can
-//! still be filled. Each leg is quoted on its own by [`quoter::evaluate`]; this
-//! module looks at the market's legs together and, in that range only:
+//! still be filled. Each leg is quoted on its own by [`quoter::evaluate`] (with
+//! the reward zone where its market has the fallback on: [`evaluate_leg`]);
+//! this module looks at the market's legs together and, in that range only:
 //!
 //! * lets a leg **place** only when the other side is up too (live or being
 //!   placed, and not coming down in the same pass; or placing in the same
@@ -24,8 +25,10 @@
 
 use crate::engine::executor::Executor;
 use crate::engine::orderbook::TokenBook;
-use crate::engine::quoter::{self, CancelReason, DeactivateReason, QuoteAction};
+use crate::engine::quoter::{self, CancelReason, DeactivateReason, QuoteAction, ZoneInput};
 use crate::engine::ws_manager::{AppState, PlacedOrder};
+use crate::engine::zone::ZoneTerms;
+use crate::engine::zone_data::ZoneInfo;
 use crate::rewards::market_data::single_sided_allowed;
 use crate::types::{MarketConfig, OrderStatus};
 use rust_decimal::Decimal;
@@ -129,7 +132,7 @@ pub fn decide(s: &mut AppState, select: impl Fn(&MarketConfig) -> bool, now: Ins
             continue;
         };
         let status = s.order_status.get(&c.id).cloned().unwrap_or_default();
-        let raw = match evaluate_leg(s, c, book, &status) {
+        let raw = match evaluate_leg(s, c, book, &status, now) {
             // A placement called off for a pause or an expiry
             // (`AppState::cancel_on_landing`) has had it carried out: it holds
             // until its BUY is answered, like a cancel in flight, rather than
@@ -171,10 +174,33 @@ pub fn decide(s: &mut AppState, select: impl Fn(&MarketConfig) -> bool, now: Ins
 }
 
 /// `c`'s own decision for `status`, from `book` and our own orders on its
-/// token. Every evaluation of a leg here goes through it, so [`decide`], the
-/// partner probes and [`place_stands`] agree.
-fn evaluate_leg(s: &AppState, c: &MarketConfig, book: &TokenBook, status: &OrderStatus) -> QuoteAction {
-    quoter::evaluate(c, book, status, &own_orders(s, &c.token_id))
+/// token: [`quoter::evaluate_zoned`], with the reward zone where `c`'s market
+/// has the fallback on (`AppState::zone_fallback`) and the program's terms
+/// are known (`AppState::zone_cache`); off, with no program or with the
+/// terms unknown, that is [`quoter::evaluate`]. Every evaluation of a leg
+/// here goes through it, so [`decide`], the partner probes and
+/// [`place_stands`] agree.
+fn evaluate_leg(s: &AppState, c: &MarketConfig, book: &TokenBook, status: &OrderStatus, now: Instant) -> QuoteAction {
+    let own = own_orders(s, &c.token_id);
+    let Some(terms) = zone_terms(s, c, now) else {
+        return quoter::evaluate(c, book, status, &own);
+    };
+    // Our orders on the market's other outcome show in this book as asks.
+    let tokens: HashSet<&str> = partners(s, c).map(|p| p.token_id.as_str()).collect();
+    let other_outcome: Vec<_> = tokens.into_iter().flat_map(|t| own_orders(s, t)).collect();
+    quoter::evaluate_zoned(c, book, status, &own, Some(ZoneInput { terms, other_outcome: &other_outcome }))
+}
+
+/// The reward terms of `c`'s market, when it has the fallback on and they
+/// are known.
+fn zone_terms(s: &AppState, c: &MarketConfig, now: Instant) -> Option<ZoneTerms> {
+    if s.zone_fallback.is_empty() || !s.zone_fallback.contains(&c.condition_id.to_ascii_lowercase()) {
+        return None;
+    }
+    match s.zone_cache.get(&c.condition_id, now) {
+        ZoneInfo::Known(terms) => Some(terms),
+        ZoneInfo::NoProgram | ZoneInfo::Unknown => None,
+    }
 }
 
 /// The ids of the orders a leg holds: live, or being cancelled.
@@ -279,7 +305,7 @@ fn could_place(s: &AppState, p: &MarketConfig, now: Instant) -> bool {
         && !overdue(s, &p.id, now)
         && s.books
             .get(&p.token_id)
-            .is_some_and(|b| matches!(evaluate_leg(s, p, b, &OrderStatus::Idle), QuoteAction::Place { .. }))
+            .is_some_and(|b| matches!(evaluate_leg(s, p, b, &OrderStatus::Idle, now), QuoteAction::Place { .. }))
 }
 
 fn backoff(pulls: u32) -> Duration {
@@ -314,7 +340,7 @@ fn pull(s: &mut AppState, id: &str, wait: PairWait, now: Instant) {
 /// whichever leg [`decide`] takes first.
 fn stays_up(s: &AppState, p: &MarketConfig, status: &OrderStatus, now: Instant) -> bool {
     !s.cancel_on_landing.contains(&p.id)
-        && keeps_its_order(s, p, status)
+        && keeps_its_order(s, p, status, now)
         && !(matches!(status, OrderStatus::Live { .. }) && pulled(s, p, now))
 }
 
@@ -323,9 +349,9 @@ fn stays_up(s: &AppState, p: &MarketConfig, status: &OrderStatus, now: Instant) 
 /// be evaluated: a placement there sends nothing (`placer::run_place`), and a
 /// live order there may be coming down for depth, volatility or expiry, or be
 /// gone already after a bulk cancel with no answer. It doesn't count.
-fn keeps_its_order(s: &AppState, p: &MarketConfig, status: &OrderStatus) -> bool {
+fn keeps_its_order(s: &AppState, p: &MarketConfig, status: &OrderStatus, now: Instant) -> bool {
     s.books.get(&p.token_id).is_some_and(|b| {
-        !matches!(evaluate_leg(s, p, b, status), QuoteAction::Cancel { .. } | QuoteAction::Deactivate { .. })
+        !matches!(evaluate_leg(s, p, b, status, now), QuoteAction::Cancel { .. } | QuoteAction::Deactivate { .. })
     })
 }
 
@@ -342,7 +368,7 @@ fn pulled(s: &AppState, p: &MarketConfig, now: Instant) -> bool {
     late && s.books.contains_key(&p.token_id)
         && midpoint(s, p).is_some_and(|m| !single_sided_allowed(m))
         && !partners(s, p).any(
-            |q| matches!(s.order_status.get(&q.id), Some(st @ OrderStatus::Live { .. }) if keeps_its_order(s, q, st)),
+            |q| matches!(s.order_status.get(&q.id), Some(st @ OrderStatus::Live { .. }) if keeps_its_order(s, q, st, now)),
         )
 }
 
@@ -387,7 +413,7 @@ pub fn place_stands(s: &AppState, config_id: &str, price: Decimal, now: Instant)
     let Some(c) = s.configs.iter().find(|c| c.id == config_id) else { return false };
     let Some(book) = s.books.get(&c.token_id) else { return false };
     let status = s.order_status.get(config_id).cloned().unwrap_or_default();
-    evaluate_leg(s, c, book, &status) == QuoteAction::Place { price } && admits_place(s, c, now)
+    evaluate_leg(s, c, book, &status, now) == QuoteAction::Place { price } && admits_place(s, c, now)
 }
 
 /// What [`gate`] does with an Idle leg's Place, without recording anything:

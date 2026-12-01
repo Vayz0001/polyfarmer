@@ -1,11 +1,10 @@
 //! Each market's reward terms (max spread, min size, program on or off), read
 //! from Polymarket and cached for the zone math in [`crate::engine::zone`].
-//! Not wired into the engine yet.
 //!
-//! How the engine is meant to call it: [`ZoneCache::refresh`] from the 30 s
-//! timer task, never from the quote loop, with every market it farms; the quote
-//! loop only reads [`ZoneCache::get`], which takes one short lock and never
-//! waits on the network. No lock is held across an await.
+//! A task of its own ([`spawn`]) calls [`ZoneCache::refresh`] every minute
+//! with every market that has the reward-zone fallback on, never the quote
+//! loop; the quote loop only reads [`ZoneCache::get`], which takes one short
+//! lock and never waits on the network. No lock is held across an await.
 
 use crate::engine::executor::Executor;
 use crate::engine::ws_manager::AppState;
@@ -21,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{watch, Notify, RwLock, Semaphore};
 use tokio::time::Instant;
-use tracing::warn;
+use tracing::{info, warn};
 
 /// Terms older than this are unknown: the program may have changed or ended.
 const STALE_AFTER: Duration = Duration::from_secs(15 * 60);
@@ -88,6 +87,8 @@ struct Entry {
     answer: Option<Answer>,
     /// The request reading this market now, and when it was claimed.
     in_flight: Option<(u64, Instant)>,
+    /// Its last read failed (already warned about).
+    failing: bool,
 }
 
 impl Entry {
@@ -210,14 +211,23 @@ impl ZoneCache {
             Ok(reply) => reply,
             Err(_) => Err(eyre!("timed out after {}s", FETCH_LIMIT.as_secs())),
         };
+        // Refreshes come every minute: one warning per market per outage.
+        let failing = |state: &mut State, now_failing: bool| {
+            state.entries.get_mut(&claim.key).is_some_and(|e| std::mem::replace(&mut e.failing, now_failing))
+        };
         let terms = match reply {
             Ok(terms) => terms,
             Err(e) => {
-                warn!("Reading the reward terms of {} failed: {e:#}", claim.key);
+                if !failing(&mut self.state.lock_or_recover(), true) {
+                    warn!("Reading the reward terms of {} failed: {e:#}", claim.key);
+                }
                 return;
             }
         };
         let mut state = self.state.lock_or_recover();
+        if failing(&mut state, false) {
+            info!("Reading the reward terms of {} works again", claim.key);
+        }
         let Some(entry) = state.entries.get_mut(&claim.key) else { return };
         if entry.answer.is_some_and(|a| a.request > claim.request) {
             return;
@@ -229,18 +239,55 @@ impl ZoneCache {
 /// How often the reward terms are read.
 pub const REFRESH_EVERY: Duration = Duration::from_secs(60);
 
-/// Placeholder until the code lands.
+/// Read the reward terms of the markets with the reward-zone fallback on
+/// (`AppState::zone_fallback`) into `AppState::zone_cache` every
+/// [`REFRESH_EVERY`], on a task of its own until `stop`.
 pub fn spawn(state: Arc<RwLock<AppState>>, executor: Arc<Executor>, nudge: Arc<Notify>, stop: watch::Receiver<bool>) {
     tokio::spawn(refresh_loop(state, executor, nudge, stop));
 }
 
-/// Placeholder until the code lands.
+/// Each round reads every market on at that moment (one switched off is
+/// forgotten; with none on, nothing is read). A refresh changes no decision
+/// by itself, so after one that changed a market's answer the engine is
+/// nudged to decide again at once. Each refresh is polled to completion (its
+/// reads are time-limited); the stop is seen between them. No lock is held
+/// across an await.
 async fn refresh_loop<S: ZoneSource>(
-    _state: Arc<RwLock<AppState>>,
-    _source: Arc<S>,
-    _nudge: Arc<Notify>,
-    _stop: watch::Receiver<bool>,
+    state: Arc<RwLock<AppState>>,
+    source: Arc<S>,
+    nudge: Arc<Notify>,
+    mut stop: watch::Receiver<bool>,
 ) {
+    let cache = Arc::clone(&state.read().await.zone_cache);
+    let mut ticker = tokio::time::interval(REFRESH_EVERY);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut answers: HashMap<String, ZoneInfo> = HashMap::new();
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {}
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    return;
+                }
+                continue;
+            }
+        }
+        let markets: Vec<String> = state.read().await.zone_fallback.iter().cloned().collect();
+        let ids: Vec<&str> = markets.iter().map(String::as_str).collect();
+        cache.refresh(&*source, &ids).await;
+        let now = Instant::now();
+        let before = std::mem::take(&mut answers);
+        answers = markets
+            .into_iter()
+            .map(|m| {
+                let answer = cache.get(&m, now);
+                (m, answer)
+            })
+            .collect();
+        if answers.iter().any(|(m, a)| before.get(m).copied().unwrap_or(ZoneInfo::Unknown) != *a) {
+            nudge.notify_one();
+        }
+    }
 }
 
 #[cfg(test)]
