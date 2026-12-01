@@ -1,15 +1,20 @@
-//! Fills of our orders as Polymarket's user channel reports them (the
-//! account's trade and order events), and the order lookups that stand in
-//! for events missed while that channel was down ([`Feed::resync`]). Each
-//! fill of one of our orders (a trade not seen yet) stops the leg that
-//! placed it ([`placer::pause_for_match`]): paused and saved, one alert per
-//! fill, and what is left of the order taken down. A fill reported before
-//! the placement's reply gave us the order's id is kept a moment and
-//! applied when the placement records it ([`note_order`]). Any other order
-//! is only logged. A trade that fails after its fill was told is told too.
-//! The cancel and order-check paths that learned of fills before are
-//! unchanged: whichever path learns of a fill first stops the leg, the
-//! others change nothing (`AppState::fills_seen`).
+//! The user channel: Polymarket pushes the account's own trades and order
+//! updates as they happen, so a fill of one of our orders stops its leg at
+//! once, not when a cancel or the 30 s order check next runs into it.
+//!
+//! One connection for the whole account (no market list, so a market added
+//! later needs no new subscription), signed in with the API credentials the
+//! executor signed in with. Each fill of one of our orders (a trade not seen
+//! yet) stops the leg that placed it ([`placer::pause_for_match`]): paused
+//! and saved, one alert per fill, and what is left of the order taken down.
+//! A fill reported before the placement's reply gave us the order's id is
+//! kept a moment and applied when the placement records it ([`note_order`]).
+//! Any other order is only logged. A trade that fails after its fill was
+//! told is told too. Polymarket replays nothing missed while disconnected,
+//! so after each (re)connect our recent orders are looked up by id
+//! ([`Feed::resync`]). The cancel and order-check paths that learned of
+//! fills before are unchanged: whichever path learns of a fill first stops
+//! the leg, the others change nothing (`AppState::fills_seen`).
 
 use std::future::Future;
 use std::sync::Arc;
@@ -31,6 +36,17 @@ use crate::engine::executor::Executor;
 use crate::engine::placer::{self, OrderApi};
 use crate::engine::ws_manager::AppState;
 
+const USER_WS_URL: &str = "wss://ws-subscriptions-clob.polymarket.com/ws/user";
+/// Polymarket expects a PING about every 10 s and answers PONG.
+const PING_INTERVAL: Duration = Duration::from_secs(10);
+/// Longest a connection attempt, or one message out, may take.
+const SEND_LIMIT: Duration = Duration::from_secs(10);
+/// Nothing heard (not even a PONG) for this long: the connection is dead.
+const SILENCE_LIMIT: Duration = Duration::from_secs(30);
+const RECONNECT_BASE: Duration = Duration::from_secs(1);
+const RECONNECT_MAX: Duration = Duration::from_secs(60);
+/// A connection must last this long before the reconnect delay starts over.
+const STABLE_AFTER: Duration = Duration::from_secs(60);
 /// How long an order no leg holds any more stays remembered with its leg
 /// (`AppState::order_legs`).
 pub const ORDER_MEMORY: Duration = Duration::from_secs(600);
@@ -58,6 +74,16 @@ impl UserAuth {
             secret: credentials.secret().clone(),
             passphrase: credentials.passphrase().clone(),
         }
+    }
+
+    /// The subscription to every market of the account (no `markets`).
+    fn subscription(&self) -> Message {
+        let auth = json!({
+            "apiKey": self.key,
+            "secret": self.secret.expose_secret(),
+            "passphrase": self.passphrase.expose_secret(),
+        });
+        Message::Text(json!({ "auth": auth, "markets": [], "type": "user" }).to_string().into())
     }
 }
 
@@ -147,20 +173,121 @@ fn owner(s: &AppState, order_id: &str) -> Option<String> {
     s.order_owners().remove(order_id).or_else(|| s.order_legs.get(order_id).map(|o| o.config_id.clone()))
 }
 
+/// Keep the user channel up until `stop` turns true.
+pub fn spawn(
+    state: Arc<RwLock<AppState>>,
+    executor: Arc<Executor>,
+    alerter: Arc<Alerter>,
+    auth: UserAuth,
+    stop: watch::Receiver<bool>,
+) {
+    tokio::spawn(run(USER_WS_URL.to_string(), Feed { api: executor, state, alerter }, auth, stop));
+}
+
 /// What handling the channel's events needs.
-pub struct Feed<A> {
+struct Feed<A> {
     api: Arc<A>,
     state: Arc<RwLock<AppState>>,
     alerter: Arc<Alerter>,
 }
 
-/// Not connecting yet.
-async fn run<A: OrderApi + FillLookup>(_url: String, _feed: Feed<A>, _auth: UserAuth, _stop: watch::Receiver<bool>) {}
+/// Connect, and reconnect after each drop with a growing delay, until `stop`.
+async fn run<A: OrderApi + FillLookup>(url: String, feed: Feed<A>, auth: UserAuth, mut stop: watch::Receiver<bool>) {
+    let mut delay = None;
+    loop {
+        let began = Instant::now();
+        let why = match session(&url, &feed, &auth, &mut stop).await {
+            Ok(()) => break,
+            Err(why) => why,
+        };
+        let wait = next_delay(delay, began.elapsed());
+        delay = Some(wait);
+        warn!("User channel down ({why}); reconnecting in {}s", wait.as_secs());
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {}
+            () = stopped(&mut stop) => break,
+        }
+    }
+    info!("User channel stopped");
+}
+
+/// The wait before reconnecting, after `last` (none yet) and a connection
+/// that lasted `lasted`: back to the base after a stable one, otherwise
+/// doubled up to the max, so a server that keeps dropping us is not hammered.
+fn next_delay(last: Option<Duration>, lasted: Duration) -> Duration {
+    match last {
+        Some(last) if lasted < STABLE_AFTER => last.saturating_mul(2).min(RECONNECT_MAX),
+        _ => RECONNECT_BASE,
+    }
+}
+
+/// Resolves once `stop` turns true, or its sender is gone.
+async fn stopped(stop: &mut watch::Receiver<bool>) {
+    let _ = stop.wait_for(|stop| *stop).await;
+}
+
+/// One connection: subscribe, look our recent orders up while handling
+/// events, until it drops (`Err` says why) or `stop` turns true.
+async fn session<A: OrderApi + FillLookup>(
+    url: &str,
+    feed: &Feed<A>,
+    auth: &UserAuth,
+    stop: &mut watch::Receiver<bool>,
+) -> Result<(), String> {
+    let ws = match tokio::time::timeout(SEND_LIMIT, connect_async(url)).await {
+        Ok(Ok((ws, _))) => ws,
+        Ok(Err(e)) => return Err(format!("connect failed: {e}")),
+        Err(_) => return Err(format!("no answer within {}s", SEND_LIMIT.as_secs())),
+    };
+    let (mut write, mut read) = ws.split();
+    send(&mut write, auth.subscription()).await?;
+    info!("User channel connected (every market of the account)");
+    let resync = feed.resync();
+    tokio::pin!(resync);
+    let mut resynced = false;
+    let mut last_heard = Instant::now();
+    let mut ping = tokio::time::interval(PING_INTERVAL);
+    loop {
+        tokio::select! {
+            () = &mut resync, if !resynced => resynced = true,
+            msg = read.next() => {
+                last_heard = Instant::now();
+                match msg {
+                    Some(Ok(Message::Text(text))) if text.trim() != "PONG" => feed.handle(&text).await,
+                    Some(Ok(Message::Ping(data))) => send(&mut write, Message::Pong(data)).await?,
+                    Some(Ok(Message::Close(frame))) => return Err(format!("closed by Polymarket: {frame:?}")),
+                    Some(Ok(_)) => {}
+                    Some(Err(e)) => return Err(format!("read failed: {e}")),
+                    None => return Err("connection ended".to_string()),
+                }
+            }
+            _ = ping.tick() => {
+                if last_heard.elapsed() > SILENCE_LIMIT {
+                    return Err(format!("nothing heard for {}s", SILENCE_LIMIT.as_secs()));
+                }
+                send(&mut write, Message::Text("PING".into())).await?;
+            }
+            () = stopped(stop) => return Ok(()),
+        }
+    }
+}
+
+/// Send one message, within [`SEND_LIMIT`].
+async fn send<S: Sink<Message> + Unpin>(write: &mut S, msg: Message) -> Result<(), String>
+where
+    S::Error: std::fmt::Display,
+{
+    match tokio::time::timeout(SEND_LIMIT, write.send(msg)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(format!("send failed: {e}")),
+        Err(_) => Err(format!("send took over {}s", SEND_LIMIT.as_secs())),
+    }
+}
 
 impl<A: OrderApi + FillLookup> Feed<A> {
     /// One message from the channel: stop the leg of each fill it reports,
     /// and tell the owner of each fill told before whose trade failed.
-    pub async fn handle(&self, text: &str) {
+    async fn handle(&self, text: &str) {
         for report in reports(text) {
             match report {
                 Report::Matched { order_id, trades } => self.on_match(order_id, trades).await,
@@ -218,7 +345,7 @@ impl<A: OrderApi + FillLookup> Feed<A> {
     /// replay a fill that happened while the channel was down. A failed
     /// lookup is logged; the next (re)connect asks again, and the cancel and
     /// order-check paths still learn of a fill on their own.
-    pub async fn resync(&self) {
+    async fn resync(&self) {
         let ids: Vec<String> = {
             let s = self.state.read().await;
             let whole = |id: &String| s.fills_seen.get(id).is_some_and(placer::OrderFills::whole);
@@ -677,6 +804,15 @@ mod tests {
         tokio::time::advance(Duration::from_secs(1)).await;
         live(&e, "a", "0x5").await;
         assert_eq!(remembered().await, vec!["0x2", "0x3", "0x4", "0x5"]);
+    }
+
+    #[test]
+    fn reconnects_back_off_and_start_over_after_a_stable_connection() {
+        let short = Duration::from_secs(1);
+        assert_eq!(next_delay(None, short), RECONNECT_BASE);
+        assert_eq!(next_delay(Some(RECONNECT_BASE), short), RECONNECT_BASE * 2);
+        assert_eq!(next_delay(Some(Duration::from_secs(40)), short), RECONNECT_MAX);
+        assert_eq!(next_delay(Some(RECONNECT_MAX), STABLE_AFTER), RECONNECT_BASE);
     }
 
     /// The text of the next message the client sends, past its PINGs.

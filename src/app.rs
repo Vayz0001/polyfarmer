@@ -6,7 +6,7 @@ use crate::engine::alerts::Alerter;
 use crate::engine::executor::{cancel_orders_for_tokens, shutdown_sweep, Executor, PLACE_LIMIT};
 use crate::engine::placer::{Bulk, OrderApi};
 use crate::engine::ws_manager::AppState;
-use crate::engine::{heartbeat, pairing, placer, runner, ws_manager};
+use crate::engine::{heartbeat, pairing, placer, runner, user_feed, ws_manager};
 use crate::storage::load_markets;
 use crate::types::{EnginePhase, OrderStatus, WsCommand};
 
@@ -268,6 +268,10 @@ pub async fn run() -> Result<()> {
         ws_cmd_rx,
         stop_rx.clone(),
     );
+
+    // Our own fills, pushed by Polymarket the moment they happen.
+    let auth = user_feed::UserAuth::new(executor.client.credentials());
+    user_feed::spawn(Arc::clone(&state), Arc::clone(&executor), Arc::clone(&alerter), auth, stop_rx.clone());
 
     heartbeat::spawn(Arc::clone(&executor), Arc::clone(&alerter), Arc::clone(&state), stop_rx.clone());
 
