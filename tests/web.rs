@@ -3382,13 +3382,13 @@ async fn get_no_follow(app: &Router, cookie: &str, uri: &str) -> (StatusCode, Op
     (status, location, body_string(res).await)
 }
 
-/// The top strip carries the search box on every logged-in page, and the bell
-/// is a plain icon button that still names itself.
+/// The top strip carries the search box on every logged-in page except
+/// Settings, and the bell is a plain icon button that still names itself.
 #[tokio::test]
 async fn the_strip_has_the_search_box_on_every_page() {
     let (app, pw) = test_app_with_market();
     let cookie = login(&app, &pw).await;
-    for path in ["/", "/markets", "/setup", "/positions", "/rewards", "/activity", "/markets/browse"] {
+    for path in ["/", "/markets", "/positions", "/rewards", "/activity", "/markets/browse"] {
         let (status, page, _) = get_authed(&app, &cookie, path).await;
         assert_eq!(status, StatusCode::OK, "{path}");
         let strip = page.split("class=\"strip\"").nth(1).and_then(|s| s.split("<main").next()).unwrap_or("");
@@ -3501,4 +3501,44 @@ async fn a_markets_row_can_copy_its_polymarket_link() {
         ),
         "{table}"
     );
+}
+
+/// Settings is where a wallet key is typed: no market box (and no Paste) there.
+#[tokio::test]
+async fn the_settings_page_has_no_search_box() {
+    let (app, pw) = test_app_with_market();
+    let cookie = login(&app, &pw).await;
+    let (status, page, _) = get_authed(&app, &cookie, "/setup").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("class=\"strip\"") && page.contains("id=\"pf-bell\""), "the strip is still there");
+    assert!(!page.contains("pf-search") && !page.contains("class=\"qbar\""), "{page}");
+}
+
+/// Text shaped like a key or seed phrase, pasted or typed, is refused: no
+/// redirect (so it never reaches a URL or Polymarket), and it isn't echoed back.
+#[tokio::test]
+async fn a_secret_shaped_text_is_refused_and_never_echoed() {
+    let (app, pw) = test_app();
+    let cookie = login(&app, &pw).await;
+    let hex64 = "9f".repeat(32);
+    let pem = format!("-----BEGIN {} KEY-----\nAbCdEf\n-----END {} KEY-----", "PRIVATE", "PRIVATE");
+    let seed12 = ["apple"; 12].join(" ");
+    let seed24 = ["zebra"; 24].join(" ");
+    let secrets = [
+        (format!("0x{hex64}"), format!("0x{hex64}")),
+        (hex64.clone(), hex64.clone()),
+        (format!(" my key is 0x{hex64} "), hex64.clone()),
+        (format!("http://friends-box/markets/view?slug=0x{hex64}"), hex64.clone()),
+        ("Zq7".repeat(15), "Zq7".repeat(15)),
+        (pem.clone(), "AbCdEf".to_string()),
+        (seed12.clone(), seed12.clone()),
+        (seed24.clone(), seed24.clone()),
+    ];
+    for (text, value) in &secrets {
+        let (status, location, body) =
+            get_no_follow(&app, &cookie, &format!("/markets/resolve?url={}", enc(text))).await;
+        assert_eq!((status, location.as_deref()), (StatusCode::OK, None), "{text}");
+        assert!(body.contains("That looks like a key or secret, so it wasn&#39;t pasted."), "{text}: {body}");
+        assert!(!body.contains(value.as_str()), "{text}: echoed");
+    }
 }

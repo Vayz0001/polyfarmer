@@ -3177,6 +3177,53 @@ mod tests {
     }
 
     #[test]
+    fn a_polymarket_link_with_spaces_after_its_path_still_resolves() {
+        let url = |s: &str| Ok(Pasted::PolymarketUrl(s.to_string()));
+        assert_eq!(
+            read_pasted("https://polymarket.com/event/will-x?ref=a b"),
+            url("https://polymarket.com/event/will-x")
+        );
+        assert_eq!(read_pasted("polymarket.com/event/will-x#a b"), url("https://polymarket.com/event/will-x"));
+        assert_eq!(read_pasted("WWW.Polymarket.com/event/will-x?a b"), url("https://WWW.Polymarket.com/event/will-x"));
+        // Words that only look like they start with a scheme stay words.
+        assert_eq!(read_pasted("trump: will he win"), Ok(Pasted::Search("trump: will he win".into())));
+        assert_eq!(read_pasted("fed rates"), Ok(Pasted::Search("fed rates".into())));
+    }
+
+    #[test]
+    fn secret_shaped_text_is_refused_and_ordinary_text_is_not() {
+        let refused = Err("That looks like a key or secret, so it wasn't pasted.".to_string());
+        let hex64 = "9f".repeat(32);
+        for secret in [
+            format!("0x{hex64}"),
+            hex64.clone(),
+            format!("key: 0X{} done", hex64.to_uppercase()),
+            format!("https://polymarket.com/event/{hex64}"),
+            format!("http://friends-box/markets/view?slug={hex64}"),
+            "Zq7".repeat(14),
+            format!("-----BEGIN {} KEY-----", "PRIVATE"),
+            ["apple"; 12].join(" "),
+            ["zebra"; 24].join(" "),
+            format!(" {} ", ["apple"; 12].join("  ")),
+        ] {
+            assert_eq!(read_pasted(&secret), refused, "{secret}");
+        }
+        let not_secret = [
+            "will-x-happen",
+            "will-the-fed-cut-rates-at-the-december-2026-meeting",
+            "https://polymarket.com/event/bitcoinabovehundredthousandbyjune2027",
+            "http://100.64.1.2:18080/markets/view?slug=will-x-happen",
+            &"9f".repeat(31),
+            "what will the fed do next year in rates",
+            "Will the fed cut rates in december after the jobs report data",
+            &["apple"; 13].join(" "),
+        ];
+        for text in not_secret {
+            assert_ne!(read_pasted(text), refused, "{text}");
+        }
+    }
+
+    #[test]
     fn search_redirect_escapes_the_query() {
         assert_eq!(browse_search_path("a b&c=d/é"), "/markets/browse?q=a%20b%26c%3Dd%2F%C3%A9");
         assert_eq!(browse_search_path("x".repeat(500).as_str()).len(), "/markets/browse?q=".len() + 200);
