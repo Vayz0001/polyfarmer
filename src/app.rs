@@ -6,7 +6,7 @@ use crate::engine::alerts::Alerter;
 use crate::engine::executor::{cancel_orders_for_tokens, shutdown_sweep, Executor, PLACE_LIMIT};
 use crate::engine::placer::{Bulk, OrderApi};
 use crate::engine::ws_manager::AppState;
-use crate::engine::{heartbeat, pairing, placer, runner, user_feed, ws_manager};
+use crate::engine::{heartbeat, pairing, placer, runner, user_feed, ws_manager, zone_data};
 use crate::storage::load_markets;
 use crate::types::{EnginePhase, OrderStatus, WsCommand};
 
@@ -273,6 +273,10 @@ pub async fn run() -> Result<()> {
     // Our own fills, pushed by Polymarket the moment they happen.
     let auth = user_feed::UserAuth::new(executor.client.credentials());
     user_feed::spawn(Arc::clone(&state), Arc::clone(&executor), Arc::clone(&alerter), auth, stop_rx.clone());
+
+    // Reward terms of the markets with the reward-zone fallback on, off the
+    // quote path. None are on yet: it reads nothing.
+    zone_data::spawn(Arc::clone(&state), Arc::clone(&executor), Arc::clone(&quote_nudge), stop_rx.clone());
 
     heartbeat::spawn(Arc::clone(&executor), Arc::clone(&alerter), Arc::clone(&state), stop_rx.clone());
 

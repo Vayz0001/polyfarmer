@@ -1,7 +1,7 @@
 //! Reward-zone math for the fallback price: where a bid still earns liquidity
 //! rewards, and the highest price in that zone that is protected when the
-//! preferred price is not. Pure functions over one token's book; not wired
-//! into the engine yet.
+//! preferred price is not. Pure functions over one token's book, used by
+//! `quoter::evaluate_zoned` for markets with the fallback on.
 //!
 //! Polymarket scores an order by its distance `s` from the midpoint as
 //! `((v - s) / v)^2`, with `v` the market's max spread, so an order exactly at

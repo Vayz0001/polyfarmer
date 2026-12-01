@@ -205,6 +205,15 @@ pub struct AppState {
     pub repegging_now: HashSet<String>,
     /// A re-peg's tick read failed: no new re-peg for this leg until then.
     pub repeg_retry_at: HashMap<String, tokio::time::Instant>,
+    /// Markets (lower-cased condition ids) with the reward-zone fallback on:
+    /// where the price below the best bid is thin, a leg there quotes at a
+    /// protected price in the reward zone instead of waiting
+    /// (`pairing::evaluate_leg`). Both outcomes' legs share it. Empty, so off
+    /// everywhere: nothing outside tests sets it yet.
+    pub zone_fallback: HashSet<String>,
+    /// The reward terms of the markets in `zone_fallback`, read every minute
+    /// off the quote path (`zone_data::spawn`).
+    pub zone_cache: Arc<crate::engine::zone_data::ZoneCache>,
 }
 
 impl AppState {
@@ -248,6 +257,8 @@ impl AppState {
             reconciling: HashMap::new(),
             repegging_now: HashSet::new(),
             repeg_retry_at: HashMap::new(),
+            zone_fallback: HashSet::new(),
+            zone_cache: Arc::new(crate::engine::zone_data::ZoneCache::new()),
         }
     }
 

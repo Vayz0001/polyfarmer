@@ -1,6 +1,7 @@
 //! Test-only helpers shared by the engine's tests: a fake exchange
-//! ([`Fake`], an [`OrderApi`]), a leg builder and a temporary environment
-//! (state, alerter and a data folder that is removed afterwards).
+//! ([`Fake`], an [`OrderApi`]), a leg builder, a temporary environment
+//! (state, alerter and a data folder that is removed afterwards), reward
+//! terms read into the zone cache ([`read_terms`]) and a log capture.
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -17,6 +18,7 @@ use crate::engine::alerts::Alerter;
 use crate::engine::placer::{aligned, Bulk, Fate, OrderApi};
 use crate::engine::user_feed::FillLookup;
 use crate::engine::ws_manager::AppState;
+use crate::engine::zone_data::{RewardTerms, ZoneSource};
 use crate::storage::save_markets;
 use crate::types::{MarketConfig, OrderStatus};
 
@@ -375,6 +377,48 @@ pub(crate) fn env(legs: Vec<MarketConfig>) -> Env {
 }
 pub(crate) fn alerts(e: &Env) -> String {
     std::fs::read_to_string(e.dir.join("alerts.json")).unwrap_or_default()
+}
+
+/// Polymarket answering every market's reward terms with the same ones.
+struct Program(RewardTerms);
+
+impl ZoneSource for Program {
+    async fn reward_terms(&self, _condition_id: &str) -> Result<RewardTerms> {
+        Ok(self.0)
+    }
+}
+
+/// The cache has just read market `cid`'s reward terms: `terms`. Whether the
+/// market's reward-zone fallback is on is up to `AppState::zone_fallback`.
+pub(crate) async fn read_terms(s: &AppState, cid: &str, terms: RewardTerms) {
+    s.zone_cache.refresh(&Program(terms), &[cid]).await;
+}
+
+/// Collects what a logger writes.
+#[derive(Clone, Default)]
+pub(crate) struct Captured(pub(crate) Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Captured {
+    /// A logger writing here, until the guard is dropped (this thread only).
+    pub(crate) fn install(&self) -> tracing::subscriber::DefaultGuard {
+        let writer = self.clone();
+        tracing::subscriber::set_default(
+            tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish(),
+        )
+    }
+    pub(crate) fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
 }
 
 /// Leg `id` was stopped for a fill of its order: it holds `status` (Idle once

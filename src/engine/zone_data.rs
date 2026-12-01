@@ -1,13 +1,13 @@
 //! Each market's reward terms (max spread, min size, program on or off), read
 //! from Polymarket and cached for the zone math in [`crate::engine::zone`].
-//! Not wired into the engine yet.
 //!
-//! How the engine is meant to call it: [`ZoneCache::refresh`] from the 30 s
-//! timer task, never from the quote loop, with every market it farms; the quote
-//! loop only reads [`ZoneCache::get`], which takes one short lock and never
-//! waits on the network. No lock is held across an await.
+//! A task of its own ([`spawn`]) calls [`ZoneCache::refresh`] every minute
+//! with every market that has the reward-zone fallback on, never the quote
+//! loop; the quote loop only reads [`ZoneCache::get`], which takes one short
+//! lock and never waits on the network. No lock is held across an await.
 
 use crate::engine::executor::Executor;
+use crate::engine::ws_manager::AppState;
 use crate::engine::zone::ZoneTerms;
 use crate::sync_ext::LockExt as _;
 use eyre::{bail, eyre, Result};
@@ -16,11 +16,11 @@ use rust_decimal::Decimal;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::Semaphore;
+use tokio::sync::{watch, Notify, RwLock, Semaphore};
 use tokio::time::Instant;
-use tracing::warn;
+use tracing::{info, warn};
 
 /// Terms older than this are unknown: the program may have changed or ended.
 const STALE_AFTER: Duration = Duration::from_secs(15 * 60);
@@ -87,6 +87,8 @@ struct Entry {
     answer: Option<Answer>,
     /// The request reading this market now, and when it was claimed.
     in_flight: Option<(u64, Instant)>,
+    /// Its last read failed (already warned about).
+    failing: bool,
 }
 
 impl Entry {
@@ -209,19 +211,82 @@ impl ZoneCache {
             Ok(reply) => reply,
             Err(_) => Err(eyre!("timed out after {}s", FETCH_LIMIT.as_secs())),
         };
+        // Refreshes come every minute: one warning per market per outage.
+        let failing = |state: &mut State, now_failing: bool| {
+            state.entries.get_mut(&claim.key).is_some_and(|e| std::mem::replace(&mut e.failing, now_failing))
+        };
         let terms = match reply {
             Ok(terms) => terms,
             Err(e) => {
-                warn!("Reading the reward terms of {} failed: {e:#}", claim.key);
+                if !failing(&mut self.state.lock_or_recover(), true) {
+                    warn!("Reading the reward terms of {} failed: {e:#}", claim.key);
+                }
                 return;
             }
         };
         let mut state = self.state.lock_or_recover();
+        if failing(&mut state, false) {
+            info!("Reading the reward terms of {} works again", claim.key);
+        }
         let Some(entry) = state.entries.get_mut(&claim.key) else { return };
         if entry.answer.is_some_and(|a| a.request > claim.request) {
             return;
         }
         entry.answer = Some(Answer { terms, fetched_at: started, request: claim.request });
+    }
+}
+
+/// How often the reward terms are read.
+pub const REFRESH_EVERY: Duration = Duration::from_secs(60);
+
+/// Read the reward terms of the markets with the reward-zone fallback on
+/// (`AppState::zone_fallback`) into `AppState::zone_cache` every
+/// [`REFRESH_EVERY`], on a task of its own until `stop`.
+pub fn spawn(state: Arc<RwLock<AppState>>, executor: Arc<Executor>, nudge: Arc<Notify>, stop: watch::Receiver<bool>) {
+    tokio::spawn(refresh_loop(state, executor, nudge, stop));
+}
+
+/// Each round reads every market on at that moment (one switched off is
+/// forgotten; with none on, nothing is read). A refresh changes no decision
+/// by itself, so after one that changed a market's answer the engine is
+/// nudged to decide again at once. Each refresh is polled to completion (its
+/// reads are time-limited); the stop is seen between them. No lock is held
+/// across an await.
+async fn refresh_loop<S: ZoneSource>(
+    state: Arc<RwLock<AppState>>,
+    source: Arc<S>,
+    nudge: Arc<Notify>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let cache = Arc::clone(&state.read().await.zone_cache);
+    let mut ticker = tokio::time::interval(REFRESH_EVERY);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut answers: HashMap<String, ZoneInfo> = HashMap::new();
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {}
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    return;
+                }
+                continue;
+            }
+        }
+        let markets: Vec<String> = state.read().await.zone_fallback.iter().cloned().collect();
+        let ids: Vec<&str> = markets.iter().map(String::as_str).collect();
+        cache.refresh(&*source, &ids).await;
+        let now = Instant::now();
+        let before = std::mem::take(&mut answers);
+        answers = markets
+            .into_iter()
+            .map(|m| {
+                let answer = cache.get(&m, now);
+                (m, answer)
+            })
+            .collect();
+        if answers.iter().any(|(m, a)| before.get(m).copied().unwrap_or(ZoneInfo::Unknown) != *a) {
+            nudge.notify_one();
+        }
     }
 }
 
@@ -522,5 +587,96 @@ mod tests {
         let fake = Fake::default().then(CID, Step::Reply(active(dec!(3), dec!(50))));
         cache.refresh(&fake, &["0xabc", &upper]).await;
         assert_eq!((fake.calls(), cache.get(CID, Instant::now())), (1, known(dec!(3), dec!(50))));
+    }
+
+    /// Refreshes come every minute: a market whose reads keep failing warns
+    /// once per outage, and says when its reads work again.
+    #[tokio::test(start_paused = true)]
+    async fn a_failing_market_warns_once_per_outage_and_says_when_it_works_again() {
+        let fake = [Step::Fail, Step::Fail, Step::Fail, Step::Reply(active(dec!(3), dec!(50))), Step::Fail, Step::Fail]
+            .into_iter()
+            .fold(Fake::default(), |f, step| f.then(CID, step));
+        let (cache, log) = (ZoneCache::new(), crate::engine::test_support::Captured::default());
+        {
+            let _logger = log.install();
+            for _ in 0..6 {
+                cache.refresh(&fake, &[CID]).await;
+            }
+        }
+        let logged = log.text();
+        assert_eq!(logged.matches(&format!("Reading the reward terms of {CID} failed")).count(), 2, "{logged}");
+        assert_eq!(logged.matches(&format!("Reading the reward terms of {CID} works again")).count(), 1, "{logged}");
+    }
+
+    /// The engine's state with the reward-zone fallback on for `markets`.
+    fn engine(markets: &[&str]) -> Arc<RwLock<AppState>> {
+        let mut s = AppState::new(std::path::PathBuf::from("unused.json"));
+        s.zone_fallback = markets.iter().map(|m| m.to_ascii_lowercase()).collect();
+        Arc::new(RwLock::new(s))
+    }
+
+    /// The refresh task, as `spawn` starts it, and its stop signal.
+    fn start(state: &Arc<RwLock<AppState>>, fake: Fake, nudge: &Arc<Notify>) -> (watch::Sender<bool>, Arc<Fake>) {
+        let (stop, stop_rx) = watch::channel(false);
+        let fake = Arc::new(fake);
+        tokio::spawn(refresh_loop(Arc::clone(state), Arc::clone(&fake), Arc::clone(nudge), stop_rx));
+        (stop, fake)
+    }
+
+    async fn nudged(nudge: &Notify) -> bool {
+        tokio::time::timeout(Duration::from_secs(1), nudge.notified()).await.is_ok()
+    }
+
+    /// With the switch off everywhere the task reads nothing at all.
+    #[tokio::test(start_paused = true)]
+    async fn with_the_switch_off_everywhere_nothing_is_read() {
+        let nudge = Arc::new(Notify::new());
+        let (_stop, fake) = start(&engine(&[]), Fake::default().then(CID, Step::Fail), &nudge);
+        tokio::time::sleep(REFRESH_EVERY * 5).await;
+        assert_eq!(fake.calls(), 0);
+    }
+
+    /// A refresh changes nothing by itself: after one that changed a market's
+    /// answer the engine is nudged to decide again, and only then. Each
+    /// refresh reads the markets that are on at that moment, every minute.
+    #[tokio::test(start_paused = true)]
+    async fn a_refresh_that_changes_an_answer_nudges_the_engine() {
+        let other = "0x00000000000000000000000000000000000000000000000000000000000000aa";
+        let fake = Fake::default()
+            .then(CID, Step::Reply(active(dec!(3), dec!(50))))
+            .then(CID, Step::Reply(active(dec!(3), dec!(50))))
+            .then(CID, Step::Reply(RewardTerms::NoProgram))
+            .then(other, Step::Fail);
+        let (state, nudge, t0) = (engine(&[CID]), Arc::new(Notify::new()), Instant::now());
+        let (_stop, fake) = start(&state, fake, &nudge);
+        let cache = Arc::clone(&state.read().await.zone_cache);
+        assert!(nudged(&nudge).await, "unknown -> known, at once");
+        assert_eq!(cache.get(CID, Instant::now()), known(dec!(3), dec!(50)));
+        tokio::time::sleep_until(t0 + REFRESH_EVERY + Duration::from_secs(1)).await;
+        assert!(!nudged(&nudge).await, "the same answer");
+        assert_eq!(fake.calls(), 2);
+        tokio::time::sleep_until(t0 + REFRESH_EVERY * 2 + Duration::from_secs(1)).await;
+        assert!(nudged(&nudge).await, "known -> no program");
+        state.write().await.zone_fallback = HashSet::from([other.to_string()]);
+        tokio::time::sleep_until(t0 + REFRESH_EVERY * 3 + Duration::from_secs(1)).await;
+        assert!(!nudged(&nudge).await, "a market switched on and still unknown");
+        assert_eq!((fake.calls(), cache.get(CID, Instant::now())), (4, ZoneInfo::Unknown), "switched off: forgotten");
+    }
+
+    /// A refresh in progress when the stop comes is polled to completion,
+    /// then the task ends; no refresh starts after the stop.
+    #[tokio::test(start_paused = true)]
+    async fn the_stop_signal_ends_the_task_after_the_refresh_in_progress() {
+        let fake = Fake::default().then(CID, Step::After(Duration::from_secs(5), active(dec!(3), dec!(50))));
+        let (state, nudge) = (engine(&[CID]), Arc::new(Notify::new()));
+        let (stop, stop_rx) = watch::channel(false);
+        let fake = Arc::new(fake);
+        let task = tokio::spawn(refresh_loop(Arc::clone(&state), Arc::clone(&fake), Arc::clone(&nudge), stop_rx));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), task).await.unwrap().unwrap();
+        assert_eq!(state.read().await.zone_cache.get(CID, Instant::now()), known(dec!(3), dec!(50)));
+        tokio::time::sleep(REFRESH_EVERY * 2).await;
+        assert_eq!(fake.calls(), 1);
     }
 }
