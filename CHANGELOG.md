@@ -9,6 +9,11 @@ anything may change between releases.
 
 ### Fixed
 
+- **Prices show the way Polymarket shows them, never cut short.** Prices were cut to one decimal, so on markets that
+  move in 0.01¢ steps different book levels all read the same (4.55¢, 4.56¢ and 4.59¢ all showed "4.5¢"), and 1¢
+  markets showed a useless ".0". Prices now use the market's own steps ("61¢", "45.4¢", "4.55¢"), rounded, and a
+  midpoint keeps the half cent it needs ("64.5¢"). The order book shows full share counts ("16,013.50") and rounded
+  running totals.
 - **Start refuses an order too small for Polymarket.** It now checks each side's shares, at the price the order would
   rest at, against the market's minimum order (5 shares on most markets) and says how much to enter. Before, the leg
   was saved anyway, Polymarket rejected its order three times and the bot paused it.
