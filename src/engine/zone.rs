@@ -106,9 +106,10 @@ impl Zone {
         (entry_floor <= entry_ceiling).then_some(Self { entry_floor, entry_ceiling, exit_floor })
     }
 
-    /// The order at `price` still earns under at least one estimate. Below
-    /// that it is out of the zone.
-    pub fn in_zone(&self, price: Decimal) -> bool {
+    /// An order at `price` still earns: it is above the exit floor, so at
+    /// least one midpoint estimate scores it. At or below the floor it earns
+    /// nothing under any estimate.
+    pub fn still_earns(&self, price: Decimal) -> bool {
         price > self.exit_floor
     }
 }
@@ -197,8 +198,8 @@ mod tests {
         let b = book(&[(dec!(0.48), dec!(100))], &[(dec!(0.52), dec!(100))]);
         let z = zone(&b, &[], &terms(dec!(3), dec!(0)), dec!(0.01));
         assert_eq!((z.entry_floor, z.entry_ceiling, z.exit_floor), (dec!(0.48), dec!(0.52), dec!(0.47)));
-        assert!(z.in_zone(dec!(0.471)));
-        assert!(!z.in_zone(dec!(0.47)));
+        assert!(z.still_earns(dec!(0.471)));
+        assert!(!z.still_earns(dec!(0.47)));
         // Mid 0.505: the floor rounds up onto the grid, never down to the edge.
         let b = book(&[(dec!(0.49), dec!(100))], &[(dec!(0.52), dec!(100))]);
         assert_eq!(zone(&b, &[], &terms(dec!(3), dec!(0)), dec!(0.01)).entry_floor, dec!(0.49));
@@ -212,8 +213,8 @@ mod tests {
         let z = zone(&b, &[], &terms(dec!(3), dec!(50)), dec!(0.01));
         // raw mid 0.50 -> entry floor 0.48; cutoff mid 0.48 -> exit floor 0.45.
         assert_eq!((z.entry_floor, z.exit_floor), (dec!(0.48), dec!(0.45)));
-        assert!(z.in_zone(dec!(0.46)));
-        assert!(!z.in_zone(dec!(0.45)));
+        assert!(z.still_earns(dec!(0.46)));
+        assert!(!z.still_earns(dec!(0.45)));
         // An ask level below the min size is ignored by the cutoff estimate too.
         let b = book(&[(dec!(0.49), dec!(500))], &[(dec!(0.51), dec!(10)), (dec!(0.55), dec!(500))]);
         assert_eq!(zone(&b, &[], &terms(dec!(3), dec!(50)), dec!(0.01)).exit_floor, dec!(0.47));
