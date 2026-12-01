@@ -16,3 +16,4 @@ pub mod runner;
 pub(crate) mod test_support;
 pub mod ws_manager;
 pub mod zone;
+pub mod zone_data;
