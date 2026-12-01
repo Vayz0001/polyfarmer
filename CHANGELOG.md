@@ -210,6 +210,10 @@ anything may change between releases.
   "YOUR BID" level before you picked one, right next to your real order. The suggestion now shows as a grey hint in
   the box, and the book marks your bid only once you type a price or click a bid. Switching Yes/No clears it too, Start
   asks you to pick a bid, and shares you type before picking one keep their count.
+- **The order book shows your orders more clearly.** Your bid's row is highlighted across the whole row and its tag
+  says how much of other traders' money is ahead of it ("YOU · $59 ahead"; your own orders don't count). When you farm
+  the other outcome too, its order shows where it rests on this book's asks ("YOUR YES @ 89.4¢", in the right bucket
+  when prices are grouped).
 
 ## [0.1.1] - 2026-11-27
 

@@ -25,6 +25,7 @@ use tower_sessions::Session;
 use crate::cache::TtlCache;
 use crate::engine::alerts::Alerter;
 use crate::engine::executor::Executor;
+use crate::engine::pairing;
 use crate::engine::placer::{Fate, OrderApi};
 use crate::engine::ws_manager::AppState;
 use crate::rewards::gamma_resolve::{self, MarketRef};
@@ -192,9 +193,8 @@ async fn midpoint_for(mr: &MarketRef, side: usize, book: Option<&market_data::Bo
     }
 }
 
-/// Prices of your live engine orders resting on `token` (for ladder markers).
-async fn live_mine(state: &WebState, token: &str) -> Vec<Decimal> {
-    let s = state.engine.read().await;
+/// Prices of your live engine orders resting on `token`.
+fn live_on(s: &AppState, token: &str) -> Vec<Decimal> {
     s.configs
         .iter()
         .filter(|c| c.token_id == token)
@@ -203,6 +203,29 @@ async fn live_mine(state: &WebState, token: &str) -> Vec<Decimal> {
             _ => None,
         })
         .collect()
+}
+
+/// Your engine orders on `mr`, as the ladder of outcome `side` marks them:
+/// your live orders there, everything of yours resting on its book (as the
+/// engine counts depth ahead), and your live orders on the other outcome of
+/// a binary market, which rest on this book's asks.
+fn your_orders(s: &AppState, mr: &MarketRef, side: usize) -> market_data::YourOrders {
+    let Some(token) = mr.token_ids.get(side) else { return market_data::YourOrders::default() };
+    let other = match (mr.token_ids.len(), side) {
+        (2, 0) => Some(1),
+        (2, 1) => Some(0),
+        _ => None,
+    };
+    market_data::YourOrders {
+        live: live_on(s, token),
+        resting: pairing::own_orders(s, token),
+        other_label: other.and_then(|o| mr.outcomes.get(o)).cloned().unwrap_or_default(),
+        other_live: other.and_then(|o| mr.token_ids.get(o)).map(|t| live_on(s, t)).unwrap_or_default(),
+    }
+}
+
+async fn your_orders_now(state: &WebState, mr: &MarketRef, side: usize) -> market_data::YourOrders {
+    your_orders(&*state.engine.read().await, mr, side)
 }
 
 // ── Interactive market view ──────────────────────────────────────────────────
@@ -375,7 +398,7 @@ pub async fn market_view(State(state): State<WebState>, session: Session, Query(
             mid,
             max_spread,
             LADDER_LEVELS,
-            &live_mine(&state, &mr.token_ids[side]).await,
+            &your_orders_now(&state, &mr, side).await,
             mr.tick_size,
         ),
         None => empty_ladder(mid),
@@ -717,8 +740,8 @@ async fn render_ladder(
 ) -> String {
     let mid = midpoint_for(mr, side, Some(book)).await;
     let max_spread = mr.rewards_max_spread.unwrap_or(dec!(0));
-    let mine = live_mine(state, &mr.token_ids[side]).await;
-    let ladder = market_data::build_ladder(book, mid, max_spread, LADDER_LEVELS, &mine, group);
+    let yours = your_orders_now(state, mr, side).await;
+    let ladder = market_data::build_ladder(book, mid, max_spread, LADDER_LEVELS, &yours, group);
     BookLadderTemplate { ladder }.render().unwrap_or_else(|e| super::shell::render_failed(&e))
 }
 
@@ -2673,6 +2696,38 @@ mod tests {
             one_day_price_change: None,
             end_date: None,
         }
+    }
+
+    /// Each outcome's ladder gets your live orders on it, every order of
+    /// yours resting on its book (as the engine counts them, never depth
+    /// ahead), and your live orders on the other outcome with its label (they
+    /// rest on this book's asks).
+    #[test]
+    fn each_outcomes_ladder_gets_your_orders_on_both_outcomes() {
+        use crate::engine::test_support::leg;
+        use crate::engine::ws_manager::PlacedOrder;
+        let mr = two_outcome_market(); // Yes = token "1", No = token "2"
+        let mut s = AppState::new(std::env::temp_dir().join("polyfarmer-unused-markets.json"));
+        let on = |id: &str, token: &str| MarketConfig { token_id: token.into(), ..leg(id, dec!(0.01)) };
+        s.configs = vec![on("y", "1"), on("y2", "1"), on("n", "2")];
+        let live = |order_id: &str, price| OrderStatus::Live { order_id: order_id.into(), price };
+        s.order_status.insert("y".into(), live("oy", dec!(0.38)));
+        s.order_status.insert("y2".into(), OrderStatus::Placing { price: dec!(0.39) });
+        s.order_status.insert("n".into(), live("on", dec!(0.55)));
+        let placed = |token: &str, price, usd| PlacedOrder { token_id: token.into(), price, usd, released_at: None };
+        s.placed_orders.insert("oy".into(), placed("1", dec!(0.38), dec!(150)));
+        s.placed_orders.insert("on".into(), placed("2", dec!(0.55), dec!(150)));
+
+        let yes = your_orders(&s, &mr, 0);
+        assert_eq!(yes.live, vec![dec!(0.38)]);
+        assert_eq!(yes.resting, crate::engine::pairing::own_orders(&s, "1"));
+        assert_eq!(yes.resting.len(), 2, "the order being placed rests too");
+        assert_eq!((yes.other_label.as_str(), yes.other_live.as_slice()), ("No", &[dec!(0.55)][..]));
+
+        let no = your_orders(&s, &mr, 1);
+        assert_eq!(no.live, vec![dec!(0.55)]);
+        assert_eq!(no.resting, vec![(dec!(0.55), dec!(150))]);
+        assert_eq!((no.other_label.as_str(), no.other_live.as_slice()), ("Yes", &[dec!(0.38)][..]));
     }
 
     fn book_at(best_bid: Decimal, min_order_size: Decimal) -> market_data::BookSnapshot {

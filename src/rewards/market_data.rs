@@ -329,6 +329,26 @@ pub struct LadderRow {
     pub is_best: bool,
     /// One of YOUR live engine orders rests at this level (the "YOU" badge).
     pub is_live_mine: bool,
+    /// On a "YOU" row: other traders' USD ahead of your order, e.g. "$59".
+    pub ahead_usd: Option<String>,
+    /// On an ask row: your live order on the other outcome, which rests here
+    /// as a sell at 1 − its price, e.g. "YOUR YES @ 89.4¢".
+    pub mirror_tag: Option<String>,
+}
+
+/// Your engine orders on one market, as the ladder of one of its outcomes
+/// marks them.
+#[derive(Default)]
+pub struct YourOrders {
+    /// Prices of your live orders on this outcome: the "YOU" rows.
+    pub live: Vec<Decimal>,
+    /// Every order of yours resting on this outcome's book (price, USD), as
+    /// the engine counts them: never depth ahead of you.
+    pub resting: Vec<(Decimal, Decimal)>,
+    /// The other outcome's label, e.g. "Yes" (binary markets).
+    pub other_label: String,
+    /// Prices of your live orders on the other outcome.
+    pub other_live: Vec<Decimal>,
 }
 
 pub struct Ladder {
@@ -352,32 +372,42 @@ pub struct Ladder {
 /// Build the display ladder: top `per_side` levels each side, cumulative-depth
 /// bars (running share totals from the best level, scaled to the deeper side's
 /// total so bids and asks compare), reward band shaded. Reward band
-/// = within `max_spread_cents` of the midpoint on either side. `live_mine` are
-/// the prices of your live engine orders on this token (marked on the ladder).
+/// = within `max_spread_cents` of the midpoint on either side. `yours` are
+/// your engine orders on this market (marked on the ladder).
 /// `group` is the price-bucket size for the grouping control (== tick → raw).
 pub fn build_ladder(
     book: &BookSnapshot,
     midpoint: Decimal,
     max_spread_cents: Decimal,
     per_side: usize,
-    live_mine: &[Decimal],
+    yours: &YourOrders,
     group: Decimal,
 ) -> Ladder {
     let band = max_spread_cents / dec!(100);
     let band_lo = midpoint - band;
     let band_hi = midpoint + band;
 
-    // Aggregate the full book into price buckets of `group` (the grouping
-    // control): bids floor and asks ceil, both away from the spread. Levels
-    // are already sorted best-first, so same-bucket entries are consecutive.
-    // group == tick (or 0) → identity.
+    // The price bucket of `group` (the grouping control) a price falls in:
+    // bids floor and asks ceil, both away from the spread. group == tick (or
+    // 0) → identity.
+    let bucket = |p: Decimal, is_bid: bool| -> Decimal {
+        if group <= dec!(0) {
+            p
+        } else if is_bid {
+            (p / group).floor() * group
+        } else {
+            (p / group).ceil() * group
+        }
+    };
+    // Aggregate the full book into those buckets. Levels are already sorted
+    // best-first, so same-bucket entries are consecutive.
     let bucketize = |levels: &[(Decimal, Decimal)], is_bid: bool| -> Vec<(Decimal, Decimal)> {
         if group <= dec!(0) {
             return levels.to_vec();
         }
         let mut out: Vec<(Decimal, Decimal)> = Vec::new();
         for (p, s) in levels {
-            let b = if is_bid { (p / group).floor() * group } else { (p / group).ceil() * group };
+            let b = bucket(*p, is_bid);
             match out.last_mut() {
                 Some(last) if last.0 == b => last.1 += *s,
                 _ => out.push((b, *s)),
@@ -388,10 +418,32 @@ pub fn build_ladder(
     let bid_all = bucketize(&book.bids, true);
     let ask_all = bucketize(&book.asks, false);
     // Your live orders are bids — bucket them the same way bid levels are.
-    let mine: Vec<Decimal> = live_mine
-        .iter()
-        .map(|y| if group > dec!(0) { ((y / group).floor() * group).normalize() } else { y.normalize() })
-        .collect();
+    let mine: Vec<Decimal> = yours.live.iter().map(|y| bucket(*y, true).normalize()).collect();
+    // Other traders' USD ahead of your order nearest the front of bid bucket
+    // `b`, as the engine counts depth ahead: bids above it up to the best bid,
+    // your own resting orders left out.
+    let bid_book = (!yours.live.is_empty())
+        .then(|| TokenBook { bids: book.bids.iter().copied().collect(), ..TokenBook::default() });
+    let ahead_of = |b: Decimal| -> Option<String> {
+        let front = yours.live.iter().filter(|y| bucket(**y, true).normalize() == b).max()?;
+        let ahead = match (&bid_book, book.best_bid) {
+            (Some(bids), Some(best)) => bids.others_depth_between(*front, best, &yours.resting),
+            _ => dec!(0),
+        };
+        Some(fmt_usd(ahead))
+    };
+    // Your live orders on the other outcome: a BUY there at p rests here as a
+    // SELL at 1 − p, in the ask bucket 1 − p falls in.
+    let mirror_tag = |b: Decimal| -> Option<String> {
+        let mut here: Vec<Decimal> =
+            yours.other_live.iter().copied().filter(|p| bucket(dec!(1) - p, false).normalize() == b).collect();
+        if here.is_empty() {
+            return None;
+        }
+        here.sort_by(|a, b| b.cmp(a));
+        let prices: Vec<String> = here.iter().map(|p| format!("{}¢", exact_cents(*p))).collect();
+        Some(format!("YOUR {} @ {}", yours.other_label.to_uppercase(), prices.join(", ")))
+    };
 
     // bids best-first (sorted desc); asks best-first (sorted asc).
     let bid_levels: Vec<(Decimal, Decimal)> = bid_all.iter().take(per_side).copied().collect();
@@ -445,6 +497,8 @@ pub fn build_ladder(
         in_band: p > band_lo && p < band_hi,
         is_best,
         is_live_mine: side == "bid" && mine.contains(&p.normalize()),
+        ahead_usd: if side == "bid" { ahead_of(p.normalize()) } else { None },
+        mirror_tag: if side == "ask" { mirror_tag(p.normalize()) } else { None },
     };
 
     // asks displayed high→low so the best ask sits just above the midpoint line.
@@ -496,6 +550,17 @@ pub fn build_ladder(
         best_bid_raw: book.best_bid.map(|p| p.normalize().to_string()).unwrap_or_default(),
         best_ask_raw: book.best_ask.map(|p| p.normalize().to_string()).unwrap_or_default(),
         midpoint_raw: midpoint.normalize().to_string(),
+    }
+}
+
+/// A price in cents, as exact as it is, with at least one decimal: 0.894 →
+/// "89.4", 0.9 → "90.0", 0.8945 → "89.45".
+fn exact_cents(p: Decimal) -> String {
+    let c = (p * dec!(100)).normalize();
+    if c.scale() == 0 {
+        format!("{c}.0")
+    } else {
+        c.to_string()
     }
 }
 
@@ -680,6 +745,11 @@ mod tests {
         }
     }
 
+    /// Your live orders on this outcome at `prices`, and nothing else.
+    fn live(prices: &[Decimal]) -> YourOrders {
+        YourOrders { live: prices.to_vec(), ..YourOrders::default() }
+    }
+
     #[test]
     fn qualifies_within_band_and_min() {
         let b = book(dec!(0.40), &[(dec!(0.40), dec!(1000))]);
@@ -781,7 +851,7 @@ mod tests {
         let mut b = book(dec!(0.40), &[(dec!(0.40), dec!(100)), (dec!(0.38), dec!(50))]);
         b.asks = vec![(dec!(0.42), dec!(10))];
         b.best_ask = Some(dec!(0.42));
-        let l = build_ladder(&b, dec!(0.41), dec!(3), 10, &[dec!(0.38)], dec!(0.01));
+        let l = build_ladder(&b, dec!(0.41), dec!(3), 10, &live(&[dec!(0.38)]), dec!(0.01));
         let marked: Vec<_> = l.bids.iter().filter(|r| r.is_live_mine).map(|r| r.price_raw.clone()).collect();
         assert_eq!(marked, vec!["0.38".to_string()]);
         assert!(l.asks.iter().all(|r| !r.is_live_mine));
@@ -794,7 +864,7 @@ mod tests {
         let mut b = book(dec!(0.40), &[(dec!(0.40), dec!(100)), (dec!(0.39), dec!(50)), (dec!(0.38), dec!(300))]);
         b.asks = vec![(dec!(0.42), dec!(200)), (dec!(0.43), dec!(50))];
         b.best_ask = Some(dec!(0.42));
-        let l = build_ladder(&b, dec!(0.41), dec!(3), 10, &[], dec!(0.01));
+        let l = build_ladder(&b, dec!(0.41), dec!(3), 10, &YourOrders::default(), dec!(0.01));
         // Bids total 100 → 150 → 450; asks 200 → 250. The deeper side (450) is 100%.
         let bid_pct: Vec<u32> = l.bids.iter().map(|r| r.depth_pct).collect();
         assert_eq!(bid_pct, vec![22, 33, 100]);
@@ -816,10 +886,10 @@ mod tests {
             tick_size: dec!(0.01),
             min_order_size: dec!(5),
         };
-        let l = build_ladder(&empty, dec!(0.5), dec!(3), 10, &[], dec!(0.01));
+        let l = build_ladder(&empty, dec!(0.5), dec!(3), 10, &YourOrders::default(), dec!(0.01));
         assert!(l.bids.is_empty() && l.asks.is_empty());
         // Grouping (5¢ buckets) keeps bars and totals in step.
-        let g = build_ladder(&b, dec!(0.41), dec!(3), 10, &[], dec!(0.05));
+        let g = build_ladder(&b, dec!(0.41), dec!(3), 10, &YourOrders::default(), dec!(0.05));
         assert_eq!(g.bids.len(), 2, "0.40 | 0.39+0.38 → 0.35 bucket");
         assert_eq!(g.bids.last().unwrap().depth_pct, 100);
         assert_eq!(g.bids[0].total, "100");
@@ -829,7 +899,7 @@ mod tests {
     fn ladder_shows_cumulative_usd_depth() {
         // bids: 100 @ 0.40 = $40, then 50 @ 0.38 = $19 → cumulative $40, $59.
         let b = book(dec!(0.40), &[(dec!(0.40), dec!(100)), (dec!(0.38), dec!(50))]);
-        let l = build_ladder(&b, dec!(0.41), dec!(3), 10, &[], dec!(0.01));
+        let l = build_ladder(&b, dec!(0.41), dec!(3), 10, &YourOrders::default(), dec!(0.01));
         assert_eq!(l.bids[0].total_usd, "$40");
         assert_eq!(l.bids[1].total_usd, "$59");
         assert_eq!(l.bids[1].total, "150");
@@ -849,5 +919,98 @@ mod tests {
         assert_eq!(fmt_usd(dec!(999949)), "$999.9k");
         assert_eq!(fmt_usd(dec!(999950)), "$1.0M", "never \"$1000.0k\"");
         assert_eq!(fmt_usd(dec!(2345678)), "$2.3M");
+    }
+
+    /// The ask rows that carry a mirrored tag: (price, tag).
+    fn mirrored(l: &Ladder) -> Vec<(String, String)> {
+        l.asks.iter().filter_map(|r| r.mirror_tag.clone().map(|t| (r.price_raw.clone(), t))).collect()
+    }
+
+    /// A BUY on the other outcome at p rests on this book as a SELL at 1 − p:
+    /// that ask row carries "YOUR YES @ p¢", p being our real price. Asks are
+    /// grouped by rounding up (bids round down), so with 1¢/5¢/10¢ buckets
+    /// the tag follows the bucket the ladder puts 1 − p in.
+    #[test]
+    fn ladder_marks_your_other_outcome_order_on_its_mirrored_ask() {
+        // The No book (tick 0.001). Our live Yes bids at 90.0¢ and 89.4¢ rest
+        // here as asks at 0.100 and 0.106.
+        let mut b = book(dec!(0.09), &[(dec!(0.09), dec!(100))]);
+        b.asks = vec![
+            (dec!(0.10), dec!(5)),
+            (dec!(0.101), dec!(10)),
+            (dec!(0.106), dec!(500)),
+            (dec!(0.112), dec!(20)),
+            (dec!(0.16), dec!(30)),
+        ];
+        b.best_ask = Some(dec!(0.10));
+        let yours = YourOrders {
+            other_label: "Yes".into(),
+            other_live: vec![dec!(0.90), dec!(0.894)],
+            ..YourOrders::default()
+        };
+        let at = |group| mirrored(&build_ladder(&b, dec!(0.095), dec!(3), 10, &yours, group));
+        let tag = |px: &str, t: &str| (px.to_string(), t.to_string());
+        let (yes90, yes894) = ("YOUR YES @ 90.0¢", "YOUR YES @ 89.4¢");
+        // Raw tick: the exact levels.
+        assert_eq!(at(dec!(0.001)), vec![tag("0.106", yes894), tag("0.1", yes90)]);
+        // 1¢: 0.106 rounds up to 0.11; 0.100 is its own bucket.
+        assert_eq!(at(dec!(0.01)), vec![tag("0.11", yes894), tag("0.1", yes90)]);
+        // 5¢: 0.101-0.112 share 0.15; 0.100 stays 0.10, never 0.15.
+        assert_eq!(at(dec!(0.05)), vec![tag("0.15", yes894), tag("0.1", yes90)]);
+        // 10¢: everything above 0.10 is 0.2.
+        assert_eq!(at(dec!(0.10)), vec![tag("0.2", yes894), tag("0.1", yes90)]);
+        // Two of our orders in one bucket share its row, highest first.
+        let two = YourOrders { other_live: vec![dec!(0.892), dec!(0.894)], ..yours };
+        let l = build_ladder(&b, dec!(0.095), dec!(3), 10, &two, dec!(0.10));
+        assert_eq!(mirrored(&l), vec![tag("0.2", "YOUR YES @ 89.4¢, 89.2¢")]);
+        // Bids never carry a mirrored tag, and no ask is a "YOU" row.
+        assert!(l.bids.iter().all(|r| r.mirror_tag.is_none()));
+        assert!(l.asks.iter().all(|r| !r.is_live_mine));
+    }
+
+    /// Without an order on the other outcome no ask is tagged, and our own
+    /// bids on this outcome are never mirrored onto this book's asks.
+    #[test]
+    fn ladder_tags_no_ask_without_an_order_on_the_other_outcome() {
+        let mut b = book(dec!(0.40), &[(dec!(0.40), dec!(100)), (dec!(0.38), dec!(50))]);
+        b.asks = vec![(dec!(0.42), dec!(10)), (dec!(0.62), dec!(10))];
+        b.best_ask = Some(dec!(0.42));
+        let l = build_ladder(&b, dec!(0.41), dec!(3), 10, &live(&[dec!(0.38)]), dec!(0.01));
+        assert!(mirrored(&l).is_empty());
+    }
+
+    /// The "YOU" row says how much of other traders' money is ahead of the
+    /// order: bids above its price up to the best bid, our own orders left out
+    /// (as the engine counts depth ahead).
+    #[test]
+    fn your_bid_row_shows_other_peoples_money_ahead_of_it() {
+        // $40 at 0.40; $39 at 0.39, $20 of it ours (another leg); our order
+        // at 0.38; more below it. Ahead of 0.38: $40 + $19 = $59.
+        let b = book(
+            dec!(0.40),
+            &[(dec!(0.40), dec!(100)), (dec!(0.39), dec!(100)), (dec!(0.38), dec!(200)), (dec!(0.37), dec!(50))],
+        );
+        let yours = YourOrders {
+            live: vec![dec!(0.38)],
+            resting: vec![(dec!(0.39), dec!(20)), (dec!(0.38), dec!(50))],
+            ..YourOrders::default()
+        };
+        let ahead = |l: &Ladder| -> Vec<(String, Option<String>)> {
+            l.bids.iter().map(|r| (r.price_raw.clone(), r.ahead_usd.clone())).collect()
+        };
+        let row = |px: &str, a: Option<&str>| (px.to_string(), a.map(str::to_string));
+        let l = build_ladder(&b, dec!(0.41), dec!(3), 10, &yours, dec!(0.01));
+        assert_eq!(ahead(&l), vec![row("0.4", None), row("0.39", None), row("0.38", Some("$59")), row("0.37", None)]);
+        // Grouped (5¢): our row is the 0.35 bucket; the amount is still for our real price.
+        let g = build_ladder(&b, dec!(0.41), dec!(3), 10, &yours, dec!(0.05));
+        assert_eq!(ahead(&g), vec![row("0.4", None), row("0.35", Some("$59"))]);
+        // At the best bid nothing is ahead.
+        let front = YourOrders { live: vec![dec!(0.40)], ..YourOrders::default() };
+        let l = build_ladder(&b, dec!(0.41), dec!(3), 10, &front, dec!(0.01));
+        assert_eq!(l.bids[0].ahead_usd.as_deref(), Some("$0"));
+        // Two of ours in one bucket: the tag is for the one nearer the front.
+        let two = YourOrders { live: vec![dec!(0.37), dec!(0.38)], ..yours };
+        let g = build_ladder(&b, dec!(0.41), dec!(3), 10, &two, dec!(0.05));
+        assert_eq!(g.bids[1].ahead_usd.as_deref(), Some("$59"));
     }
 }
