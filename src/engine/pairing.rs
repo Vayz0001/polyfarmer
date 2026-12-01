@@ -212,9 +212,14 @@ fn evaluate_leg_but(
     let Some(terms) = zone_terms(s, c, now) else {
         return quoter::evaluate(c, book, status, &own_orders(s, &c.token_id));
     };
-    let own = own_orders_but(s, &c.token_id, placing, |_| true);
     // Our orders on the market's other outcome show in this book as asks.
     let tokens: HashSet<&str> = partners(s, c).map(|p| p.token_id.as_str()).collect();
+    // A released order kept only for the ask it still makes in the other
+    // outcome's book ([`decide`]) is gone from this one: the bids left at its
+    // price are other people's.
+    let mirror_only =
+        |o: &PlacedOrder| gone_from_book(&s.books, o) && tokens.iter().any(|t| mirror_shown(&s.books, t, o));
+    let own = own_orders_but(s, &c.token_id, placing, |o| !mirror_only(o));
     let other_outcome: Vec<_> = tokens.into_iter().flat_map(|t| own_orders(s, t)).collect();
     quoter::evaluate_zoned(c, book, status, &own, Some(ZoneInput { terms, other_outcome: &other_outcome }))
 }
