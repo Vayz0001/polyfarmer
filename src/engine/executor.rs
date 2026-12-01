@@ -7,7 +7,7 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use polymarket_client_sdk_v2::auth::state::Authenticated;
 use polymarket_client_sdk_v2::auth::Normal;
 use polymarket_client_sdk_v2::clob::types::request::UserRewardsEarningRequest;
-use polymarket_client_sdk_v2::clob::types::response::UserRewardsEarningResponse;
+use polymarket_client_sdk_v2::clob::types::response::{OpenOrderResponse, UserRewardsEarningResponse};
 use polymarket_client_sdk_v2::clob::types::{OrderStatusType, SignatureType};
 use polymarket_client_sdk_v2::clob::{Client, Config as ClobConfig};
 use rust_decimal::Decimal;
@@ -312,14 +312,19 @@ impl Executor {
     /// call, not retried: the order check that asks runs again on the next
     /// timer tick.
     pub async fn order_gone(&self, order_id: &str) -> Result<Fate> {
+        Ok(self.look_up(order_id).await?.map_or(Fate::Gone, |o| status_fate(&o.status)))
+    }
+
+    /// GET /order, bounded: `None` when there is no such order (404).
+    async fn look_up(&self, order_id: &str) -> Result<Option<OpenOrderResponse>> {
         let looked = match tokio::time::timeout(READ_LIMIT, self.client.order(order_id)).await {
             Ok(r) => r,
             Err(_) => return Err(eyre::eyre!("looking up order {order_id} timed out after {}s", READ_LIMIT.as_secs())),
         };
         match looked {
-            Err(e) if is_not_found(&e) => Ok(Fate::Gone),
+            Err(e) if is_not_found(&e) => Ok(None),
             Err(e) => Err(eyre::eyre!("could not look up order {order_id}: {e}")),
-            Ok(o) => Ok(status_fate(&o.status)),
+            Ok(o) => Ok(Some(o)),
         }
     }
 

@@ -327,6 +327,12 @@ pub fn stop_for_fill(s: &mut AppState, config_id: &str, order_id: &str) -> Optio
     if s.cancel_failures.get(config_id).is_some_and(|(o, _)| o == order_id) {
         s.cancel_failures.remove(config_id);
     }
+    pause_leg(s, config_id, order_id)
+}
+
+/// The pause [`stop_for_fill`] makes, whatever the leg holds: once per fill
+/// (`AppState::fills_seen`), the leg paused and saved.
+fn pause_leg(s: &mut AppState, config_id: &str, order_id: &str) -> Option<FillStop> {
     if !s.fills_seen.insert(order_id.to_string()) {
         save_unsaved_fill_pause(s, config_id);
         return None;
