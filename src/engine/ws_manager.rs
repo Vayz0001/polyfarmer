@@ -142,7 +142,8 @@ pub struct AppState {
     pub early_fills: HashMap<String, crate::engine::user_feed::EarlyFill>,
     /// Path to markets.json — saved by engine-side changes (auto-pause, tick change, pause after rejections)
     pub markets_file: PathBuf,
-    /// How the dashboard writes markets.json (`storage::save_markets`).
+    /// How the dashboard, and the pause after a fill (`placer::stop_for_fill`),
+    /// write markets.json (`storage::save_markets`).
     pub markets_writer: crate::storage::MarketsWriter,
     /// Set by heartbeat after MAX_CONSECUTIVE_FAILURES failures, before it cancels.
     /// Prevents new placements until heartbeat recovers.

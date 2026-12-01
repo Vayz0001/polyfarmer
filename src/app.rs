@@ -6,7 +6,7 @@ use crate::engine::alerts::Alerter;
 use crate::engine::executor::{cancel_orders_for_tokens, shutdown_sweep, Executor, PLACE_LIMIT};
 use crate::engine::placer::{Bulk, OrderApi};
 use crate::engine::ws_manager::AppState;
-use crate::engine::{heartbeat, pairing, placer, runner, ws_manager};
+use crate::engine::{heartbeat, pairing, placer, runner, user_feed, ws_manager};
 use crate::storage::load_markets;
 use crate::types::{EnginePhase, OrderStatus, WsCommand};
 
@@ -15,6 +15,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch, Notify, RwLock};
 use tracing::{error, info, warn};
+use tracing_subscriber::filter::{filter_fn, FilterExt as _};
+use tracing_subscriber::layer::{Filter, SubscriberExt as _};
+use tracing_subscriber::registry::LookupSpan;
+use tracing_subscriber::util::SubscriberInitExt as _;
+use tracing_subscriber::{EnvFilter, Layer as _};
 
 /// Shutdown: how long placements already in flight may take to land. It covers
 /// the executor's `PLACE_LIMIT` for a POST, plus a second to handle the reply:
@@ -67,12 +72,8 @@ pub async fn run() -> Result<()> {
     // a signal that arrives while the bot is busy (signing in, the startup
     // check, spawning tasks) is latched instead of lost.
     let mut shutdown = Shutdown::listen();
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("polyfarmer=info")),
-        )
-        .init();
+    let env = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("polyfarmer=info"));
+    tracing_subscriber::registry().with(tracing_subscriber::fmt::layer().with_filter(log_filter(env))).init();
 
     info!("================================");
     info!("   Polyfarmer starting");
@@ -269,6 +270,10 @@ pub async fn run() -> Result<()> {
         stop_rx.clone(),
     );
 
+    // Our own fills, pushed by Polymarket the moment they happen.
+    let auth = user_feed::UserAuth::new(executor.client.credentials());
+    user_feed::spawn(Arc::clone(&state), Arc::clone(&executor), Arc::clone(&alerter), auth, stop_rx.clone());
+
     heartbeat::spawn(Arc::clone(&executor), Arc::clone(&alerter), Arc::clone(&state), stop_rx.clone());
 
     // markets.json needs no poll loop: everything that writes it (web handlers,
@@ -323,6 +328,17 @@ pub async fn run() -> Result<()> {
     shut_down(&state, &*executor, &alerter, &stop_tx).await;
     info!("Shutdown complete");
     Ok(())
+}
+
+/// What gets logged: `env` (`RUST_LOG`, or `polyfarmer=info` without it),
+/// except the WebSocket library below INFO, whatever `env` says: there it
+/// logs each frame it sends, payload included, and the user channel's
+/// subscription carries the API secret and passphrase.
+fn log_filter<S: tracing::Subscriber + for<'a> LookupSpan<'a>>(env: EnvFilter) -> impl Filter<S> {
+    env.and(filter_fn(|meta| {
+        let socket = meta.target().starts_with("tungstenite") || meta.target().starts_with("tokio_tungstenite");
+        !socket || *meta.level() <= tracing::Level::INFO
+    }))
 }
 
 /// The shutdown sequence once the signal is in: refuse new placements, stop
@@ -809,6 +825,49 @@ mod load_alert_tests {
             ]
         );
         assert!(super::paused_on_load(&[leg("ok", dec!(0.01))]).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod log_tests {
+    use std::sync::{Arc, Mutex};
+
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::{EnvFilter, Layer as _};
+
+    /// Collects what the logger writes.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The WebSocket library logs each frame it sends, payload included,
+    /// below INFO; the user channel's subscription carries the API secret.
+    /// Even with RUST_LOG=trace none of that is logged; the rest follows
+    /// RUST_LOG.
+    #[test]
+    fn websocket_frames_are_never_logged_whatever_rust_log_says() {
+        let out = Captured::default();
+        let writer = out.clone();
+        let layer = tracing_subscriber::fmt::layer().with_ansi(false).with_writer(move || writer.clone());
+        let logger = tracing_subscriber::registry().with(layer.with_filter(super::log_filter(EnvFilter::new("trace"))));
+        tracing::subscriber::with_default(logger, || {
+            tracing::trace!(target: "tungstenite::protocol", "Sending frame: secret-in-a-frame");
+            tracing::debug!(target: "tokio_tungstenite::compat", "debug-of-the-socket");
+            tracing::info!(target: "tungstenite::protocol", "info-of-the-socket");
+            tracing::trace!(target: "polyfarmer::engine::user_feed", "our-own-trace");
+        });
+        let logged = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+        assert!(!logged.contains("secret-in-a-frame") && !logged.contains("debug-of-the-socket"), "{logged}");
+        assert!(logged.contains("info-of-the-socket") && logged.contains("our-own-trace"), "{logged}");
     }
 }
 

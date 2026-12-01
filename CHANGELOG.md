@@ -214,6 +214,14 @@ anything may change between releases.
   says how much of other traders' money is ahead of it ("YOU · $59 ahead"; your own orders don't count). When you farm
   the other outcome too, its order shows where it rests on this book's asks ("YOUR YES @ 89.4¢", in the right bucket
   when prices are grouped).
+- **Know at once when an order fills.** Polyfarmer now listens to Polymarket's private feed of your own trades. Every
+  fill of your orders, even a partial one, pauses its leg at once (saved), sends one "Order filled" alert, and cancels
+  whatever is left of the order. A later fill of the same order, even after you resumed the leg, pauses it again
+  ("filled again"). If a trade then fails on Polymarket you are told; the leg stays paused. Before, a fill was noticed
+  only when a cancel or the 30-second order check ran into it, and a partly filled order whose rest was then cancelled
+  looked like a plain cancel, so the leg could buy again. After a reconnect, recent orders are checked, so a fill missed
+  while the feed was down still pauses its leg. Your Polymarket API credentials are sent only to Polymarket's private
+  feed, over an encrypted connection, and never logged.
 
 ## [0.1.1] - 2026-11-27
 
