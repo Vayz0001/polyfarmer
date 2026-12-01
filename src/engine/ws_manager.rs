@@ -128,6 +128,12 @@ pub struct AppState {
     /// the leg is still paused. Cleared once saved, on Resume and on Remove:
     /// one entry per leg at most.
     pub fill_pause_unsaved: HashSet<String>,
+    /// The leg each of our recent orders was placed for, by order id: a fill
+    /// the user channel reports (`engine::user_feed`) stops that leg even
+    /// after it let go of the order (its cancel was confirmed first, or a
+    /// re-peg replaced it). Kept while a leg holds the order, then for
+    /// `user_feed::ORDER_MEMORY` (`user_feed::note_order`).
+    pub order_legs: HashMap<String, crate::engine::user_feed::OrderLeg>,
     /// Path to markets.json — saved by engine-side changes (auto-pause, tick change, pause after rejections)
     pub markets_file: PathBuf,
     /// How the dashboard writes markets.json (`storage::save_markets`).
@@ -211,6 +217,7 @@ impl AppState {
             cancel_failures: HashMap::new(),
             fills_seen: HashSet::new(),
             fill_pause_unsaved: HashSet::new(),
+            order_legs: HashMap::new(),
             markets_file,
             markets_writer: Arc::new(crate::storage::save_markets),
             heartbeat_paused: false,

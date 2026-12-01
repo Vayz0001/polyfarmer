@@ -1357,6 +1357,22 @@ mod tests {
         assert_eq!(s.configs[0].tick_size, dec!(0.001), "config was already right");
     }
 
+    /// Each order a placement gets back, kept or an orphan, is remembered
+    /// with its leg: a fill the user channel reports after the leg let go of
+    /// it still stops that leg (`user_feed`).
+    #[tokio::test(start_paused = true)]
+    async fn a_placed_order_and_an_orphan_are_remembered_with_their_leg() {
+        let leg_of = |s: &AppState, order: &str| s.order_legs.get(order).map(|o| o.config_id.clone());
+        let e = env_with_book(vec![leg("a", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        assert_eq!(attempt(&e, &api, "a", dec!(0.21), Instant::now()).await, Some(Outcome::Placed));
+        assert_eq!(leg_of(&*e.state.read().await, "0xorder").as_deref(), Some("a"));
+
+        let e = env_with_book(vec![leg("a", dec!(0.01))]);
+        assert_eq!(superseded_with_the_post_out(&e, &api).await.0, Outcome::Superseded);
+        assert_eq!(leg_of(&*e.state.read().await, "0xorder").as_deref(), Some("a"), "the orphan too");
+    }
+
     #[tokio::test]
     async fn matching_ticks_place_without_any_refresh() {
         let e = env_with_book(vec![leg("a", dec!(0.01))]);

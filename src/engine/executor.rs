@@ -315,6 +315,16 @@ impl Executor {
         Ok(self.look_up(order_id).await?.map_or(Fate::Gone, |o| status_fate(&o.status)))
     }
 
+    /// Whether any of order `order_id` has matched, by GET /order: MATCHED,
+    /// or some of it matched (`size_matched`), which shows a partial fill
+    /// while the rest still rests or after it was cancelled, where
+    /// [`Executor::order_gone`] says only resting or cancelled. `false` for
+    /// no such order (404). One call, not retried.
+    pub async fn order_matched(&self, order_id: &str) -> Result<bool> {
+        let order = self.look_up(order_id).await?;
+        Ok(order.is_some_and(|o| o.size_matched > Decimal::ZERO || status_fate(&o.status) == Fate::Filled))
+    }
+
     /// GET /order, bounded: `None` when there is no such order (404).
     async fn look_up(&self, order_id: &str) -> Result<Option<OpenOrderResponse>> {
         let looked = match tokio::time::timeout(READ_LIMIT, self.client.order(order_id)).await {

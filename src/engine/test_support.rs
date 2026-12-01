@@ -15,6 +15,7 @@ use tokio::sync::RwLock;
 
 use crate::engine::alerts::Alerter;
 use crate::engine::placer::{aligned, Bulk, Fate, OrderApi};
+use crate::engine::user_feed::FillLookup;
 use crate::engine::ws_manager::AppState;
 use crate::storage::save_markets;
 use crate::types::{MarketConfig, OrderStatus};
@@ -95,6 +96,9 @@ pub(crate) struct Fake {
     /// one with `not_canceled: {id: "order already matched"}`, and GET
     /// /order with status MATCHED.
     pub(crate) filled: Mutex<Vec<String>>,
+    /// Orders part of which filled, the rest still resting: a lookup for any
+    /// fill (`FillLookup::matched`) finds them matched, like a filled one.
+    pub(crate) partly_filled: Mutex<Vec<String>>,
 }
 
 impl Fake {
@@ -126,6 +130,7 @@ impl Fake {
             lookups: Mutex::new(VecDeque::new()),
             lookup_gate: Mutex::new(None),
             filled: Mutex::new(Vec::new()),
+            partly_filled: Mutex::new(Vec::new()),
         })
     }
     pub(crate) fn script(&self, r: std::result::Result<(), &str>) {
@@ -315,6 +320,14 @@ impl OrderApi for Fake {
         }
         self.bulk_cancelled.lock().unwrap().extend(order_ids.iter().cloned());
         Ok(Bulk { open: still, filled })
+    }
+}
+
+/// Records the lookup in `looked_up`.
+impl FillLookup for Fake {
+    async fn matched(&self, o: &str) -> Result<bool> {
+        self.looked_up.lock().unwrap().push(o.to_string());
+        Ok(self.has_filled(o) || self.partly_filled.lock().unwrap().iter().any(|id| id == o))
     }
 }
 
