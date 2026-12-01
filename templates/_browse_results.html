@@ -37,7 +37,7 @@
     {% endif %}
     {% if has_more %}
     <tr id="browse-more"><td colspan="8" class="right" style="text-align:center">
-      <button class="btn sm" hx-get="/markets/browse/results?q={{ q|urlencode }}&sort={{ sort }}&dir={{ dir }}&cursor={{ next_cursor|urlencode }}"
+      <button class="btn sm" hx-get="{{ next_page_url|safe }}"
               hx-target="#browse-more" hx-swap="outerHTML">Load more</button>
     </td></tr>
     {% endif %}

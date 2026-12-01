@@ -1011,6 +1011,41 @@ impl BrowseParams {
     }
 }
 
+/// Build the htmx URL for the browse "Load more" pagination button. Carries
+/// the active `sort` (Polymarket's `order_by`) and `dir` (`position`) forward
+/// alongside the search text and next-page cursor — without this, paging
+/// resets the sort column to the default and the next page comes back in a
+/// different order than the one the user picked.
+///
+/// Values are percent-encoded inline (no extra crate) so a search containing
+/// spaces, `&`, or `=` can't break the query string, and a base64 cursor's
+/// `=`/`+`/`/` survive intact.
+fn browse_next_page_url(q: &str, sort: &str, dir: &str, cursor: &str) -> String {
+    format!(
+        "/markets/browse/results?q={}&sort={}&dir={}&cursor={}",
+        encode_query_value(q),
+        encode_query_value(sort),
+        encode_query_value(dir),
+        encode_query_value(cursor),
+    )
+}
+
+/// Minimal percent-encoder for one query-string value: RFC 3986 unreserved
+/// characters (alphanumerics and `-_.~`) pass through, every other byte is
+/// `%XX`. Matches askama's `urlencode` filter closely enough for the
+/// constrained inputs here (sort ∈ BROWSE_SORTS, dir ∈ {ASC, DESC},
+/// cursor is base64, q is bounded free text up to `input::MAX_SEARCH_LEN`).
+fn encode_query_value(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
 #[derive(Template)]
 #[template(path = "browse_markets.html")]
 struct BrowsePageTemplate {
@@ -1052,10 +1087,10 @@ pub struct BrowseRow {
 struct BrowseResultsTemplate {
     rows: Vec<BrowseRow>,
     has_more: bool,
-    next_cursor: String,
-    q: String,
-    sort: String,
-    dir: String,
+    /// Pre-built `/markets/browse/results?…` URL for the "Load more" button.
+    /// Includes the active `sort`/`dir` so paging preserves the sort column
+    /// (Polymarket's `order_by`/`position`) instead of resetting to default.
+    next_page_url: String,
     error: Option<String>,
     append: bool,
 }
@@ -1106,13 +1141,16 @@ pub async fn browse_results(State(state): State<WebState>, Query(params): Query<
         Err(_) => (Vec::new(), false, String::new(), Some("Request timed out — try again.".to_string())),
     };
 
+    // The "Load more" URL carries the active sort/dir forward so paging
+    // preserves the sort column instead of resetting to the default.
+    let sort = params.sort_or_default();
+    let dir = params.dir_or_default();
+    let next_page_url = browse_next_page_url(&params.q(), &sort, &dir, &next_cursor);
+
     render(&BrowseResultsTemplate {
         rows,
         has_more,
-        next_cursor,
-        q: params.q(),
-        sort: params.sort_or_default(),
-        dir: params.dir_or_default(),
+        next_page_url,
         error,
         append: params.cursor().is_some(),
     })
@@ -1609,5 +1647,70 @@ mod tests {
     fn event_urls() {
         assert_eq!(poly_event_url("ev", "mk"), "https://polymarket.com/event/ev/mk");
         assert_eq!(poly_event_url("mk", "mk"), "https://polymarket.com/event/mk");
+    }
+
+    #[test]
+    fn browse_next_page_url_carries_sort_and_dir_forward() {
+        // A non-default sort and direction survive into the next-page URL —
+        // paging must not reset the active sort column to the default.
+        let url = browse_next_page_url("elections", "spread", "ASC", "LTE=");
+        assert!(url.starts_with("/markets/browse/results?"), "path prefix: {url}");
+        assert!(url.contains("q=elections"), "q preserved: {url}");
+        assert!(url.contains("sort=spread"), "sort preserved: {url}");
+        assert!(url.contains("dir=ASC"), "dir preserved: {url}");
+        // Base64 cursors end with `=` which must be percent-encoded so it
+        // can't terminate the value early (`LTE=` → `LTE%3D`).
+        assert!(url.contains("cursor=LTE%3D"), "cursor encoded: {url}");
+
+        // Default sort/dir round-trip too.
+        let url = browse_next_page_url("", "rate_per_day", "DESC", "abc");
+        assert!(url.contains("sort=rate_per_day"), "{url}");
+        assert!(url.contains("dir=DESC"), "{url}");
+        assert!(url.contains("cursor=abc"), "{url}");
+
+        // A search containing spaces, `&`, and `=` is encoded so it can't
+        // inject extra query params or break the query string.
+        let url = browse_next_page_url("trump & harris=2024", "volume_24hr", "DESC", "");
+        assert!(url.contains("q=trump%20%26%20harris%3D2024"), "q encoded: {url}");
+        assert!(url.contains("sort=volume_24hr"), "{url}");
+        assert!(url.contains("dir=DESC"), "{url}");
+        // Empty cursor still appears as `cursor=` so the param order is stable.
+        assert!(url.contains("cursor="), "{url}");
+    }
+
+    #[test]
+    fn browse_params_preserve_sort_dir_and_cursor() {
+        // Paging through browse must carry the active sort/dir forward — the
+        // "Load more" URL is built from these resolved values, so a non-default
+        // sort survives into the next page request.
+        let params = BrowseParams {
+            q: "elections".into(),
+            sort: Some("spread".into()),
+            dir: Some("ASC".into()),
+            cursor: Some("LTE=".into()),
+        };
+        assert_eq!(params.sort_or_default(), "spread");
+        assert_eq!(params.dir_or_default(), "ASC");
+        assert_eq!(params.cursor(), Some("LTE=".to_string()));
+        assert_eq!(params.q(), "elections");
+
+        // Defaults apply when sort/dir are absent (first page load with no
+        // query string).
+        let default = BrowseParams::default();
+        assert_eq!(default.sort_or_default(), "rate_per_day");
+        assert_eq!(default.dir_or_default(), "DESC");
+        assert_eq!(default.cursor(), None);
+
+        // Unknown sort/dir values fall back to the default rather than being
+        // forwarded upstream (regression guard for the SQL-injection-style
+        // case already covered in tests/web.rs).
+        let bad = BrowseParams {
+            q: String::new(),
+            sort: Some("'; DROP TABLE".into()),
+            dir: Some("sideways".into()),
+            cursor: None,
+        };
+        assert_eq!(bad.sort_or_default(), "rate_per_day");
+        assert_eq!(bad.dir_or_default(), "DESC");
     }
 }
