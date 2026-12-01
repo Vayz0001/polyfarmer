@@ -129,8 +129,7 @@ pub fn decide(s: &mut AppState, select: impl Fn(&MarketConfig) -> bool, now: Ins
             continue;
         };
         let status = s.order_status.get(&c.id).cloned().unwrap_or_default();
-        let own = own_orders(s, &c.token_id);
-        let raw = match quoter::evaluate(c, book, &status, &own) {
+        let raw = match evaluate_leg(s, c, book, &status) {
             // A placement called off for a pause or an expiry
             // (`AppState::cancel_on_landing`) has had it carried out: it holds
             // until its BUY is answered, like a cancel in flight, rather than
@@ -169,6 +168,13 @@ pub fn decide(s: &mut AppState, select: impl Fn(&MarketConfig) -> bool, now: Ins
         out.push(Decision { config_id: id, action, token_id: token, tick_size: tick });
     }
     out
+}
+
+/// `c`'s own decision for `status`, from `book` and our own orders on its
+/// token. Every evaluation of a leg here goes through it, so [`decide`], the
+/// partner probes and [`place_stands`] agree.
+fn evaluate_leg(s: &AppState, c: &MarketConfig, book: &TokenBook, status: &OrderStatus) -> QuoteAction {
+    quoter::evaluate(c, book, status, &own_orders(s, &c.token_id))
 }
 
 /// The ids of the orders a leg holds: live, or being cancelled.
@@ -271,10 +277,9 @@ fn could_place(s: &AppState, p: &MarketConfig, now: Instant) -> bool {
         && !s.place_retry_at.get(&p.id).is_some_and(|at| now < *at)
         && !held_back(s, &p.id, now)
         && !overdue(s, &p.id, now)
-        && s.books.get(&p.token_id).is_some_and(|b| {
-            let own = own_orders(s, &p.token_id);
-            matches!(quoter::evaluate(p, b, &OrderStatus::Idle, &own), QuoteAction::Place { .. })
-        })
+        && s.books
+            .get(&p.token_id)
+            .is_some_and(|b| matches!(evaluate_leg(s, p, b, &OrderStatus::Idle), QuoteAction::Place { .. }))
 }
 
 fn backoff(pulls: u32) -> Duration {
@@ -320,8 +325,7 @@ fn stays_up(s: &AppState, p: &MarketConfig, status: &OrderStatus, now: Instant) 
 /// gone already after a bulk cancel with no answer. It doesn't count.
 fn keeps_its_order(s: &AppState, p: &MarketConfig, status: &OrderStatus) -> bool {
     s.books.get(&p.token_id).is_some_and(|b| {
-        let own = own_orders(s, &p.token_id);
-        !matches!(quoter::evaluate(p, b, status, &own), QuoteAction::Cancel { .. } | QuoteAction::Deactivate { .. })
+        !matches!(evaluate_leg(s, p, b, status), QuoteAction::Cancel { .. } | QuoteAction::Deactivate { .. })
     })
 }
 
@@ -383,8 +387,7 @@ pub fn place_stands(s: &AppState, config_id: &str, price: Decimal, now: Instant)
     let Some(c) = s.configs.iter().find(|c| c.id == config_id) else { return false };
     let Some(book) = s.books.get(&c.token_id) else { return false };
     let status = s.order_status.get(config_id).cloned().unwrap_or_default();
-    quoter::evaluate(c, book, &status, &own_orders(s, &c.token_id)) == QuoteAction::Place { price }
-        && admits_place(s, c, now)
+    evaluate_leg(s, c, book, &status) == QuoteAction::Place { price } && admits_place(s, c, now)
 }
 
 /// What [`gate`] does with an Idle leg's Place, without recording anything:
