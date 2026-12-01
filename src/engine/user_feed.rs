@@ -191,6 +191,21 @@ struct Feed<A> {
     alerter: Arc<Alerter>,
 }
 
+impl<A> Clone for Feed<A> {
+    fn clone(&self) -> Self {
+        Self { api: Arc::clone(&self.api), state: Arc::clone(&self.state), alerter: Arc::clone(&self.alerter) }
+    }
+}
+
+/// A task aborted when this is dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Connect, and reconnect after each drop with a growing delay, until `stop`.
 async fn run<A: OrderApi + FillLookup>(url: String, feed: Feed<A>, auth: UserAuth, mut stop: watch::Receiver<bool>) {
     let mut delay = None;
@@ -227,7 +242,10 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
 }
 
 /// One connection: subscribe, look our recent orders up while handling
-/// events, until it drops (`Err` says why) or `stop` turns true.
+/// events, until it drops (`Err` says why) or `stop` turns true. The
+/// lookups run on their own task, ended with the connection: they wait for
+/// the state lock, and a waiter this task stopped polling while it handles
+/// an event (which waits for that lock too) would hold it for good.
 async fn session<A: OrderApi + FillLookup>(
     url: &str,
     feed: &Feed<A>,
@@ -242,14 +260,14 @@ async fn session<A: OrderApi + FillLookup>(
     let (mut write, mut read) = ws.split();
     send(&mut write, auth.subscription()).await?;
     info!("User channel connected (every market of the account)");
-    let resync = feed.resync();
-    tokio::pin!(resync);
-    let mut resynced = false;
+    let _lookups = AbortOnDrop(tokio::spawn({
+        let feed = feed.clone();
+        async move { feed.resync().await }
+    }));
     let mut last_heard = Instant::now();
     let mut ping = tokio::time::interval(PING_INTERVAL);
     loop {
         tokio::select! {
-            () = &mut resync, if !resynced => resynced = true,
             msg = read.next() => {
                 last_heard = Instant::now();
                 match msg {
@@ -296,12 +314,12 @@ impl<A: OrderApi + FillLookup> Feed<A> {
         }
     }
 
-    /// Order `order_id` matched in `trades`: stop the leg that placed it
-    /// ([`placer::pause_for_match`]), and take down what is left of an order
-    /// it still held live ([`placer::cancel_deactivated`], on its own task).
-    /// An order no leg placed may be one whose placement hasn't answered
-    /// yet: its fill is kept a moment ([`hold_early_fill`]), under the same
-    /// lock a placement records the order under.
+    /// Order `order_id` matched in `trades`: stop the leg that placed it,
+    /// and take down what is left of an order it still held live
+    /// ([`placer::pause_for_match`]). An order no leg placed may be one
+    /// whose placement hasn't answered yet: its fill is kept a moment
+    /// ([`hold_early_fill`]), under the same lock a placement records the
+    /// order under.
     async fn on_match(&self, order_id: String, trades: Vec<String>) {
         let leg = {
             let mut s = self.state.write().await;
@@ -315,10 +333,7 @@ impl<A: OrderApi + FillLookup> Feed<A> {
             debug!("User channel: order {order_id} matched, and no leg placed it (yet)");
             return;
         };
-        if placer::pause_for_match(&self.state, &self.alerter, &leg, &order_id, trades).await {
-            let (api, state, alerter) = (Arc::clone(&self.api), Arc::clone(&self.state), Arc::clone(&self.alerter));
-            tokio::spawn(async move { placer::cancel_deactivated(&*api, &state, &alerter, &leg, &order_id).await });
-        }
+        placer::pause_for_match(&self.api, &self.state, &self.alerter, &leg, &order_id, trades).await;
     }
 
     /// Trade `trade` of order `order_id` failed on Polymarket: it bought

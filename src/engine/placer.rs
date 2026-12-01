@@ -490,29 +490,35 @@ pub async fn pause_for_fill(state: &RwLock<AppState>, alerter: &Alerter, config_
 /// of it may still rest. Each trade not recorded yet is a fill, and stops
 /// the leg as any fill does (paused, saved, one alert per fill: even a leg
 /// resumed after an earlier fill of the same order), but the order stays
-/// tracked: one the leg still holds live is claimed for cancelling, and
-/// `true` tells the caller to take it down ([`cancel_deactivated`]: the leg
-/// is freed once Polymarket confirms it off the book, the timer retries a
-/// cancel left unconfirmed). A newer order the leg holds is left to the
-/// paused leg's next decision, as after any fill.
-pub async fn pause_for_match(
-    state: &RwLock<AppState>,
-    alerter: &Alerter,
+/// tracked: one the leg still holds live is claimed for cancelling and
+/// taken down on its own task ([`cancel_deactivated`]: the leg is freed
+/// once Polymarket confirms it off the book, the timer retries a cancel
+/// left unconfirmed). That cancel goes out before markets.json is written,
+/// so a slow disk never holds up pulling a resting order; the claim and the
+/// pause are made under the same lock. A newer order the leg holds is left
+/// to the paused leg's next decision, as after any fill.
+pub async fn pause_for_match<A: OrderApi>(
+    api: &Arc<A>,
+    state: &Arc<RwLock<AppState>>,
+    alerter: &Arc<Alerter>,
     config_id: &str,
     order_id: &str,
     trades: Vec<String>,
-) -> bool {
-    let (stop, claimed) = {
+) {
+    let stop = {
         let mut s = state.write().await;
         let live = matches!(s.order_status.get(config_id),
             Some(OrderStatus::Live { order_id: o, .. }) if o == order_id);
-        let claimed = live && begin_cancel(&mut s, config_id, order_id);
-        (pause_leg(&mut s, config_id, order_id, &Fill::Trades(trades)), claimed)
+        if live && begin_cancel(&mut s, config_id, order_id) {
+            let (api, state, alerter) = (Arc::clone(api), Arc::clone(state), Arc::clone(alerter));
+            let (leg, order) = (config_id.to_string(), order_id.to_string());
+            tokio::spawn(async move { cancel_deactivated(&*api, &state, &alerter, &leg, &order).await });
+        }
+        pause_leg(&mut s, config_id, order_id, &Fill::Trades(trades))
     };
     if let Some(stop) = stop {
         report_fill(alerter, order_id, stop);
     }
-    claimed
 }
 
 /// [`pause_for_fill`] for each order of `filled` (a bulk cancel's fills), on

@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch, Notify, RwLock};
 use tracing::{error, info, warn};
+use tracing_subscriber::filter::{filter_fn, FilterExt as _};
 use tracing_subscriber::layer::{Filter, SubscriberExt as _};
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt as _;
@@ -329,9 +330,15 @@ pub async fn run() -> Result<()> {
     Ok(())
 }
 
-/// What gets logged: `env` (`RUST_LOG`, or `polyfarmer=info` without it).
+/// What gets logged: `env` (`RUST_LOG`, or `polyfarmer=info` without it),
+/// except the WebSocket library below INFO, whatever `env` says: there it
+/// logs each frame it sends, payload included, and the user channel's
+/// subscription carries the API secret and passphrase.
 fn log_filter<S: tracing::Subscriber + for<'a> LookupSpan<'a>>(env: EnvFilter) -> impl Filter<S> {
-    env
+    env.and(filter_fn(|meta| {
+        let socket = meta.target().starts_with("tungstenite") || meta.target().starts_with("tokio_tungstenite");
+        !socket || *meta.level() <= tracing::Level::INFO
+    }))
 }
 
 /// The shutdown sequence once the signal is in: refuse new placements, stop
