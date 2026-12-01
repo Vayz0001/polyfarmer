@@ -16,12 +16,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use eyre::Result;
-use futures_util::StreamExt;
+use futures_util::{Sink, SinkExt, StreamExt};
+use polymarket_client_sdk_v2::auth::{Credentials, ExposeSecret, SecretString};
 use rust_decimal::Decimal;
 use serde::Deserialize;
-use serde_json::Value;
-use tokio::sync::RwLock;
+use serde_json::{json, Value};
+use tokio::sync::{watch, RwLock};
 use tokio::time::Instant;
+use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tracing::{debug, info, warn};
 
 use crate::engine::alerts::Alerter;
@@ -40,6 +42,24 @@ pub const EARLY_FILL_KEEP: Duration = Duration::from_secs(60);
 pub const EARLY_FILL_LIMIT: usize = 256;
 /// Order lookups after a (re)connect run this many at a time.
 const LOOKUPS_AT_ONCE: usize = 4;
+
+/// The API credentials the user channel signs in with: the executor's own.
+/// Never logged.
+pub struct UserAuth {
+    key: String,
+    secret: SecretString,
+    passphrase: SecretString,
+}
+
+impl UserAuth {
+    pub fn new(credentials: &Credentials) -> Self {
+        Self {
+            key: credentials.key().to_string(),
+            secret: credentials.secret().clone(),
+            passphrase: credentials.passphrase().clone(),
+        }
+    }
+}
 
 /// An order lookup for its fills, as [`Feed::resync`] makes it.
 pub trait FillLookup: Send + Sync + 'static {
@@ -133,6 +153,9 @@ pub struct Feed<A> {
     state: Arc<RwLock<AppState>>,
     alerter: Arc<Alerter>,
 }
+
+/// Not connecting yet.
+async fn run<A: OrderApi + FillLookup>(_url: String, _feed: Feed<A>, _auth: UserAuth, _stop: watch::Receiver<bool>) {}
 
 impl<A: OrderApi + FillLookup> Feed<A> {
     /// One message from the channel: stop the leg of each fill it reports,
@@ -317,7 +340,6 @@ mod tests {
     use crate::engine::ws_manager::PlacedOrder;
     use crate::types::OrderStatus;
     use rust_decimal_macros::dec;
-    use serde_json::json;
 
     fn feed(e: &Env, api: &Arc<Fake>) -> Feed<Fake> {
         Feed { api: Arc::clone(api), state: Arc::clone(&e.state), alerter: Arc::clone(&e.alerter) }
@@ -655,5 +677,69 @@ mod tests {
         tokio::time::advance(Duration::from_secs(1)).await;
         live(&e, "a", "0x5").await;
         assert_eq!(remembered().await, vec!["0x2", "0x3", "0x4", "0x5"]);
+    }
+
+    /// The text of the next message the client sends, past its PINGs.
+    async fn next_text<S>(ws: &mut S) -> String
+    where
+        S: futures_util::Stream<Item = std::result::Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+    {
+        loop {
+            if let Message::Text(t) = ws.next().await.unwrap().unwrap() {
+                if t.as_str() != "PING" {
+                    return t.to_string();
+                }
+            }
+        }
+    }
+
+    /// The next connection the task makes to the stand-in, within 5 s.
+    async fn accept(server: &tokio::net::TcpListener) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
+        let (tcp, _) = tokio::time::timeout(Duration::from_secs(5), server.accept()).await.unwrap().unwrap();
+        tokio_tungstenite::accept_async(tcp).await.unwrap()
+    }
+
+    async fn until_paused(e: &Env, id: &str) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !is_paused(e, id).await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    /// The whole task against a local stand-in for Polymarket: it subscribes
+    /// to the whole account with the executor's credentials, a pushed fill
+    /// stops its leg, a dropped connection is reconnected and the orders
+    /// looked up (a fill missed meanwhile stops its leg), and the stop ends it.
+    #[tokio::test]
+    async fn the_channel_subscribes_reconnects_looks_up_and_stops() {
+        let (e, api) = (env(vec![leg("a", dec!(0.01)), leg("b", dec!(0.01))]), Fake::new(dec!(0.01), dec!(0.01)));
+        live(&e, "a", "0xa").await;
+        live(&e, "b", "0xb").await;
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", server.local_addr().unwrap());
+        let creds = Credentials::new(polymarket_client_sdk_v2::auth::Uuid::nil(), "x".into(), "y".into());
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let task = tokio::spawn(run(url, feed(&e, &api), UserAuth::new(&creds), stop_rx));
+
+        let mut ws = accept(&server).await;
+        let sub: Value = serde_json::from_str(&next_text(&mut ws).await).unwrap();
+        assert_eq!((sub["type"].as_str(), sub["markets"].as_array().map(Vec::len)), (Some("user"), Some(0)));
+        assert_eq!(sub["auth"]["apiKey"], creds.key().to_string());
+        assert_eq!((sub["auth"]["secret"].as_str(), sub["auth"]["passphrase"].as_str()), (Some("x"), Some("y")));
+        ws.send(Message::Text(trade("MATCHED", "0xa").into())).await.unwrap();
+        until_paused(&e, "a").await;
+
+        api.partly_filled.lock().unwrap().push("0xb".into());
+        drop(ws);
+        let mut ws = accept(&server).await;
+        assert!(next_text(&mut ws).await.contains("\"user\""), "subscribed again");
+        until_paused(&e, "b").await;
+
+        stop_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
+        assert_eq!(alerts(&e).matches("Order filled").count(), 2);
     }
 }
