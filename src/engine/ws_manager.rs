@@ -119,10 +119,11 @@ pub struct AppState {
     /// Unconfirmed cancel retries per leg: (order id, failed tries). The count
     /// restarts whenever the leg is cancelling a different order.
     pub cancel_failures: HashMap<String, (String, u32)>,
-    /// Orders found filled whose leg was stopped for it (`placer::pause_for_fill`):
-    /// each fill pauses its leg and is reported once, however many paths learn
-    /// of it. One id per fill, kept for the life of the process.
-    pub fills_seen: HashSet<String>,
+    /// The fills recorded for each of our orders that filled, by order id
+    /// (`placer::OrderFills`): each fill pauses its leg and is reported once,
+    /// however many paths learn of it, and a later fill of the same order
+    /// pauses it again. Kept for the life of the process.
+    pub fills_seen: HashMap<String, placer::OrderFills>,
     /// Legs paused for a fill whose pause couldn't be saved: the save is
     /// retried when a fill is learned again (`placer::stop_for_fill`), while
     /// the leg is still paused. Cleared once saved, on Resume and on Remove:
@@ -134,6 +135,11 @@ pub struct AppState {
     /// re-peg replaced it). Kept while a leg holds the order, then for
     /// `user_feed::ORDER_MEMORY` (`user_feed::note_order`).
     pub order_legs: HashMap<String, crate::engine::user_feed::OrderLeg>,
+    /// Fills the user channel reported for order ids no leg had recorded yet
+    /// (an order filled before its placement's reply): applied when the
+    /// placement records the id (`user_feed::note_order`). Kept for
+    /// `user_feed::EARLY_FILL_KEEP`, at most `user_feed::EARLY_FILL_LIMIT`.
+    pub early_fills: HashMap<String, crate::engine::user_feed::EarlyFill>,
     /// Path to markets.json — saved by engine-side changes (auto-pause, tick change, pause after rejections)
     pub markets_file: PathBuf,
     /// How the dashboard writes markets.json (`storage::save_markets`).
@@ -215,9 +221,10 @@ impl AppState {
             placing_usd: HashMap::new(),
             next_attempt: 0,
             cancel_failures: HashMap::new(),
-            fills_seen: HashSet::new(),
+            fills_seen: HashMap::new(),
             fill_pause_unsaved: HashSet::new(),
             order_legs: HashMap::new(),
+            early_fills: HashMap::new(),
             markets_file,
             markets_writer: Arc::new(crate::storage::save_markets),
             heartbeat_paused: false,

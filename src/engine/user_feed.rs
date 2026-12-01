@@ -1,12 +1,15 @@
 //! Fills of our orders as Polymarket's user channel reports them (the
 //! account's trade and order events), and the order lookups that stand in
-//! for events missed while that channel was down ([`Feed::resync`]). A trade
-//! or order update that shows one of our orders matched, in part or in full,
-//! stops the leg that placed it ([`placer::pause_for_match`]): paused and
-//! saved, one alert, and what is left of the order taken down. An order no
-//! leg placed is only logged. The cancel and order-check paths that learned
-//! of fills before are unchanged: whichever path learns of a fill first
-//! stops the leg, the others change nothing (`AppState::fills_seen`).
+//! for events missed while that channel was down ([`Feed::resync`]). Each
+//! fill of one of our orders (a trade not seen yet) stops the leg that
+//! placed it ([`placer::pause_for_match`]): paused and saved, one alert per
+//! fill, and what is left of the order taken down. A fill reported before
+//! the placement's reply gave us the order's id is kept a moment and
+//! applied when the placement records it ([`note_order`]). Any other order
+//! is only logged. A trade that fails after its fill was told is told too.
+//! The cancel and order-check paths that learned of fills before are
+//! unchanged: whichever path learns of a fill first stops the leg, the
+//! others change nothing (`AppState::fills_seen`).
 
 use std::future::Future;
 use std::sync::Arc;
@@ -29,18 +32,36 @@ use crate::engine::ws_manager::AppState;
 /// How long an order no leg holds any more stays remembered with its leg
 /// (`AppState::order_legs`).
 pub const ORDER_MEMORY: Duration = Duration::from_secs(600);
+/// How long a fill reported for an order id no leg has recorded is kept
+/// (`AppState::early_fills`): a placement's reply comes well within it.
+pub const EARLY_FILL_KEEP: Duration = Duration::from_secs(60);
+/// Most such fills kept at once: every trade also names the other side's
+/// orders, which are never ours.
+pub const EARLY_FILL_LIMIT: usize = 256;
 /// Order lookups after a (re)connect run this many at a time.
 const LOOKUPS_AT_ONCE: usize = 4;
 
-/// An order lookup for any fill, as [`Feed::resync`] makes it.
+/// An order lookup for its fills, as [`Feed::resync`] makes it.
 pub trait FillLookup: Send + Sync + 'static {
-    /// Whether any of the order has matched (`Executor::order_matched`).
-    fn matched(&self, order_id: &str) -> impl Future<Output = Result<bool>> + Send;
+    /// The trades that filled the order so far, `None` while nothing of it
+    /// matched ([`trade_keys`]).
+    fn fills(&self, order_id: &str) -> impl Future<Output = Result<Option<Vec<String>>>> + Send;
 }
 
 impl FillLookup for Executor {
-    fn matched(&self, order_id: &str) -> impl Future<Output = Result<bool>> + Send {
-        self.order_matched(order_id)
+    async fn fills(&self, order_id: &str) -> Result<Option<Vec<String>>> {
+        Ok(self.order_fills(order_id).await?.map(|(trades, matched)| trade_keys(trades, matched)))
+    }
+}
+
+/// The trades that filled an order, as a report names them, or, when it
+/// names none, one key for the amount matched so far: a larger amount
+/// later is a new fill.
+fn trade_keys(trades: Vec<String>, matched: Decimal) -> Vec<String> {
+    if trades.is_empty() {
+        vec![format!("{} matched", matched.normalize())]
+    } else {
+        trades
     }
 }
 
@@ -52,11 +73,20 @@ pub struct OrderLeg {
     pub released_at: Option<Instant>,
 }
 
+/// A fill reported for an order id no leg has recorded yet (`AppState::early_fills`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EarlyFill {
+    trades: Vec<String>,
+    at: Instant,
+}
+
 /// Leg `config_id` placed order `order_id`: remember it, and forget the
 /// orders no leg has held for [`ORDER_MEMORY`]. Placements are the only
 /// thing that adds one, so the memory holds the orders held and those let
-/// go of within about that time, no more.
-pub fn note_order(s: &mut AppState, order_id: &str, config_id: &str, now: Instant) {
+/// go of within about that time, no more. Returns the trades of a fill
+/// reported for this order before now ([`hold_early_fill`]), for the
+/// placement to stop the leg for.
+pub fn note_order(s: &mut AppState, order_id: &str, config_id: &str, now: Instant) -> Option<Vec<String>> {
     let held = s.order_owners();
     s.order_legs.retain(|id, leg| {
         if held.contains_key(id) {
@@ -66,6 +96,35 @@ pub fn note_order(s: &mut AppState, order_id: &str, config_id: &str, now: Instan
         now.saturating_duration_since(*leg.released_at.get_or_insert(now)) < ORDER_MEMORY
     });
     s.order_legs.insert(order_id.to_string(), OrderLeg { config_id: config_id.to_string(), released_at: None });
+    let early = s.early_fills.remove(order_id)?;
+    (now.saturating_duration_since(early.at) < EARLY_FILL_KEEP).then_some(early.trades)
+}
+
+/// A fill of order `order_id`, which no leg has recorded: keep it for
+/// [`EARLY_FILL_KEEP`], in case a placement's reply is about to record it.
+/// Expired ones go first; past [`EARLY_FILL_LIMIT`] the oldest goes.
+fn hold_early_fill(s: &mut AppState, order_id: &str, trades: Vec<String>, now: Instant) {
+    s.early_fills.retain(|_, f| now.saturating_duration_since(f.at) < EARLY_FILL_KEEP);
+    if let Some(held) = s.early_fills.get_mut(order_id) {
+        for t in trades {
+            if !held.trades.contains(&t) {
+                held.trades.push(t);
+            }
+        }
+        return;
+    }
+    if s.early_fills.len() >= EARLY_FILL_LIMIT {
+        let oldest = s.early_fills.iter().min_by_key(|(_, f)| f.at).map(|(id, _)| id.clone());
+        if let Some(oldest) = oldest {
+            s.early_fills.remove(&oldest);
+        }
+    }
+    s.early_fills.insert(order_id.to_string(), EarlyFill { trades, at: now });
+}
+
+/// The leg that holds order `order_id` now, or placed it.
+fn owner(s: &AppState, order_id: &str) -> Option<String> {
+    s.order_owners().remove(order_id).or_else(|| s.order_legs.get(order_id).map(|o| o.config_id.clone()))
 }
 
 /// What handling the channel's events needs.
@@ -76,54 +135,82 @@ pub struct Feed<A> {
 }
 
 impl<A: OrderApi + FillLookup> Feed<A> {
-    /// One message from the channel: stop the leg of each order it shows matched.
+    /// One message from the channel: stop the leg of each fill it reports,
+    /// and tell the owner of each fill told before whose trade failed.
     pub async fn handle(&self, text: &str) {
-        for order_id in matched_orders(text) {
-            self.on_match(order_id).await;
+        for report in reports(text) {
+            match report {
+                Report::Matched { order_id, trades } => self.on_match(order_id, trades).await,
+                Report::Failed { order_id, trade } => self.on_failed(&order_id, &trade).await,
+            }
         }
     }
 
-    /// Order `order_id` matched: stop the leg that placed it
+    /// Order `order_id` matched in `trades`: stop the leg that placed it
     /// ([`placer::pause_for_match`]), and take down what is left of an order
     /// it still held live ([`placer::cancel_deactivated`], on its own task).
-    /// An order no leg placed (the other side of our trade, one placed by
-    /// hand) is only logged.
-    async fn on_match(&self, order_id: String) {
+    /// An order no leg placed may be one whose placement hasn't answered
+    /// yet: its fill is kept a moment ([`hold_early_fill`]), under the same
+    /// lock a placement records the order under.
+    async fn on_match(&self, order_id: String, trades: Vec<String>) {
         let leg = {
-            let s = self.state.read().await;
-            s.order_owners().remove(&order_id).or_else(|| s.order_legs.get(&order_id).map(|o| o.config_id.clone()))
+            let mut s = self.state.write().await;
+            let leg = owner(&s, &order_id);
+            if leg.is_none() {
+                hold_early_fill(&mut s, &order_id, trades.clone(), Instant::now());
+            }
+            leg
         };
         let Some(leg) = leg else {
-            debug!("User channel: order {order_id} matched, and no leg placed it");
+            debug!("User channel: order {order_id} matched, and no leg placed it (yet)");
             return;
         };
-        if placer::pause_for_match(&self.state, &self.alerter, &leg, &order_id).await {
+        if placer::pause_for_match(&self.state, &self.alerter, &leg, &order_id, trades).await {
             let (api, state, alerter) = (Arc::clone(&self.api), Arc::clone(&self.state), Arc::clone(&self.alerter));
             tokio::spawn(async move { placer::cancel_deactivated(&*api, &state, &alerter, &leg, &order_id).await });
         }
     }
 
-    /// Look up each order placed recently (`AppState::order_legs`) not yet
-    /// known filled, a few at a time and off the state lock, and stop the
-    /// leg of each found matched: Polymarket doesn't replay a fill that
-    /// happened while the channel was down. A failed lookup is logged; the
-    /// next (re)connect asks again, and the cancel and order-check paths
-    /// still learn of a fill on their own.
+    /// Trade `trade` of order `order_id` failed on Polymarket: it bought
+    /// nothing. If its fill was told (it stopped a leg), tell the owner too;
+    /// the leg stays paused, as a fill told is never taken back.
+    async fn on_failed(&self, order_id: &str, trade: &str) {
+        let label = {
+            let s = self.state.read().await;
+            let told = s.fills_seen.get(order_id).is_some_and(|f| f.has_trade(trade));
+            let leg = owner(&s, order_id).filter(|_| told);
+            leg.and_then(|leg| s.configs.iter().find(|c| c.id == leg).map(|c| c.label.clone()))
+        };
+        if let Some(label) = label {
+            self.alerter.info(format!(
+                "Trade failed · {label}\nA fill told for order {order_id} failed on Polymarket and bought nothing. \
+                 The leg stays paused: resume it when ready."
+            ));
+        }
+    }
+
+    /// Look up each order placed recently (`AppState::order_legs`) that may
+    /// still fill (not found filled whole), a few at a time and off the
+    /// state lock, and stop the leg of each fill found: Polymarket doesn't
+    /// replay a fill that happened while the channel was down. A failed
+    /// lookup is logged; the next (re)connect asks again, and the cancel and
+    /// order-check paths still learn of a fill on their own.
     pub async fn resync(&self) {
         let ids: Vec<String> = {
             let s = self.state.read().await;
-            s.order_legs.keys().filter(|id| !s.fills_seen.contains(*id)).cloned().collect()
+            let whole = |id: &String| s.fills_seen.get(id).is_some_and(placer::OrderFills::whole);
+            s.order_legs.keys().filter(|id| !whole(id)).cloned().collect()
         };
         let mut looked = futures_util::stream::iter(ids)
             .map(|id| async move {
-                let matched = self.api.matched(&id).await;
-                (id, matched)
+                let fills = self.api.fills(&id).await;
+                (id, fills)
             })
             .buffer_unordered(LOOKUPS_AT_ONCE);
-        while let Some((id, matched)) = looked.next().await {
-            match matched {
-                Ok(true) => self.on_match(id).await,
-                Ok(false) => {}
+        while let Some((id, fills)) = looked.next().await {
+            match fills {
+                Ok(Some(trades)) => self.on_match(id, trades).await,
+                Ok(None) => {}
                 Err(e) => warn!("User channel: couldn't look order {id} up after connecting: {e}"),
             }
         }
@@ -149,6 +236,8 @@ enum Event {
         kind: String,
         #[serde(default)]
         size_matched: Option<Decimal>,
+        #[serde(default)]
+        associate_trades: Option<Vec<String>>,
     },
     #[serde(other)]
     Other,
@@ -160,14 +249,23 @@ struct MakerOrder {
     matched_amount: Decimal,
 }
 
-/// The orders one message (an event, or an array of them) shows matched,
-/// not all of them ours. In a trade: each maker order with an amount
-/// matched, and the taker order, at any status but FAILED. MATCHED comes
-/// first, and the match is made then; a trade that fails on chain later
-/// leaves its leg paused, which costs farming time, never money. A FAILED
-/// trade filled nothing and is only logged. In an order update: the order,
-/// once any of it matched. An event that can't be read is logged and skipped.
-fn matched_orders(text: &str) -> Vec<String> {
+/// What an event says of one of the orders it names (not all of them ours).
+#[derive(Debug, PartialEq, Eq)]
+enum Report {
+    /// It matched in these trades ([`trade_keys`]).
+    Matched { order_id: String, trades: Vec<String> },
+    /// Its trade `trade` failed on Polymarket: that trade filled nothing.
+    Failed { order_id: String, trade: String },
+}
+
+/// What one message (an event, or an array of them) reports. In a trade:
+/// each maker order with an amount matched, and the taker order, matched in
+/// that trade at any status but FAILED. MATCHED comes first, and the match
+/// is made then; a trade that fails on chain later leaves its leg paused,
+/// which costs farming time, never money. A FAILED trade filled nothing. In
+/// an order update: the order, once any of it matched, in the trades it
+/// names. An event that can't be read is logged and skipped.
+fn reports(text: &str) -> Vec<Report> {
     let events = match serde_json::from_str::<Value>(text) {
         Ok(Value::Array(events)) => events,
         Ok(event) => vec![event],
@@ -176,31 +274,40 @@ fn matched_orders(text: &str) -> Vec<String> {
             return Vec::new();
         }
     };
-    let mut ids = Vec::new();
+    let mut out = Vec::new();
     for event in events {
         match serde_json::from_value::<Event>(event) {
-            Ok(Event::Trade { id, status, .. }) if status.eq_ignore_ascii_case("FAILED") => {
-                warn!(
-                    "Trade {id} failed on Polymarket: nothing filled by it. A leg it paused stays paused until resumed"
-                );
-            }
             Ok(Event::Trade { id, status, taker_order_id, maker_orders }) => {
-                info!("User channel: trade {id} {status}");
-                ids.extend(maker_orders.into_iter().filter(|m| m.matched_amount > Decimal::ZERO).map(|m| m.order_id));
-                ids.extend(taker_order_id.filter(|t| !t.is_empty()));
+                let failed = status.eq_ignore_ascii_case("FAILED");
+                if failed {
+                    warn!("Trade {id} failed on Polymarket: nothing filled by it");
+                } else {
+                    info!("User channel: trade {id} {status}");
+                }
+                let orders = maker_orders.into_iter().filter(|m| m.matched_amount > Decimal::ZERO).map(|m| m.order_id);
+                for order_id in orders.chain(taker_order_id.filter(|t| !t.is_empty())) {
+                    out.push(if failed {
+                        Report::Failed { order_id, trade: id.clone() }
+                    } else {
+                        Report::Matched { order_id, trades: vec![id.clone()] }
+                    });
+                }
             }
-            Ok(Event::Order { id, kind, size_matched }) => {
+            Ok(Event::Order { id, kind, size_matched, associate_trades }) => {
                 let matched = size_matched.unwrap_or_default();
                 info!("User channel: order {id} {kind}, {matched} matched");
                 if matched > Decimal::ZERO {
-                    ids.push(id);
+                    out.push(Report::Matched {
+                        order_id: id,
+                        trades: trade_keys(associate_trades.unwrap_or_default(), matched),
+                    });
                 }
             }
             Ok(Event::Other) => {}
             Err(e) => warn!("User channel: unreadable event: {e}"),
         }
     }
-    ids
+    out
 }
 
 #[cfg(test)]
@@ -490,7 +597,7 @@ mod tests {
         live(&e, "a", "0xa").await;
         live(&e, "c", "0xc").await;
         e.state.write().await.order_status.insert("c".into(), OrderStatus::Idle); // its cancel confirmed
-        e.state.write().await.fills_seen.insert("0xseen".into());
+        e.state.write().await.fills_seen.insert("0xseen".into(), placer::OrderFills::filled_whole());
         live(&e, "b", "0xseen").await;
         live(&e, "b", "0xb").await;
         api.partly_filled.lock().unwrap().extend(["0xa".to_string(), "0xc".to_string()]);
@@ -503,6 +610,29 @@ mod tests {
         looked.sort();
         assert_eq!(looked, vec!["0xa", "0xb", "0xc"]);
         assert_eq!(*api.cancelled.lock().unwrap(), vec!["0xa"], "only the live one has a rest to cancel");
+    }
+
+    /// Fills of orders no leg has recorded are kept EARLY_FILL_KEEP, never
+    /// more than EARLY_FILL_LIMIT of them (the oldest goes first), and one
+    /// is handed to the placement that records its order while still kept.
+    #[tokio::test(start_paused = true)]
+    async fn early_fills_are_kept_a_minute_and_never_more_than_the_limit() {
+        let (e, api) = (env(vec![leg("a", dec!(0.01))]), Fake::new(dec!(0.01), dec!(0.01)));
+        for n in 0..=EARLY_FILL_LIMIT {
+            let update = json!({ "event_type": "order", "id": format!("0x{n}"), "type": "UPDATE",
+                                 "size_matched": "10", "associate_trades": ["t1"] });
+            feed(&e, &api).handle(&update.to_string()).await;
+            tokio::time::advance(Duration::from_millis(10)).await;
+        }
+        let now = Instant::now();
+        let mut s = e.state.write().await;
+        assert_eq!(s.early_fills.len(), EARLY_FILL_LIMIT);
+        assert_eq!(note_order(&mut s, "0x0", "a", now), None, "the oldest went first");
+        assert_eq!(note_order(&mut s, "0x1", "a", now), Some(vec!["t1".to_string()]));
+        drop(s);
+        tokio::time::advance(EARLY_FILL_KEEP).await;
+        let mut s = e.state.write().await;
+        assert_eq!(note_order(&mut s, "0x2", "a", Instant::now()), None, "kept a minute at most");
     }
 
     /// An order no leg holds is remembered with its leg for ORDER_MEMORY

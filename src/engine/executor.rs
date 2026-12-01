@@ -315,14 +315,18 @@ impl Executor {
         Ok(self.look_up(order_id).await?.map_or(Fate::Gone, |o| status_fate(&o.status)))
     }
 
-    /// Whether any of order `order_id` has matched, by GET /order: MATCHED,
-    /// or some of it matched (`size_matched`), which shows a partial fill
-    /// while the rest still rests or after it was cancelled, where
-    /// [`Executor::order_gone`] says only resting or cancelled. `false` for
-    /// no such order (404). One call, not retried.
-    pub async fn order_matched(&self, order_id: &str) -> Result<bool> {
+    /// The fills of order `order_id` so far, by GET /order: the trades
+    /// Polymarket lists for it (`associate_trades`, maybe none) and the
+    /// amount matched, once it is MATCHED or some of it matched
+    /// (`size_matched`). That shows a partial fill while the rest still rests
+    /// or after it was cancelled, where [`Executor::order_gone`] says only
+    /// resting or cancelled. `None` while nothing of it matched, or for no
+    /// such order (404). One call, not retried.
+    pub async fn order_fills(&self, order_id: &str) -> Result<Option<(Vec<String>, Decimal)>> {
         let order = self.look_up(order_id).await?;
-        Ok(order.is_some_and(|o| o.size_matched > Decimal::ZERO || status_fate(&o.status) == Fate::Filled))
+        Ok(order
+            .filter(|o| o.size_matched > Decimal::ZERO || status_fate(&o.status) == Fate::Filled)
+            .map(|o| (o.associate_trades, o.size_matched)))
     }
 
     /// GET /order, bounded: `None` when there is no such order (404).

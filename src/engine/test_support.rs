@@ -96,8 +96,9 @@ pub(crate) struct Fake {
     /// one with `not_canceled: {id: "order already matched"}`, and GET
     /// /order with status MATCHED.
     pub(crate) filled: Mutex<Vec<String>>,
-    /// Orders part of which filled, the rest still resting: a lookup for any
-    /// fill (`FillLookup::matched`) finds them matched, like a filled one.
+    /// Orders part of which filled, the rest still resting: a lookup of its
+    /// fills (`FillLookup::fills`) finds one trade, `trade of <id>`, like
+    /// for a filled one.
     pub(crate) partly_filled: Mutex<Vec<String>>,
 }
 
@@ -325,9 +326,10 @@ impl OrderApi for Fake {
 
 /// Records the lookup in `looked_up`.
 impl FillLookup for Fake {
-    async fn matched(&self, o: &str) -> Result<bool> {
+    async fn fills(&self, o: &str) -> Result<Option<Vec<String>>> {
         self.looked_up.lock().unwrap().push(o.to_string());
-        Ok(self.has_filled(o) || self.partly_filled.lock().unwrap().iter().any(|id| id == o))
+        let matched = self.has_filled(o) || self.partly_filled.lock().unwrap().iter().any(|id| id == o);
+        Ok(matched.then(|| vec![format!("trade of {o}")]))
     }
 }
 
