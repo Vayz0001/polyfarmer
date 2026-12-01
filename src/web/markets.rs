@@ -1006,8 +1006,6 @@ pub async fn view_preview(
     }
     let side = form.side.min(mr.outcomes.len().saturating_sub(1));
     let both_sides = form.sides.as_deref() == Some("both");
-    let max_spread = mr.rewards_max_spread.unwrap_or(dec!(0));
-    let min_size = mr.rewards_min_size.unwrap_or(dec!(0));
 
     let Some(book) = current_book(&state, &mr, side).await else {
         return render(&PlacementPreviewTemplate::message(
@@ -1016,7 +1014,23 @@ pub async fn view_preview(
         ));
     };
     let mid = midpoint_for(&mr, side, Some(&book)).await;
-    let eval = market_data::evaluate_placement(&book, mid, max_spread, min_size, price, order_size, both_sides);
+    render(&placement_preview(&mr, side, &book, mid, price, order_size, both_sides))
+}
+
+/// The preview of a bid at `price` for `order_size` on outcome `side`, against
+/// `book` and its midpoint `mid`.
+fn placement_preview(
+    mr: &MarketRef,
+    side: usize,
+    book: &market_data::BookSnapshot,
+    mid: Decimal,
+    price: Decimal,
+    order_size: Decimal,
+    both_sides: bool,
+) -> PlacementPreviewTemplate {
+    let max_spread = mr.rewards_max_spread.unwrap_or(dec!(0));
+    let min_size = mr.rewards_min_size.unwrap_or(dec!(0));
+    let eval = market_data::evaluate_placement(book, mid, max_spread, min_size, price, order_size, both_sides);
     // An order under the size minimum doesn't score at all.
     let this_w = if eval.per_side_meets_min { eval.score_weight } else { dec!(0) };
 
@@ -1070,7 +1084,7 @@ pub async fn view_preview(
         "bad"
     };
 
-    render(&PlacementPreviewTemplate {
+    PlacementPreviewTemplate {
         has_rewards: true,
         cents_from_mid: market_data::exact_cents(mid - price, mr.tick_size),
         below_bid: book.best_bid.map(|bb| market_data::exact_cents(bb - price, mr.tick_size)),
@@ -1087,7 +1101,7 @@ pub async fn view_preview(
         fill_risk: eval.fill_risk.label(),
         other_leg: other_leg.map(|(o, _)| o),
         error: None,
-    })
+    }
 }
 
 // ── Start farming (creates 1 or 2 MarketConfigs from the visual placement) ──
