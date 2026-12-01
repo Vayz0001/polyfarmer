@@ -107,9 +107,10 @@ fn names(s: &AppState, config_id: &str) -> Option<(String, String, rust_decimal:
 /// Cancel the leg's order (only if it still holds it) and free the leg once
 /// Polymarket confirms it gone. Unconfirmed cancels stay `Cancelling`; the
 /// timer retries them (`placer::confirm_stuck_cancel`). A leg freed after a
-/// cancel for lost depth gets a nudge, as after a re-peg, so it quotes again
-/// at once where depth allows (an order the best bid moved into is pulled
-/// this way, not re-pegged, when it is no longer protected). An order found
+/// cancel for lost depth, or for leaving the reward zone, gets a nudge, as
+/// after a re-peg, so it quotes again at once where depth allows (an order
+/// the best bid moved into is pulled this way, not re-pegged, when it is no
+/// longer protected). An order found
 /// filled stops the leg instead (`placer::pause_for_fill`): no "cancelled"
 /// alert and no nudge.
 async fn cancel<A: OrderApi>(
@@ -137,7 +138,7 @@ async fn cancel<A: OrderApi>(
                     alerter.info(format!("Order cancelled · {label}\n${size} of {token_label} — {why}"));
                 }
                 let freed = placer::free_if_cancelling(&mut *state.write().await, &config_id, &order_id);
-                if freed && reason == CancelReason::DepthDropped {
+                if freed && matches!(reason, CancelReason::DepthDropped | CancelReason::OutOfZone) {
                     nudge.notify_one();
                 }
             }
@@ -1351,6 +1352,21 @@ mod tests {
     #[tokio::test]
     async fn an_unprotected_order_is_pulled_at_once_while_tick_reads_fail() {
         an_unprotected_order_is_pulled_at_once(RepegSkipped::TickReadFails).await;
+    }
+
+    /// A confirmed cancel for an order that left the reward zone nudges the
+    /// engine like one for lost depth: the leg places at a price that earns
+    /// at once, where there is one, not on the next book update or the timer.
+    #[tokio::test]
+    async fn a_confirmed_cancel_for_leaving_the_reward_zone_nudges_the_engine() {
+        let (e, api, n) = setup(vec![leg("a", dec!(0.01))]);
+        e.state.write().await.order_status.insert("a".into(), live("o1", dec!(0.2)));
+        let cancel = QuoteAction::Cancel { order_id: "o1".into(), reason: CancelReason::OutOfZone };
+        run(&e, &api, &n, vec![d("a", cancel)]).await;
+        assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
+        assert!(tokio::time::timeout(Duration::from_millis(50), n.notified()).await.is_ok(), "nudged");
+        assert!(alerts(&e).contains("Order cancelled · leg a"));
+        assert!(alerts(&e).contains("$150 of Yes — the price left the reward zone"));
     }
 
     /// A confirmed cancel for lost depth nudges the engine, as a re-peg does,
