@@ -3369,3 +3369,130 @@ async fn the_event_stream_of_another_session_ends_after_a_password_change() {
     let after = next_from(&mut events, std::time::Duration::from_secs(2)).await;
     assert_eq!(after, Ok(None), "the other session's stream must end, not keep sending");
 }
+
+/// GET as a logged-in user without following a redirect: status, `Location`, body.
+async fn get_no_follow(app: &Router, cookie: &str, uri: &str) -> (StatusCode, Option<String>, String) {
+    let res = app
+        .clone()
+        .oneshot(Request::builder().uri(uri).header(header::COOKIE, cookie).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = res.status();
+    let location = res.headers().get(header::LOCATION).map(|v| v.to_str().unwrap().to_string());
+    (status, location, body_string(res).await)
+}
+
+/// The top strip carries the search box on every logged-in page, and the bell
+/// is a plain icon button that still names itself.
+#[tokio::test]
+async fn the_strip_has_the_search_box_on_every_page() {
+    let (app, pw) = test_app_with_market();
+    let cookie = login(&app, &pw).await;
+    for path in ["/", "/markets", "/setup", "/positions", "/rewards", "/activity", "/markets/browse"] {
+        let (status, page, _) = get_authed(&app, &cookie, path).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        let strip = page.split("class=\"strip\"").nth(1).and_then(|s| s.split("<main").next()).unwrap_or("");
+        assert!(
+            strip.contains(r#"<form class="qbar" id="pf-search" action="/markets/resolve" method="get" role="search">"#),
+            "{path}: {strip}"
+        );
+        assert!(strip.contains(r#"name="url""#) && strip.contains(r#"placeholder="Paste a link, slug or search markets""#));
+        assert!(strip.contains(r#"id="pf-search-paste""#) && strip.contains(">Paste</button>"), "{path}");
+        assert!(strip.find("pf-search").unwrap_or(usize::MAX) < strip.find("pf-bell").unwrap_or(0), "box left of the bell");
+        assert!(strip.contains(r#"aria-label="Alerts" title="Alerts""#), "{path}: bell keeps its name");
+        assert!(!strip.contains("</svg>Alerts<"), "{path}: no visible Alerts text");
+    }
+}
+
+/// A friend's dashboard link opens the same market on this dashboard: only its
+/// slug is kept, whatever the host, port, scheme case or extra parameters.
+#[tokio::test]
+async fn a_friends_dashboard_link_opens_the_market_here() {
+    let (app, pw) = test_app();
+    let cookie = login(&app, &pw).await;
+    for link in [
+        "http://friends-box:8080/markets/view?slug=will-x-happen",
+        "https://Friend.Example.COM/markets/view?slug=will-x-happen&side=1",
+        "HTTPS://friend.example.com:18443/markets/view/?tab=book&slug=will-x-happen#top",
+        "http://100.64.1.2:18080/markets/view?slug=will-x-happen",
+        "  http://friends-box/markets/view?slug=will-x-happen\n",
+    ] {
+        let (status, location, _) = get_no_follow(&app, &cookie, &format!("/markets/resolve?url={}", enc(link))).await;
+        assert!(status.is_redirection(), "{link}: {status}");
+        assert_eq!(location.as_deref(), Some("/markets/view?slug=will-x-happen"), "{link}");
+    }
+}
+
+/// A dashboard link with a bad slug, or a scheme or shape that isn't a plain
+/// http(s) link, shows the error view; nothing ever redirects off this site.
+#[tokio::test]
+async fn a_bad_friend_link_shows_the_error_view_and_never_redirects() {
+    let (app, pw) = test_app();
+    let cookie = login(&app, &pw).await;
+    for link in [
+        "http://friends-box:8080/markets/view?slug=%3Cscript%3E",
+        "http://friends-box:8080/markets/view?slug=../../logout",
+        "http://friends-box:8080/markets/view?slug=",
+        "http://friends-box:8080/markets/view",
+        "javascript://friends-box/markets/view?slug=will-x-happen",
+        "javascript:alert(1)",
+        "data:text/html,<script>alert(1)</script>",
+        "//evil.com/markets/view?slug=will-x-happen",
+        "//evil.com",
+    ] {
+        let (status, location, body) =
+            get_no_follow(&app, &cookie, &format!("/markets/resolve?url={}", enc(link))).await;
+        assert_eq!(status, StatusCode::OK, "{link}: {location:?}");
+        assert_eq!(location, None, "{link}");
+        assert!(body.contains("alert err") && body.contains(r#"action="/markets/resolve""#), "{link}: {body}");
+        assert!(!body.contains("<script>alert(1)"), "{link}: escaped");
+    }
+}
+
+/// Plain words go to the market search with the words as its query; an empty
+/// box still says what to paste.
+#[tokio::test]
+async fn words_search_markets_and_an_empty_box_says_what_to_paste() {
+    let (app, pw) = test_app();
+    let cookie = login(&app, &pw).await;
+
+    let (status, location, _) =
+        get_no_follow(&app, &cookie, &format!("/markets/resolve?url={}", enc(" trump election "))).await;
+    assert!(status.is_redirection(), "{status}");
+    assert_eq!(location.as_deref(), Some("/markets/browse?q=trump%20election"));
+
+    // Hostile words survive the round trip as text and are escaped on the page.
+    let words = r#"who wins? 50/50 & "more" <b>"#;
+    let (_, location, _) = get_no_follow(&app, &cookie, &format!("/markets/resolve?url={}", enc(words))).await;
+    let location = location.unwrap_or_default();
+    assert!(location.starts_with("/markets/browse?q="), "{location}");
+    let (status, browse, _) = get_authed(&app, &cookie, &location).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(browse.contains(r#"value="who wins? 50/50 &#38; &#34;more&#34; &#60;b&#62;""#), "{browse}");
+
+    // One word that can't be a slug or a link is a search too.
+    let (_, location, _) = get_no_follow(&app, &cookie, &format!("/markets/resolve?url={}", enc("bitcoin?"))).await;
+    assert_eq!(location.as_deref(), Some("/markets/browse?q=bitcoin%3F"));
+
+    for empty in ["", "%20%20", "%0A%09"] {
+        let (status, location, body) = get_no_follow(&app, &cookie, &format!("/markets/resolve?url={empty}")).await;
+        assert_eq!((status, location), (StatusCode::OK, None), "{empty:?}");
+        assert!(body.contains("Paste a Polymarket market or event URL first."), "{body}");
+    }
+}
+
+/// Each market row offers a copy button for the same Polymarket link its
+/// external icon opens.
+#[tokio::test]
+async fn a_markets_row_can_copy_its_polymarket_link() {
+    let (app, pw) = test_app_with_market();
+    let cookie = login(&app, &pw).await;
+    let (_, table, _) = get_authed(&app, &cookie, "/markets/table").await;
+    assert!(table.contains(r#"href="https://polymarket.com/event/test-event/test-market""#), "{table}");
+    assert!(
+        table.contains(
+            r#"data-copy="https://polymarket.com/event/test-event/test-market" title="Copy Polymarket link" aria-label="Copy Polymarket link""#
+        ),
+        "{table}"
+    );
+}
