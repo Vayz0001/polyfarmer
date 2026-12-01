@@ -112,6 +112,29 @@ impl Zone {
     pub fn still_earns(&self, price: Decimal) -> bool {
         price > self.exit_floor
     }
+
+    /// Placeholder until the code lands.
+    pub fn estimate(
+        book: &TokenBook,
+        own: &[(Decimal, Decimal)],
+        _other_outcome: &[(Decimal, Decimal)],
+        terms: &ZoneTerms,
+        tick: Decimal,
+    ) -> Option<Self> {
+        Self::from_book(book, own, terms, tick)
+    }
+
+    /// Placeholder until the code lands.
+    pub fn fallback(
+        &self,
+        _book: &TokenBook,
+        _own: &[(Decimal, Decimal)],
+        _min_depth_usd: Decimal,
+        _order_usd: Decimal,
+        _target: Decimal,
+    ) -> Option<Decimal> {
+        None
+    }
 }
 
 /// The highest price `p` in the zone and in `[entry floor, target - tick]`
@@ -319,6 +342,85 @@ mod tests {
         assert_eq!(zone(&b, &[], &t, dec!(0.01)).entry_floor, dec!(0.01));
         assert_eq!(fallback_price(&b, &[], dec!(0), dec!(1), dec!(0.01), dec!(0.02), &t), Some(dec!(0.01)));
         assert_eq!(fallback_price(&b, &[], dec!(0), dec!(1), dec!(0.01), dec!(0.01), &t), None);
+    }
+
+    /// Our bid on the other outcome at `q` shows here as an ask at `1 - q` for
+    /// the same shares (`usd / q`). It is no evidence of the midpoint either:
+    /// each ask level loses it (two at one level add up), never below zero.
+    #[test]
+    fn our_bids_on_the_other_outcome_are_left_out_of_the_asks() {
+        let (t, tick) = (terms(dec!(3), dec!(0)), dec!(0.01));
+        // Ask 0.51 is 100 shares; others also ask 0.53.
+        let b = book(&[(dec!(0.49), dec!(500))], &[(dec!(0.51), dec!(100)), (dec!(0.53), dec!(500))]);
+        let est = |other: &[(Decimal, Decimal)], t: &ZoneTerms| Zone::estimate(&b, &[], other, t, tick).unwrap();
+        // None of ours there: the zone from_book gives, mid 0.50.
+        assert_eq!(Zone::estimate(&b, &[], &[], &t, tick), Zone::from_book(&b, &[], &t, tick));
+        assert_eq!(est(&[], &t).exit_floor, dec!(0.47));
+        // All of 0.51 is ours (No bids at 0.49 for 100 shares): mid 0.51.
+        for ours in [vec![(dec!(0.49), dec!(49))], vec![(dec!(0.49), dec!(24.5)); 2], vec![(dec!(0.49), dec!(98))]] {
+            let z = est(&ours, &t);
+            assert_eq!((z.entry_floor, z.exit_floor), (dec!(0.49), dec!(0.48)), "{ours:?}");
+            // A fallback at 0.48 would earn only by our own order's count.
+            assert_eq!(z.fallback(&b, &[], dec!(0), dec!(10), dec!(0.49)), None);
+        }
+        assert_eq!(fallback_price(&b, &[], dec!(0), dec!(10), tick, dec!(0.49), &t), Some(dec!(0.48)));
+        // 60 of the 100 shares are ours: others still ask 0.51...
+        let part = [(dec!(0.49), dec!(29.4))];
+        assert_eq!(est(&part, &t).entry_floor, dec!(0.48));
+        // ...but their 40 shares are below a 50 share cutoff.
+        assert_eq!(est(&part, &terms(dec!(3), dec!(50))).entry_floor, dec!(0.49));
+        // One at a price whose mirror is no ask level changes nothing.
+        assert_eq!(est(&[(dec!(0.30), dec!(30))], &t), est(&[], &t));
+    }
+
+    /// The estimates too far apart to share a band, or a tick too coarse for
+    /// it: no new order may enter, but the exit floor is still known, so an
+    /// order resting at or below it is known to earn nothing.
+    #[test]
+    fn the_exit_floor_is_known_with_an_empty_entry_band() {
+        let tick = dec!(0.01);
+        let b = book(&[(dec!(0.60), dec!(1)), (dec!(0.40), dec!(500))], &[(dec!(0.62), dec!(500))]);
+        let t = terms(dec!(3), dec!(50));
+        assert_eq!(Zone::from_book(&b, &[], &t, tick), None);
+        // Raw mid 0.61, size-cutoff mid 0.51: it still earns above 0.48.
+        let z = Zone::estimate(&b, &[], &[], &t, tick).unwrap();
+        assert_eq!(z.exit_floor, dec!(0.48));
+        assert!(z.still_earns(dec!(0.49)) && !z.still_earns(dec!(0.48)));
+        assert_eq!(z.fallback(&b, &[], dec!(0), dec!(50), dec!(0.59)), None);
+
+        let b = book(&[(dec!(0.49), dec!(1000))], &[(dec!(0.51), dec!(1000))]);
+        let z = Zone::estimate(&b, &[], &[], &terms(dec!(0.5), dec!(0)), tick).unwrap();
+        assert_eq!(z.exit_floor, dec!(0.495));
+        assert_eq!(z.fallback(&b, &[], dec!(0), dec!(10), dec!(0.48)), None);
+    }
+
+    /// Whether the book is crossed is read from its top of book (the prices
+    /// the quoter works from), before our own orders are left out: leaving
+    /// ours out can't make a locked book usable. A level beyond the top is
+    /// one the feed left behind and counts for nothing.
+    #[test]
+    fn a_crossed_book_is_read_from_the_top_of_book_before_ours_are_left_out() {
+        let (t, tick) = (terms(dec!(3), dec!(0)), dec!(0.01));
+        // Locked at 0.50: the bid there all ours, or the ask there all ours.
+        let b = book(
+            &[(dec!(0.50), dec!(100)), (dec!(0.48), dec!(100))],
+            &[(dec!(0.50), dec!(100)), (dec!(0.52), dec!(100))],
+        );
+        assert_eq!(Zone::estimate(&b, &[(dec!(0.50), dec!(50))], &[], &t, tick), None);
+        assert_eq!(Zone::estimate(&b, &[], &[(dec!(0.50), dec!(50))], &t, tick), None);
+        // Crossed by its top of book, whatever its levels say; or no top at all.
+        let mut b = book(&[(dec!(0.48), dec!(100))], &[(dec!(0.52), dec!(100))]);
+        b.best_ask = Some(dec!(0.47));
+        assert_eq!(Zone::estimate(&b, &[], &[], &t, tick), None);
+        b.best_ask = None;
+        assert_eq!(Zone::estimate(&b, &[], &[], &t, tick), None);
+        // Levels beyond a top of 0.49 / 0.51 are stale: mid 0.50.
+        let mut b = book(
+            &[(dec!(0.55), dec!(100)), (dec!(0.49), dec!(100))],
+            &[(dec!(0.45), dec!(100)), (dec!(0.51), dec!(100))],
+        );
+        (b.best_bid, b.best_ask) = (Some(dec!(0.49)), Some(dec!(0.51)));
+        assert_eq!(Zone::estimate(&b, &[], &[], &t, tick).unwrap().exit_floor, dec!(0.47));
     }
 
     /// Small deterministic generator, so the random books are the same every run.

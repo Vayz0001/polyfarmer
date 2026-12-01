@@ -461,4 +461,55 @@ mod tests {
         assert_eq!(cache.get(CID, Instant::now()), ZoneInfo::Unknown);
         assert_eq!(cache.state.lock().unwrap().entries.len(), 1);
     }
+
+    /// A negative daily rate is a bad reply, not "no program" (which would
+    /// read as an answer and replace good terms): the last good terms stay.
+    #[tokio::test(start_paused = true)]
+    async fn a_negative_daily_rate_is_an_error_not_no_program() {
+        for rate in ["-1", "-0.01"] {
+            assert!(RewardTerms::from_rewards(&live(rate, "100", "3.5")).is_err(), "{rate}");
+        }
+        let rate = |r: &str| {
+            format!(r#"{{"asset_address": "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174", "rewards_daily_rate": {r}}}"#)
+        };
+        let mixed = format!(r#"{{"rates": [{}, {}], "min_size": 50, "max_spread": 3}}"#, rate("5"), rate("-5"));
+        assert!(RewardTerms::from_rewards(&rewards(&mixed)).is_err(), "one negative among positive ones");
+        let negative = r#"{"rates": [{"asset_address": "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174",
+            "rewards_daily_rate": -1}], "min_size": 50, "max_spread": 3}"#;
+        let fake = Fake::default().then(CID, Step::Reply(active(dec!(3), dec!(50)))).then(CID, Step::Raw(negative));
+        let cache = ZoneCache::new();
+        cache.refresh(&fake, &[CID]).await;
+        cache.refresh(&fake, &[CID]).await;
+        assert_eq!((fake.calls(), cache.get(CID, Instant::now())), (2, known(dec!(3), dec!(50))));
+    }
+
+    /// Only `0x` and 64 hex digits is a condition id. Anything else would go
+    /// into the request's URL path: it is never read, and stays unknown.
+    #[tokio::test(start_paused = true)]
+    async fn ids_that_are_not_condition_ids_are_never_read() {
+        let bad: Vec<String> = vec![
+            String::new(),
+            "0x".into(),
+            "0xabc".into(),
+            "0xMarket".into(),
+            CID[..65].into(),
+            format!("{CID}0"),
+            CID.replacen("0x", "1x", 1),
+            format!("0x{}", "g".repeat(64)),
+            format!("0x{}/../x", &CID[2..61]),
+            format!("{CID} "),
+        ];
+        let refs: Vec<&str> = bad.iter().map(String::as_str).collect();
+        let fake = refs.iter().fold(Fake::default(), |f, id| f.then(id, Step::Reply(active(dec!(3), dec!(50)))));
+        let cache = ZoneCache::new();
+        cache.refresh(&fake, &refs).await;
+        assert_eq!(fake.calls(), 0);
+        assert!(refs.iter().all(|id| cache.get(id, Instant::now()) == ZoneInfo::Unknown));
+        assert!(cache.state.lock().unwrap().entries.is_empty());
+        // A real one beside them is read, in upper case too.
+        let upper = CID.to_ascii_uppercase().replacen("0X", "0x", 1);
+        let fake = Fake::default().then(CID, Step::Reply(active(dec!(3), dec!(50))));
+        cache.refresh(&fake, &["0xabc", &upper]).await;
+        assert_eq!((fake.calls(), cache.get(CID, Instant::now())), (1, known(dec!(3), dec!(50))));
+    }
 }

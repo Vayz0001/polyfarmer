@@ -1353,6 +1353,21 @@ mod tests {
         an_unprotected_order_is_pulled_at_once(RepegSkipped::TickReadFails).await;
     }
 
+    /// A confirmed cancel for an order that left the reward zone nudges the
+    /// engine like one for lost depth: the leg places at a price that earns
+    /// at once, where there is one, not on the next book update or the timer.
+    #[tokio::test]
+    async fn a_confirmed_cancel_for_leaving_the_reward_zone_nudges_the_engine() {
+        let (e, api, n) = setup(vec![leg("a", dec!(0.01))]);
+        e.state.write().await.order_status.insert("a".into(), live("o1", dec!(0.2)));
+        let cancel = QuoteAction::Cancel { order_id: "o1".into(), reason: CancelReason::OutOfZone };
+        run(&e, &api, &n, vec![d("a", cancel)]).await;
+        assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
+        assert!(tokio::time::timeout(Duration::from_millis(50), n.notified()).await.is_ok(), "nudged");
+        assert!(alerts(&e).contains("Order cancelled · leg a"));
+        assert!(alerts(&e).contains("$150 of Yes — the price left the reward zone"));
+    }
+
     /// A confirmed cancel for lost depth nudges the engine, as a re-peg does,
     /// so the leg quotes again at once where depth allows.
     #[tokio::test]
