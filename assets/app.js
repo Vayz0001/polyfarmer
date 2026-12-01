@@ -1068,7 +1068,8 @@
         return SLUG_RE.test(s) ? { slug: s, friend: u.host !== location.host } : null;
       }
     } catch (e) { /* not an absolute URL */ }
-    if (/\s/.test(t) || !(SLUG_RE.test(t) || /^[A-Za-z][A-Za-z0-9+.-]*:|[\/.]/.test(t))) return { words: t };
+    // A bare slug needs a hyphen (as on the server): "bitcoin" is a search.
+    if (/\s/.test(t) || !((SLUG_RE.test(t) && t.indexOf("-") >= 0) || /^[A-Za-z][A-Za-z0-9+.-]*:|[\/.]/.test(t))) return { words: t };
     if (SLUG_RE.test(t)) return { slug: t };
     var segs = t.split(/[?#]/)[0].split("/").filter(Boolean);
     var last = segs[segs.length - 1] || "";

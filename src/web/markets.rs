@@ -134,14 +134,17 @@ enum Pasted {
 
 /// Read a market box's text: a dashboard market link, plain words (with a space,
 /// or one word that is neither a slug nor link-shaped), else a Polymarket link.
+/// A bare slug needs a hyphen: Polymarket slugs always have one, so a lone
+/// word such as "bitcoin" is a search, not a slug.
 fn read_pasted(raw: &str) -> Result<Pasted, String> {
     let cleaned: String = raw.chars().filter(|&c| !c.is_control()).collect();
     let text = cleaned.trim();
     if let Some(slug) = dashboard_view_slug(text) {
         return slug.map(Pasted::DashboardSlug);
     }
-    let link_shaped = !text.contains(char::is_whitespace)
-        && (gamma_resolve::valid_slug(text) || split_scheme(text).is_some() || text.contains(['/', '.']));
+    let bare_slug = gamma_resolve::valid_slug(text) && text.contains('-');
+    let link_shaped =
+        !text.contains(char::is_whitespace) && (bare_slug || split_scheme(text).is_some() || text.contains(['/', '.']));
     if !text.is_empty() && !link_shaped {
         return Ok(Pasted::Search(text.to_string()));
     }
