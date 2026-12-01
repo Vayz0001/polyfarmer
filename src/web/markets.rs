@@ -25,6 +25,7 @@ use tower_sessions::Session;
 use crate::cache::TtlCache;
 use crate::engine::alerts::Alerter;
 use crate::engine::executor::Executor;
+use crate::engine::pairing;
 use crate::engine::placer::{Fate, OrderApi};
 use crate::engine::ws_manager::AppState;
 use crate::rewards::gamma_resolve::{self, MarketRef};
@@ -204,11 +205,22 @@ fn live_on(s: &AppState, token: &str) -> Vec<Decimal> {
         .collect()
 }
 
-/// Your engine orders on `mr`, as the ladder of outcome `side` marks them.
+/// Your engine orders on `mr`, as the ladder of outcome `side` marks them:
+/// your live orders there, everything of yours resting on its book (as the
+/// engine counts depth ahead), and your live orders on the other outcome of
+/// a binary market, which rest on this book's asks.
 fn your_orders(s: &AppState, mr: &MarketRef, side: usize) -> market_data::YourOrders {
+    let Some(token) = mr.token_ids.get(side) else { return market_data::YourOrders::default() };
+    let other = match (mr.token_ids.len(), side) {
+        (2, 0) => Some(1),
+        (2, 1) => Some(0),
+        _ => None,
+    };
     market_data::YourOrders {
-        live: mr.token_ids.get(side).map(|t| live_on(s, t)).unwrap_or_default(),
-        ..market_data::YourOrders::default()
+        live: live_on(s, token),
+        resting: pairing::own_orders(s, token),
+        other_label: other.and_then(|o| mr.outcomes.get(o)).cloned().unwrap_or_default(),
+        other_live: other.and_then(|o| mr.token_ids.get(o)).map(|t| live_on(s, t)).unwrap_or_default(),
     }
 }
 

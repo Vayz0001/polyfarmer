@@ -387,17 +387,27 @@ pub fn build_ladder(
     let band_lo = midpoint - band;
     let band_hi = midpoint + band;
 
-    // Aggregate the full book into price buckets of `group` (the grouping
-    // control): bids floor and asks ceil, both away from the spread. Levels
-    // are already sorted best-first, so same-bucket entries are consecutive.
-    // group == tick (or 0) → identity.
+    // The price bucket of `group` (the grouping control) a price falls in:
+    // bids floor and asks ceil, both away from the spread. group == tick (or
+    // 0) → identity.
+    let bucket = |p: Decimal, is_bid: bool| -> Decimal {
+        if group <= dec!(0) {
+            p
+        } else if is_bid {
+            (p / group).floor() * group
+        } else {
+            (p / group).ceil() * group
+        }
+    };
+    // Aggregate the full book into those buckets. Levels are already sorted
+    // best-first, so same-bucket entries are consecutive.
     let bucketize = |levels: &[(Decimal, Decimal)], is_bid: bool| -> Vec<(Decimal, Decimal)> {
         if group <= dec!(0) {
             return levels.to_vec();
         }
         let mut out: Vec<(Decimal, Decimal)> = Vec::new();
         for (p, s) in levels {
-            let b = if is_bid { (p / group).floor() * group } else { (p / group).ceil() * group };
+            let b = bucket(*p, is_bid);
             match out.last_mut() {
                 Some(last) if last.0 == b => last.1 += *s,
                 _ => out.push((b, *s)),
@@ -408,11 +418,32 @@ pub fn build_ladder(
     let bid_all = bucketize(&book.bids, true);
     let ask_all = bucketize(&book.asks, false);
     // Your live orders are bids — bucket them the same way bid levels are.
-    let mine: Vec<Decimal> = yours
-        .live
-        .iter()
-        .map(|y| if group > dec!(0) { ((y / group).floor() * group).normalize() } else { y.normalize() })
-        .collect();
+    let mine: Vec<Decimal> = yours.live.iter().map(|y| bucket(*y, true).normalize()).collect();
+    // Other traders' USD ahead of your order nearest the front of bid bucket
+    // `b`, as the engine counts depth ahead: bids above it up to the best bid,
+    // your own resting orders left out.
+    let bid_book = (!yours.live.is_empty())
+        .then(|| TokenBook { bids: book.bids.iter().copied().collect(), ..TokenBook::default() });
+    let ahead_of = |b: Decimal| -> Option<String> {
+        let front = yours.live.iter().filter(|y| bucket(**y, true).normalize() == b).max()?;
+        let ahead = match (&bid_book, book.best_bid) {
+            (Some(bids), Some(best)) => bids.others_depth_between(*front, best, &yours.resting),
+            _ => dec!(0),
+        };
+        Some(fmt_usd(ahead))
+    };
+    // Your live orders on the other outcome: a BUY there at p rests here as a
+    // SELL at 1 − p, in the ask bucket 1 − p falls in.
+    let mirror_tag = |b: Decimal| -> Option<String> {
+        let mut here: Vec<Decimal> =
+            yours.other_live.iter().copied().filter(|p| bucket(dec!(1) - p, false).normalize() == b).collect();
+        if here.is_empty() {
+            return None;
+        }
+        here.sort_by(|a, b| b.cmp(a));
+        let prices: Vec<String> = here.iter().map(|p| format!("{}¢", exact_cents(*p))).collect();
+        Some(format!("YOUR {} @ {}", yours.other_label.to_uppercase(), prices.join(", ")))
+    };
 
     // bids best-first (sorted desc); asks best-first (sorted asc).
     let bid_levels: Vec<(Decimal, Decimal)> = bid_all.iter().take(per_side).copied().collect();
@@ -466,8 +497,8 @@ pub fn build_ladder(
         in_band: p > band_lo && p < band_hi,
         is_best,
         is_live_mine: side == "bid" && mine.contains(&p.normalize()),
-        ahead_usd: None,
-        mirror_tag: None,
+        ahead_usd: if side == "bid" { ahead_of(p.normalize()) } else { None },
+        mirror_tag: if side == "ask" { mirror_tag(p.normalize()) } else { None },
     };
 
     // asks displayed high→low so the best ask sits just above the midpoint line.
@@ -519,6 +550,17 @@ pub fn build_ladder(
         best_bid_raw: book.best_bid.map(|p| p.normalize().to_string()).unwrap_or_default(),
         best_ask_raw: book.best_ask.map(|p| p.normalize().to_string()).unwrap_or_default(),
         midpoint_raw: midpoint.normalize().to_string(),
+    }
+}
+
+/// A price in cents, as exact as it is, with at least one decimal: 0.894 →
+/// "89.4", 0.9 → "90.0", 0.8945 → "89.45".
+fn exact_cents(p: Decimal) -> String {
+    let c = (p * dec!(100)).normalize();
+    if c.scale() == 0 {
+        format!("{c}.0")
+    } else {
+        c.to_string()
     }
 }
 
