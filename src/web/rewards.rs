@@ -48,6 +48,19 @@ pub(super) fn sum_last_days(series: &[(NaiveDate, Decimal)], days: usize) -> Dec
     series.iter().rev().take(days).map(|(_, v)| *v).sum()
 }
 
+/// Estimated daily run-rate over the last `days` days: total ÷ days. Rendered
+/// next to the headline 7-day total in the rewards header so the current pace
+/// is visible at a glance (not just the trailing sum). Returns a pre-formatted
+/// `$X.XX` string; `$0.00` when there is no history yet.
+pub(super) fn daily_average(series: &[(NaiveDate, Decimal)], days: usize) -> String {
+    let total = sum_last_days(series, days);
+    // `days` is always ≥ 1 (callers pass 7 / 30) — guard anyway so a future
+    // caller can't trip a divide-by-zero panic. Cast through u64 because
+    // rust_decimal implements `From<u64>` but not `From<usize>`.
+    let avg = if days > 0 { total / Decimal::from(days as u64) } else { total };
+    format!("${avg:.2}")
+}
+
 /// Daily rewards as a bar chart — server-rendered SVG (no JS/chart lib).
 /// Each bar carries a `<title>` for a native hover tooltip.
 pub(super) fn rewards_chart_svg(series: &[(NaiveDate, Decimal)]) -> String {
@@ -95,6 +108,9 @@ struct RewardsTemplate {
     shell: Shell,
     chart_svg: String,
     total_7d: String,
+    /// Estimated daily run-rate over the last 7 days (total ÷ 7), shown next to
+    /// the 7-day total so the current pace is visible without doing the maths.
+    daily_avg_7d: String,
     total_30d: String,
     best_day: String,
     rows: Vec<HistoryRow>,
@@ -114,6 +130,7 @@ pub async fn page(State(state): State<WebState>, session: Session) -> Html<Strin
         shell: shell(&session, "rewards").await,
         chart_svg: rewards_chart_svg(&series),
         total_7d: format!("${:.2}", sum_last_days(&series, 7)),
+        daily_avg_7d: daily_average(&series, 7),
         total_30d: format!("${:.2}", sum_last_days(&series, 30)),
         best_day: format!("${best:.2}"),
         rows: snaps
@@ -275,5 +292,40 @@ mod tests {
         assert_eq!(sum_last_days(&s, 7), dec!(2));
         assert_eq!(sum_last_days(&s, 30), dec!(7));
         assert!(rewards_chart_svg(&s).contains("<rect"));
+    }
+
+    #[test]
+    fn daily_average_divides_the_window_total() {
+        // A full 7-day window: total $14 → ~$2.00/day.
+        let yesterday = Utc::now().date_naive() - chrono::Duration::days(1);
+        let h = RewardHistoryFile {
+            snapshots: (0..7)
+                .map(|i| RewardSnapshot {
+                    date: yesterday - chrono::Duration::days(i),
+                    total_earnings: dec!(2),
+                    captured_at: Utc::now(),
+                })
+                .collect(),
+        };
+        let s = history_series(&h, 30);
+        // 7 days × $2 = $14 → /7 = $2.00/day.
+        assert_eq!(sum_last_days(&s, 7), dec!(14));
+        assert_eq!(daily_average(&s, 7), "$2.00");
+
+        // An uneven week still averages to the exact cent: $5.25 over 7 days.
+        let h2 = RewardHistoryFile {
+            snapshots: vec![RewardSnapshot {
+                date: yesterday,
+                total_earnings: dec!(5.25),
+                captured_at: Utc::now(),
+            }],
+        };
+        let s2 = history_series(&h2, 30);
+        assert_eq!(daily_average(&s2, 7), "$0.75");
+
+        // No history → $0.00/day (not a divide-by-zero panic).
+        let empty = RewardHistoryFile::default();
+        let s3 = history_series(&empty, 30);
+        assert_eq!(daily_average(&s3, 7), "$0.00");
     }
 }
