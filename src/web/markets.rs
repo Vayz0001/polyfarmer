@@ -2876,6 +2876,49 @@ mod tests {
         assert!(no_min.is_ok(), "{no_min:?}");
     }
 
+    /// A bid at the best bid is refused and a bid at the midpoint says so, on
+    /// any tick (the shown distances have the tick's decimals: "0", "0.00").
+    #[test]
+    fn the_preview_flags_a_bid_at_the_best_bid_and_at_the_midpoint() {
+        for (tick, bb, ba) in [(dec!(0.01), dec!(0.40), dec!(0.42)), (dec!(0.0001), dec!(0.4), dec!(0.4002))] {
+            let mr = MarketRef { tick_size: tick, ..two_outcome_market() };
+            let book = market_data::BookSnapshot {
+                bids: vec![(bb, dec!(1000))],
+                asks: vec![(ba, dec!(1000))],
+                best_bid: Some(bb),
+                best_ask: Some(ba),
+                tick_size: tick,
+                min_order_size: dec!(5),
+            };
+            let mid = (bb + ba) / dec!(2);
+            let html = |price| placement_preview(&mr, 0, &book, mid, price, dec!(100), false).render().unwrap();
+            let at_bid = html(bb);
+            assert!(at_bid.contains("at or above it: must be below"), "{tick}: {at_bid}");
+            assert!(!at_bid.contains("Pegged below best bid"), "{tick}: {at_bid}");
+            let at_mid = html(mid);
+            assert!(at_mid.contains("at the midpoint") && !at_mid.contains("under mid"), "{tick}: {at_mid}");
+            // Below the best bid: pegged, and under the mid by the real distance.
+            let below = html(bb - tick);
+            assert!(below.contains("Pegged below best bid") && below.contains("under mid"), "{tick}: {below}");
+        }
+    }
+
+    /// A trade's price keeps every digit to 0.001¢, with no padded digit.
+    #[test]
+    fn a_trade_price_keeps_its_real_digits() {
+        let mr = MarketRef { tick_size: dec!(0.0001), ..two_outcome_market() };
+        let trade = market_flow::Trade {
+            wallet: String::new(),
+            name: "a".into(),
+            side: market_flow::Side::Buy,
+            outcome_index: 0,
+            shares: dec!(10),
+            price: dec!(0.9637),
+            timestamp: 1_795_170_038,
+        };
+        assert_eq!(trade_rows(&mr, &[trade])[0].price, "96.37");
+    }
+
     /// Holders are valued at their own outcome's mid; names from Polymarket are
     /// escaped, and only a well-formed wallet becomes a profile link.
     #[test]

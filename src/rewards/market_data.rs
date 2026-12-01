@@ -1015,6 +1015,22 @@ mod tests {
         assert_eq!((prices(&l.bids), l.best_ask_cents.as_str()), (vec!["0"], "—"));
     }
 
+    /// After a live tick change (1¢ → 0.1¢) the book still carries the old
+    /// tick: quotes between its levels keep their digits and never merge.
+    #[test]
+    fn ladder_quotes_off_a_stale_tick_keep_their_digits() {
+        let b = book_on(dec!(0.01), &[(dec!(0.965), dec!(1)), (dec!(0.96), dec!(1))], &[(dec!(0.97), dec!(1))]);
+        let l = build_ladder(&b, dec!(0.9675), dec!(3), 10, &YourOrders::default(), dec!(0.01));
+        assert_eq!((l.best_bid_cents.as_str(), l.best_ask_cents.as_str()), ("96.5", "97"));
+        assert_eq!(l.spread_cents, "0.5");
+        assert_eq!(prices(&l.bids), vec!["96.5", "96"]);
+        assert_eq!(prices(&l.asks), vec!["97"]);
+        // Grouped into 1¢ buckets on a 0.1¢ book, rows keep the bucket's decimals.
+        let fine = BookSnapshot { tick_size: dec!(0.001), ..b };
+        let g = build_ladder(&fine, dec!(0.9675), dec!(3), 10, &YourOrders::default(), dec!(0.01));
+        assert_eq!(prices(&g.bids), vec!["96"]);
+    }
+
     /// The shares column is the full count with thousands separators and 2
     /// decimals; the running totals stay compact but are rounded, not cut.
     #[test]
