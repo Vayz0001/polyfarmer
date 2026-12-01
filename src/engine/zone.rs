@@ -1,0 +1,340 @@
+//! Reward-zone math for the fallback price: where a bid still earns liquidity
+//! rewards, and the highest price in that zone that is protected when the
+//! preferred price is not. Pure functions over one token's book; not wired
+//! into the engine yet.
+//!
+//! Polymarket scores an order by its distance `s` from the midpoint as
+//! `((v - s) / v)^2`, with `v` the market's max spread, so an order exactly at
+//! `mid - v` earns nothing. Polymarket doesn't publish the midpoint it uses
+//! (a size-cutoff-adjusted one), so we estimate it two ways and only trust the
+//! prices that are inside the band under both.
+
+use crate::engine::executor::Executor;
+use crate::engine::orderbook::TokenBook;
+use eyre::{bail, Result};
+use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
+
+/// The widest max spread a reward program can have, in cents.
+const MAX_SPREAD_CENTS: Decimal = dec!(50);
+/// Reward min sizes above this are a bad reply, not a real program.
+const MAX_MIN_SIZE_SHARES: Decimal = dec!(1000000);
+
+/// A market's reward terms, validated: only [`ZoneTerms::new`] makes one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZoneTerms {
+    /// In price units (0.03 for a 3 cent spread).
+    max_spread: Decimal,
+    min_size_shares: Decimal,
+}
+
+impl ZoneTerms {
+    /// Terms from the program's max spread in cents (as Polymarket gives it)
+    /// and its min size in shares. Refuses values no real program has.
+    pub fn new(max_spread_cents: Decimal, min_size_shares: Decimal) -> Result<Self> {
+        let _ = (max_spread_cents, min_size_shares, MAX_SPREAD_CENTS, MAX_MIN_SIZE_SHARES);
+        bail!("not built yet")
+    }
+}
+
+/// Where a bid earns rewards under every midpoint estimate, on the tick grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Zone {
+    /// Lowest price a new order may take: a full tick inside the lower edge.
+    entry_floor: Decimal,
+    /// Highest price a new order may take: a full tick inside the upper edge.
+    entry_ceiling: Decimal,
+    /// At or below this an order earns nothing under any estimate.
+    exit_floor: Decimal,
+}
+
+impl Zone {
+    /// The zone from this token's book, our own bids (`(price, usd)` each) left
+    /// out. `None` when it can't be known: no bid or ask, a crossed book, no
+    /// level that meets the min size, a bad tick, or estimates with no common
+    /// band.
+    pub fn from_book(book: &TokenBook, own: &[(Decimal, Decimal)], terms: &ZoneTerms, tick: Decimal) -> Option<Self> {
+        let _ = (book, own, terms, tick, Executor::shares_from_usd);
+        None
+    }
+
+    /// The order at `price` still earns under at least one estimate. Below
+    /// that it is out of the zone.
+    pub fn in_zone(&self, price: Decimal) -> bool {
+        let _ = price;
+        false
+    }
+}
+
+/// The highest price `p` in the zone and in `[entry floor, target - tick]`
+/// where other traders' bids above `p` (up to the best bid, our own never
+/// counted) hold at least `min_depth_usd`, and `order_usd` buys at least the
+/// reward min size, sized as the executor sizes it. `None` when there is no
+/// such price or the zone is unknown.
+pub fn fallback_price(
+    book: &TokenBook,
+    own: &[(Decimal, Decimal)],
+    min_depth_usd: Decimal,
+    order_usd: Decimal,
+    tick: Decimal,
+    target: Decimal,
+    terms: &ZoneTerms,
+) -> Option<Decimal> {
+    let _ = (book, own, min_depth_usd, order_usd, tick, target, terms);
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn book(bids: &[(Decimal, Decimal)], asks: &[(Decimal, Decimal)]) -> TokenBook {
+        let mut b = TokenBook::default();
+        b.bids.extend(bids.iter().copied());
+        b.asks.extend(asks.iter().copied());
+        b.best_bid = bids.iter().filter(|l| l.1 > dec!(0)).map(|l| l.0).max();
+        b.best_ask = asks.iter().filter(|l| l.1 > dec!(0)).map(|l| l.0).min();
+        b
+    }
+
+    fn terms(cents: Decimal, min_size: Decimal) -> ZoneTerms {
+        ZoneTerms::new(cents, min_size).unwrap()
+    }
+
+    fn zone(b: &TokenBook, own: &[(Decimal, Decimal)], t: &ZoneTerms, tick: Decimal) -> Zone {
+        Zone::from_book(b, own, t, tick).unwrap()
+    }
+
+    #[test]
+    fn terms_take_cents_and_refuse_values_no_program_has() {
+        let t = terms(dec!(3), dec!(50));
+        assert_eq!((t.max_spread, t.min_size_shares), (dec!(0.03), dec!(50)));
+        assert_eq!(terms(dec!(50), dec!(0)).max_spread, dec!(0.5));
+        assert_eq!(terms(dec!(0.5), dec!(1000000)).max_spread, dec!(0.005));
+        for (cents, size) in [(dec!(0), dec!(10)), (dec!(-1), dec!(10)), (dec!(50.01), dec!(10)), (dec!(3), dec!(-1))] {
+            assert!(ZoneTerms::new(cents, size).is_err(), "{cents} {size}");
+        }
+        assert!(ZoneTerms::new(dec!(3), dec!(1000001)).is_err());
+    }
+
+    /// Mid 0.50, 3c spread: the edge 0.47 earns nothing, so entry starts a full
+    /// tick inside it and an order at the edge is out.
+    #[test]
+    fn the_band_sits_a_full_tick_inside_the_zero_weight_edge() {
+        let b = book(&[(dec!(0.48), dec!(100))], &[(dec!(0.52), dec!(100))]);
+        let z = zone(&b, &[], &terms(dec!(3), dec!(0)), dec!(0.01));
+        assert_eq!((z.entry_floor, z.entry_ceiling, z.exit_floor), (dec!(0.48), dec!(0.52), dec!(0.47)));
+        assert!(z.in_zone(dec!(0.471)));
+        assert!(!z.in_zone(dec!(0.47)));
+        // Mid 0.505: the floor rounds up onto the grid, never down to the edge.
+        let b = book(&[(dec!(0.49), dec!(100))], &[(dec!(0.52), dec!(100))]);
+        assert_eq!(zone(&b, &[], &terms(dec!(3), dec!(0)), dec!(0.01)).entry_floor, dec!(0.49));
+    }
+
+    /// A thin best bid moves the raw mid but not the size-cutoff one: entry
+    /// takes the stricter estimate, exit the looser.
+    #[test]
+    fn both_midpoint_estimates_bound_the_zone() {
+        let b = book(&[(dec!(0.49), dec!(10)), (dec!(0.45), dec!(500))], &[(dec!(0.51), dec!(500))]);
+        let z = zone(&b, &[], &terms(dec!(3), dec!(50)), dec!(0.01));
+        // raw mid 0.50 -> entry floor 0.48; cutoff mid 0.48 -> exit floor 0.45.
+        assert_eq!((z.entry_floor, z.exit_floor), (dec!(0.48), dec!(0.45)));
+        assert!(z.in_zone(dec!(0.46)));
+        assert!(!z.in_zone(dec!(0.45)));
+        // An ask level below the min size is ignored by the cutoff estimate too.
+        let b = book(&[(dec!(0.49), dec!(500))], &[(dec!(0.51), dec!(10)), (dec!(0.55), dec!(500))]);
+        assert_eq!(zone(&b, &[], &terms(dec!(3), dec!(50)), dec!(0.01)).exit_floor, dec!(0.47));
+    }
+
+    /// Our own bids are no evidence of the market's mid: each level loses our
+    /// USD at that price (two orders at one level add up), never below zero.
+    #[test]
+    fn our_own_bids_are_left_out_of_the_midpoint() {
+        let asks = [(dec!(0.51), dec!(500))];
+        let b = book(&[(dec!(0.49), dec!(100)), (dec!(0.45), dec!(500))], &asks);
+        let t = terms(dec!(3), dec!(0));
+        // All of 0.49 is ours (two orders): the best bid is 0.45, mid 0.48.
+        let own = [(dec!(0.49), dec!(20)), (dec!(0.49), dec!(29)), (dec!(0.30), dec!(5))];
+        assert_eq!(zone(&b, &own, &t, dec!(0.01)).exit_floor, dec!(0.45));
+        // More of ours than the level holds still leaves it at zero, not below.
+        assert_eq!(zone(&b, &[(dec!(0.49), dec!(100))], &t, dec!(0.01)).exit_floor, dec!(0.45));
+        // Part of 0.49 is someone else's: it stays the best bid, mid 0.50...
+        let own = [(dec!(0.49), dec!(40))];
+        assert_eq!(zone(&b, &own, &t, dec!(0.01)).exit_floor, dec!(0.47));
+        // ...but the other trader's 18 shares are below a 50 share cutoff.
+        assert_eq!(zone(&b, &own, &terms(dec!(3), dec!(50)), dec!(0.01)).exit_floor, dec!(0.45));
+    }
+
+    #[test]
+    fn a_book_with_no_usable_mid_has_no_zone() {
+        let t = terms(dec!(3), dec!(50));
+        let tick = dec!(0.01);
+        let unknown = [
+            book(&[], &[]),
+            book(&[(dec!(0.49), dec!(100))], &[]),
+            book(&[], &[(dec!(0.51), dec!(100))]),
+            book(&[(dec!(0.52), dec!(100))], &[(dec!(0.50), dec!(100))]), // crossed
+            book(&[(dec!(0.50), dec!(100))], &[(dec!(0.50), dec!(100))]), // locked
+            book(&[(dec!(0.49), dec!(0))], &[(dec!(0.51), dec!(0))]),     // zero-size levels
+            book(&[(dec!(0.49), dec!(10))], &[(dec!(0.51), dec!(500))]),  // no bid meets the min size
+        ];
+        for b in &unknown {
+            assert_eq!(Zone::from_book(b, &[], &t, tick), None, "{b:?}");
+            assert_eq!(fallback_price(b, &[], dec!(0), dec!(50), tick, dec!(0.45), &t), None);
+        }
+        let b = book(&[(dec!(0.49), dec!(100))], &[(dec!(0.51), dec!(100))]);
+        for bad_tick in [dec!(0), dec!(-0.01), dec!(1)] {
+            assert_eq!(Zone::from_book(&b, &[], &t, bad_tick), None);
+        }
+        // Estimates further apart than two spreads share no band.
+        let b = book(&[(dec!(0.60), dec!(1)), (dec!(0.40), dec!(500))], &[(dec!(0.62), dec!(500))]);
+        assert_eq!(Zone::from_book(&b, &[], &terms(dec!(3), dec!(50)), tick), None);
+    }
+
+    /// Best bid 0.50 ($50), 0.48 ($48), 0.47 ($470), an empty 0.45; ask 0.52.
+    fn ladder() -> TokenBook {
+        let bids = [(dec!(0.50), dec!(100)), (dec!(0.48), dec!(100)), (dec!(0.47), dec!(1000)), (dec!(0.45), dec!(0))];
+        book(&bids, &[(dec!(0.52), dec!(100))])
+    }
+
+    #[test]
+    fn the_fallback_is_the_highest_protected_price_in_the_zone() {
+        let t = terms(dec!(4), dec!(0));
+        let tick = dec!(0.01);
+        // Mid 0.51, 4c: zone floor 0.48. Depth above 0.49 and 0.48 is $50.
+        assert_eq!(fallback_price(&ladder(), &[], dec!(50), dec!(10), tick, dec!(0.50), &t), Some(dec!(0.49)));
+        assert_eq!(fallback_price(&ladder(), &[], dec!(60), dec!(10), tick, dec!(0.50), &t), None);
+        assert_eq!(fallback_price(&ladder(), &[], dec!(0), dec!(10), tick, dec!(0.49), &t), Some(dec!(0.48)));
+        // Our own order at a level others share counts nothing; two at one level add up.
+        let own = [(dec!(0.50), dec!(10)), (dec!(0.50), dec!(15))];
+        assert_eq!(fallback_price(&ladder(), &own, dec!(50), dec!(10), tick, dec!(0.50), &t), None);
+        assert_eq!(fallback_price(&ladder(), &own, dec!(25), dec!(10), tick, dec!(0.50), &t), Some(dec!(0.49)));
+        // Target at or below the entry floor: nothing in range.
+        assert_eq!(fallback_price(&ladder(), &[], dec!(0), dec!(10), tick, dec!(0.48), &t), None);
+        assert_eq!(fallback_price(&ladder(), &[], dec!(0), dec!(10), tick, dec!(0.30), &t), None);
+    }
+
+    /// The min size is checked on shares as the executor rounds them.
+    #[test]
+    fn the_min_size_is_met_on_rounded_shares() {
+        let t = terms(dec!(5), dec!(50));
+        let bids = [(dec!(0.40), dec!(1000)), (dec!(0.35), dec!(1000))];
+        let b = book(&bids, &[(dec!(0.42), dec!(1000))]);
+        // Zone floor 0.37. $18.998 / 0.38 = 49.9947 -> 49.99 shares: too few.
+        assert_eq!(fallback_price(&b, &[], dec!(0), dec!(18.998), dec!(0.01), dec!(0.39), &t), Some(dec!(0.37)));
+        // $18.9982 / 0.38 = 49.9953 -> 50.00: exactly the min size, so it qualifies.
+        assert_eq!(fallback_price(&b, &[], dec!(0), dec!(18.9982), dec!(0.01), dec!(0.39), &t), Some(dec!(0.38)));
+    }
+
+    /// One tick is wider than the band's margin: no price is a full tick inside.
+    #[test]
+    fn a_coarse_tick_wider_than_the_band_has_no_fallback() {
+        let b = book(&[(dec!(0.49), dec!(1000))], &[(dec!(0.51), dec!(1000))]);
+        let t = terms(dec!(0.5), dec!(0));
+        assert_eq!(Zone::from_book(&b, &[], &t, dec!(0.01)), None);
+        assert_eq!(fallback_price(&b, &[], dec!(0), dec!(10), dec!(0.01), dec!(0.48), &t), None);
+        // The same band fits a finer tick.
+        assert_eq!(fallback_price(&b, &[], dec!(0), dec!(10), dec!(0.001), dec!(0.499), &t), Some(dec!(0.498)));
+    }
+
+    /// Near zero the band reaches below the grid: the floor is one tick, never 0.
+    #[test]
+    fn the_fallback_is_never_below_one_tick() {
+        let b = book(&[(dec!(0.02), dec!(5000)), (dec!(0.01), dec!(5000))], &[(dec!(0.04), dec!(5000))]);
+        let t = terms(dec!(5), dec!(0));
+        assert_eq!(zone(&b, &[], &t, dec!(0.01)).entry_floor, dec!(0.01));
+        assert_eq!(fallback_price(&b, &[], dec!(0), dec!(1), dec!(0.01), dec!(0.02), &t), Some(dec!(0.01)));
+        assert_eq!(fallback_price(&b, &[], dec!(0), dec!(1), dec!(0.01), dec!(0.01), &t), None);
+    }
+
+    /// Small deterministic generator, so the random books are the same every run.
+    struct Rng(u64);
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n
+        }
+        fn dec(&mut self, n: u64, scale: u32) -> Decimal {
+            Decimal::new(i64::try_from(self.below(n)).unwrap(), scale)
+        }
+    }
+
+    /// Reference: try every tick below the target, straight from the definition.
+    fn naive(
+        b: &TokenBook,
+        own: &[(Decimal, Decimal)],
+        min_depth: Decimal,
+        usd: Decimal,
+        tick: Decimal,
+        target: Decimal,
+        t: &ZoneTerms,
+    ) -> Option<Decimal> {
+        let z = Zone::from_book(b, own, t, tick)?;
+        let best_bid = b.best_bid?;
+        let mut found = None;
+        let mut p = tick;
+        while p < target {
+            if p >= z.entry_floor
+                && p <= z.entry_ceiling
+                && Executor::shares_from_usd(usd, p).unwrap() >= t.min_size_shares
+            {
+                let depth: Decimal = b
+                    .bids
+                    .iter()
+                    .filter(|(&q, _)| q > p && q <= best_bid)
+                    .map(|(&q, &s)| {
+                        (q * s - own.iter().filter(|o| o.0 == q).map(|o| o.1).sum::<Decimal>()).max(dec!(0))
+                    })
+                    .sum();
+                if depth >= min_depth {
+                    found = Some(p);
+                }
+            }
+            p += tick;
+        }
+        found
+    }
+
+    #[test]
+    fn the_fallback_matches_a_scan_of_every_tick_on_random_books() {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let mut found = 0;
+        for (tick, scale) in [(dec!(0.01), 2), (dec!(0.001), 3), (dec!(0.0001), 4)] {
+            let grid = 10_u64.pow(scale);
+            for _ in 0..400 {
+                let mid = rng.below(grid - 2) + 1;
+                let reach = 1 + rng.below(grid / 10);
+                let level = |rng: &mut Rng, lo: u64, hi: u64| {
+                    Decimal::new(i64::try_from(lo + rng.below(hi - lo + 1)).unwrap(), scale)
+                };
+                let bids: Vec<_> = (0..rng.below(8))
+                    .map(|_| (level(&mut rng, 1, mid.saturating_sub(1).max(1)), rng.dec(500, 0)))
+                    .collect();
+                let asks: Vec<_> =
+                    (0..1 + rng.below(4)).map(|_| (level(&mut rng, mid, grid - 1), rng.dec(500, 0))).collect();
+                let b = book(&bids, &asks);
+                let own: Vec<_> = (0..rng.below(4))
+                    .filter_map(|_| bids.get(usize::try_from(rng.below(8)).unwrap()).map(|l| (l.0, rng.dec(10000, 2))))
+                    .collect();
+                let target = b
+                    .best_bid
+                    .map_or(tick, |bb| (bb - Decimal::new(i64::try_from(rng.below(reach)).unwrap(), scale)).max(tick));
+                let t = terms(rng.dec(100, 1).max(dec!(0.1)), rng.dec(300, 0));
+                let (min_depth, usd) = (rng.dec(200, 0), rng.dec(10000, 2).max(dec!(1)));
+                let fast = fallback_price(&b, &own, min_depth, usd, tick, target, &t);
+                assert_eq!(
+                    fast,
+                    naive(&b, &own, min_depth, usd, tick, target, &t),
+                    "{b:?} own {own:?} target {target} {t:?} depth {min_depth} usd {usd}"
+                );
+                if let Some(p) = fast {
+                    assert!(p >= tick && p < target);
+                    found += 1;
+                }
+            }
+        }
+        assert!(found > 100, "too few books had a fallback to compare: {found}");
+    }
+}

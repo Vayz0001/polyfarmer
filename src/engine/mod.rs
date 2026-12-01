@@ -15,3 +15,4 @@ pub mod runner;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub mod ws_manager;
+pub mod zone;
