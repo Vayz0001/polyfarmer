@@ -767,9 +767,15 @@ async fn evaluate_all_markets<A: OrderApi>(
     let stuck = placer::claim_stuck_cancels(&mut *state.write().await);
     for (config_id, order_id) in stuck {
         warn!("Cancel of order {} unconfirmed for over 30s — retrying", order_id);
-        let (exec, st, al) = (Arc::clone(executor), Arc::clone(state), Arc::clone(alerter));
+        let (exec, st, al, nudge) = (Arc::clone(executor), Arc::clone(state), Arc::clone(alerter), Arc::clone(nudge));
         tokio::spawn(async move {
-            placer::confirm_stuck_cancel(&*exec, &st, &al, &config_id, &order_id).await;
+            // A freed leg quotes again at once, as after a first cancel that
+            // confirms (runner::cancel). Why it was cancelled isn't kept, so
+            // every freed leg nudges: the nudge only runs this decision pass
+            // early, and it holds a paused, expired or one-sided leg.
+            if placer::retry_stuck_cancel(&*exec, &st, &al, &config_id, &order_id).await == placer::StuckCancel::Freed {
+                nudge.notify_one();
+            }
         });
     }
 
