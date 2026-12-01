@@ -4,6 +4,7 @@
 //! `AppState` directly and persist atomically while still holding the engine
 //! lock (rollback on save failure).
 
+use std::cmp::Ordering;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -676,10 +677,7 @@ fn trade_rows(mr: &MarketRef, trades: &[market_flow::Trade]) -> Vec<TradeRow> {
                 buy: t.side == market_flow::Side::Buy,
                 outcome: mr.outcomes.get(t.outcome_index).cloned().unwrap_or_default(),
                 shares: market_flow::fmt_shares(t.shares),
-                price: market_data::exact_cents(
-                    t.price.round_dp_with_strategy(3, RoundingStrategy::MidpointAwayFromZero),
-                    mr.tick_size,
-                ),
+                price: market_data::exact_cents(t.price, mr.tick_size),
                 usd: super::dashboard::usd(t.usd()),
                 name: t.name.clone(),
                 wallet: t.wallet.clone(),
@@ -930,8 +928,13 @@ fn other_side_price(best_bid: Decimal, distance: Decimal, tick: Decimal) -> Opti
 #[template(path = "_placement_preview.html")]
 struct PlacementPreviewTemplate {
     has_rewards: bool,
+    /// Midpoint − price in cents (shown), and how the price compares to the
+    /// midpoint (decides the wording).
     cents_from_mid: String,
-    below_bid: Option<String>,
+    price_vs_mid: Ordering,
+    /// Best bid − price in cents (shown), and how the price compares to the
+    /// best bid (at or above it is refused).
+    below_bid: Option<(String, Ordering)>,
     weight_pct: String,
     effective_pct: String,
     /// "ok" | "warn" | "bad"
@@ -951,6 +954,7 @@ impl PlacementPreviewTemplate {
         Self {
             has_rewards,
             cents_from_mid: String::new(),
+            price_vs_mid: Ordering::Equal,
             below_bid: None,
             weight_pct: String::new(),
             effective_pct: String::new(),
@@ -1087,7 +1091,8 @@ fn placement_preview(
     PlacementPreviewTemplate {
         has_rewards: true,
         cents_from_mid: market_data::exact_cents(mid - price, mr.tick_size),
-        below_bid: book.best_bid.map(|bb| market_data::exact_cents(bb - price, mr.tick_size)),
+        price_vs_mid: price.cmp(&mid),
+        below_bid: book.best_bid.map(|bb| (market_data::exact_cents(bb - price, mr.tick_size), price.cmp(&bb))),
         weight_pct: pct(this_w),
         effective_pct: pct(effective),
         effective_tone,
@@ -2959,7 +2964,7 @@ mod tests {
             timestamp: 1_795_170_038,
         }];
         let rows = trade_rows(&mr, &trades);
-        assert_eq!((rows[0].outcome.as_str(), rows[0].price.as_str(), rows[0].usd.as_str()), ("No", "96.4", "$6.9k"));
+        assert_eq!((rows[0].outcome.as_str(), rows[0].price.as_str(), rows[0].usd.as_str()), ("No", "96.374", "$6.9k"));
         assert!(!rows[0].buy && rows[0].ts_iso.starts_with("2026-11-"));
         let html = TradesTemplate { error: None, filter: "$1k+".into(), rows }.render().unwrap();
         assert!(!html.contains("<script>") && html.contains("SELL"), "{html}");

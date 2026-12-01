@@ -666,7 +666,7 @@
         reasons.push("needs ≥ " + MV.minShares + " shares" + (both() ? " per side" : "") + " (have " + shares + "): about $" + Math.ceil(needPer * (both() ? 2 : 1)) + (both() ? " in total" : ""));
       }
       if (w === 0) reasons.push(p >= b.mid ? "at or above the midpoint" : "outside the reward zone (±" + MV.maxSpread + "¢)");
-      if (b.bb > 0 && p >= b.bb) reasons.push("must sit below the best bid (" + fmtC(b.bb * 100) + "¢)");
+      if (b.bb > 0 && p >= b.bb) reasons.push("must sit below the best bid (" + fmtD(b.bb * 100) + "¢)");
       if (both()) {
         if (b.bb > 0 && b.ba > 0) {
           var om = 1 - b.mid, osh = op > 0 ? shares2(perUsd / op) : 0;

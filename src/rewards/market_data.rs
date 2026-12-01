@@ -318,10 +318,10 @@ pub fn snapshot_from_token_book(book: &TokenBook, tick_size: Decimal) -> BookSna
 // ── Order-book ladder view-model (presentation) ──────────────────────────────
 
 pub struct LadderRow {
-    pub price_cents: String, // "34.0"
+    pub price_cents: String, // "34" on a 1¢ tick, "34.0" on 0.1¢
     pub price_raw: String,   // "0.34" — the value click-to-set writes
-    pub size: String,        // shares at this level, compact
-    pub total: String,       // cumulative shares from the best level, compact
+    pub size: String,        // shares at this level in full: "16,013.50"
+    pub total: String,       // cumulative shares from the best level, compact and rounded: "74.8k", "<1"
     pub total_usd: String,   // cumulative USD depth (Σ price × size) from the best level
     pub depth_pct: u32,      // 0-100: `total` as a share of the deeper side's total
     pub side: &'static str,  // "ask" | "bid"
@@ -389,9 +389,10 @@ pub fn build_ladder(
 
     // The price bucket of `group` (the grouping control) a price falls in:
     // bids floor and asks ceil, both away from the spread. group == tick (or
-    // 0) → identity.
+    // 0) → identity, also for quotes off a tick that has since changed.
+    let grouped = group > book.tick_size;
     let bucket = |p: Decimal, is_bid: bool| -> Decimal {
-        if group <= dec!(0) {
+        if !grouped {
             p
         } else if is_bid {
             (p / group).floor() * group
@@ -402,7 +403,7 @@ pub fn build_ladder(
     // Aggregate the full book into those buckets. Levels are already sorted
     // best-first, so same-bucket entries are consecutive.
     let bucketize = |levels: &[(Decimal, Decimal)], is_bid: bool| -> Vec<(Decimal, Decimal)> {
-        if group <= dec!(0) {
+        if !grouped {
             return levels.to_vec();
         }
         let mut out: Vec<(Decimal, Decimal)> = Vec::new();
@@ -486,10 +487,10 @@ pub fn build_ladder(
             ((total / deepest) * dec!(100)).round().to_u32().unwrap_or(0).min(100)
         }
     };
-    // Rows sit on the grouping's grid (the tick when not grouped).
-    let grid = if group > dec!(0) { group } else { book.tick_size };
+    // Buckets show the bucket's decimals. Raw levels show at least the tick's
+    // and never drop a digit: the tick a book carries can be out of date.
     let row = |p: Decimal, s: Decimal, cumv: Decimal, usd: Decimal, side: &'static str, is_best: bool| LadderRow {
-        price_cents: grid_cents(p, grid),
+        price_cents: if grouped { grid_cents(p, group) } else { exact_cents(p, book.tick_size) },
         price_raw: p.normalize().to_string(),
         size: fmt_shares(s),
         total: fmt_compact(cumv, ""),
@@ -521,10 +522,10 @@ pub fn build_ladder(
         .collect();
 
     let spread = match (book.best_bid, book.best_ask) {
-        (Some(b), Some(a)) => grid_cents(a - b, book.tick_size),
+        (Some(b), Some(a)) => exact_cents(a - b, book.tick_size),
         _ => "—".to_string(),
     };
-    let cents = |o: Option<Decimal>| o.map(|p| grid_cents(p, book.tick_size)).unwrap_or_else(|| "—".to_string());
+    let cents = |o: Option<Decimal>| o.map(|p| exact_cents(p, book.tick_size)).unwrap_or_else(|| "—".to_string());
 
     // Qualifying liquidity in the reward band — the full book within
     // [mid − max_spread, mid + max_spread], both sides, in USDC notional. A
