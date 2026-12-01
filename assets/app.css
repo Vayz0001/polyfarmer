@@ -122,8 +122,10 @@ button, input, select { font: inherit; color: inherit; }
 .qhint[hidden] { display: none; }
 .qhint .row { display: flex; justify-content: space-between; gap: 8px; padding: 6px 8px; border-radius: 6px; }
 .qhint .row.go { background: var(--hover); color: var(--fg); cursor: pointer; }
-.qhint .row b { font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.qhint .row > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.qhint .row b { min-width: 0; font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* The bold title gives way so the text around it (" · from a friend's link") stays visible. */
+.qhint .row > span:first-child { min-width: 0; }
+.qhint .row.go > span:first-child { display: flex; overflow: hidden; white-space: pre; }
 .qhint .key { flex: none; color: var(--faint); }
 
 /* Copy-link buttons next to "open on Polymarket" links. */

@@ -132,23 +132,59 @@ enum Pasted {
     Search(String),
 }
 
+/// The message for refused secret-shaped text. It never repeats the text.
+const SECRET_REFUSED: &str = "That looks like a key or secret, so it wasn't pasted.";
+
 /// Read a market box's text: a dashboard market link, plain words (with a space,
 /// or one word that is neither a slug nor link-shaped), else a Polymarket link.
 /// A bare slug needs a hyphen: Polymarket slugs always have one, so a lone
-/// word such as "bitcoin" is a search, not a slug.
+/// word such as "bitcoin" is a search, not a slug. Secret-shaped text is
+/// refused first, so it never reaches a redirect, a search or Polymarket.
 fn read_pasted(raw: &str) -> Result<Pasted, String> {
+    if looks_secret(raw) {
+        return Err(SECRET_REFUSED.into());
+    }
     let cleaned: String = raw.chars().filter(|&c| !c.is_control()).collect();
     let text = cleaned.trim();
     if let Some(slug) = dashboard_view_slug(text) {
         return slug.map(Pasted::DashboardSlug);
     }
+    // A web link may carry spaces in its query or fragment, so it is a link
+    // before the "a space means words" rule applies.
+    let web_link = is_polymarket_host(text)
+        || split_scheme(text).is_some_and(|(scheme, _)| ALLOWED_URL_SCHEMES.contains(&scheme.as_str()));
     let bare_slug = gamma_resolve::valid_slug(text) && text.contains('-');
-    let link_shaped =
-        !text.contains(char::is_whitespace) && (bare_slug || split_scheme(text).is_some() || text.contains(['/', '.']));
+    let link_shaped = web_link
+        || (!text.contains(char::is_whitespace)
+            && (bare_slug || split_scheme(text).is_some() || text.contains(['/', '.'])));
     if !text.is_empty() && !link_shaped {
         return Ok(Pasted::Search(text.to_string()));
     }
     sanitize_market_url(text).map(Pasted::PolymarketUrl)
+}
+
+/// Scheme-less text starting with the Polymarket host (`polymarket.com/…`).
+fn is_polymarket_host(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    ["polymarket.com", "www.polymarket.com"].iter().any(|host| {
+        lower.strip_prefix(host).is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#', ':']))
+    })
+}
+
+/// Whether text looks like a wallet key, token or seed phrase: a run of 64 hex
+/// digits (a private key, with or without `0x`), a PEM private key, a 12- or
+/// 24-word lowercase seed phrase, or a no-space token of 40+ characters with no
+/// hyphen (slugs have hyphens; links are exempt).
+fn looks_secret(raw: &str) -> bool {
+    let hex_run = raw.split(|c: char| !c.is_ascii_hexdigit()).any(|run| run.len() >= 64);
+    let words: Vec<&str> = raw.split_whitespace().collect();
+    let seed = matches!(words.len(), 12 | 24) && words.iter().all(|w| w.bytes().all(|b| b.is_ascii_lowercase()));
+    let long_token = words.iter().any(|w| {
+        let lower = w.to_ascii_lowercase();
+        let link = lower.starts_with("http://") || lower.starts_with("https://") || is_polymarket_host(w);
+        w.chars().count() >= 40 && !w.contains('-') && !link
+    });
+    hex_run || seed || long_token || raw.contains("PRIVATE KEY")
 }
 
 /// The market slug of a dashboard link (`http(s)://<any host>/markets/view?slug=…`),
@@ -3213,7 +3249,7 @@ mod tests {
             "will-the-fed-cut-rates-at-the-december-2026-meeting",
             "https://polymarket.com/event/bitcoinabovehundredthousandbyjune2027",
             "http://100.64.1.2:18080/markets/view?slug=will-x-happen",
-            &"9f".repeat(31),
+            &"9f".repeat(19),
             "what will the fed do next year in rates",
             "Will the fed cut rates in december after the jobs report data",
             &["apple"; 13].join(" "),

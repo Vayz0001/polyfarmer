@@ -1054,6 +1054,21 @@
   // previews it, with no request per keystroke. Mirrors read_pasted in
   // src/web/markets.rs closely enough for a hint.
   var SLUG_RE = /^[A-Za-z0-9_-]{1,200}$/;
+  var SECRET_NOTE = "That looks like a key or secret, so it wasn’t pasted.";
+  // Same shapes as looks_secret on the server: never shown, pasted or sent.
+  function looksSecret(t) {
+    if (/[0-9a-fA-F]{64}/.test(t) || t.indexOf("PRIVATE KEY") >= 0) return true;
+    var w = t.split(/\s+/).filter(Boolean);
+    if ((w.length === 12 || w.length === 24) && w.every(function (x) { return /^[a-z]+$/.test(x); })) return true;
+    return w.some(function (x) { return x.length >= 40 && x.indexOf("-") < 0 && !/^(https?:\/\/|(www\.)?polymarket\.com([\/?#:]|$))/i.test(x); });
+  }
+  function isHyphenSlug(t) { return SLUG_RE.test(t) && t.indexOf("-") >= 0; }
+  // An http(s) URL, or a scheme-less polymarket.com one; else null.
+  function webUrl(t) {
+    var abs = /^https?:/i.test(t) ? t : /^(www\.)?polymarket\.com([\/?#:]|$)/i.test(t) ? "https://" + t : "";
+    if (!abs) return null;
+    try { var u = new URL(abs); return /^https?:$/.test(u.protocol) && u.hostname ? u : null; } catch (e) { return null; }
+  }
   function knownTitle(slug) {
     var a = $$("a[href][title]").filter(function (el) { return el.getAttribute("href") === "/markets/view?slug=" + slug; })[0];
     return a ? a.getAttribute("title") : "";
@@ -1061,52 +1076,83 @@
   function readBox(text) {
     var t = text.trim();
     if (!t) return null;
-    try {
-      var u = new URL(t);
-      if (/^https?:$/.test(u.protocol) && u.host && /^\/markets\/view\/?$/.test(u.pathname)) {
-        var s = u.searchParams.get("slug") || "";
-        return SLUG_RE.test(s) ? { slug: s, friend: u.host !== location.host } : null;
-      }
-    } catch (e) { /* not an absolute URL */ }
+    if (looksSecret(t)) return { secret: true };
+    var u = webUrl(t);
+    if (u && /^\/markets\/view\/?$/.test(u.pathname)) {
+      var s = u.searchParams.get("slug") || "";
+      return SLUG_RE.test(s) ? { slug: s, friend: u.host !== location.host } : null;
+    }
+    if (u) {
+      var segs = u.pathname.split("/").filter(Boolean), last = segs[segs.length - 1] || "";
+      return /^(www\.)?polymarket\.com$/.test(u.hostname) && SLUG_RE.test(last) ? { slug: last } : null;
+    }
     // A bare slug needs a hyphen (as on the server): "bitcoin" is a search.
-    if (/\s/.test(t) || !((SLUG_RE.test(t) && t.indexOf("-") >= 0) || /^[A-Za-z][A-Za-z0-9+.-]*:|[\/.]/.test(t))) return { words: t };
-    if (SLUG_RE.test(t)) return { slug: t };
-    var segs = t.split(/[?#]/)[0].split("/").filter(Boolean);
-    var last = segs[segs.length - 1] || "";
-    return /polymarket\.com/i.test(t) && SLUG_RE.test(last) ? { slug: last } : null;
+    if (isHyphenSlug(t)) return { slug: t };
+    if (/\s/.test(t) || !/^[A-Za-z][A-Za-z0-9+.-]*:|[\/.]/.test(t)) return { words: t };
+    return null;
+  }
+  // One hint row from text and <b> parts, built as DOM (never as HTML).
+  function hintRow(parts, enter) {
+    var row = document.createElement("div"), label = document.createElement("span");
+    row.className = enter ? "row go" : "row";
+    parts.forEach(function (p) {
+      if (typeof p === "string") { label.appendChild(document.createTextNode(p)); return; }
+      var b = document.createElement("b"); b.textContent = p.b; label.appendChild(b);
+    });
+    row.appendChild(label);
+    if (enter) { var key = document.createElement("span"); key.className = "key"; key.textContent = "Enter"; row.appendChild(key); }
+    return row;
   }
   function initSearch() {
     var form = $("#pf-search"); if (!form) return;
     var box = $("#pf-search-q", form), hint = $("#pf-search-hint", form), paste = $("#pf-search-paste", form);
-    function go() { if (box.value.trim()) form.submit(); }
-    function show(html) { hint.innerHTML = html; hint.hidden = !html; }
+    function show(row) { hint.textContent = ""; if (row) hint.appendChild(row); hint.hidden = !row; }
+    function refuseSecret() { box.value = ""; box.focus(); show(hintRow([SECRET_NOTE], false)); }
+    function go() {
+      if (looksSecret(box.value)) return refuseSecret();
+      if (box.value.trim()) form.submit();
+    }
     function preview() {
       var r = readBox(box.value);
-      if (!r) return show("");
-      if (r.words) return show('<div class="row go"><span>Search markets for “<b>' + esc(r.words) + '</b>”</span><span class="key">Enter</span></div>');
+      if (!r) return show(null);
+      if (r.secret) return show(hintRow([SECRET_NOTE], false));
+      if (r.words) return show(hintRow(["Search markets for “", { b: r.words }, "”"], true));
       var title = knownTitle(r.slug);
-      var label = title ? "Open <b>" + esc(title) + "</b>" : "Open market <b>" + esc(r.slug) + "</b>";
-      show('<div class="row go"><span>' + label + '</span><span class="key">Enter</span></div>' +
-        (r.friend ? '<div class="row"><span>from a friend’s link · kept only the market</span></div>' : ""));
+      var parts = title ? ["Open ", { b: title }] : ["Open market ", { b: r.slug }];
+      if (r.friend) parts.push(" · from a friend’s link");
+      show(hintRow(parts, true));
     }
-    function pasteHint() { box.focus(); show('<div class="row"><span>Press Ctrl+V (long-press on touch) to paste</span></div>'); }
+    function pasteHint() { box.focus(); show(hintRow(["Press Ctrl+V (long-press on touch) to paste"], false)); }
     box.addEventListener("input", preview);
     box.addEventListener("focus", preview);
-    box.addEventListener("blur", function () { show(""); });
-    box.addEventListener("keydown", function (e) { if (e.key === "Escape") { show(""); box.blur(); } });
+    box.addEventListener("blur", function () { show(null); });
+    box.addEventListener("keydown", function (e) { if (e.key === "Escape") { show(null); box.blur(); } });
+    // A typed key is caught before it reaches the URL bar or history.
+    form.addEventListener("submit", function (e) { if (looksSecret(box.value)) { e.preventDefault(); refuseSecret(); } });
+    // Ctrl+V of a key (the plain-http path) never lands in the box.
+    box.addEventListener("paste", function (e) {
+      var t = e.clipboardData ? e.clipboardData.getData("text") : "";
+      if (looksSecret(t)) { e.preventDefault(); refuseSecret(); }
+    });
     // mousedown, not click: the box would lose focus (and the hint) first.
     hint.addEventListener("mousedown", function (e) { e.preventDefault(); if (e.target.closest(".row.go")) go(); });
     paste.addEventListener("click", function () {
       // Only on https or localhost; elsewhere, or if refused, the user pastes by hand.
       if (!(navigator.clipboard && navigator.clipboard.readText)) return pasteHint();
       navigator.clipboard.readText().then(function (text) {
-        if (!text.trim()) return pasteHint();
-        box.value = text.trim();
-        go();
+        var t = text.trim();
+        if (!t) return pasteHint();
+        if (looksSecret(t)) return refuseSecret();
+        box.value = t;
+        // Only a link or slug opens at once; other text waits for Enter.
+        if (webUrl(t) || isHyphenSlug(t)) return go();
+        box.focus(); preview();
       }).catch(pasteHint);
     });
     document.addEventListener("keydown", function (e) {
       if (e.key !== "/" || e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return;
+      var modal = $("#pf-modal");
+      if ((modal && !modal.hidden) || drawerIsOpen()) return;
       var t = e.target;
       if (t.closest && t.closest("input, textarea, select, [contenteditable]:not([contenteditable=false])")) return;
       e.preventDefault();

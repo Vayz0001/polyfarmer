@@ -42,6 +42,8 @@
         <div id="status-strip" hx-get="/status/strip" hx-trigger="load, pf:state from:body, every 10s" hx-swap="innerHTML">
           <div class="strip-items"><span class="skel" style="width:280px"></span></div>
         </div>
+        {#- Settings is where a wallet key is typed: no one-click Paste there. #}
+        {% if shell.active != "settings" %}
         <form class="qbar" id="pf-search" action="/markets/resolve" method="get" role="search">
           <svg class="i sm"><use href="#i-search"/></svg>
           <input type="text" name="url" id="pf-search-q" placeholder="Paste a link, slug or search markets" aria-label="Open a market link or search markets" autocomplete="off" spellcheck="false" required />
@@ -49,6 +51,7 @@
           <button type="button" class="qbar-paste" id="pf-search-paste" title="Open the link on your clipboard">Paste</button>
           <div class="qhint" id="pf-search-hint" hidden></div>
         </form>
+        {% endif %}
         <button type="button" class="bell" id="pf-bell" aria-label="Alerts" title="Alerts"><svg class="i sm"><use href="#i-bell"/></svg><span class="badge-count" id="pf-bell-count" hidden>0</span></button>
       </div>
       <main class="page">
