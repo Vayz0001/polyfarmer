@@ -318,10 +318,10 @@ pub fn snapshot_from_token_book(book: &TokenBook, tick_size: Decimal) -> BookSna
 // ── Order-book ladder view-model (presentation) ──────────────────────────────
 
 pub struct LadderRow {
-    pub price_cents: String, // "34.0"
+    pub price_cents: String, // "34" on a 1¢ tick, "34.0" on 0.1¢
     pub price_raw: String,   // "0.34" — the value click-to-set writes
-    pub size: String,        // shares at this level, compact
-    pub total: String,       // cumulative shares from the best level, compact
+    pub size: String,        // shares at this level in full: "16,013.50"
+    pub total: String,       // cumulative shares from the best level, compact and rounded: "74.8k", "<1"
     pub total_usd: String,   // cumulative USD depth (Σ price × size) from the best level
     pub depth_pct: u32,      // 0-100: `total` as a share of the deeper side's total
     pub side: &'static str,  // "ask" | "bid"
@@ -389,9 +389,10 @@ pub fn build_ladder(
 
     // The price bucket of `group` (the grouping control) a price falls in:
     // bids floor and asks ceil, both away from the spread. group == tick (or
-    // 0) → identity.
+    // 0) → identity, also for quotes off a tick that has since changed.
+    let grouped = group > book.tick_size;
     let bucket = |p: Decimal, is_bid: bool| -> Decimal {
-        if group <= dec!(0) {
+        if !grouped {
             p
         } else if is_bid {
             (p / group).floor() * group
@@ -402,7 +403,7 @@ pub fn build_ladder(
     // Aggregate the full book into those buckets. Levels are already sorted
     // best-first, so same-bucket entries are consecutive.
     let bucketize = |levels: &[(Decimal, Decimal)], is_bid: bool| -> Vec<(Decimal, Decimal)> {
-        if group <= dec!(0) {
+        if !grouped {
             return levels.to_vec();
         }
         let mut out: Vec<(Decimal, Decimal)> = Vec::new();
@@ -441,7 +442,7 @@ pub fn build_ladder(
             return None;
         }
         here.sort_by(|a, b| b.cmp(a));
-        let prices: Vec<String> = here.iter().map(|p| format!("{}¢", exact_cents(*p))).collect();
+        let prices: Vec<String> = here.iter().map(|p| format!("{}¢", exact_cents(*p, book.tick_size))).collect();
         Some(format!("YOUR {} @ {}", yours.other_label.to_uppercase(), prices.join(", ")))
     };
 
@@ -486,11 +487,13 @@ pub fn build_ladder(
             ((total / deepest) * dec!(100)).round().to_u32().unwrap_or(0).min(100)
         }
     };
+    // Buckets show the bucket's decimals. Raw levels show at least the tick's
+    // and never drop a digit: the tick a book carries can be out of date.
     let row = |p: Decimal, s: Decimal, cumv: Decimal, usd: Decimal, side: &'static str, is_best: bool| LadderRow {
-        price_cents: format!("{:.1}", p * dec!(100)),
+        price_cents: if grouped { grid_cents(p, group) } else { exact_cents(p, book.tick_size) },
         price_raw: p.normalize().to_string(),
         size: fmt_shares(s),
-        total: fmt_shares(cumv),
+        total: fmt_compact(cumv, ""),
         total_usd: fmt_usd(usd),
         depth_pct: pct(cumv),
         side,
@@ -519,10 +522,10 @@ pub fn build_ladder(
         .collect();
 
     let spread = match (book.best_bid, book.best_ask) {
-        (Some(b), Some(a)) => format!("{:.1}", (a - b) * dec!(100)),
+        (Some(b), Some(a)) => exact_cents(a - b, book.tick_size),
         _ => "—".to_string(),
     };
-    let cents = |o: Option<Decimal>| o.map(|p| format!("{:.1}", p * dec!(100))).unwrap_or_else(|| "—".to_string());
+    let cents = |o: Option<Decimal>| o.map(|p| exact_cents(p, book.tick_size)).unwrap_or_else(|| "—".to_string());
 
     // Qualifying liquidity in the reward band — the full book within
     // [mid − max_spread, mid + max_spread], both sides, in USDC notional. A
@@ -539,12 +542,12 @@ pub fn build_ladder(
         has_book: !asks.is_empty() || !bids.is_empty(),
         asks,
         bids,
-        midpoint_cents: format!("{:.1}", midpoint * dec!(100)),
+        midpoint_cents: exact_cents(midpoint, book.tick_size),
         spread_cents: spread,
         best_bid_cents: cents(book.best_bid),
         best_ask_cents: cents(book.best_ask),
-        band_lo_cents: format!("{:.1}", band_lo.max(dec!(0)) * dec!(100)),
-        band_hi_cents: format!("{:.1}", band_hi.min(dec!(1)) * dec!(100)),
+        band_lo_cents: exact_cents(band_lo.max(dec!(0)), book.tick_size),
+        band_hi_cents: exact_cents(band_hi.min(dec!(1)), book.tick_size),
         in_zone_usdc: fmt_usd(in_zone),
         in_zone_raw: in_zone.round_dp(2).to_string(),
         best_bid_raw: book.best_bid.map(|p| p.normalize().to_string()).unwrap_or_default(),
@@ -553,38 +556,76 @@ pub fn build_ladder(
     }
 }
 
-/// A price in cents, as exact as it is, with at least one decimal: 0.894 →
-/// "89.4", 0.9 → "90.0", 0.8945 → "89.45".
-fn exact_cents(p: Decimal) -> String {
-    let c = (p * dec!(100)).normalize();
-    if c.scale() == 0 {
-        format!("{c}.0")
-    } else {
-        c.to_string()
-    }
+/// The most decimals a price in cents can need: the finest tick is 0.01¢ and
+/// a midpoint between two such ticks adds one. Further digits are noise from
+/// an API's floats.
+const MAX_CENT_DECIMALS: u32 = 3;
+
+/// Decimals a price grid has in cents: a 1¢ tick (or 5¢ bucket) → 0, 0.1¢ →
+/// 1, 0.01¢ → 2.
+fn cent_decimals(grid: Decimal) -> u32 {
+    grid.checked_mul(dec!(100)).map_or(0, |c| c.normalize().scale()).min(MAX_CENT_DECIMALS)
 }
 
-fn fmt_shares(s: Decimal) -> String {
-    if s >= dec!(1000) {
-        format!("{:.1}k", (s / dec!(1000)))
-    } else {
-        format!("{:.0}", s)
+/// A price on `grid` in cents, as Polymarket shows it: exactly the grid's
+/// decimals, rounded half away from zero (`{:.N}` on a Decimal truncates).
+/// 0.61 on a 1¢ tick → "61", 0.45 on 0.1¢ → "45.0", 0.0455 on 0.01¢ → "4.55".
+pub fn grid_cents(p: Decimal, grid: Decimal) -> String {
+    let dp = cent_decimals(grid);
+    let mut c = (p * dec!(100)).round_dp_with_strategy(dp, RoundingStrategy::MidpointAwayFromZero);
+    c.rescale(dp);
+    c.to_string()
+}
+
+/// A price that can fall between ticks (midpoint, zone edge, distance,
+/// change) in cents: the `tick`'s decimals plus only the digits it needs to
+/// be exact, so 0.645 on a 1¢ tick → "64.5". A zero tick (unknown) shows it
+/// exact with trailing zeros trimmed.
+pub fn exact_cents(p: Decimal, tick: Decimal) -> String {
+    let mut c =
+        (p * dec!(100)).round_dp_with_strategy(MAX_CENT_DECIMALS, RoundingStrategy::MidpointAwayFromZero).normalize();
+    let dp = cent_decimals(tick);
+    if c.scale() < dp {
+        c.rescale(dp);
     }
+    c.to_string()
+}
+
+/// A share count in full, as Polymarket's book shows it: thousands
+/// separators and 2 decimals, rounded half away from zero ("16,013.50").
+fn fmt_shares(s: Decimal) -> String {
+    let mut r = s.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero);
+    r.rescale(2);
+    let txt = r.abs().to_string();
+    let (int, frac) = txt.split_once('.').unwrap_or((txt.as_str(), "00"));
+    let mut out = String::from(if r.is_sign_negative() && !r.is_zero() { "-" } else { "" });
+    for (i, ch) in int.chars().enumerate() {
+        if i > 0 && (int.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    format!("{out}.{frac}")
 }
 
 /// Compact dollars: "$999", "$1.5k", "$2.3M", rounded half away from zero
 /// (`{:.N}` on a Decimal truncates). A positive amount under a dollar shows as
 /// "<$1" rather than "$0".
 pub fn fmt_usd(v: Decimal) -> String {
+    fmt_compact(v, "$")
+}
+
+/// [`fmt_usd`]'s compact form for any `unit` ("" for a share total).
+fn fmt_compact(v: Decimal, unit: &str) -> String {
     let round = |x: Decimal, dp: u32| x.round_dp_with_strategy(dp, RoundingStrategy::MidpointAwayFromZero);
     if v >= dec!(999950) {
-        format!("${:.1}M", round(v / dec!(1000000), 1))
+        format!("{unit}{:.1}M", round(v / dec!(1000000), 1))
     } else if v >= dec!(999.5) {
-        format!("${:.1}k", round(v / dec!(1000), 1))
+        format!("{unit}{:.1}k", round(v / dec!(1000), 1))
     } else if v > Decimal::ZERO && v < Decimal::ONE {
-        "<$1".to_string()
+        format!("<{unit}1")
     } else {
-        format!("${:.0}", round(v, 0))
+        format!("{unit}{:.0}", round(v, 0))
     }
 }
 
@@ -604,12 +645,14 @@ pub fn history_range(points: &[(i64, Decimal)]) -> Option<(String, String, Strin
             hi = *p;
         }
     }
-    let change = (points[points.len() - 1].1 - points[0].1) * dec!(100);
+    // The history's tick isn't known here: each value exact, zeros trimmed.
+    let change = points[points.len() - 1].1 - points[0].1;
     let sign = if change >= dec!(0) { "+" } else { "" };
-    Some((format!("{:.1}", lo * dec!(100)), format!("{:.1}", hi * dec!(100)), format!("{sign}{:.1}", change)))
+    let cents = |p: Decimal| exact_cents(p, Decimal::ZERO);
+    Some((cents(lo), cents(hi), format!("{sign}{}", cents(change))))
 }
 
-/// Caption for the chart, labelled by range (e.g. "All-time +2.3¢ · range 8.0–22.0¢").
+/// Caption for the chart, labelled by range (e.g. "All-time +2.3¢ · range 8–22¢").
 /// `range_label` is "24h" | "1W" | "All-time". Falls back gracefully on thin data.
 pub fn chart_caption(points: &[(i64, Decimal)], range_label: &str) -> String {
     match history_range(points) {
@@ -688,9 +731,9 @@ pub fn price_chart_svg(points: &[(i64, Decimal)]) -> String {
     let gid = format!("pf-area-{:x}", points.first().map(|(t, _)| *t).unwrap_or(0) as u64 ^ (prices.len() as u64));
 
     // For the hover readout (app.js): each plotted point as "unix-seconds,cents"
-    // and the padded value range the y axis maps.
+    // to the finest tick (0.01¢), and the padded value range the y axis maps.
     let pts: String =
-        kept.iter().map(|(t, p)| format!("{t},{:.1}", (p * 1000.0).round() / 10.0)).collect::<Vec<_>>().join(";");
+        kept.iter().map(|(t, p)| format!("{t},{}", (p * 10000.0).round() / 100.0)).collect::<Vec<_>>().join(";");
     format!(
         "<svg viewBox=\"0 0 {W} {H}\" class=\"chart-svg\" preserveAspectRatio=\"none\" \
          data-pts=\"{pts}\" data-lo=\"{lo:.6}\" data-hi=\"{hi:.6}\" data-h=\"{H}\" data-pad=\"{PAD_Y}\" \
@@ -921,6 +964,100 @@ mod tests {
         assert_eq!(fmt_usd(dec!(2345678)), "$2.3M");
     }
 
+    /// A book with these bids and asks on a `tick` grid (best = first level).
+    fn book_on(tick: Decimal, bids: &[(Decimal, Decimal)], asks: &[(Decimal, Decimal)]) -> BookSnapshot {
+        BookSnapshot {
+            bids: bids.to_vec(),
+            asks: asks.to_vec(),
+            best_bid: bids.first().map(|l| l.0),
+            best_ask: asks.first().map(|l| l.0),
+            tick_size: tick,
+            min_order_size: dec!(5),
+        }
+    }
+
+    fn prices(rows: &[LadderRow]) -> Vec<&str> {
+        rows.iter().map(|r| r.price_cents.as_str()).collect()
+    }
+
+    /// Prices show the tick's decimals, as Polymarket shows them: 0.01¢
+    /// levels stay distinct, a 1¢ book has no ".0", a 0.1¢ book keeps it.
+    #[test]
+    fn ladder_prices_carry_exactly_the_ticks_decimals() {
+        let fine = book_on(
+            dec!(0.0001),
+            &[(dec!(0.0459), dec!(1)), (dec!(0.0456), dec!(1)), (dec!(0.0455), dec!(1)), (dec!(0.0001), dec!(1))],
+            &[(dec!(0.0461), dec!(1)), (dec!(0.9999), dec!(1))],
+        );
+        let l = build_ladder(&fine, dec!(0.046), dec!(3), 10, &YourOrders::default(), dec!(0.0001));
+        assert_eq!(prices(&l.bids), vec!["4.59", "4.56", "4.55", "0.01"]);
+        assert_eq!(prices(&l.asks), vec!["99.99", "4.61"]);
+        assert_eq!((l.best_bid_cents.as_str(), l.best_ask_cents.as_str()), ("4.59", "4.61"));
+        assert_eq!((l.spread_cents.as_str(), l.midpoint_cents.as_str()), ("0.02", "4.60"));
+        assert_eq!((l.band_lo_cents.as_str(), l.band_hi_cents.as_str()), ("1.60", "7.60"));
+
+        let cent = book_on(dec!(0.01), &[(dec!(0.64), dec!(1)), (dec!(0.61), dec!(1))], &[(dec!(0.65), dec!(1))]);
+        let l = build_ladder(&cent, dec!(0.645), dec!(3.5), 10, &YourOrders::default(), dec!(0.01));
+        assert_eq!(prices(&l.bids), vec!["64", "61"]);
+        assert_eq!((l.best_bid_cents.as_str(), l.spread_cents.as_str()), ("64", "1"));
+        assert_eq!(l.midpoint_cents, "64.5", "a midpoint between ticks keeps its half cent");
+        assert_eq!((l.band_lo_cents.as_str(), l.band_hi_cents.as_str()), ("61", "68"));
+        // 5¢ buckets show whole cents.
+        let g = build_ladder(&cent, dec!(0.645), dec!(3.5), 10, &YourOrders::default(), dec!(0.05));
+        assert_eq!(prices(&g.bids), vec!["60"]);
+
+        let tenth = book_on(dec!(0.001), &[(dec!(0.454), dec!(1)), (dec!(0.45), dec!(1))], &[(dec!(1), dec!(1))]);
+        let l = build_ladder(&tenth, dec!(0.5), dec!(3), 10, &YourOrders::default(), dec!(0.001));
+        assert_eq!(prices(&l.bids), vec!["45.4", "45.0"]);
+        assert_eq!(prices(&l.asks), vec!["100.0"]);
+        // An empty side of a zero-price book still formats.
+        let zero = book_on(dec!(0.01), &[(dec!(0), dec!(1))], &[]);
+        let l = build_ladder(&zero, dec!(0), dec!(3), 10, &YourOrders::default(), dec!(0.01));
+        assert_eq!((prices(&l.bids), l.best_ask_cents.as_str()), (vec!["0"], "—"));
+    }
+
+    /// After a live tick change (1¢ → 0.1¢) the book still carries the old
+    /// tick: quotes between its levels keep their digits and never merge.
+    #[test]
+    fn ladder_quotes_off_a_stale_tick_keep_their_digits() {
+        let b = book_on(dec!(0.01), &[(dec!(0.965), dec!(1)), (dec!(0.96), dec!(1))], &[(dec!(0.97), dec!(1))]);
+        let l = build_ladder(&b, dec!(0.9675), dec!(3), 10, &YourOrders::default(), dec!(0.01));
+        assert_eq!((l.best_bid_cents.as_str(), l.best_ask_cents.as_str()), ("96.5", "97"));
+        assert_eq!(l.spread_cents, "0.5");
+        assert_eq!(prices(&l.bids), vec!["96.5", "96"]);
+        assert_eq!(prices(&l.asks), vec!["97"]);
+        // Grouped into 1¢ buckets on a 0.1¢ book, rows keep the bucket's decimals.
+        let fine = BookSnapshot { tick_size: dec!(0.001), ..b };
+        let g = build_ladder(&fine, dec!(0.9675), dec!(3), 10, &YourOrders::default(), dec!(0.01));
+        assert_eq!(prices(&g.bids), vec!["96"]);
+    }
+
+    /// The shares column is the full count with thousands separators and 2
+    /// decimals; the running totals stay compact but are rounded, not cut.
+    #[test]
+    fn ladder_shares_are_full_and_totals_are_rounded() {
+        let b = book_on(
+            dec!(0.01),
+            &[(dec!(0.40), dec!(12.9)), (dec!(0.39), dec!(16013.5)), (dec!(0.38), dec!(0))],
+            &[(dec!(0.42), dec!(1999.99))],
+        );
+        let l = build_ladder(&b, dec!(0.41), dec!(3), 10, &YourOrders::default(), dec!(0.01));
+        let sizes: Vec<&str> = l.bids.iter().map(|r| r.size.as_str()).collect();
+        assert_eq!(sizes, vec!["12.90", "16,013.50", "0.00"]);
+        let totals: Vec<&str> = l.bids.iter().map(|r| r.total.as_str()).collect();
+        assert_eq!(totals, vec!["13", "16.0k", "16.0k"]);
+        assert_eq!((l.asks[0].size.as_str(), l.asks[0].total.as_str()), ("1,999.99", "2.0k"));
+    }
+
+    /// The chart caption keeps every digit of the range and the change.
+    #[test]
+    fn history_range_never_cuts_a_digit() {
+        let pts = [(1, dec!(0.10)), (2, dec!(0.0541)), (3, dec!(0.0541))];
+        assert_eq!(history_range(&pts), Some(("5.41".into(), "10".into(), "-4.59".into())));
+        let up = [(1, dec!(0.61)), (2, dec!(0.645))];
+        assert_eq!(history_range(&up), Some(("61".into(), "64.5".into(), "+3.5".into())));
+    }
+
     /// The ask rows that carry a mirrored tag: (price, tag).
     fn mirrored(l: &Ladder) -> Vec<(String, String)> {
         l.asks.iter().filter_map(|r| r.mirror_tag.clone().map(|t| (r.price_raw.clone(), t))).collect()
@@ -943,6 +1080,7 @@ mod tests {
             (dec!(0.16), dec!(30)),
         ];
         b.best_ask = Some(dec!(0.10));
+        b.tick_size = dec!(0.001);
         let yours = YourOrders {
             other_label: "Yes".into(),
             other_live: vec![dec!(0.90), dec!(0.894)],

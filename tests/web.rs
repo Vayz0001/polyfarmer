@@ -382,7 +382,7 @@ async fn markets_table_shows_min_depth_in_usd_and_real_status() {
     let body = body_string(res).await;
     assert!(body.contains("Will the test pass?"));
     assert!(body.contains("$500.00"), "min depth shown in USD");
-    assert!(body.contains("2.0¢ below\u{a0}bid"), "peg shown");
+    assert!(body.contains("2¢ below\u{a0}bid"), "peg shown");
     assert!(body.contains(">Paused<"), "paused leg");
 
     // Engine never started → the status strip must not claim it's running.
@@ -1154,7 +1154,7 @@ async fn edit_rejects_hostile_values_and_leaves_the_config_untouched() {
     }
     // None of the rejected edits changed the saved leg (still $100, 2¢, $500 depth).
     let (_, table, _) = get_authed(&app, &cookie, "/markets/table").await;
-    assert!(table.contains("$100") && table.contains("$500.00") && table.contains("2.0¢ below\u{a0}bid"), "{table}");
+    assert!(table.contains("$100") && table.contains("$500.00") && table.contains("2¢ below\u{a0}bid"), "{table}");
 }
 
 #[tokio::test]
@@ -1651,7 +1651,7 @@ async fn safeguards_use_the_same_names_everywhere() {
     let cookie = login(&app, &pw).await;
     let (_, table, _) = get_authed(&app, &cookie, "/markets/table").await;
     assert!(table.contains(">Depth ahead</th>") && table.contains(">Distance</th>"), "{table}");
-    assert!(table.contains(r#"title="Auto-pauses if the best bid reaches 26.0¢ or 36.0¢">±5.0¢"#), "{table}");
+    assert!(table.contains(r#"title="Auto-pauses if the best bid reaches 26¢ or 36¢">±5¢"#), "{table}");
     let (_, drawer, _) = get_authed(&app, &cookie, "/markets/mar_leg/edit").await;
     for name in ["Depth ahead", "Auto-pause", "Expires", ">Size<", "Distance"] {
         assert!(drawer.contains(name), "drawer lacks {name}");
@@ -1915,7 +1915,7 @@ async fn a_rejected_edit_keeps_what_was_typed() {
 
     // Nothing was saved by either rejected edit.
     let (_, table, _) = get_authed(&app, &cookie, "/markets/table").await;
-    assert!(table.contains("$100") && table.contains("$500.00") && table.contains("2.0¢ below\u{a0}bid"), "{table}");
+    assert!(table.contains("$100") && table.contains("$500.00") && table.contains("2¢ below\u{a0}bid"), "{table}");
 }
 
 /// Markup the dashboard's keyboard and refresh behaviour relies on: stable

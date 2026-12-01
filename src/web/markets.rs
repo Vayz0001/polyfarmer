@@ -4,6 +4,7 @@
 //! `AppState` directly and persist atomically while still holding the engine
 //! lock (rollback on save failure).
 
+use std::cmp::Ordering;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -383,7 +384,11 @@ pub async fn market_view(State(state): State<WebState>, session: Session, Query(
             SideView {
                 idx: i,
                 label: label.clone(),
-                price_cents: mr.outcome_prices.get(i).map(|p| cents(*p)).unwrap_or_else(|| "—".to_string()),
+                price_cents: mr
+                    .outcome_prices
+                    .get(i)
+                    .map(|p| market_data::exact_cents(*p, mr.tick_size))
+                    .unwrap_or_else(|| "—".to_string()),
                 default_price_cents: default_price_cents(m, max_spread, mr.tick_size, b),
                 selected: i == side,
                 token: mr.token_ids.get(i).cloned().unwrap_or_default(),
@@ -610,7 +615,7 @@ fn holder_columns(mr: &MarketRef, mids: [Decimal; 2], data: &[market_flow::Outco
     (0..2)
         .map(|i| HolderColumn {
             label: mr.outcomes.get(i).cloned().unwrap_or_default(),
-            mid_cents: cents(mids[i].round_dp_with_strategy(3, rust_decimal::RoundingStrategy::MidpointAwayFromZero)),
+            mid_cents: market_data::exact_cents(mids[i], mr.tick_size),
             rows: data
                 .iter()
                 .find(|o| o.outcome_index == i)
@@ -672,7 +677,7 @@ fn trade_rows(mr: &MarketRef, trades: &[market_flow::Trade]) -> Vec<TradeRow> {
                 buy: t.side == market_flow::Side::Buy,
                 outcome: mr.outcomes.get(t.outcome_index).cloned().unwrap_or_default(),
                 shares: market_flow::fmt_shares(t.shares),
-                price: cents(t.price.round_dp_with_strategy(3, rust_decimal::RoundingStrategy::MidpointAwayFromZero)),
+                price: market_data::exact_cents(t.price, mr.tick_size),
                 usd: super::dashboard::usd(t.usd()),
                 name: t.name.clone(),
                 wallet: t.wallet.clone(),
@@ -923,8 +928,13 @@ fn other_side_price(best_bid: Decimal, distance: Decimal, tick: Decimal) -> Opti
 #[template(path = "_placement_preview.html")]
 struct PlacementPreviewTemplate {
     has_rewards: bool,
+    /// Midpoint − price in cents (shown), and how the price compares to the
+    /// midpoint (decides the wording).
     cents_from_mid: String,
-    below_bid: Option<String>,
+    price_vs_mid: Ordering,
+    /// Best bid − price in cents (shown), and how the price compares to the
+    /// best bid (at or above it is refused).
+    below_bid: Option<(String, Ordering)>,
     weight_pct: String,
     effective_pct: String,
     /// "ok" | "warn" | "bad"
@@ -944,6 +954,7 @@ impl PlacementPreviewTemplate {
         Self {
             has_rewards,
             cents_from_mid: String::new(),
+            price_vs_mid: Ordering::Equal,
             below_bid: None,
             weight_pct: String::new(),
             effective_pct: String::new(),
@@ -999,8 +1010,6 @@ pub async fn view_preview(
     }
     let side = form.side.min(mr.outcomes.len().saturating_sub(1));
     let both_sides = form.sides.as_deref() == Some("both");
-    let max_spread = mr.rewards_max_spread.unwrap_or(dec!(0));
-    let min_size = mr.rewards_min_size.unwrap_or(dec!(0));
 
     let Some(book) = current_book(&state, &mr, side).await else {
         return render(&PlacementPreviewTemplate::message(
@@ -1009,7 +1018,23 @@ pub async fn view_preview(
         ));
     };
     let mid = midpoint_for(&mr, side, Some(&book)).await;
-    let eval = market_data::evaluate_placement(&book, mid, max_spread, min_size, price, order_size, both_sides);
+    render(&placement_preview(&mr, side, &book, mid, price, order_size, both_sides))
+}
+
+/// The preview of a bid at `price` for `order_size` on outcome `side`, against
+/// `book` and its midpoint `mid`.
+fn placement_preview(
+    mr: &MarketRef,
+    side: usize,
+    book: &market_data::BookSnapshot,
+    mid: Decimal,
+    price: Decimal,
+    order_size: Decimal,
+    both_sides: bool,
+) -> PlacementPreviewTemplate {
+    let max_spread = mr.rewards_max_spread.unwrap_or(dec!(0));
+    let min_size = mr.rewards_min_size.unwrap_or(dec!(0));
+    let eval = market_data::evaluate_placement(book, mid, max_spread, min_size, price, order_size, both_sides);
     // An order under the size minimum doesn't score at all.
     let this_w = if eval.per_side_meets_min { eval.score_weight } else { dec!(0) };
 
@@ -1028,7 +1053,7 @@ pub async fn view_preview(
                 Some((
                     OtherLeg {
                         label: mr.outcomes.get(1 - side).cloned().unwrap_or_default(),
-                        price_cents: cents(op),
+                        price_cents: market_data::exact_cents(op, mr.tick_size),
                         weight_pct: pct(w),
                         meets_min: meets || op <= dec!(0),
                         shares: shares.normalize().to_string(),
@@ -1063,10 +1088,11 @@ pub async fn view_preview(
         "bad"
     };
 
-    render(&PlacementPreviewTemplate {
+    PlacementPreviewTemplate {
         has_rewards: true,
-        cents_from_mid: format!("{:.1}", eval.cents_from_mid),
-        below_bid: book.best_bid.map(|bb| format!("{:.1}", (bb - price) * dec!(100))),
+        cents_from_mid: market_data::exact_cents(mid - price, mr.tick_size),
+        price_vs_mid: price.cmp(&mid),
+        below_bid: book.best_bid.map(|bb| (market_data::exact_cents(bb - price, mr.tick_size), price.cmp(&bb))),
         weight_pct: pct(this_w),
         effective_pct: pct(effective),
         effective_tone,
@@ -1080,7 +1106,7 @@ pub async fn view_preview(
         fill_risk: eval.fill_risk.label(),
         other_leg: other_leg.map(|(o, _)| o),
         error: None,
-    })
+    }
 }
 
 // ── Start farming (creates 1 or 2 MarketConfigs from the visual placement) ──
@@ -1172,8 +1198,8 @@ fn start_configs(
             return Err(format!(
                 "{other_label}'s best bid is {}¢, so there's no room {}¢ below it. Farm one side, or bid closer to \
                  the best bid.",
-                cents(best_bid_b),
-                cents(settings.distance)
+                market_data::exact_cents(best_bid_b, mr.tick_size),
+                market_data::exact_cents(settings.distance, mr.tick_size)
             ));
         }
         configs.push(make(other, best_bid_b));
@@ -1566,7 +1592,7 @@ fn to_browse_row(m: markets_browse::RewardsMultiMarket, tracked: &[String]) -> B
         daily_pool: super::dashboard::daily_rewards(daily_pool),
         min_size: format!("{}", m.rewards_min_size.normalize()),
         max_spread: format!("±{}¢", m.rewards_max_spread.normalize()),
-        spread_now: format!("{:.1}¢", m.spread * dec!(100)),
+        spread_now: format!("{}¢", cents(m.spread)),
         qualifies_now,
         volume_24hr: m.volume_24hr.map(market_data::fmt_usd).unwrap_or_else(|| "—".to_string()),
         ends: m.end_date.as_deref().and_then(parse_end_date).map(browse_ends).unwrap_or_else(|| "—".to_string()),
@@ -1641,7 +1667,7 @@ pub async fn resolve_url(session: Session, Query(p): Query<ResolveUrlParams>) ->
 
 fn to_picker_candidate(mr: MarketRef, use_group_title: bool) -> PickerCandidate {
     let has_rewards = mr.has_rewards();
-    let prices_cents = mr.outcome_prices.iter().map(|p| cents(*p)).collect();
+    let prices_cents = mr.outcome_prices.iter().map(|p| market_data::exact_cents(*p, mr.tick_size)).collect();
     let label = match mr.group_item_title {
         Some(t) if use_group_title => t,
         _ => mr.question,
@@ -2855,6 +2881,49 @@ mod tests {
         assert!(no_min.is_ok(), "{no_min:?}");
     }
 
+    /// A bid at the best bid is refused and a bid at the midpoint says so, on
+    /// any tick (the shown distances have the tick's decimals: "0", "0.00").
+    #[test]
+    fn the_preview_flags_a_bid_at_the_best_bid_and_at_the_midpoint() {
+        for (tick, bb, ba) in [(dec!(0.01), dec!(0.40), dec!(0.42)), (dec!(0.0001), dec!(0.4), dec!(0.4002))] {
+            let mr = MarketRef { tick_size: tick, ..two_outcome_market() };
+            let book = market_data::BookSnapshot {
+                bids: vec![(bb, dec!(1000))],
+                asks: vec![(ba, dec!(1000))],
+                best_bid: Some(bb),
+                best_ask: Some(ba),
+                tick_size: tick,
+                min_order_size: dec!(5),
+            };
+            let mid = (bb + ba) / dec!(2);
+            let html = |price| placement_preview(&mr, 0, &book, mid, price, dec!(100), false).render().unwrap();
+            let at_bid = html(bb);
+            assert!(at_bid.contains("at or above it: must be below"), "{tick}: {at_bid}");
+            assert!(!at_bid.contains("Pegged below best bid"), "{tick}: {at_bid}");
+            let at_mid = html(mid);
+            assert!(at_mid.contains("at the midpoint") && !at_mid.contains("under mid"), "{tick}: {at_mid}");
+            // Below the best bid: pegged, and under the mid by the real distance.
+            let below = html(bb - tick);
+            assert!(below.contains("Pegged below best bid") && below.contains("under mid"), "{tick}: {below}");
+        }
+    }
+
+    /// A trade's price keeps every digit to 0.001¢, with no padded digit.
+    #[test]
+    fn a_trade_price_keeps_its_real_digits() {
+        let mr = MarketRef { tick_size: dec!(0.0001), ..two_outcome_market() };
+        let trade = market_flow::Trade {
+            wallet: String::new(),
+            name: "a".into(),
+            side: market_flow::Side::Buy,
+            outcome_index: 0,
+            shares: dec!(10),
+            price: dec!(0.9637),
+            timestamp: 1_795_170_038,
+        };
+        assert_eq!(trade_rows(&mr, &[trade])[0].price, "96.37");
+    }
+
     /// Holders are valued at their own outcome's mid; names from Polymarket are
     /// escaped, and only a well-formed wallet becomes a profile link.
     #[test]
@@ -2878,7 +2947,7 @@ mod tests {
         let cols = holder_columns(&mr, [dec!(0.4), dec!(0.6)], &data);
         assert_eq!((cols[0].label.as_str(), cols[1].label.as_str()), ("Yes", "No"));
         assert_eq!((cols[0].rows[0].value.as_str(), cols[1].rows[0].value.as_str()), ("$1.0k", "$600"));
-        assert_eq!(cols[0].mid_cents, "40.0");
+        assert_eq!(cols[0].mid_cents, "40");
         let html = HoldersTemplate { error: None, columns: cols }.render().unwrap();
         assert!(!html.contains("<img"), "{html}");
         assert!(html.contains("&#60;img src=x&#62;") || html.contains("&lt;img src=x&gt;"), "{html}");
@@ -2895,7 +2964,7 @@ mod tests {
             timestamp: 1_795_170_038,
         }];
         let rows = trade_rows(&mr, &trades);
-        assert_eq!((rows[0].outcome.as_str(), rows[0].price.as_str(), rows[0].usd.as_str()), ("No", "96.4", "$6.9k"));
+        assert_eq!((rows[0].outcome.as_str(), rows[0].price.as_str(), rows[0].usd.as_str()), ("No", "96.374", "$6.9k"));
         assert!(!rows[0].buy && rows[0].ts_iso.starts_with("2026-11-"));
         let html = TradesTemplate { error: None, filter: "$1k+".into(), rows }.render().unwrap();
         assert!(!html.contains("<script>") && html.contains("SELL"), "{html}");
