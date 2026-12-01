@@ -32,9 +32,48 @@ impl ZoneTerms {
     /// Terms from the program's max spread in cents (as Polymarket gives it)
     /// and its min size in shares. Refuses values no real program has.
     pub fn new(max_spread_cents: Decimal, min_size_shares: Decimal) -> Result<Self> {
-        let _ = (max_spread_cents, min_size_shares, MAX_SPREAD_CENTS, MAX_MIN_SIZE_SHARES);
-        bail!("not built yet")
+        if max_spread_cents <= Decimal::ZERO || max_spread_cents > MAX_SPREAD_CENTS {
+            bail!("reward max spread {max_spread_cents}c is outside (0, {MAX_SPREAD_CENTS}c]");
+        }
+        if min_size_shares < Decimal::ZERO || min_size_shares > MAX_MIN_SIZE_SHARES {
+            bail!("reward min size {min_size_shares} shares is outside [0, {MAX_MIN_SIZE_SHARES}]");
+        }
+        Ok(Self { max_spread: max_spread_cents / dec!(100), min_size_shares })
     }
+}
+
+/// Other traders' USD at a bid level: the level less our own orders at that
+/// price, never below zero. `None` on overflow.
+fn others_bid_usd(price: Decimal, size: Decimal, own: &[(Decimal, Decimal)]) -> Option<Decimal> {
+    let mine =
+        own.iter().filter(|(p, _)| *p == price).try_fold(Decimal::ZERO, |acc, (_, usd)| acc.checked_add(*usd))?;
+    Some(price.checked_mul(size)?.checked_sub(mine)?.max(Decimal::ZERO))
+}
+
+/// The midpoint of the best others' bid and the best ask, counting only levels
+/// above zero and of at least `min_shares`. `None` without both sides, when
+/// crossed or locked, or on overflow.
+fn midpoint(book: &TokenBook, own: &[(Decimal, Decimal)], min_shares: Decimal) -> Option<Decimal> {
+    let mut best_bid: Option<Decimal> = None;
+    for (&price, &size) in &book.bids {
+        let others = others_bid_usd(price, size, own)?;
+        // Compared in USD: turning USD back into shares would round.
+        let qualifies = others > Decimal::ZERO && others >= price.checked_mul(min_shares)?;
+        if qualifies && best_bid.is_none_or(|b| price > b) {
+            best_bid = Some(price);
+        }
+    }
+    let best_ask = book.asks.iter().filter(|(_, &s)| s > Decimal::ZERO && s >= min_shares).map(|(&p, _)| p).min();
+    let (bid, ask) = (best_bid?, best_ask?);
+    if bid >= ask {
+        return None;
+    }
+    bid.checked_add(ask)?.checked_div(dec!(2))
+}
+
+/// `price` moved onto the tick grid by `round` (floor or ceil).
+fn on_grid(price: Decimal, tick: Decimal, round: fn(&Decimal) -> Decimal) -> Option<Decimal> {
+    round(&price.checked_div(tick)?).checked_mul(tick)
 }
 
 /// Where a bid earns rewards under every midpoint estimate, on the tick grid.
@@ -54,15 +93,23 @@ impl Zone {
     /// level that meets the min size, a bad tick, or estimates with no common
     /// band.
     pub fn from_book(book: &TokenBook, own: &[(Decimal, Decimal)], terms: &ZoneTerms, tick: Decimal) -> Option<Self> {
-        let _ = (book, own, terms, tick, Executor::shares_from_usd);
-        None
+        if tick <= Decimal::ZERO || tick >= Decimal::ONE {
+            return None;
+        }
+        let raw = midpoint(book, own, Decimal::ZERO)?;
+        let cutoff = midpoint(book, own, terms.min_size_shares)?;
+        let (low_mid, high_mid) = (raw.min(cutoff), raw.max(cutoff));
+        let spread = terms.max_spread;
+        let entry_floor = on_grid(high_mid.checked_sub(spread)?.checked_add(tick)?, tick, Decimal::ceil)?.max(tick);
+        let entry_ceiling = on_grid(low_mid.checked_add(spread)?.checked_sub(tick)?, tick, Decimal::floor)?;
+        let exit_floor = low_mid.checked_sub(spread)?;
+        (entry_floor <= entry_ceiling).then_some(Self { entry_floor, entry_ceiling, exit_floor })
     }
 
     /// The order at `price` still earns under at least one estimate. Below
     /// that it is out of the zone.
     pub fn in_zone(&self, price: Decimal) -> bool {
-        let _ = price;
-        false
+        price > self.exit_floor
     }
 }
 
@@ -80,8 +127,34 @@ pub fn fallback_price(
     target: Decimal,
     terms: &ZoneTerms,
 ) -> Option<Decimal> {
-    let _ = (book, own, min_depth_usd, order_usd, tick, target, terms);
-    None
+    let zone = Zone::from_book(book, own, terms, tick)?;
+    let best_bid = book.best_bid?;
+    let highest = on_grid(target.checked_sub(tick)?, tick, Decimal::floor)?.min(zone.entry_ceiling);
+    // Tick indices: whole numbers, since both ends are on the grid.
+    let mut lo = zone.entry_floor.checked_div(tick)?;
+    let mut hi = highest.checked_div(tick)?;
+    // Both conditions only get harder as the price rises (less depth above it,
+    // fewer shares for the same USD), so the protected prices run from the
+    // floor up. An order too large to size at the floor (the lowest price, so
+    // the most shares) has no fallback.
+    let protected = |index: Decimal| -> Option<bool> {
+        let price = index.checked_mul(tick)?;
+        let shares = Executor::shares_from_usd(order_usd, price).ok()?;
+        Some(shares >= terms.min_size_shares && book.others_depth_between(price, best_bid, own) >= min_depth_usd)
+    };
+    if lo > hi || !protected(lo)? {
+        return None;
+    }
+    // Invariant: `lo` is protected and nothing above `hi` is.
+    while lo < hi {
+        let mid = lo.checked_add(hi)?.checked_add(Decimal::ONE)?.checked_div(dec!(2))?.floor();
+        if protected(mid)? {
+            lo = mid;
+        } else {
+            hi = mid.checked_sub(Decimal::ONE)?;
+        }
+    }
+    lo.checked_mul(tick)
 }
 
 #[cfg(test)]
@@ -304,16 +377,19 @@ mod tests {
         for (tick, scale) in [(dec!(0.01), 2), (dec!(0.001), 3), (dec!(0.0001), 4)] {
             let grid = 10_u64.pow(scale);
             for _ in 0..400 {
-                let mid = rng.below(grid - 2) + 1;
-                let reach = 1 + rng.below(grid / 10);
+                // Levels within 5c of a random mid, where reward bands are.
+                let mid = 2 + rng.below(grid - 3);
+                let window = grid / 20;
+                let reach = 1 + rng.below(window);
                 let level = |rng: &mut Rng, lo: u64, hi: u64| {
                     Decimal::new(i64::try_from(lo + rng.below(hi - lo + 1)).unwrap(), scale)
                 };
                 let bids: Vec<_> = (0..rng.below(8))
-                    .map(|_| (level(&mut rng, 1, mid.saturating_sub(1).max(1)), rng.dec(500, 0)))
+                    .map(|_| (level(&mut rng, mid.saturating_sub(window).max(1), mid - 1), rng.dec(500, 0)))
                     .collect();
-                let asks: Vec<_> =
-                    (0..1 + rng.below(4)).map(|_| (level(&mut rng, mid, grid - 1), rng.dec(500, 0))).collect();
+                let asks: Vec<_> = (0..1 + rng.below(4))
+                    .map(|_| (level(&mut rng, mid, (mid + window).min(grid - 1)), rng.dec(500, 0)))
+                    .collect();
                 let b = book(&bids, &asks);
                 let own: Vec<_> = (0..rng.below(4))
                     .filter_map(|_| bids.get(usize::try_from(rng.below(8)).unwrap()).map(|l| (l.0, rng.dec(10000, 2))))
@@ -321,8 +397,8 @@ mod tests {
                 let target = b
                     .best_bid
                     .map_or(tick, |bb| (bb - Decimal::new(i64::try_from(rng.below(reach)).unwrap(), scale)).max(tick));
-                let t = terms(rng.dec(100, 1).max(dec!(0.1)), rng.dec(300, 0));
-                let (min_depth, usd) = (rng.dec(200, 0), rng.dec(10000, 2).max(dec!(1)));
+                let t = terms(rng.dec(100, 1).max(dec!(0.1)), rng.dec(150, 0));
+                let (min_depth, usd) = (rng.dec(150, 0), rng.dec(10000, 2).max(dec!(1)));
                 let fast = fallback_price(&b, &own, min_depth, usd, tick, target, &t);
                 assert_eq!(
                     fast,
