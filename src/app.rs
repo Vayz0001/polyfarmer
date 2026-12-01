@@ -821,6 +821,49 @@ mod load_alert_tests {
     }
 }
 
+#[cfg(test)]
+mod log_tests {
+    use std::sync::{Arc, Mutex};
+
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::{EnvFilter, Layer as _};
+
+    /// Collects what the logger writes.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The WebSocket library logs each frame it sends, payload included,
+    /// below INFO; the user channel's subscription carries the API secret.
+    /// Even with RUST_LOG=trace none of that is logged; the rest follows
+    /// RUST_LOG.
+    #[test]
+    fn websocket_frames_are_never_logged_whatever_rust_log_says() {
+        let out = Captured::default();
+        let writer = out.clone();
+        let layer = tracing_subscriber::fmt::layer().with_ansi(false).with_writer(move || writer.clone());
+        let logger = tracing_subscriber::registry().with(layer.with_filter(super::log_filter(EnvFilter::new("trace"))));
+        tracing::subscriber::with_default(logger, || {
+            tracing::trace!(target: "tungstenite::protocol", "Sending frame: secret-in-a-frame");
+            tracing::debug!(target: "tokio_tungstenite::compat", "debug-of-the-socket");
+            tracing::info!(target: "tungstenite::protocol", "info-of-the-socket");
+            tracing::trace!(target: "polyfarmer::engine::user_feed", "our-own-trace");
+        });
+        let logged = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+        assert!(!logged.contains("secret-in-a-frame") && !logged.contains("debug-of-the-socket"), "{logged}");
+        assert!(logged.contains("info-of-the-socket") && logged.contains("our-own-trace"), "{logged}");
+    }
+}
+
 #[cfg(all(test, unix))]
 // Tests raise SIGTERM and read process limits through libc.
 #[allow(unsafe_code)]

@@ -878,4 +878,65 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
         assert_eq!(alerts(&e).matches("Order filled").count(), 2);
     }
+
+    /// The lookups after a connect wait for the write lock (a reader holds
+    /// it) when a fill is pushed, which queues behind them; then the reader
+    /// lets go. Both must get the lock: a waiter left unpolled while the
+    /// same task waits behind it would hold the lock forever, and with it
+    /// the whole engine.
+    #[tokio::test]
+    async fn a_fill_pushed_while_the_lookups_wait_for_the_lock_wedges_nothing() {
+        let (e, api) = (env(vec![leg("a", dec!(0.01)), leg("b", dec!(0.01))]), Fake::new(dec!(0.01), dec!(0.01)));
+        live(&e, "a", "0xa").await;
+        live(&e, "b", "0xb").await;
+        api.partly_filled.lock().unwrap().push("0xa".into());
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", server.local_addr().unwrap());
+        let creds = Credentials::new(polymarket_client_sdk_v2::auth::Uuid::nil(), "x".into(), "y".into());
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let reader = e.state.read().await;
+        let task = tokio::spawn(run(url, feed(&e, &api), UserAuth::new(&creds), stop_rx));
+        let mut ws = accept(&server).await;
+        next_text(&mut ws).await;
+        tokio::time::sleep(Duration::from_millis(100)).await; // the lookups queue for the write lock
+        ws.send(Message::Text(fill("MATCHED", "0xb", "tb").into())).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await; // the pushed fill queues behind them
+        drop(reader);
+        until_paused(&e, "a").await;
+        until_paused(&e, "b").await;
+        stop_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
+    }
+
+    /// What is left of a filled order is cancelled before markets.json is
+    /// written: a slow disk never holds up pulling a resting order. The
+    /// save waits (up to 2 s) to see whether the cancel went out first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_rest_is_cancelled_before_the_pause_is_saved() {
+        let (e, api) = (env(vec![leg("a", dec!(0.01))]), Fake::new(dec!(0.01), dec!(0.01)));
+        live(&e, "a", "0xorder").await;
+        let cancel_first = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (exchange, seen) = (Arc::clone(&api), Arc::clone(&cancel_first));
+        e.state.write().await.markets_writer = Arc::new(move |path, configs| {
+            let until = std::time::Instant::now() + Duration::from_secs(2);
+            while exchange.cancelled.lock().unwrap().is_empty() && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            seen.store(!exchange.cancelled.lock().unwrap().is_empty(), std::sync::atomic::Ordering::SeqCst);
+            crate::storage::save_markets(path, configs)
+        });
+        feed(&e, &api).handle(&trade("MATCHED", "0xorder")).await;
+        assert!(
+            cancel_first.load(std::sync::atomic::Ordering::SeqCst),
+            "the pause was saved before the cancel went out"
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while status(&e, "a").await != Some(OrderStatus::Idle) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_paused_for_fill(&e, "a", OrderStatus::Idle, Some("25")).await;
+    }
 }
