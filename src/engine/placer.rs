@@ -416,7 +416,7 @@ fn pause_leg(s: &mut AppState, config_id: &str, order_id: &str, fill: &Fill) -> 
     };
     cfg.paused = true;
     let label = cfg.label.clone();
-    let saved = save_markets(&s.markets_file, &s.configs);
+    let saved = (s.markets_writer)(&s.markets_file, &s.configs);
     if saved.is_ok() {
         s.fill_pause_unsaved.remove(config_id);
     } else {
@@ -437,7 +437,7 @@ fn save_unsaved_fill_pause(s: &mut AppState, config_id: &str) {
         s.fill_pause_unsaved.remove(config_id);
         return;
     }
-    match save_markets(&s.markets_file, &s.configs) {
+    match (s.markets_writer)(&s.markets_file, &s.configs) {
         Ok(()) => {
             s.fill_pause_unsaved.remove(config_id);
             info!("Pause of leg {config_id} after its fill saved on a second try");

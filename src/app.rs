@@ -15,6 +15,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch, Notify, RwLock};
 use tracing::{error, info, warn};
+use tracing_subscriber::layer::{Filter, SubscriberExt as _};
+use tracing_subscriber::registry::LookupSpan;
+use tracing_subscriber::util::SubscriberInitExt as _;
+use tracing_subscriber::{EnvFilter, Layer as _};
 
 /// Shutdown: how long placements already in flight may take to land. It covers
 /// the executor's `PLACE_LIMIT` for a POST, plus a second to handle the reply:
@@ -67,12 +71,8 @@ pub async fn run() -> Result<()> {
     // a signal that arrives while the bot is busy (signing in, the startup
     // check, spawning tasks) is latched instead of lost.
     let mut shutdown = Shutdown::listen();
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("polyfarmer=info")),
-        )
-        .init();
+    let env = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("polyfarmer=info"));
+    tracing_subscriber::registry().with(tracing_subscriber::fmt::layer().with_filter(log_filter(env))).init();
 
     info!("================================");
     info!("   Polyfarmer starting");
@@ -327,6 +327,11 @@ pub async fn run() -> Result<()> {
     shut_down(&state, &*executor, &alerter, &stop_tx).await;
     info!("Shutdown complete");
     Ok(())
+}
+
+/// What gets logged: `env` (`RUST_LOG`, or `polyfarmer=info` without it).
+fn log_filter<S: tracing::Subscriber + for<'a> LookupSpan<'a>>(env: EnvFilter) -> impl Filter<S> {
+    env
 }
 
 /// The shutdown sequence once the signal is in: refuse new placements, stop
