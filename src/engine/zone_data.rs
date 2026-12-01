@@ -248,10 +248,12 @@ pub fn spawn(state: Arc<RwLock<AppState>>, executor: Arc<Executor>, nudge: Arc<N
 
 /// Each round reads every market on at that moment (one switched off is
 /// forgotten; with none on, nothing is read). A refresh changes no decision
-/// by itself, so after one that changed a market's answer the engine is
-/// nudged to decide again at once. Each refresh is polled to completion (its
-/// reads are time-limited); the stop is seen between them. No lock is held
-/// across an await.
+/// by itself, so after one that changed a market's answer from what the
+/// engine read just before it the engine is nudged to decide again at once:
+/// terms that went stale between two rounds (unknown since) and come back
+/// unchanged are news too. Each refresh is polled to completion (its reads
+/// are time-limited); the stop is seen between them. No lock is held across
+/// an await.
 async fn refresh_loop<S: ZoneSource>(
     state: Arc<RwLock<AppState>>,
     source: Arc<S>,
@@ -261,7 +263,6 @@ async fn refresh_loop<S: ZoneSource>(
     let cache = Arc::clone(&state.read().await.zone_cache);
     let mut ticker = tokio::time::interval(REFRESH_EVERY);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut answers: HashMap<String, ZoneInfo> = HashMap::new();
     loop {
         tokio::select! {
             _ = ticker.tick() => {}
@@ -274,17 +275,10 @@ async fn refresh_loop<S: ZoneSource>(
         }
         let markets: Vec<String> = state.read().await.zone_fallback.iter().cloned().collect();
         let ids: Vec<&str> = markets.iter().map(String::as_str).collect();
+        let answers = |now: Instant| -> Vec<ZoneInfo> { ids.iter().map(|m| cache.get(m, now)).collect() };
+        let before = answers(Instant::now());
         cache.refresh(&*source, &ids).await;
-        let now = Instant::now();
-        let before = std::mem::take(&mut answers);
-        answers = markets
-            .into_iter()
-            .map(|m| {
-                let answer = cache.get(&m, now);
-                (m, answer)
-            })
-            .collect();
-        if answers.iter().any(|(m, a)| before.get(m).copied().unwrap_or(ZoneInfo::Unknown) != *a) {
+        if answers(Instant::now()) != before {
             nudge.notify_one();
         }
     }
