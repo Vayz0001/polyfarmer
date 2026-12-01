@@ -383,7 +383,11 @@ pub async fn market_view(State(state): State<WebState>, session: Session, Query(
             SideView {
                 idx: i,
                 label: label.clone(),
-                price_cents: mr.outcome_prices.get(i).map(|p| cents(*p)).unwrap_or_else(|| "—".to_string()),
+                price_cents: mr
+                    .outcome_prices
+                    .get(i)
+                    .map(|p| market_data::exact_cents(*p, mr.tick_size))
+                    .unwrap_or_else(|| "—".to_string()),
                 default_price_cents: default_price_cents(m, max_spread, mr.tick_size, b),
                 selected: i == side,
                 token: mr.token_ids.get(i).cloned().unwrap_or_default(),
@@ -610,7 +614,7 @@ fn holder_columns(mr: &MarketRef, mids: [Decimal; 2], data: &[market_flow::Outco
     (0..2)
         .map(|i| HolderColumn {
             label: mr.outcomes.get(i).cloned().unwrap_or_default(),
-            mid_cents: cents(mids[i].round_dp_with_strategy(3, rust_decimal::RoundingStrategy::MidpointAwayFromZero)),
+            mid_cents: market_data::exact_cents(mids[i], mr.tick_size),
             rows: data
                 .iter()
                 .find(|o| o.outcome_index == i)
@@ -672,7 +676,10 @@ fn trade_rows(mr: &MarketRef, trades: &[market_flow::Trade]) -> Vec<TradeRow> {
                 buy: t.side == market_flow::Side::Buy,
                 outcome: mr.outcomes.get(t.outcome_index).cloned().unwrap_or_default(),
                 shares: market_flow::fmt_shares(t.shares),
-                price: cents(t.price.round_dp_with_strategy(3, rust_decimal::RoundingStrategy::MidpointAwayFromZero)),
+                price: market_data::exact_cents(
+                    t.price.round_dp_with_strategy(3, RoundingStrategy::MidpointAwayFromZero),
+                    mr.tick_size,
+                ),
                 usd: super::dashboard::usd(t.usd()),
                 name: t.name.clone(),
                 wallet: t.wallet.clone(),
@@ -1028,7 +1035,7 @@ pub async fn view_preview(
                 Some((
                     OtherLeg {
                         label: mr.outcomes.get(1 - side).cloned().unwrap_or_default(),
-                        price_cents: cents(op),
+                        price_cents: market_data::exact_cents(op, mr.tick_size),
                         weight_pct: pct(w),
                         meets_min: meets || op <= dec!(0),
                         shares: shares.normalize().to_string(),
@@ -1065,8 +1072,8 @@ pub async fn view_preview(
 
     render(&PlacementPreviewTemplate {
         has_rewards: true,
-        cents_from_mid: format!("{:.1}", eval.cents_from_mid),
-        below_bid: book.best_bid.map(|bb| format!("{:.1}", (bb - price) * dec!(100))),
+        cents_from_mid: market_data::exact_cents(mid - price, mr.tick_size),
+        below_bid: book.best_bid.map(|bb| market_data::exact_cents(bb - price, mr.tick_size)),
         weight_pct: pct(this_w),
         effective_pct: pct(effective),
         effective_tone,
@@ -1172,8 +1179,8 @@ fn start_configs(
             return Err(format!(
                 "{other_label}'s best bid is {}¢, so there's no room {}¢ below it. Farm one side, or bid closer to \
                  the best bid.",
-                cents(best_bid_b),
-                cents(settings.distance)
+                market_data::exact_cents(best_bid_b, mr.tick_size),
+                market_data::exact_cents(settings.distance, mr.tick_size)
             ));
         }
         configs.push(make(other, best_bid_b));
@@ -1566,7 +1573,7 @@ fn to_browse_row(m: markets_browse::RewardsMultiMarket, tracked: &[String]) -> B
         daily_pool: super::dashboard::daily_rewards(daily_pool),
         min_size: format!("{}", m.rewards_min_size.normalize()),
         max_spread: format!("±{}¢", m.rewards_max_spread.normalize()),
-        spread_now: format!("{:.1}¢", m.spread * dec!(100)),
+        spread_now: format!("{}¢", cents(m.spread)),
         qualifies_now,
         volume_24hr: m.volume_24hr.map(market_data::fmt_usd).unwrap_or_else(|| "—".to_string()),
         ends: m.end_date.as_deref().and_then(parse_end_date).map(browse_ends).unwrap_or_else(|| "—".to_string()),
@@ -1641,7 +1648,7 @@ pub async fn resolve_url(session: Session, Query(p): Query<ResolveUrlParams>) ->
 
 fn to_picker_candidate(mr: MarketRef, use_group_title: bool) -> PickerCandidate {
     let has_rewards = mr.has_rewards();
-    let prices_cents = mr.outcome_prices.iter().map(|p| cents(*p)).collect();
+    let prices_cents = mr.outcome_prices.iter().map(|p| market_data::exact_cents(*p, mr.tick_size)).collect();
     let label = match mr.group_item_title {
         Some(t) if use_group_title => t,
         _ => mr.question,
@@ -2878,7 +2885,7 @@ mod tests {
         let cols = holder_columns(&mr, [dec!(0.4), dec!(0.6)], &data);
         assert_eq!((cols[0].label.as_str(), cols[1].label.as_str()), ("Yes", "No"));
         assert_eq!((cols[0].rows[0].value.as_str(), cols[1].rows[0].value.as_str()), ("$1.0k", "$600"));
-        assert_eq!(cols[0].mid_cents, "40.0");
+        assert_eq!(cols[0].mid_cents, "40");
         let html = HoldersTemplate { error: None, columns: cols }.render().unwrap();
         assert!(!html.contains("<img"), "{html}");
         assert!(html.contains("&#60;img src=x&#62;") || html.contains("&lt;img src=x&gt;"), "{html}");

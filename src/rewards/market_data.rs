@@ -441,7 +441,7 @@ pub fn build_ladder(
             return None;
         }
         here.sort_by(|a, b| b.cmp(a));
-        let prices: Vec<String> = here.iter().map(|p| format!("{}¢", exact_cents(*p))).collect();
+        let prices: Vec<String> = here.iter().map(|p| format!("{}¢", exact_cents(*p, book.tick_size))).collect();
         Some(format!("YOUR {} @ {}", yours.other_label.to_uppercase(), prices.join(", ")))
     };
 
@@ -486,11 +486,13 @@ pub fn build_ladder(
             ((total / deepest) * dec!(100)).round().to_u32().unwrap_or(0).min(100)
         }
     };
+    // Rows sit on the grouping's grid (the tick when not grouped).
+    let grid = if group > dec!(0) { group } else { book.tick_size };
     let row = |p: Decimal, s: Decimal, cumv: Decimal, usd: Decimal, side: &'static str, is_best: bool| LadderRow {
-        price_cents: format!("{:.1}", p * dec!(100)),
+        price_cents: grid_cents(p, grid),
         price_raw: p.normalize().to_string(),
         size: fmt_shares(s),
-        total: fmt_shares(cumv),
+        total: fmt_compact(cumv, ""),
         total_usd: fmt_usd(usd),
         depth_pct: pct(cumv),
         side,
@@ -519,10 +521,10 @@ pub fn build_ladder(
         .collect();
 
     let spread = match (book.best_bid, book.best_ask) {
-        (Some(b), Some(a)) => format!("{:.1}", (a - b) * dec!(100)),
+        (Some(b), Some(a)) => grid_cents(a - b, book.tick_size),
         _ => "—".to_string(),
     };
-    let cents = |o: Option<Decimal>| o.map(|p| format!("{:.1}", p * dec!(100))).unwrap_or_else(|| "—".to_string());
+    let cents = |o: Option<Decimal>| o.map(|p| grid_cents(p, book.tick_size)).unwrap_or_else(|| "—".to_string());
 
     // Qualifying liquidity in the reward band — the full book within
     // [mid − max_spread, mid + max_spread], both sides, in USDC notional. A
@@ -539,12 +541,12 @@ pub fn build_ladder(
         has_book: !asks.is_empty() || !bids.is_empty(),
         asks,
         bids,
-        midpoint_cents: format!("{:.1}", midpoint * dec!(100)),
+        midpoint_cents: exact_cents(midpoint, book.tick_size),
         spread_cents: spread,
         best_bid_cents: cents(book.best_bid),
         best_ask_cents: cents(book.best_ask),
-        band_lo_cents: format!("{:.1}", band_lo.max(dec!(0)) * dec!(100)),
-        band_hi_cents: format!("{:.1}", band_hi.min(dec!(1)) * dec!(100)),
+        band_lo_cents: exact_cents(band_lo.max(dec!(0)), book.tick_size),
+        band_hi_cents: exact_cents(band_hi.min(dec!(1)), book.tick_size),
         in_zone_usdc: fmt_usd(in_zone),
         in_zone_raw: in_zone.round_dp(2).to_string(),
         best_bid_raw: book.best_bid.map(|p| p.normalize().to_string()).unwrap_or_default(),
@@ -553,38 +555,76 @@ pub fn build_ladder(
     }
 }
 
-/// A price in cents, as exact as it is, with at least one decimal: 0.894 →
-/// "89.4", 0.9 → "90.0", 0.8945 → "89.45".
-fn exact_cents(p: Decimal) -> String {
-    let c = (p * dec!(100)).normalize();
-    if c.scale() == 0 {
-        format!("{c}.0")
-    } else {
-        c.to_string()
-    }
+/// The most decimals a price in cents can need: the finest tick is 0.01¢ and
+/// a midpoint between two such ticks adds one. Further digits are noise from
+/// an API's floats.
+const MAX_CENT_DECIMALS: u32 = 3;
+
+/// Decimals a price grid has in cents: a 1¢ tick (or 5¢ bucket) → 0, 0.1¢ →
+/// 1, 0.01¢ → 2.
+fn cent_decimals(grid: Decimal) -> u32 {
+    grid.checked_mul(dec!(100)).map_or(0, |c| c.normalize().scale()).min(MAX_CENT_DECIMALS)
 }
 
-fn fmt_shares(s: Decimal) -> String {
-    if s >= dec!(1000) {
-        format!("{:.1}k", (s / dec!(1000)))
-    } else {
-        format!("{:.0}", s)
+/// A price on `grid` in cents, as Polymarket shows it: exactly the grid's
+/// decimals, rounded half away from zero (`{:.N}` on a Decimal truncates).
+/// 0.61 on a 1¢ tick → "61", 0.45 on 0.1¢ → "45.0", 0.0455 on 0.01¢ → "4.55".
+pub fn grid_cents(p: Decimal, grid: Decimal) -> String {
+    let dp = cent_decimals(grid);
+    let mut c = (p * dec!(100)).round_dp_with_strategy(dp, RoundingStrategy::MidpointAwayFromZero);
+    c.rescale(dp);
+    c.to_string()
+}
+
+/// A price that can fall between ticks (midpoint, zone edge, distance,
+/// change) in cents: the `tick`'s decimals plus only the digits it needs to
+/// be exact, so 0.645 on a 1¢ tick → "64.5". A zero tick (unknown) shows it
+/// exact with trailing zeros trimmed.
+pub fn exact_cents(p: Decimal, tick: Decimal) -> String {
+    let mut c =
+        (p * dec!(100)).round_dp_with_strategy(MAX_CENT_DECIMALS, RoundingStrategy::MidpointAwayFromZero).normalize();
+    let dp = cent_decimals(tick);
+    if c.scale() < dp {
+        c.rescale(dp);
     }
+    c.to_string()
+}
+
+/// A share count in full, as Polymarket's book shows it: thousands
+/// separators and 2 decimals, rounded half away from zero ("16,013.50").
+fn fmt_shares(s: Decimal) -> String {
+    let mut r = s.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero);
+    r.rescale(2);
+    let txt = r.abs().to_string();
+    let (int, frac) = txt.split_once('.').unwrap_or((txt.as_str(), "00"));
+    let mut out = String::from(if r.is_sign_negative() && !r.is_zero() { "-" } else { "" });
+    for (i, ch) in int.chars().enumerate() {
+        if i > 0 && (int.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    format!("{out}.{frac}")
 }
 
 /// Compact dollars: "$999", "$1.5k", "$2.3M", rounded half away from zero
 /// (`{:.N}` on a Decimal truncates). A positive amount under a dollar shows as
 /// "<$1" rather than "$0".
 pub fn fmt_usd(v: Decimal) -> String {
+    fmt_compact(v, "$")
+}
+
+/// [`fmt_usd`]'s compact form for any `unit` ("" for a share total).
+fn fmt_compact(v: Decimal, unit: &str) -> String {
     let round = |x: Decimal, dp: u32| x.round_dp_with_strategy(dp, RoundingStrategy::MidpointAwayFromZero);
     if v >= dec!(999950) {
-        format!("${:.1}M", round(v / dec!(1000000), 1))
+        format!("{unit}{:.1}M", round(v / dec!(1000000), 1))
     } else if v >= dec!(999.5) {
-        format!("${:.1}k", round(v / dec!(1000), 1))
+        format!("{unit}{:.1}k", round(v / dec!(1000), 1))
     } else if v > Decimal::ZERO && v < Decimal::ONE {
-        "<$1".to_string()
+        format!("<{unit}1")
     } else {
-        format!("${:.0}", round(v, 0))
+        format!("{unit}{:.0}", round(v, 0))
     }
 }
 
@@ -604,12 +644,14 @@ pub fn history_range(points: &[(i64, Decimal)]) -> Option<(String, String, Strin
             hi = *p;
         }
     }
-    let change = (points[points.len() - 1].1 - points[0].1) * dec!(100);
+    // The history's tick isn't known here: each value exact, zeros trimmed.
+    let change = points[points.len() - 1].1 - points[0].1;
     let sign = if change >= dec!(0) { "+" } else { "" };
-    Some((format!("{:.1}", lo * dec!(100)), format!("{:.1}", hi * dec!(100)), format!("{sign}{:.1}", change)))
+    let cents = |p: Decimal| exact_cents(p, Decimal::ZERO);
+    Some((cents(lo), cents(hi), format!("{sign}{}", cents(change))))
 }
 
-/// Caption for the chart, labelled by range (e.g. "All-time +2.3¢ · range 8.0–22.0¢").
+/// Caption for the chart, labelled by range (e.g. "All-time +2.3¢ · range 8–22¢").
 /// `range_label` is "24h" | "1W" | "All-time". Falls back gracefully on thin data.
 pub fn chart_caption(points: &[(i64, Decimal)], range_label: &str) -> String {
     match history_range(points) {
@@ -688,9 +730,9 @@ pub fn price_chart_svg(points: &[(i64, Decimal)]) -> String {
     let gid = format!("pf-area-{:x}", points.first().map(|(t, _)| *t).unwrap_or(0) as u64 ^ (prices.len() as u64));
 
     // For the hover readout (app.js): each plotted point as "unix-seconds,cents"
-    // and the padded value range the y axis maps.
+    // to the finest tick (0.01¢), and the padded value range the y axis maps.
     let pts: String =
-        kept.iter().map(|(t, p)| format!("{t},{:.1}", (p * 1000.0).round() / 10.0)).collect::<Vec<_>>().join(";");
+        kept.iter().map(|(t, p)| format!("{t},{}", (p * 10000.0).round() / 100.0)).collect::<Vec<_>>().join(";");
     format!(
         "<svg viewBox=\"0 0 {W} {H}\" class=\"chart-svg\" preserveAspectRatio=\"none\" \
          data-pts=\"{pts}\" data-lo=\"{lo:.6}\" data-hi=\"{hi:.6}\" data-h=\"{H}\" data-pad=\"{PAD_Y}\" \
@@ -1021,6 +1063,7 @@ mod tests {
             (dec!(0.16), dec!(30)),
         ];
         b.best_ask = Some(dec!(0.10));
+        b.tick_size = dec!(0.001);
         let yours = YourOrders {
             other_label: "Yes".into(),
             other_live: vec![dec!(0.90), dec!(0.894)],

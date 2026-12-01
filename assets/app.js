@@ -576,6 +576,12 @@
 
   function decimals(x) { var s = String(x); var i = s.indexOf("."); return i < 0 ? 0 : s.length - i - 1; }
   function fmtC(c) { return (Math.round(c / MV.tickC) * MV.tickC).toFixed(decimals(MV.tickC)); }
+  // Cents that can fall between ticks (a distance, a chart point): the tick's
+  // decimals plus only the digits (to 0.001¢) needed to be exact.
+  function fmtD(c) {
+    var s = String(Math.round(c * 1000) / 1000), d = MV ? decimals(MV.tickC) : 0;
+    return decimals(s) >= d ? s : (+s).toFixed(d);
+  }
   function priceP() { return num($("#price").value) / 100; }   // price units
   // The bid box is empty (not mistyped: a number box reads "" for "abc" too).
   function mvNoBid() { var el = $("#price"); return el.value === "" && !el.validity.badInput; }
@@ -660,13 +666,13 @@
         reasons.push("needs ≥ " + MV.minShares + " shares" + (both() ? " per side" : "") + " (have " + shares + "): about $" + Math.ceil(needPer * (both() ? 2 : 1)) + (both() ? " in total" : ""));
       }
       if (w === 0) reasons.push(p >= b.mid ? "at or above the midpoint" : "outside the reward zone (±" + MV.maxSpread + "¢)");
-      if (b.bb > 0 && p >= b.bb) reasons.push("must sit below the best bid (" + (b.bb * 100).toFixed(1) + "¢)");
+      if (b.bb > 0 && p >= b.bb) reasons.push("must sit below the best bid (" + fmtC(b.bb * 100) + "¢)");
       if (both()) {
         if (b.bb > 0 && b.ba > 0) {
           var om = 1 - b.mid, osh = op > 0 ? shares2(perUsd / op) : 0;
           otherW = op > 0 && osh >= MV.minShares ? weight(om, op) : 0;
           if (!(op > 0)) reasons.push("no room below the other side's best bid at this distance");
-          else if (otherW === 0) reasons.push("other leg (" + (op * 100).toFixed(1) + "¢) doesn't score");
+          else if (otherW === 0) reasons.push("other leg (" + fmtD(op * 100) + "¢) doesn't score");
         } else otherW = 0;
       }
       eff = effective(b.mid, thisW, otherW);
@@ -684,7 +690,7 @@
     var priceEl = $("#price");
     priceEl.setCustomValidity(mvNoBid() ? "Pick a bid: type a price or click a bid in the book." : "");
     var hint = $("#peg-hint");
-    if (hint) hint.textContent = b && b.bb > 0 && p > 0 && p < b.bb ? "follows " + ((b.bb - p) * 100).toFixed(1) + "¢ below best bid" : "";
+    if (hint) hint.textContent = b && b.bb > 0 && p > 0 && p < b.bb ? "follows " + fmtD((b.bb - p) * 100) + "¢ below best bid" : "";
     mvMarkBid();
     mvDupNote();
     if (!skipPreview) { var pv = $("#placement-preview"); if (pv && window.htmx) htmx.trigger(pv, "pf:preview"); }
@@ -918,7 +924,7 @@
         var when = new Date(p.t * 1000).toLocaleString(undefined, allTime
           ? { year: "numeric", month: "short", day: "numeric" }
           : { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
-        tip.textContent = p.c.toFixed(1) + "¢ · " + when;
+        tip.textContent = fmtD(p.c) + "¢ · " + when;
         vline.style.left = x + "px"; vline.style.top = (r.top - w.top) + "px"; vline.style.height = r.height + "px";
         dot.style.left = x + "px"; dot.style.top = y + "px";
         vline.hidden = dot.hidden = tip.hidden = false;
