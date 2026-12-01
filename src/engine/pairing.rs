@@ -460,14 +460,16 @@ fn other_side(s: &AppState, c: &MarketConfig, now: Instant) -> OtherSide {
 /// With the reward zone in play for `p`'s market, its placement in flight at
 /// `price` counts as up only while it still stands on its own terms: decided
 /// afresh as if Idle, `p` places at `price`, as its claim checked
-/// ([`place_stands`]). One whose depth or zone went under it is sent anyway
-/// and pulled when it lands. With the zone not in play, today's rule: it
-/// counts.
+/// ([`place_stands`]). As at the claim, without the placement itself among
+/// our orders: the book may not show it yet, and it would hide the other
+/// people's bids at its price. One whose depth or zone went under it is sent
+/// anyway and pulled when it lands. With the zone not in play, today's rule:
+/// it counts.
 fn placement_stands(s: &AppState, p: &MarketConfig, price: Decimal, now: Instant) -> bool {
     zone_terms(s, p, now).is_none()
-        || s.books
-            .get(&p.token_id)
-            .is_some_and(|b| evaluate_leg(s, p, b, &OrderStatus::Idle, now) == QuoteAction::Place { price })
+        || s.books.get(&p.token_id).is_some_and(|b| {
+            evaluate_leg_but(s, p, b, &OrderStatus::Idle, Some(&p.id), now) == QuoteAction::Place { price }
+        })
 }
 
 /// Whether a Place decided a moment ago still stands, for the claim that sends
