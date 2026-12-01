@@ -291,6 +291,96 @@ mod tests {
         assert_paused_for_fill(&e, "a", OrderStatus::Idle, Some("28")).await;
     }
 
+    /// Trade `trade` at `status`, in which our order `order` matched as a maker.
+    fn fill(status: &str, order: &str, trade: &str) -> String {
+        let maker = json!({ "order_id": order, "matched_amount": "10", "price": "0.28", "asset_id": TOKEN });
+        json!({ "event_type": "trade", "id": trade, "status": status, "taker_order_id": "0xtheirs", "maker_orders": [maker] })
+            .to_string()
+    }
+
+    /// The owner resumes leg `id` from the dashboard: unpaused and saved.
+    async fn resume(e: &Env, id: &str) {
+        let mut s = e.state.write().await;
+        if let Some(c) = s.configs.iter_mut().find(|c| c.id == id) {
+            c.paused = false;
+        }
+        s.fill_pause_unsaved.remove(id);
+        crate::storage::save_markets(&s.markets_file, &s.configs).unwrap();
+    }
+
+    /// A fill is told once per fill, not once per order: part of the order
+    /// fills, the cancel of its rest stays unconfirmed, the owner resumes the
+    /// leg, and more of the same order fills. That second fill pauses the
+    /// leg again with its own alert, and nothing is bought once the rest is
+    /// gone.
+    #[tokio::test(start_paused = true)]
+    async fn a_second_fill_of_the_same_order_after_a_resume_pauses_again() {
+        let (e, api) = farming_a();
+        book_at(&e, dec!(0.30)).await;
+        quote_pass(&e, &api).await;
+        api.verify.lock().unwrap().push_back(Ok(false));
+        feed(&e, &api).handle(&fill("MATCHED", "0xorder-1", "t1")).await;
+        settle().await;
+        resume(&e, "a").await;
+        feed(&e, &api).handle(&fill("MATCHED", "0xorder-1", "t2")).await;
+        feed(&e, &api).handle(&fill("MINED", "0xorder-1", "t2")).await;
+        assert!(placer::confirm_stuck_cancel(&*api, &e.state, &e.alerter, "a", "0xorder-1").await, "the rest is gone");
+        quote_pass(&e, &api).await;
+        assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.28)], "the leg bought again after a second fill");
+        assert!(is_paused(&e, "a").await);
+        assert_eq!(alerts(&e).matches("Order filled").count(), 2, "one alert per fill");
+    }
+
+    /// Unchanged: a fill a cancel finds first ("order already matched") is
+    /// told once; the channel's later report of the same fill adds nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_fill_a_cancel_found_first_is_told_once() {
+        let (e, api) = farming_a();
+        book_at(&e, dec!(0.30)).await;
+        quote_pass(&e, &api).await;
+        api.fill("0xorder-1");
+        book_at(&e, dec!(0.31)).await; // the re-peg's cancel finds it filled
+        quote_pass(&e, &api).await;
+        feed(&e, &api).handle(&fill("MATCHED", "0xorder-1", "t1")).await;
+        settle().await;
+        assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.28)]);
+        assert_paused_for_fill(&e, "a", OrderStatus::Idle, Some("28")).await;
+    }
+
+    /// A fill reported before the placement's reply gave us the order's id
+    /// is kept, not lost: the leg stops the moment the order is recorded,
+    /// and what is left of the order comes down.
+    #[tokio::test(start_paused = true)]
+    async fn a_fill_told_before_its_placement_answers_stops_the_leg_when_it_lands() {
+        let (e, api) = farming_a();
+        let reply = Arc::new(tokio::sync::Notify::new());
+        *api.place_gate.lock().unwrap() = Some(Arc::clone(&reply));
+        book_at(&e, dec!(0.30)).await;
+        quote_pass(&e, &api).await;
+        assert_eq!(status(&e, "a").await, Some(OrderStatus::Placing { price: dec!(0.28) }), "its reply held");
+        feed(&e, &api).handle(&fill("MATCHED", "0xorder-1", "t1")).await;
+        reply.notify_one();
+        settle().await;
+        quote_pass(&e, &api).await;
+        assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.28)]);
+        assert_eq!(*api.cancelled.lock().unwrap(), vec!["0xorder-1"], "what is left of it comes down");
+        assert_paused_for_fill(&e, "a", OrderStatus::Idle, Some("28")).await;
+    }
+
+    /// A trade that fails on Polymarket after its fill was told bought
+    /// nothing: the owner is told; the leg stays paused (a fill told is never
+    /// taken back).
+    #[tokio::test(start_paused = true)]
+    async fn a_trade_that_fails_after_its_fill_is_told_and_the_leg_stays_paused() {
+        let (e, api) = (env(vec![leg("a", dec!(0.01))]), Fake::new(dec!(0.01), dec!(0.01)));
+        live(&e, "a", "0xorder").await;
+        feed(&e, &api).handle(&trade("MATCHED", "0xorder")).await;
+        feed(&e, &api).handle(&trade("FAILED", "0xorder")).await;
+        settle().await;
+        assert!(is_paused(&e, "a").await);
+        assert_eq!(alerts(&e).matches("Trade failed · leg a").count(), 1, "{}", alerts(&e));
+    }
+
     /// The gap: a fill of a live order of ours changed nothing until a cancel
     /// or the 30 s check ran into it, and a partial fill whose rest was then
     /// cancelled read as a plain cancel. Pushed by the channel, it stops the
