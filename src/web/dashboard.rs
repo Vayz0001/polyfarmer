@@ -979,6 +979,41 @@ mod tests {
         );
     }
 
+    /// Where the tick isn't known (fills, positions, browse) a price is exact,
+    /// trailing zeros trimmed, never cut short.
+    #[test]
+    fn a_price_without_a_tick_keeps_its_digits() {
+        let shown: Vec<String> =
+            [dec!(0.0459), dec!(0.61), dec!(0.894), dec!(0), dec!(1), dec!(0.452380952)].map(cents).into();
+        assert_eq!(shown, ["4.59", "61", "89.4", "0", "100", "45.238"]);
+    }
+
+    /// A live leg's price, midpoint and distance from it show the leg's tick
+    /// decimals, and a midpoint between ticks keeps the digits it needs.
+    #[test]
+    fn a_live_legs_prices_carry_its_ticks_decimals() {
+        let live = |price| OrderStatus::Live { order_id: "o".into(), price };
+        let row = |tick_size, price, top: (Decimal, Decimal)| {
+            let c = MarketConfig { tick_size, paused: false, max_volatility: None, ..absurd_base() };
+            let top = (Some(top.0), Some(top.1));
+            let r = leg_row(&c, 0, Some(&live(price)), Some(&top), Some(dec!(4)), &HashMap::new());
+            (r.price.unwrap_or_default(), r.mid.unwrap_or_default(), r.dmid.unwrap_or_default(), r.peg)
+        };
+        let peg = |s: &str| format!("{s}¢ below\u{a0}bid");
+        assert_eq!(
+            row(dec!(0.01), dec!(0.61), (dec!(0.64), dec!(0.65))),
+            ("61".into(), "64.5".into(), "3.5".into(), peg("2"))
+        );
+        assert_eq!(
+            row(dec!(0.001), dec!(0.45), (dec!(0.454), dec!(0.456))),
+            ("45.0".into(), "45.5".into(), "0.5".into(), peg("2.0"))
+        );
+        assert_eq!(
+            row(dec!(0.0001), dec!(0.0455), (dec!(0.0459), dec!(0.0462))),
+            ("4.55".into(), "4.605".into(), "0.055".into(), peg("2.00"))
+        );
+    }
+
     /// Hand-edited values the forms never produce still render a row: what
     /// can't be shown is a dash or left out, never a panic or a wrong number.
     #[test]

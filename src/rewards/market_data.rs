@@ -921,6 +921,84 @@ mod tests {
         assert_eq!(fmt_usd(dec!(2345678)), "$2.3M");
     }
 
+    /// A book with these bids and asks on a `tick` grid (best = first level).
+    fn book_on(tick: Decimal, bids: &[(Decimal, Decimal)], asks: &[(Decimal, Decimal)]) -> BookSnapshot {
+        BookSnapshot {
+            bids: bids.to_vec(),
+            asks: asks.to_vec(),
+            best_bid: bids.first().map(|l| l.0),
+            best_ask: asks.first().map(|l| l.0),
+            tick_size: tick,
+            min_order_size: dec!(5),
+        }
+    }
+
+    fn prices(rows: &[LadderRow]) -> Vec<&str> {
+        rows.iter().map(|r| r.price_cents.as_str()).collect()
+    }
+
+    /// Prices show the tick's decimals, as Polymarket shows them: 0.01¢
+    /// levels stay distinct, a 1¢ book has no ".0", a 0.1¢ book keeps it.
+    #[test]
+    fn ladder_prices_carry_exactly_the_ticks_decimals() {
+        let fine = book_on(
+            dec!(0.0001),
+            &[(dec!(0.0459), dec!(1)), (dec!(0.0456), dec!(1)), (dec!(0.0455), dec!(1)), (dec!(0.0001), dec!(1))],
+            &[(dec!(0.0461), dec!(1)), (dec!(0.9999), dec!(1))],
+        );
+        let l = build_ladder(&fine, dec!(0.046), dec!(3), 10, &YourOrders::default(), dec!(0.0001));
+        assert_eq!(prices(&l.bids), vec!["4.59", "4.56", "4.55", "0.01"]);
+        assert_eq!(prices(&l.asks), vec!["99.99", "4.61"]);
+        assert_eq!((l.best_bid_cents.as_str(), l.best_ask_cents.as_str()), ("4.59", "4.61"));
+        assert_eq!((l.spread_cents.as_str(), l.midpoint_cents.as_str()), ("0.02", "4.60"));
+        assert_eq!((l.band_lo_cents.as_str(), l.band_hi_cents.as_str()), ("1.60", "7.60"));
+
+        let cent = book_on(dec!(0.01), &[(dec!(0.64), dec!(1)), (dec!(0.61), dec!(1))], &[(dec!(0.65), dec!(1))]);
+        let l = build_ladder(&cent, dec!(0.645), dec!(3.5), 10, &YourOrders::default(), dec!(0.01));
+        assert_eq!(prices(&l.bids), vec!["64", "61"]);
+        assert_eq!((l.best_bid_cents.as_str(), l.spread_cents.as_str()), ("64", "1"));
+        assert_eq!(l.midpoint_cents, "64.5", "a midpoint between ticks keeps its half cent");
+        assert_eq!((l.band_lo_cents.as_str(), l.band_hi_cents.as_str()), ("61", "68"));
+        // 5¢ buckets show whole cents.
+        let g = build_ladder(&cent, dec!(0.645), dec!(3.5), 10, &YourOrders::default(), dec!(0.05));
+        assert_eq!(prices(&g.bids), vec!["60"]);
+
+        let tenth = book_on(dec!(0.001), &[(dec!(0.454), dec!(1)), (dec!(0.45), dec!(1))], &[(dec!(1), dec!(1))]);
+        let l = build_ladder(&tenth, dec!(0.5), dec!(3), 10, &YourOrders::default(), dec!(0.001));
+        assert_eq!(prices(&l.bids), vec!["45.4", "45.0"]);
+        assert_eq!(prices(&l.asks), vec!["100.0"]);
+        // An empty side of a zero-price book still formats.
+        let zero = book_on(dec!(0.01), &[(dec!(0), dec!(1))], &[]);
+        let l = build_ladder(&zero, dec!(0), dec!(3), 10, &YourOrders::default(), dec!(0.01));
+        assert_eq!((prices(&l.bids), l.best_ask_cents.as_str()), (vec!["0"], "—"));
+    }
+
+    /// The shares column is the full count with thousands separators and 2
+    /// decimals; the running totals stay compact but are rounded, not cut.
+    #[test]
+    fn ladder_shares_are_full_and_totals_are_rounded() {
+        let b = book_on(
+            dec!(0.01),
+            &[(dec!(0.40), dec!(12.9)), (dec!(0.39), dec!(16013.5)), (dec!(0.38), dec!(0))],
+            &[(dec!(0.42), dec!(1999.99))],
+        );
+        let l = build_ladder(&b, dec!(0.41), dec!(3), 10, &YourOrders::default(), dec!(0.01));
+        let sizes: Vec<&str> = l.bids.iter().map(|r| r.size.as_str()).collect();
+        assert_eq!(sizes, vec!["12.90", "16,013.50", "0.00"]);
+        let totals: Vec<&str> = l.bids.iter().map(|r| r.total.as_str()).collect();
+        assert_eq!(totals, vec!["13", "16.0k", "16.0k"]);
+        assert_eq!((l.asks[0].size.as_str(), l.asks[0].total.as_str()), ("1,999.99", "2.0k"));
+    }
+
+    /// The chart caption keeps every digit of the range and the change.
+    #[test]
+    fn history_range_never_cuts_a_digit() {
+        let pts = [(1, dec!(0.10)), (2, dec!(0.0541)), (3, dec!(0.0541))];
+        assert_eq!(history_range(&pts), Some(("5.41".into(), "10".into(), "-4.59".into())));
+        let up = [(1, dec!(0.61)), (2, dec!(0.645))];
+        assert_eq!(history_range(&up), Some(("61".into(), "64.5".into(), "+3.5".into())));
+    }
+
     /// The ask rows that carry a mirrored tag: (price, tag).
     fn mirrored(l: &Ladder) -> Vec<(String, String)> {
         l.asks.iter().filter_map(|r| r.mirror_tag.clone().map(|t| (r.price_raw.clone(), t))).collect()
