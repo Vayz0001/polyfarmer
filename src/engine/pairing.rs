@@ -379,8 +379,9 @@ struct OtherSide {
     farmed: bool,
     /// One of them has a live order that stays up this pass.
     live: bool,
-    /// One of them is up or about to be: live or being placed and staying so,
-    /// or would place now.
+    /// One of them is up or about to be: live or being placed and staying so
+    /// (a placement only while it still stands: [`placement_stands`]), or
+    /// would place now.
     ready: bool,
 }
 
@@ -394,11 +395,26 @@ fn other_side(s: &AppState, c: &MarketConfig, now: Instant) -> OtherSide {
                 side.live |= up;
                 side.ready |= up;
             }
-            Some(st @ OrderStatus::Placing { .. }) => side.ready |= stays_up(s, p, st, now),
+            Some(st @ OrderStatus::Placing { price }) => {
+                side.ready |= stays_up(s, p, st, now) && placement_stands(s, p, *price, now);
+            }
             _ => side.ready |= could_place(s, p, now),
         }
     }
     side
+}
+
+/// With the reward zone in play for `p`'s market, its placement in flight at
+/// `price` counts as up only while it still stands on its own terms: decided
+/// afresh as if Idle, `p` places at `price`, as its claim checked
+/// ([`place_stands`]). One whose depth or zone went under it is sent anyway
+/// and pulled when it lands. With the zone not in play, today's rule: it
+/// counts.
+fn placement_stands(s: &AppState, p: &MarketConfig, price: Decimal, now: Instant) -> bool {
+    zone_terms(s, p, now).is_none()
+        || s.books
+            .get(&p.token_id)
+            .is_some_and(|b| evaluate_leg(s, p, b, &OrderStatus::Idle, now) == QuoteAction::Place { price })
 }
 
 /// Whether a Place decided a moment ago still stands, for the claim that sends
