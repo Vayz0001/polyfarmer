@@ -41,8 +41,10 @@ impl RewardTerms {
     /// A program runs when some daily rate is positive. Terms no real program
     /// has are an error, not "no program".
     pub fn from_rewards(rewards: &Rewards) -> Result<Self> {
-        let _ = rewards;
-        Err(eyre!("placeholder"))
+        if !rewards.rates.iter().any(|r| r.rewards_daily_rate > Decimal::ZERO) {
+            return Ok(Self::NoProgram);
+        }
+        Ok(Self::Active(ZoneTerms::new(rewards.max_spread, rewards.min_size)?))
     }
 }
 
@@ -53,8 +55,10 @@ pub trait ZoneSource: Send + Sync {
 
 impl ZoneSource for Executor {
     async fn reward_terms(&self, condition_id: &str) -> Result<RewardTerms> {
-        let _ = (self, condition_id, FETCH_LIMIT);
-        Err(eyre!("placeholder"))
+        let market = tokio::time::timeout(FETCH_LIMIT, self.client.market(condition_id))
+            .await
+            .map_err(|_| eyre!("reading the reward terms timed out after {}s", FETCH_LIMIT.as_secs()))??;
+        RewardTerms::from_rewards(&market.rewards)
     }
 }
 
@@ -82,6 +86,14 @@ struct Entry {
     in_flight: Option<(u64, Instant)>,
 }
 
+impl Entry {
+    /// A read is out and not abandoned: a refresh held unpolled for
+    /// [`STALE_AFTER`] can't keep the market unknown for good.
+    fn reading(&self, now: Instant) -> bool {
+        self.in_flight.is_some_and(|(_, since)| now.saturating_duration_since(since) < STALE_AFTER)
+    }
+}
+
 #[derive(Debug, Default)]
 struct State {
     entries: HashMap<String, Entry>,
@@ -101,7 +113,36 @@ impl Default for ZoneCache {
     }
 }
 
+/// Condition ids are hex: compare them without regard to case.
+fn key(condition_id: &str) -> Cow<'_, str> {
+    if condition_id.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(condition_id.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(condition_id)
+    }
+}
+
+/// One market's read in progress. Dropping it (the refresh was cancelled)
+/// lets the next refresh read that market again.
+struct Claim<'a> {
+    cache: &'a ZoneCache,
+    key: String,
+    request: u64,
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        let mut state = self.cache.state.lock_or_recover();
+        if let Some(entry) = state.entries.get_mut(&self.key) {
+            if entry.in_flight.is_some_and(|(r, _)| r == self.request) {
+                entry.in_flight = None;
+            }
+        }
+    }
+}
+
 impl ZoneCache {
+    /// An empty cache: every market unknown.
     pub fn new() -> Self {
         Self::default()
     }
@@ -110,8 +151,15 @@ impl ZoneCache {
     /// terms read before it; a failed read leaves the last good answer until
     /// it is stale.
     pub fn get(&self, condition_id: &str, now: Instant) -> ZoneInfo {
-        let _ = (self, condition_id, now, STALE_AFTER);
-        ZoneInfo::Unknown
+        let state = self.state.lock_or_recover();
+        let answer = state.entries.get(key(condition_id).as_ref()).and_then(|e| e.answer);
+        match answer {
+            Some(a) if now.saturating_duration_since(a.fetched_at) <= STALE_AFTER => match a.terms {
+                RewardTerms::Active(terms) => ZoneInfo::Known(terms),
+                RewardTerms::NoProgram => ZoneInfo::NoProgram,
+            },
+            _ => ZoneInfo::Unknown,
+        }
     }
 
     /// Read the terms of every market in `condition_ids`, at most
@@ -119,7 +167,50 @@ impl ZoneCache {
     /// time-limited. A market already being read is not read twice. Markets
     /// not in `condition_ids` are forgotten, so pass all the engine farms.
     pub async fn refresh<S: ZoneSource>(&self, source: &S, condition_ids: &[&str]) {
-        let _ = (self, source, condition_ids);
+        let keys: HashSet<String> = condition_ids.iter().map(|id| key(id).into_owned()).collect();
+        let claims: Vec<Claim<'_>> = {
+            let now = Instant::now();
+            let mut state = self.state.lock_or_recover();
+            state.entries.retain(|k, e| keys.contains(k) || e.reading(now));
+            keys.into_iter().filter_map(|k| self.claim(&mut state, k, now)).collect()
+        };
+        futures_util::future::join_all(claims.into_iter().map(|c| self.read(source, c))).await;
+    }
+
+    /// Mark the market as being read, unless a read is already out.
+    fn claim(&self, state: &mut State, key: String, now: Instant) -> Option<Claim<'_>> {
+        state.next_request += 1;
+        let request = state.next_request;
+        let entry = state.entries.entry(key.clone()).or_default();
+        if entry.reading(now) {
+            return None;
+        }
+        entry.in_flight = Some((request, now));
+        Some(Claim { cache: self, key, request })
+    }
+
+    async fn read<S: ZoneSource>(&self, source: &S, claim: Claim<'_>) {
+        // The semaphore is never closed, so this always gets a permit.
+        let Ok(_permit) = self.fetches.acquire().await else { return };
+        let started = Instant::now();
+        // Bounded here too: the source is any `ZoneSource`, not only the executor.
+        let reply = match tokio::time::timeout(FETCH_LIMIT, source.reward_terms(&claim.key)).await {
+            Ok(reply) => reply,
+            Err(_) => Err(eyre!("timed out after {}s", FETCH_LIMIT.as_secs())),
+        };
+        let terms = match reply {
+            Ok(terms) => terms,
+            Err(e) => {
+                warn!("Reading the reward terms of {} failed: {e:#}", claim.key);
+                return;
+            }
+        };
+        let mut state = self.state.lock_or_recover();
+        let Some(entry) = state.entries.get_mut(&claim.key) else { return };
+        if entry.answer.is_some_and(|a| a.request > claim.request) {
+            return;
+        }
+        entry.answer = Some(Answer { terms, fetched_at: started, request: claim.request });
     }
 }
 
