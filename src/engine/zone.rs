@@ -50,12 +50,32 @@ fn others_bid_usd(price: Decimal, size: Decimal, own: &[(Decimal, Decimal)]) -> 
     Some(price.checked_mul(size)?.checked_sub(mine)?.max(Decimal::ZERO))
 }
 
-/// The midpoint of the best others' bid and the best ask, counting only levels
-/// above zero and of at least `min_shares`. `None` without both sides, when
-/// crossed or locked, or on overflow.
-fn midpoint(book: &TokenBook, own: &[(Decimal, Decimal)], min_shares: Decimal) -> Option<Decimal> {
+/// Other traders' shares at an ask level: the level less our bids on the
+/// market's other outcome that show here (a bid there for `usd / q` shares at
+/// `q` is an ask here at `1 - q`), never below zero. `None` on overflow.
+fn others_ask_shares(price: Decimal, size: Decimal, other_outcome: &[(Decimal, Decimal)]) -> Option<Decimal> {
+    let mut mine = Decimal::ZERO;
+    for &(q, usd) in other_outcome {
+        if Decimal::ONE.checked_sub(q)? == price {
+            mine = mine.checked_add(usd.checked_div(q)?)?;
+        }
+    }
+    Some(size.checked_sub(mine)?.max(Decimal::ZERO))
+}
+
+/// The midpoint of the best others' bid and the best others' ask, counting
+/// only levels above zero and of at least `min_shares`, and only levels at or
+/// inside the top of book `(bid, ask)`. `None` without both sides or on
+/// overflow.
+fn midpoint(
+    book: &TokenBook,
+    own: &[(Decimal, Decimal)],
+    other_outcome: &[(Decimal, Decimal)],
+    min_shares: Decimal,
+    top: (Decimal, Decimal),
+) -> Option<Decimal> {
     let mut best_bid: Option<Decimal> = None;
-    for (&price, &size) in &book.bids {
+    for (&price, &size) in book.bids.iter().filter(|(&p, _)| p <= top.0) {
         let others = others_bid_usd(price, size, own)?;
         // Compared in USD: turning USD back into shares would round.
         let qualifies = others > Decimal::ZERO && others >= price.checked_mul(min_shares)?;
@@ -63,12 +83,15 @@ fn midpoint(book: &TokenBook, own: &[(Decimal, Decimal)], min_shares: Decimal) -
             best_bid = Some(price);
         }
     }
-    let best_ask = book.asks.iter().filter(|(_, &s)| s > Decimal::ZERO && s >= min_shares).map(|(&p, _)| p).min();
-    let (bid, ask) = (best_bid?, best_ask?);
-    if bid >= ask {
-        return None;
+    let mut best_ask: Option<Decimal> = None;
+    for (&price, &size) in book.asks.iter().filter(|(&p, _)| p >= top.1) {
+        let others = others_ask_shares(price, size, other_outcome)?;
+        if others > Decimal::ZERO && others >= min_shares && best_ask.is_none_or(|a| price < a) {
+            best_ask = Some(price);
+        }
     }
-    bid.checked_add(ask)?.checked_div(dec!(2))
+    // Never crossed or locked: bid <= top bid < top ask <= ask.
+    best_bid?.checked_add(best_ask?)?.checked_div(dec!(2))
 }
 
 /// `price` moved onto the tick grid by `round` (floor or ceil).
@@ -82,28 +105,55 @@ pub struct Zone {
     /// Lowest price a new order may take: a full tick inside the lower edge.
     entry_floor: Decimal,
     /// Highest price a new order may take: a full tick inside the upper edge.
+    /// Below the entry floor when no new order may enter.
     entry_ceiling: Decimal,
     /// At or below this an order earns nothing under any estimate.
     exit_floor: Decimal,
+    /// The grid and min size it was worked out for, which
+    /// [`Zone::fallback`] searches with.
+    tick: Decimal,
+    min_size_shares: Decimal,
 }
 
 impl Zone {
-    /// The zone from this token's book, our own bids (`(price, usd)` each) left
-    /// out. `None` when it can't be known: no bid or ask, a crossed book, no
-    /// level that meets the min size, a bad tick, or estimates with no common
-    /// band.
-    pub fn from_book(book: &TokenBook, own: &[(Decimal, Decimal)], terms: &ZoneTerms, tick: Decimal) -> Option<Self> {
+    /// The zone from this token's book with our own orders left out: our bids
+    /// on this token (`own`) and on the market's other outcome
+    /// (`other_outcome`), which show here as asks; `(price, usd)` each.
+    /// `None` only when it can't be known: no top of book, a crossed or
+    /// locked one (read before ours are left out, from the prices the quoter
+    /// works from), no level that meets the min size, a bad tick, or
+    /// overflow. A level beyond the top of book is one the feed left behind:
+    /// it counts for nothing. The entry band may be empty (estimates too far
+    /// apart, or a tick too coarse): no new order may enter it, but the exit
+    /// floor still tells which orders earn nothing.
+    pub fn estimate(
+        book: &TokenBook,
+        own: &[(Decimal, Decimal)],
+        other_outcome: &[(Decimal, Decimal)],
+        terms: &ZoneTerms,
+        tick: Decimal,
+    ) -> Option<Self> {
         if tick <= Decimal::ZERO || tick >= Decimal::ONE {
             return None;
         }
-        let raw = midpoint(book, own, Decimal::ZERO)?;
-        let cutoff = midpoint(book, own, terms.min_size_shares)?;
+        let top = (book.best_bid?, book.best_ask?);
+        if top.0 >= top.1 {
+            return None;
+        }
+        let raw = midpoint(book, own, other_outcome, Decimal::ZERO, top)?;
+        let cutoff = midpoint(book, own, other_outcome, terms.min_size_shares, top)?;
         let (low_mid, high_mid) = (raw.min(cutoff), raw.max(cutoff));
         let spread = terms.max_spread;
         let entry_floor = on_grid(high_mid.checked_sub(spread)?.checked_add(tick)?, tick, Decimal::ceil)?.max(tick);
         let entry_ceiling = on_grid(low_mid.checked_add(spread)?.checked_sub(tick)?, tick, Decimal::floor)?;
         let exit_floor = low_mid.checked_sub(spread)?;
-        (entry_floor <= entry_ceiling).then_some(Self { entry_floor, entry_ceiling, exit_floor })
+        Some(Self { entry_floor, entry_ceiling, exit_floor, tick, min_size_shares: terms.min_size_shares })
+    }
+
+    /// [`Zone::estimate`] with none of our orders on the other outcome, and
+    /// `None` too when no new order may enter the band.
+    pub fn from_book(book: &TokenBook, own: &[(Decimal, Decimal)], terms: &ZoneTerms, tick: Decimal) -> Option<Self> {
+        Self::estimate(book, own, &[], terms, tick).filter(|z| z.entry_floor <= z.entry_ceiling)
     }
 
     /// An order at `price` still earns: it is above the exit floor, so at
@@ -113,35 +163,51 @@ impl Zone {
         price > self.exit_floor
     }
 
-    /// Placeholder until the code lands.
-    pub fn estimate(
-        book: &TokenBook,
-        own: &[(Decimal, Decimal)],
-        _other_outcome: &[(Decimal, Decimal)],
-        terms: &ZoneTerms,
-        tick: Decimal,
-    ) -> Option<Self> {
-        Self::from_book(book, own, terms, tick)
-    }
-
-    /// Placeholder until the code lands.
+    /// The highest price `p` in the entry band and in `[entry floor, target -
+    /// tick]` where other traders' bids above `p` (up to the best bid, our own
+    /// (`own`) never counted) hold at least `min_depth_usd`, and `order_usd`
+    /// buys at least the reward min size, sized as the executor sizes it.
+    /// `None` when there is no such price. Always above the exit floor.
     pub fn fallback(
         &self,
-        _book: &TokenBook,
-        _own: &[(Decimal, Decimal)],
-        _min_depth_usd: Decimal,
-        _order_usd: Decimal,
-        _target: Decimal,
+        book: &TokenBook,
+        own: &[(Decimal, Decimal)],
+        min_depth_usd: Decimal,
+        order_usd: Decimal,
+        target: Decimal,
     ) -> Option<Decimal> {
-        None
+        let (tick, best_bid) = (self.tick, book.best_bid?);
+        let highest = on_grid(target.checked_sub(tick)?, tick, Decimal::floor)?.min(self.entry_ceiling);
+        // Tick indices: whole numbers, since both ends are on the grid.
+        let mut lo = self.entry_floor.checked_div(tick)?;
+        let mut hi = highest.checked_div(tick)?;
+        // Both conditions only get harder as the price rises (less depth above it,
+        // fewer shares for the same USD), so the protected prices run from the
+        // floor up. An order too large to size at the floor (the lowest price, so
+        // the most shares) has no fallback.
+        let protected = |index: Decimal| -> Option<bool> {
+            let price = index.checked_mul(tick)?;
+            let shares = Executor::shares_from_usd(order_usd, price).ok()?;
+            Some(shares >= self.min_size_shares && book.others_depth_between(price, best_bid, own) >= min_depth_usd)
+        };
+        if lo > hi || !protected(lo)? {
+            return None;
+        }
+        // Invariant: `lo` is protected and nothing above `hi` is.
+        while lo < hi {
+            let mid = lo.checked_add(hi)?.checked_add(Decimal::ONE)?.checked_div(dec!(2))?.floor();
+            if protected(mid)? {
+                lo = mid;
+            } else {
+                hi = mid.checked_sub(Decimal::ONE)?;
+            }
+        }
+        lo.checked_mul(tick)
     }
 }
 
-/// The highest price `p` in the zone and in `[entry floor, target - tick]`
-/// where other traders' bids above `p` (up to the best bid, our own never
-/// counted) hold at least `min_depth_usd`, and `order_usd` buys at least the
-/// reward min size, sized as the executor sizes it. `None` when there is no
-/// such price or the zone is unknown.
+/// [`Zone::fallback`] in the zone [`Zone::from_book`] gives. `None` when there
+/// is no such price or the zone is unknown.
 pub fn fallback_price(
     book: &TokenBook,
     own: &[(Decimal, Decimal)],
@@ -151,34 +217,7 @@ pub fn fallback_price(
     target: Decimal,
     terms: &ZoneTerms,
 ) -> Option<Decimal> {
-    let zone = Zone::from_book(book, own, terms, tick)?;
-    let best_bid = book.best_bid?;
-    let highest = on_grid(target.checked_sub(tick)?, tick, Decimal::floor)?.min(zone.entry_ceiling);
-    // Tick indices: whole numbers, since both ends are on the grid.
-    let mut lo = zone.entry_floor.checked_div(tick)?;
-    let mut hi = highest.checked_div(tick)?;
-    // Both conditions only get harder as the price rises (less depth above it,
-    // fewer shares for the same USD), so the protected prices run from the
-    // floor up. An order too large to size at the floor (the lowest price, so
-    // the most shares) has no fallback.
-    let protected = |index: Decimal| -> Option<bool> {
-        let price = index.checked_mul(tick)?;
-        let shares = Executor::shares_from_usd(order_usd, price).ok()?;
-        Some(shares >= terms.min_size_shares && book.others_depth_between(price, best_bid, own) >= min_depth_usd)
-    };
-    if lo > hi || !protected(lo)? {
-        return None;
-    }
-    // Invariant: `lo` is protected and nothing above `hi` is.
-    while lo < hi {
-        let mid = lo.checked_add(hi)?.checked_add(Decimal::ONE)?.checked_div(dec!(2))?.floor();
-        if protected(mid)? {
-            lo = mid;
-        } else {
-            hi = mid.checked_sub(Decimal::ONE)?;
-        }
-    }
-    lo.checked_mul(tick)
+    Zone::from_book(book, own, terms, tick)?.fallback(book, own, min_depth_usd, order_usd, target)
 }
 
 #[cfg(test)]

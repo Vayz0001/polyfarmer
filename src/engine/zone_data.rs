@@ -10,7 +10,7 @@
 use crate::engine::executor::Executor;
 use crate::engine::zone::ZoneTerms;
 use crate::sync_ext::LockExt as _;
-use eyre::{eyre, Result};
+use eyre::{bail, eyre, Result};
 use polymarket_client_sdk_v2::clob::types::response::Rewards;
 use rust_decimal::Decimal;
 use std::borrow::Cow;
@@ -39,8 +39,11 @@ impl RewardTerms {
     /// From the `rewards` of `GET /markets/{condition_id}`: `max_spread` in
     /// cents, `min_size` in shares, `rates[].rewards_daily_rate` in USD a day.
     /// A program runs when some daily rate is positive. Terms no real program
-    /// has are an error, not "no program".
+    /// has, a negative daily rate among them, are an error, not "no program".
     pub fn from_rewards(rewards: &Rewards) -> Result<Self> {
+        if let Some(r) = rewards.rates.iter().find(|r| r.rewards_daily_rate < Decimal::ZERO) {
+            bail!("reward daily rate {} is negative", r.rewards_daily_rate);
+        }
         if !rewards.rates.iter().any(|r| r.rewards_daily_rate > Decimal::ZERO) {
             return Ok(Self::NoProgram);
         }
@@ -122,6 +125,11 @@ fn key(condition_id: &str) -> Cow<'_, str> {
     }
 }
 
+/// `0x` and 64 hex digits, as [`key`] gives it: the shape of a condition id.
+fn is_condition_id(key: &str) -> bool {
+    key.strip_prefix("0x").is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// One market's read in progress. Dropping it (the refresh was cancelled)
 /// lets the next refresh read that market again.
 struct Claim<'a> {
@@ -166,8 +174,11 @@ impl ZoneCache {
     /// [`MAX_CONCURRENT_FETCHES`] at a time across all refreshes, each read
     /// time-limited. A market already being read is not read twice. Markets
     /// not in `condition_ids` are forgotten, so pass all the engine farms.
+    /// An id that is not a condition id is never read (it would go into the
+    /// request's URL path): it stays unknown.
     pub async fn refresh<S: ZoneSource>(&self, source: &S, condition_ids: &[&str]) {
-        let keys: HashSet<String> = condition_ids.iter().map(|id| key(id).into_owned()).collect();
+        let keys: HashSet<String> =
+            condition_ids.iter().map(|id| key(id).into_owned()).filter(|k| is_condition_id(k)).collect();
         let claims: Vec<Claim<'_>> = {
             let now = Instant::now();
             let mut state = self.state.lock_or_recover();

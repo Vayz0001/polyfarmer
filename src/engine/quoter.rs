@@ -1,5 +1,5 @@
 use crate::engine::orderbook::TokenBook;
-use crate::engine::zone::ZoneTerms;
+use crate::engine::zone::{Zone, ZoneTerms};
 use crate::types::{MarketConfig, OrderStatus};
 use chrono::Utc;
 use rust_decimal::Decimal;
@@ -28,7 +28,9 @@ pub enum CancelReason {
     OtherSideDown,
     /// Two-sided-only market and only this outcome is farmed (`engine::pairing`).
     OneSidedNotRewarded,
-    /// Placeholder until the code lands.
+    /// Reward-zone fallback on: a protected order below a thin target no
+    /// longer earns (the midpoint moved away) and the zone has no protected
+    /// price to move it to.
     OutOfZone,
 }
 
@@ -43,7 +45,7 @@ impl CancelReason {
             CancelReason::OneSidedNotRewarded => {
                 "below 10¢ or above 90¢ Polymarket only rewards both sides together, and only this side is farmed"
             }
-            CancelReason::OutOfZone => "",
+            CancelReason::OutOfZone => "the price left the reward zone",
         }
     }
 }
@@ -66,11 +68,41 @@ pub enum DeactivateReason {
 /// people's money, or a re-peg could count its own old order as protection.
 ///
 /// Does NOT perform any I/O — pure logic, returns an action for the caller to execute.
+///
+/// Without the reward zone: [`evaluate_zoned`] with none.
 pub fn evaluate(
     config: &MarketConfig,
     book: &TokenBook,
     status: &OrderStatus,
     own: &[(Decimal, Decimal)],
+) -> QuoteAction {
+    evaluate_zoned(config, book, status, own, None)
+}
+
+/// What a leg whose market has the reward-zone fallback on, and whose
+/// program's terms are known, brings to [`evaluate_zoned`].
+#[derive(Debug, Clone, Copy)]
+pub struct ZoneInput<'a> {
+    pub terms: ZoneTerms,
+    /// Our orders on the market's other outcome (price, USD). They show in
+    /// this book as asks, and are no evidence of the midpoint.
+    pub other_outcome: &'a [(Decimal, Decimal)],
+}
+
+/// [`evaluate`], with the reward-zone fallback when `zone` is given and this
+/// book gives a zone ([`Zone::estimate`]); without either it is exactly
+/// [`evaluate`]. The zone never grants a placement [`evaluate`] wouldn't make:
+/// it only offers another price where [`evaluate`] holds. An idle leg whose
+/// target is thin places at the fallback ([`Zone::fallback`]: the highest
+/// protected price in the zone below the target). A protected order below a
+/// thin target that no longer earns moves to the fallback, or comes off
+/// ([`CancelReason::OutOfZone`]) when there is none.
+pub fn evaluate_zoned(
+    config: &MarketConfig,
+    book: &TokenBook,
+    status: &OrderStatus,
+    own: &[(Decimal, Decimal)],
+    zone: Option<ZoneInput<'_>>,
 ) -> QuoteAction {
     // ── 1. Deactivate checks (highest priority) ────────────────────────────
     // Paused or expired with nothing to cancel (Idle): hold, so the alert fires
@@ -131,12 +163,17 @@ pub fn evaluate(
         };
     }
     let target = TokenBook::snap_to_tick(raw_target, config.tick_size);
+    // Worked out only where a decision would otherwise hold.
+    let zone_of_book = || zone.and_then(|z| Zone::estimate(book, own, z.other_outcome, &z.terms, config.tick_size));
+    let fallback = |z: Zone| z.fallback(book, own, config.min_depth_between, config.order_size, target);
 
     match status {
         OrderStatus::Idle => {
             let depth = book.others_depth_between(target, best_bid, own);
             if depth >= config.min_depth_between {
                 QuoteAction::Place { price: target }
+            } else if let Some(price) = zone_of_book().and_then(fallback) {
+                QuoteAction::Place { price }
             } else {
                 QuoteAction::Hold // wait for depth to build up
             }
@@ -173,6 +210,20 @@ pub fn evaluate(
                 if target_depth >= config.min_depth_between {
                     return QuoteAction::Replace { order_id: order_id.clone(), new_price: target };
                 }
+                // Below a thin target, an order that still earns stays: a
+                // move up to a higher fallback is one more cancel and place
+                // for little. One that earns nothing moves to the fallback,
+                // which is above the exit floor and so above the order; it is
+                // protected, so a Replace that stops before its cancel leaves
+                // nothing unprotected. With no fallback it comes off.
+                if *current_price < target {
+                    if let Some(z) = zone_of_book().filter(|z| !z.still_earns(*current_price)) {
+                        return match fallback(z) {
+                            Some(new_price) => QuoteAction::Replace { order_id: order_id.clone(), new_price },
+                            None => QuoteAction::Cancel { order_id: order_id.clone(), reason: CancelReason::OutOfZone },
+                        };
+                    }
+                }
                 return QuoteAction::Hold;
             }
 
@@ -181,24 +232,6 @@ pub fn evaluate(
 
         OrderStatus::Cancelling { .. } | OrderStatus::Placing { .. } => QuoteAction::Hold, // handled above
     }
-}
-
-/// Placeholder until the code lands.
-#[derive(Debug, Clone, Copy)]
-pub struct ZoneInput<'a> {
-    pub terms: ZoneTerms,
-    pub other_outcome: &'a [(Decimal, Decimal)],
-}
-
-/// Placeholder until the code lands.
-pub fn evaluate_zoned(
-    config: &MarketConfig,
-    book: &TokenBook,
-    status: &OrderStatus,
-    own: &[(Decimal, Decimal)],
-    _zone: Option<ZoneInput<'_>>,
-) -> QuoteAction {
-    evaluate(config, book, status, own)
 }
 
 /// The best bid has moved at least `max_volatility` from where the leg started.
@@ -661,8 +694,9 @@ mod tests {
             seed % n
         };
         let cents = |n: u64| Decimal::new(i64::try_from(n).unwrap(), 2);
-        let mut offered = 0;
-        for _ in 0..4000 {
+        // Places, moves and pulls the zone offered.
+        let mut offered = [0; 3];
+        for _ in 0..40_000 {
             let mut c = MarketConfig {
                 order_size: Decimal::from(10 + next(90)),
                 ..config(cents(1 + next(3)), Decimal::from(next(4) * 50))
@@ -714,15 +748,20 @@ mod tests {
             assert_eq!(today, QuoteAction::Hold, "{at}");
             let target = TokenBook::snap_to_tick(b.best_bid.unwrap() - c.distance, c.tick_size);
             match (&status, &zoned) {
-                (OrderStatus::Idle, QuoteAction::Place { price }) => assert!(*price < target, "{at}"),
+                (OrderStatus::Idle, QuoteAction::Place { price }) => {
+                    assert!(*price < target, "{at}");
+                    offered[0] += 1;
+                }
                 (OrderStatus::Live { price, .. }, QuoteAction::Replace { new_price, .. }) => {
                     assert!(price < new_price && *new_price < target, "{at}");
+                    offered[1] += 1;
                 }
-                (OrderStatus::Live { .. }, QuoteAction::Cancel { reason: CancelReason::OutOfZone, .. }) => {}
+                (OrderStatus::Live { .. }, QuoteAction::Cancel { reason: CancelReason::OutOfZone, .. }) => {
+                    offered[2] += 1
+                }
                 _ => panic!("{at}"),
             }
-            offered += 1;
         }
-        assert!(offered > 100, "too few cases where the zone offered another price: {offered}");
+        assert!(offered.iter().all(|n| *n > 20), "too few cases of each kind the zone offers: {offered:?}");
     }
 }
