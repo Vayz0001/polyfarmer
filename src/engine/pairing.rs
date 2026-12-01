@@ -545,10 +545,11 @@ fn gate(s: &mut AppState, i: usize, status: &OrderStatus, raw: QuoteAction, now:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::executor::Executor;
     use crate::engine::orderbook::TokenBook;
     use crate::engine::placer;
     use crate::engine::runner;
-    use crate::engine::test_support::{alerts, env, read_terms, Env, Fake};
+    use crate::engine::test_support::{alerts, env, read_terms, read_terms_of, Env, Fake};
     use crate::engine::zone::ZoneTerms;
     use crate::engine::zone_data::RewardTerms;
     use chrono::Utc;
@@ -2442,5 +2443,362 @@ mod tests {
             action_of(&all(&mut s, t0 + PAIR_GRACE), "y"),
             QuoteAction::Cancel { order_id: "ord-y".into(), reason: CancelReason::OtherSideDown }
         );
+    }
+
+    // ── Reward zone: pairs and the edge cases of the switch on ───────────────
+
+    /// A second market's condition id.
+    const ZCID2: &str = "0x00000000000000000000000000000000000000000000000000000000000000aa";
+
+    /// The market's switch on, with `terms` read for it.
+    async fn zone_on(s: &mut AppState, cid: &str, terms: RewardTerms) {
+        s.zone_fallback.insert(cid.to_ascii_lowercase());
+        read_terms(s, cid, terms).await;
+    }
+
+    /// The feed's two books of one market (`tokens`: Yes, No) from each
+    /// outcome's bids (price, USD; other people's and ours alike). Each
+    /// outcome's bids show in the other's book as asks at 1 - price, for the
+    /// same shares, as in Polymarket's book.
+    fn mirrored(s: &mut AppState, tokens: [&str; 2], yes: &[(Decimal, Decimal)], no: &[(Decimal, Decimal)]) {
+        let book = |bids: &[(Decimal, Decimal)], other: &[(Decimal, Decimal)]| {
+            let mut b = TokenBook::default();
+            for &(p, usd) in bids.iter().filter(|l| l.1 > dec!(0)) {
+                *b.bids.entry(p).or_default() += usd / p;
+            }
+            for &(q, usd) in other.iter().filter(|l| l.1 > dec!(0)) {
+                *b.asks.entry(Decimal::ONE - q).or_default() += usd / q;
+            }
+            (b.best_bid, b.best_ask) = (b.bids.keys().max().copied(), b.asks.keys().min().copied());
+            b
+        };
+        s.books.insert(tokens[0].into(), book(yes, no));
+        s.books.insert(tokens[1].into(), book(no, yes));
+    }
+
+    /// `id`'s order at `price` has landed: live, and recorded as the placer
+    /// records it (the USD its shares came to).
+    fn landed(s: &mut AppState, id: &str, price: Decimal) {
+        let c = cfg(s, id);
+        let (token, shares) = (c.token_id.clone(), Executor::shares_from_usd(c.order_size, price).unwrap());
+        let order_id = format!("ord-{id}");
+        let o = PlacedOrder { token_id: token, price, usd: price * shares, released_at: None };
+        s.placed_orders.insert(order_id.clone(), o);
+        s.order_status.insert(id.into(), OrderStatus::Live { order_id, price });
+        s.placing_usd.remove(id);
+    }
+
+    /// P1 (A5): one pass over the state `build` makes, with the legs in
+    /// config order and reversed, decides the same for every leg and leaves
+    /// the two-sided rule's waiting reasons and back-offs the same. The
+    /// decisions, by leg.
+    async fn either_order(build: impl AsyncFn() -> AppState, now: Instant) -> HashMap<String, QuoteAction> {
+        let mut runs = Vec::new();
+        for flip in [false, true] {
+            let mut s = build().await;
+            if flip {
+                s.configs.reverse();
+            }
+            let d: HashMap<String, QuoteAction> =
+                all(&mut s, now).into_iter().map(|x| (x.config_id, x.action)).collect();
+            runs.push((d, s.pair_wait.clone(), s.pair_retry_at.clone()));
+        }
+        let reversed = runs.pop().unwrap();
+        let in_order = runs.pop().unwrap();
+        assert_eq!(in_order, reversed, "the config order changed the pass");
+        in_order.0
+    }
+
+    /// One two-sided market (mid 5.5¢): Yes bids `yes_5c` at 5¢ and
+    /// `yes_3c` at 3¢, No `no_94c` at 94¢ and $500 at 90¢. Legs 1¢ below
+    /// the best bid with $10 ahead: with $5 at 5¢ Yes's target 4¢ is thin,
+    /// and with $10 at 3¢ and a 5¢ program (new orders from 2¢) Yes has the
+    /// fallback 2¢ ($15 ahead). No's target 93¢ has `no_94c` ahead.
+    fn low_books(s: &mut AppState, tokens: [&str; 2], yes_5c: Decimal, yes_3c: Decimal, no_94c: Decimal) {
+        let (yes, no) = ([(dec!(0.05), yes_5c), (dec!(0.03), yes_3c)], [(dec!(0.94), no_94c), (dec!(0.90), dec!(500))]);
+        mirrored(s, tokens, &yes, &no);
+    }
+
+    async fn low_market(yes_3c: Decimal, no_94c: Decimal, on: bool) -> AppState {
+        let mut s = AppState::new(PathBuf::from("unused.json"));
+        s.configs = vec![leg("y", "YES", ZCID), leg("n", "NO", ZCID)];
+        low_books(&mut s, ["YES", "NO"], dec!(5), yes_3c, no_94c);
+        if on {
+            zone_on(&mut s, ZCID, five_cents()).await;
+        }
+        s
+    }
+
+    /// P3: two-sided, Yes can only fall back and No is at its target: both
+    /// go up together and stay up. With no protected price in Yes's zone,
+    /// the two-sided rule holds, pulls and backs off exactly as with the
+    /// switch off.
+    #[tokio::test]
+    async fn a_two_sided_pair_with_one_side_on_a_fallback_is_ruled_as_at_the_target() {
+        let t0 = Instant::now();
+        let d = either_order(async || low_market(dec!(10), dec!(100), true).await, t0).await;
+        let both = (QuoteAction::Place { price: dec!(0.02) }, QuoteAction::Place { price: dec!(0.93) });
+        assert_eq!((d["y"].clone(), d["n"].clone()), both);
+        let mut s = low_market(dec!(10), dec!(100), true).await;
+        let d = all(&mut s, t0);
+        claim(&mut s, &d, t0);
+        assert!(["y", "n"].iter().all(|id| matches!(status_of(&s, id), OrderStatus::Placing { .. })));
+        landed(&mut s, "y", dec!(0.02));
+        landed(&mut s, "n", dec!(0.93));
+        for secs in [1, 30, 90, 600] {
+            let d = all(&mut s, t0 + Duration::from_secs(secs));
+            assert_eq!((action_of(&d, "y"), action_of(&d, "n")), (QuoteAction::Hold, QuoteAction::Hold), "{secs}s");
+        }
+        assert!(s.pair_alone_since.is_empty() && s.pair_pulls.is_empty() && s.pair_wait.is_empty());
+
+        // Nothing at 3¢: no fallback for Yes. Every pass as with the switch off.
+        let mut runs = Vec::new();
+        for on in [false, true] {
+            let mut s = low_market(dec!(0), dec!(100), on).await;
+            let mut seen = Vec::new();
+            let mut pass = |s: &mut AppState, t: Instant| {
+                let d = all(s, t);
+                let clocks: HashMap<String, (Instant, Instant, bool)> =
+                    s.pair_alone_since.iter().map(|(k, c)| (k.clone(), (c.since, c.last, c.pending))).collect();
+                seen.push((d, s.pair_wait.clone(), s.pair_retry_at.clone(), s.pair_pulls.clone(), clocks));
+            };
+            pass(&mut s, t0);
+            landed(&mut s, "n", dec!(0.93)); // up alone
+            pass(&mut s, t0 + Duration::from_secs(1));
+            pass(&mut s, t0 + PAIR_GRACE + Duration::from_secs(1));
+            s.order_status.insert("n".into(), OrderStatus::Idle); // the pull's cancel landed
+            pass(&mut s, t0 + PAIR_GRACE + Duration::from_secs(2));
+            pass(&mut s, t0 + PAIR_GRACE * 3);
+            runs.push(seen);
+        }
+        assert_eq!(runs[0], runs[1]);
+        assert_eq!(action_of(&runs[1][0].0, "n"), QuoteAction::Hold, "No waits for Yes");
+        let pulled = QuoteAction::Cancel { order_id: "ord-n".into(), reason: CancelReason::OtherSideDown };
+        assert_eq!(action_of(&runs[1][2].0, "n"), pulled);
+    }
+
+    /// P4 (A5): with the zone in play, a placement in flight counts as up for
+    /// the other side only while it still stands: decided afresh, its leg
+    /// would place at the same price. One whose depth or zone went under it
+    /// (it is sent anyway, and pulled when it lands) lets the other side
+    /// neither go up nor be claimed, whichever leg comes first.
+    #[tokio::test]
+    async fn a_doomed_placement_does_not_count_as_up_for_the_other_side() {
+        let now = Instant::now();
+        let placing = async |yes_3c: Decimal, no_94c: Decimal, id: &str, price: Decimal| {
+            let mut s = low_market(dec!(10), dec!(100), true).await;
+            placer::begin_place(&mut s, id, price, now).expect("claimed");
+            low_books(&mut s, ["YES", "NO"], dec!(5), yes_3c, no_94c);
+            s
+        };
+        // No placing at 93¢, its $10 ahead down to $5: Yes, with its fallback, waits.
+        let d = either_order(async || placing(dec!(10), dec!(5), "n", dec!(0.93)).await, now).await;
+        assert_eq!(d["y"], QuoteAction::Hold);
+        assert!(!place_stands(&placing(dec!(10), dec!(5), "n", dec!(0.93)).await, "y", dec!(0.02), now));
+        // Still standing: Yes goes up beside it.
+        let d = either_order(async || placing(dec!(10), dec!(100), "n", dec!(0.93)).await, now).await;
+        assert_eq!(d["y"], QuoteAction::Place { price: dec!(0.02) });
+        // Yes placing at its fallback 2¢: the depth at 3¢ went, or No's bid at
+        // 94¢ (Yes's best ask) went and the zone moved up to the target.
+        for (yes_3c, no_94c) in [(dec!(0), dec!(100)), (dec!(10), dec!(0))] {
+            let d = either_order(async || placing(yes_3c, no_94c, "y", dec!(0.02)).await, now).await;
+            assert_eq!(d["n"], QuoteAction::Hold, "{yes_3c} {no_94c}");
+        }
+        let d = either_order(async || placing(dec!(10), dec!(100), "y", dec!(0.02)).await, now).await;
+        assert_eq!(d["n"], QuoteAction::Place { price: dec!(0.93) });
+    }
+
+    /// N2: after our No order's cancel is confirmed the No book can drop the
+    /// bid before the Yes book drops its mirrored ask. That ask is still ours
+    /// (no evidence of the midpoint) until the Yes book shows it gone, for
+    /// RELEASED_ORDER_LIMIT at most. With the switch off, as today.
+    #[tokio::test]
+    async fn our_released_order_on_the_other_outcome_stays_out_of_the_zone_until_this_book_drops_it() {
+        // Yes: $60 at 50¢, $45 at 49¢ (its target, thin); No: $460 at 46¢,
+        // which shows as 1000 shares asked at 54¢; a 4¢ program. Our released
+        // No bid of $49 at 49¢ is 100 shares asked at 51¢ while the Yes book
+        // still shows it: counted as someone else's, the mid would be 50.5¢
+        // and 48¢ ($105 ahead) a fallback; it is 52¢, with none.
+        let build = async |on: bool, shown: bool| {
+            let mut s = AppState::new(PathBuf::from("unused.json"));
+            s.configs =
+                vec![MarketConfig { min_depth_between: dec!(100), ..leg("y", "YES", ZCID) }, leg("n", "NO", ZCID)];
+            mirrored(
+                &mut s,
+                ["YES", "NO"],
+                &[(dec!(0.50), dec!(60)), (dec!(0.49), dec!(45))],
+                &[(dec!(0.46), dec!(460))],
+            );
+            if shown {
+                let yes = s.books.get_mut("YES").unwrap();
+                yes.asks.insert(dec!(0.51), dec!(100));
+                yes.best_ask = Some(dec!(0.51));
+            }
+            let o = PlacedOrder { token_id: "NO".into(), price: dec!(0.49), usd: dec!(49), released_at: None };
+            s.placed_orders.insert("ord-n".into(), o);
+            if on {
+                zone_on(&mut s, ZCID, RewardTerms::Active(ZoneTerms::new(dec!(4), dec!(0)).unwrap())).await;
+            }
+            s
+        };
+        let t0 = Instant::now();
+        let d = either_order(async || build(true, true).await, t0).await;
+        assert_eq!(d["y"], QuoteAction::Hold);
+        let mut s = build(true, true).await;
+        all(&mut s, t0);
+        assert!(s.placed_orders.contains_key("ord-n"), "kept while the Yes book shows it");
+        all(&mut s, t0 + RELEASED_ORDER_LIMIT);
+        assert!(s.placed_orders.is_empty(), "time limit");
+        // The Yes book drops it too: forgotten.
+        let mut s = build(true, false).await;
+        assert_eq!(action_of(&all(&mut s, t0), "y"), QuoteAction::Hold);
+        assert!(s.placed_orders.is_empty());
+        // Switch off: forgotten as soon as the No book drops it, as today.
+        let mut s = build(false, true).await;
+        all(&mut s, t0);
+        assert!(s.placed_orders.is_empty());
+    }
+
+    async fn live_of(e: &Env, id: &str) -> (String, Decimal) {
+        match status_of(&*e.state.read().await, id) {
+            OrderStatus::Live { order_id, price } => (order_id, price),
+            other => panic!("{id} is {other:?}"),
+        }
+    }
+
+    /// The feed's books change to other people's bids `yes` and `no` (price,
+    /// USD) and our orders resting on the exchange, each outcome's bids
+    /// mirrored as the other's asks; the engine decides, then again on each
+    /// nudge (the feed late) until none comes for 200 ms. Then, on both
+    /// outcomes: at most one order resting, each held by its leg and ours to
+    /// leave out of the depth ahead.
+    async fn pair_update(
+        e: &Env,
+        api: &Arc<Fake>,
+        nudge: &Arc<Notify>,
+        yes: &[(Decimal, Decimal)],
+        no: &[(Decimal, Decimal)],
+    ) {
+        let with_ours = |others: &[(Decimal, Decimal)], token: &str| -> Vec<(Decimal, Decimal)> {
+            others.iter().copied().chain(resting(api, token).into_iter().map(|(_, p, n)| (p, p * n))).collect()
+        };
+        mirrored(&mut *e.state.write().await, ["YES", "NO"], &with_ours(yes, "YES"), &with_ours(no, "NO"));
+        let mut decisions = decide(&mut *e.state.write().await, |_| true, Instant::now());
+        loop {
+            runner::execute(decisions, api, &e.state, &e.alerter, nudge).await;
+            if tokio::time::timeout(Duration::from_millis(200), nudge.notified()).await.is_err() {
+                break;
+            }
+            decisions = decide(&mut *e.state.write().await, |_| true, Instant::now());
+        }
+        let s = e.state.read().await;
+        let held = held_orders(&s.order_status);
+        for token in ["YES", "NO"] {
+            let (rest, own) = (resting(api, token), own_orders(&s, token));
+            assert!(rest.len() <= 1, "{token}: {rest:?}");
+            for (id, price, shares) in rest {
+                assert!(held.contains(id.as_str()), "{id} rests on the exchange untracked");
+                assert!(own.contains(&(price, price * shares)), "{id} would count as depth ahead: {own:?}");
+            }
+        }
+    }
+
+    /// P2: switch on, a 5¢ program, both legs 1¢ below the best bid with $100
+    /// ahead, through the runner and the fake exchange, in either config
+    /// order. Yes rests at its target and No at a fallback; each side then
+    /// moves on its own book and the other is left alone.
+    #[tokio::test]
+    async fn in_a_mixed_pair_each_side_moves_on_its_own_book() {
+        // Yes: `at_50` at 50¢, $45 at 48¢, $500 at 46¢. No: `at_48` at 48¢, $30
+        // at 47¢, $20 at 46¢, $500 at 44¢. Mids 51¢ and 49¢: new orders from
+        // 47¢ and 45¢.
+        let yes = |at_50: Decimal| [(dec!(0.50), at_50), (dec!(0.48), dec!(45)), (dec!(0.46), dec!(500))];
+        let no = |at_48: Decimal| {
+            [(dec!(0.48), at_48), (dec!(0.47), dec!(30)), (dec!(0.46), dec!(20)), (dec!(0.44), dec!(500))]
+        };
+        for flip in [false, true] {
+            let mut legs: Vec<_> = [("y", "YES"), ("n", "NO")]
+                .map(|(id, t)| MarketConfig { min_depth_between: dec!(100), ..leg(id, t, ZCID) })
+                .into();
+            if flip {
+                legs.reverse();
+            }
+            let (e, api, nudge) = (env(legs), Fake::new(dec!(0.01), dec!(0.01)), Arc::new(Notify::new()));
+            *api.keeps_book.lock().unwrap() = true;
+            zone_on(&mut *e.state.write().await, ZCID, five_cents()).await;
+            // Yes at its target 49¢ ($150 ahead). No's target 47¢ has $60:
+            // No at 45¢, the highest price in its zone with $100 ahead.
+            pair_update(&e, &api, &nudge, &yes(dec!(150)), &no(dec!(60))).await;
+            let (y1, n1) = (live_of(&e, "y").await, live_of(&e, "n").await);
+            assert_eq!((y1.1, n1.1), (dec!(0.49), dec!(0.45)), "flip {flip}");
+            // No's target thickens: No moves up to it, Yes is left alone.
+            pair_update(&e, &api, &nudge, &yes(dec!(150)), &no(dec!(150))).await;
+            let n2 = live_of(&e, "n").await;
+            assert_eq!((live_of(&e, "y").await, n2.1), (y1.clone(), dec!(0.47)), "flip {flip}");
+            assert_eq!(*api.cancelled.lock().unwrap(), std::slice::from_ref(&n1.0));
+            // Yes's target thins: pulled, and once the cancel lands placed at
+            // its fallback 47¢ ($105 ahead). No is left alone.
+            pair_update(&e, &api, &nudge, &yes(dec!(60)), &no(dec!(150))).await;
+            assert_eq!((live_of(&e, "y").await.1, live_of(&e, "n").await), (dec!(0.47), n2), "flip {flip}");
+            assert_eq!(*api.cancelled.lock().unwrap(), [n1.0, y1.0]);
+            assert_eq!(api.placed.lock().unwrap().len(), 4, "flip {flip}");
+        }
+    }
+
+    /// N5: a market switched off, its terms read, while another market is
+    /// on, decides exactly as with no switch on anywhere: no fallback, a
+    /// placement in flight that no longer stands still counts as up, and a
+    /// released order goes when its own book drops it. The other market
+    /// does use the zone in the same pass.
+    #[tokio::test]
+    async fn a_market_switched_off_decides_as_today_while_another_is_on() {
+        let now = Instant::now();
+        let build = async |case: u8, others_on: bool| {
+            let mut s = AppState::new(PathBuf::from("unused.json"));
+            let (a, b) = (["AYES", "ANO"], ["YES", "NO"]);
+            s.configs =
+                vec![leg("ay", a[0], ZCID2), leg("an", a[1], ZCID2), leg("y", b[0], ZCID), leg("n", b[1], ZCID)];
+            low_books(&mut s, b, dec!(5), dec!(10), dec!(100));
+            match case {
+                // Yes's target thin, a fallback in its zone.
+                0 => low_books(&mut s, a, dec!(5), dec!(10), dec!(100)),
+                // No placing at 93¢ with its depth gone; Yes's target 4¢ protected.
+                1 => {
+                    low_books(&mut s, a, dec!(20), dec!(0), dec!(100));
+                    placer::begin_place(&mut s, "an", dec!(0.93), now).expect("claimed");
+                    low_books(&mut s, a, dec!(20), dec!(0), dec!(5));
+                }
+                // No's cancelled order at 93¢ gone from its book, still asked at 7¢ in Yes's.
+                _ => {
+                    low_books(&mut s, a, dec!(5), dec!(10), dec!(100));
+                    let o =
+                        PlacedOrder { token_id: a[1].into(), price: dec!(0.93), usd: dec!(46.5), released_at: None };
+                    s.placed_orders.insert("ord-an".into(), o);
+                    s.books.get_mut(a[0]).unwrap().asks.insert(dec!(0.07), dec!(50));
+                }
+            }
+            if others_on {
+                s.zone_fallback.insert(ZCID.to_ascii_lowercase());
+                read_terms_of(&s, &[ZCID, ZCID2], five_cents()).await;
+            }
+            s
+        };
+        for case in 0..3 {
+            let today = either_order(async || build(case, false).await, now).await;
+            let d = either_order(async || build(case, true).await, now).await;
+            for id in ["ay", "an"] {
+                assert_eq!(d[id], today[id], "case {case}: {id}");
+            }
+            assert_eq!(d["y"], QuoteAction::Place { price: dec!(0.02) }, "the other market is on");
+            assert_eq!(today["y"], QuoteAction::Hold);
+            let (mut s, mut t) = (build(case, true).await, build(case, false).await);
+            for (id, p) in [("ay", dec!(0.04)), ("ay", dec!(0.02)), ("an", dec!(0.93))] {
+                assert_eq!(place_stands(&s, id, p, now), place_stands(&t, id, p, now), "case {case}: {id} {p}");
+            }
+            all(&mut s, now);
+            all(&mut t, now);
+            let kept = |s: &AppState| s.placed_orders.keys().cloned().collect::<HashSet<_>>();
+            assert_eq!(kept(&s), kept(&t), "case {case}");
+        }
     }
 }

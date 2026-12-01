@@ -391,7 +391,13 @@ impl ZoneSource for Program {
 /// The cache has just read market `cid`'s reward terms: `terms`. Whether the
 /// market's reward-zone fallback is on is up to `AppState::zone_fallback`.
 pub(crate) async fn read_terms(s: &AppState, cid: &str, terms: RewardTerms) {
-    s.zone_cache.refresh(&Program(terms), &[cid]).await;
+    read_terms_of(s, &[cid], terms).await;
+}
+
+/// [`read_terms`] for several markets at once: a refresh forgets every
+/// market it leaves out.
+pub(crate) async fn read_terms_of(s: &AppState, cids: &[&str], terms: RewardTerms) {
+    s.zone_cache.refresh(&Program(terms), cids).await;
 }
 
 /// Collects what a logger writes.
