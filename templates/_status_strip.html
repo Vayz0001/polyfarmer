@@ -3,6 +3,7 @@
   <span class="strip-sep"></span>
   <span class="strip-item" title="Engine's market data WebSocket"><span class="dot {{ st.ws_tone }}"></span>Feed <b>{{ st.ws_label }}</b></span>
   <span class="strip-item" title="Auth heartbeat to Polymarket (every 5s)"><span class="dot {{ st.hb_tone }}"></span>Heartbeat <b>{{ st.hb_label }}</b></span>
+  <span class="strip-item" title="Time for Polymarket to answer the bot's heartbeat (how fast orders and cancels reach it)"><span class="dot {{ st.ping_tone }}"></span><b class="num">{{ st.ping_label }}</b></span>
   <span class="strip-sep"></span>
   <span class="strip-item">Live orders <b class="num">{{ st.live_orders }}</b></span>
   <span class="strip-item">Markets <b class="num">{{ st.markets }}</b>{% if st.paused_legs > 0 %}<span class="faint">({{ st.paused_legs }} paused)</span>{% endif %}</span>

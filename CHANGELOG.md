@@ -9,6 +9,10 @@ anything may change between releases.
 
 ### Added
 
+- **API ping in the status strip.** Next to the heartbeat, the strip shows how long Polymarket took to answer the bot's
+  last heartbeat, with a green / amber / red dot (under 100 ms / up to 300 ms / over 300 ms). It shows "—" until a
+  heartbeat is answered, and again once the last answer is 10 seconds old or the heartbeat is paused. Measuring it adds
+  no new call to Polymarket and no extra wait on the bot's state.
 - **Search box in the top strip.** Paste or type a Polymarket link or market slug, a friend's dashboard link (only its
   market is kept, and it opens on your own dashboard), or plain words to search markets. Paste opens a link at once;
   other text waits for Enter. What you type is sent in the request body, so it never lands in the address bar, and a
