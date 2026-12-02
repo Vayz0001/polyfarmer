@@ -2699,6 +2699,75 @@ pub async fn resume_group(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn browse_market_links_open_in_new_tabs_without_changing_pagination() {
+        use axum::{
+            body::Body,
+            http::{header, Request, StatusCode},
+        };
+        use tower::ServiceExt;
+
+        let env = crate::engine::test_support::env(Vec::new());
+        let store = crate::creds::CredentialStore::open(env.dir.join("data")).unwrap();
+        store.set_password("test-password-123").unwrap();
+        let state = WebState::new(Arc::new(store), Arc::clone(&env.state));
+        let session = Session::new(None, Arc::new(state.sessions.clone()), None);
+        crate::web::auth::begin_session(&session, &state).await;
+        session.save().await.unwrap();
+
+        let page: markets_browse::RewardsMultiResponse = serde_json::from_value(serde_json::json!({
+            "count": 1,
+            "next_cursor": "page-2",
+            "data": [{
+                "condition_id": "0x123",
+                "event_slug": "new-tab-fixture",
+                "market_slug": "new-tab-fixture",
+                "question": "Will the fixture market open?",
+                "rewards_max_spread": "3",
+                "rewards_min_size": "50",
+                "spread": "0.02"
+            }]
+        }))
+        .unwrap();
+        BROWSE.put(&browse_key("new-tab-fixture", "rate_per_day", "DESC", ""), Arc::new(page));
+
+        let response = crate::web::router(state)
+            .oneshot(
+                Request::builder()
+                    .uri("/markets/browse/results?q=new-tab-fixture")
+                    .header(header::COOKIE, format!("polyfarmer_session={}", session.id().unwrap()))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let html = std::str::from_utf8(&bytes).unwrap();
+        let (button, _) = html.split_once(">Load more</button>").expect("Load more button");
+        let (_, button) = button.rsplit_once("<button ").expect("Load more opening tag");
+        for attr in [
+            r#"hx-get="/markets/browse/results?q=new-tab-fixture&sort=rate_per_day&dir=DESC&cursor=page-2""#,
+            r##"hx-target="#browse-more""##,
+            r#"hx-swap="outerHTML""#,
+        ] {
+            assert!(button.contains(attr), "Load more missing {attr}: {button}");
+        }
+
+        let mut links = html
+            .split("<a ")
+            .skip(1)
+            .filter_map(|link| link.split_once('>'))
+            .filter(|(tag, _)| tag.contains(r#"href="/markets/view?slug=new-tab-fixture""#));
+        for label in ["Will the fixture market open?", "Open"] {
+            let (tag, text) = links.next().unwrap_or_else(|| panic!("missing {label} link"));
+            assert!(text.starts_with(label), "expected {label}: {text}");
+            assert!(tag.contains(r#"target="_blank""#), "{label} link does not open a new tab: {tag}");
+            assert!(tag.contains(r#"rel="noopener""#), "{label} link does not protect the opener: {tag}");
+        }
+        assert!(links.next().is_none(), "expected two links to the market");
+    }
+
     /// Start refuses a distance Edit would refuse, with Edit's own message, so
     /// a leg can't be started at a distance it could then never be saved with.
     #[test]

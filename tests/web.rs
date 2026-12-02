@@ -3711,3 +3711,39 @@ async fn the_status_strip_hides_the_ping_of_a_late_or_paused_heartbeat() {
     let (_, body, _) = get_authed(&app, &cookie, "/status/strip").await;
     assert!(body.contains(&ping("idle", "—")) && body.contains("Heartbeat <b>Failing</b>"), "paused: {body}");
 }
+
+#[tokio::test]
+async fn market_sidebar_highlights_farms_on_the_farms_page() {
+    let (app, pw) = test_app();
+    let cookie = login(&app, &pw).await;
+    let (status, page, _) = get_authed(&app, &cookie, "/markets").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        page.contains(r##"<a href="/markets" class="active"><svg class="i"><use href="#i-markets"/></svg>Farms</a>"##),
+        "Farms must link to /markets and be active on /markets"
+    );
+    assert!(
+        page.contains(
+            r##"<a href="/markets/browse" class=""><svg class="i"><use href="#i-search"/></svg>Find Markets</a>"##
+        ),
+        "Find Markets must link to /markets/browse and be inactive on /markets"
+    );
+    assert!(page.contains("<h1>Farms</h1>"));
+}
+
+#[tokio::test]
+async fn market_sidebar_highlights_find_markets_on_the_browse_page() {
+    let (app, pw) = test_app();
+    let cookie = login(&app, &pw).await;
+    let (status, page, _) = get_authed(&app, &cookie, "/markets/browse").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!page.contains(r#"<a href="/markets" class="active">"#), "Farms must not be active on /markets/browse");
+    assert!(
+        page.contains(
+            r##"<a href="/markets/browse" class="active"><svg class="i"><use href="#i-search"/></svg>Find Markets</a>"##
+        ),
+        "Find Markets must be active on /markets/browse"
+    );
+    let crumb = r##"<a class="crumb" href="/markets"><svg class="i sm"><use href="#i-back"/></svg>Farms</a>"##;
+    assert!(page.contains(crumb));
+}
