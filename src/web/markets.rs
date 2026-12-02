@@ -1558,7 +1558,7 @@ struct BrowsePageTemplate {
 
 pub async fn browse_page(session: Session, Query(params): Query<BrowseParams>) -> Html<String> {
     render(&BrowsePageTemplate {
-        shell: shell(&session, "markets").await,
+        shell: shell(&session, "find").await,
         q: params.q(),
         sort: params.sort_or_default(),
         dir: params.dir_or_default(),

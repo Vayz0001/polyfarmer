@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block title %}Choose a market{% endblock %}
 {% block content %}
-<a class="crumb" href="/markets"><svg class="i sm"><use href="#i-back"/></svg>Markets</a>
+<a class="crumb" href="/markets"><svg class="i sm"><use href="#i-back"/></svg>Farms</a>
 <div class="page-head">
   <div><h1>Choose a market</h1><div class="sub">{% if rewarded == 0 %}None of these {{ candidates.len() }} markets pays rewards right now.{% else if rewarded == candidates.len() %}All {{ rewarded }} markets pay rewards. Pick the one to farm.{% else %}{{ rewarded }} of {{ candidates.len() }} markets pay rewards. They are listed first.{% endif %}</div></div>
 </div>
