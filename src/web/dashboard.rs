@@ -110,10 +110,10 @@ pub(super) fn until(t: DateTime<Utc>) -> String {
 }
 
 fn until_from(t: DateTime<Utc>, now: DateTime<Utc>) -> String {
-    if t <= now {
+    let secs = (t - now).num_seconds();
+    if secs <= 0 {
         return "expired".to_string();
     }
-    let secs = (t - now).num_seconds();
     let (d, h, m) = (secs / 86_400, (secs % 86_400) / 3600, (secs % 3600) / 60);
     if d > 3650 {
         "never".to_string()
@@ -335,7 +335,29 @@ fn discord_leg(leg: &LegRow) -> String {
         "expired" => format!("expired <t:{}:R>", leg.expires_at.timestamp()),
         _ => format!("expires <t:{}:R>", leg.expires_at.timestamp()),
     };
-    format!("**`{}`{shares} {}** {state}\nDepth **`{depth}`** · **`{sign}{vol}`** · {expiry}", leg.size, leg.side_label)
+    format!(
+        "**`{}`{shares} {}** {state}\nDepth **`{depth}`** · **`{sign}{vol}`** · {expiry}",
+        leg.size,
+        discord_escape(&leg.side_label)
+    )
+}
+
+/// Saved text as literal Discord text: markdown and mention characters get a
+/// backslash (so it can't break the bold around it or ping anyone), and line
+/// breaks become spaces (so it stays on its line).
+fn discord_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\r' | '\n' => out.push(' '),
+            '\\' | '*' | '_' | '~' | '|' | '`' | '>' | '<' | '@' => {
+                out.push('\\');
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// Polymarket scores a market's two sides together: the weaker side's weight,
@@ -437,7 +459,9 @@ fn leg_row(
         Some((Some(b), Some(a))) => Some((*b + *a) / dec!(2)),
         _ => None,
     };
-    let expires = until_from(c.expires_at, Utc::now());
+    let now = Utc::now();
+    let expired = c.expires_at <= now;
+    let expires = until_from(c.expires_at, now);
     let (status_label, status_class, live) = if c.paused {
         match status {
             // Paused, but an order is still (or may soon be) on the book until
@@ -452,7 +476,7 @@ fn leg_row(
             Some(OrderStatus::Live { order_id, price }) => ("Live", "live", Some((order_id.clone(), *price))),
             Some(OrderStatus::Placing { .. }) => ("Placing", "busy", None),
             Some(OrderStatus::Cancelling { .. }) => ("Cancelling", "busy", None),
-            _ if expires == "expired" => ("Expired", "expired", None),
+            _ if expired => ("Expired", "expired", None),
             _ => ("Waiting", "idle", None),
         }
     };
