@@ -3504,6 +3504,22 @@ async fn a_markets_row_can_copy_its_polymarket_link() {
     );
 }
 
+/// Each market row's copy button also carries the row's Discord text (title,
+/// one line per leg, the link in triple backticks), with a menu for Web or
+/// Discord next to it.
+#[tokio::test]
+async fn a_markets_row_can_copy_for_discord() {
+    let (app, pw) = test_app_with_market();
+    let cookie = login(&app, &pw).await;
+    let (_, table, _) = get_authed(&app, &cookie, "/markets/table").await;
+    let discord = "Will the test pass?\n\
+                   Yes paused · $100.00 · depth $500.00 · vol off · exp 6d 23h\n\
+                   ```https://polymarket.com/event/test-event/test-market```";
+    assert!(table.contains(&format!(r#"aria-label="Copy Polymarket link" data-copy-discord="{discord}""#)), "{table}");
+    assert!(table.contains(r#"data-copy-as="web">Copy for Web</button>"#), "{table}");
+    assert!(table.contains(r#"data-copy-as="discord">Copy for Discord</button>"#), "{table}");
+}
+
 /// Settings is where a wallet key is typed: no market box (and no Paste) there.
 #[tokio::test]
 async fn the_settings_page_has_no_search_box() {

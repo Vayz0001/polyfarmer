@@ -1211,4 +1211,78 @@ mod tests {
         .await;
         assert_eq!(card, ("$0.00".to_string(), "0 live bids".to_string()));
     }
+
+    /// Two legs of one market on `tick`: the first live at `live_price` with
+    /// depth and auto-pause set, the second (`paused`, `status`) with neither.
+    fn discord_legs(tick_size: Decimal, live_price: Decimal, paused: bool, status: OrderStatus) -> Vec<LegRow> {
+        let expires_at = Utc::now() + chrono::Duration::days(6) + chrono::Duration::minutes(30);
+        let yes = MarketConfig {
+            token_label: "Yes".into(),
+            tick_size,
+            min_depth_between: dec!(250),
+            order_size: dec!(150),
+            expires_at,
+            paused: false,
+            max_volatility: Some(dec!(0.05)),
+            ..absurd_base()
+        };
+        let no = MarketConfig {
+            id: "n".into(),
+            token_id: "no".into(),
+            token_label: "No".into(),
+            tick_size,
+            order_size: dec!(150),
+            expires_at,
+            paused,
+            max_volatility: None,
+            ..absurd_base()
+        };
+        let live = OrderStatus::Live { order_id: "o".into(), price: live_price };
+        let top = (Some(live_price + dec!(0.02)), Some(live_price + dec!(0.04)));
+        vec![
+            leg_row(&yes, 0, Some(&live), Some(&top), Some(dec!(4)), &HashMap::new()),
+            leg_row(&no, 1, Some(&status), None, Some(dec!(4)), &HashMap::new()),
+        ]
+    }
+
+    const DISCORD_URL: &str = "https://polymarket.com/event/e/m";
+
+    /// Copy for Discord on a farmed market: the title, today's rewards, one
+    /// line per leg (price, size, depth, volatility, expiry) and the link in
+    /// triple backticks so Discord shows no preview.
+    #[test]
+    fn discord_text_lists_each_leg_on_a_1c_tick() {
+        let legs = discord_legs(dec!(0.01), dec!(0.45), true, OrderStatus::Idle);
+        assert_eq!(
+            discord_text("Will it rain?", DISCORD_URL, Some("$1.83"), &legs),
+            "Will it rain?\n\
+             Rewards earned today: $1.83\n\
+             Yes 45¢ · $150.00 · depth $250.00 · vol ±5¢ · exp 6d 0h\n\
+             No paused · $150.00 · depth off · vol off · exp 6d 0h\n\
+             ```https://polymarket.com/event/e/m```"
+        );
+    }
+
+    /// On a 0.1¢ tick prices keep the tick's decimals; a leg waiting for its
+    /// conditions shows where it will bid; unknown rewards leave the line out.
+    #[test]
+    fn discord_text_lists_each_leg_on_a_tenth_cent_tick() {
+        let legs = discord_legs(dec!(0.001), dec!(0.454), false, OrderStatus::Idle);
+        assert_eq!(
+            discord_text("Will it rain?", DISCORD_URL, None, &legs),
+            "Will it rain?\n\
+             Yes 45.4¢ · $150.00 · depth $250.00 · vol ±5.0¢ · exp 6d 0h\n\
+             No 2.0¢ below bid · $150.00 · depth off · vol off · exp 6d 0h\n\
+             ```https://polymarket.com/event/e/m```"
+        );
+    }
+
+    /// A market you don't farm copies as its title and link only.
+    #[test]
+    fn discord_text_for_a_market_not_farmed_is_title_and_link() {
+        assert_eq!(
+            discord_text("Will it rain?", DISCORD_URL, None, &[]),
+            "Will it rain?\n```https://polymarket.com/event/e/m```"
+        );
+    }
 }

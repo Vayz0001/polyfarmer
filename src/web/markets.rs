@@ -2802,9 +2802,27 @@ mod tests {
             reward_max_spread_cents: "3".into(),
             trade_filters: vec![],
             default_trade_filter: market_flow::DEFAULT_TRADE_FILTER,
+            copy_discord: "Q <b>&\"?\n```https://polymarket.com/event/e/m```".into(),
         }
         .render()
         .unwrap()
+    }
+
+    /// The header's copy button carries the link for Web and the server-built
+    /// text for Discord (escaped, newlines kept), with a menu to pick either.
+    #[test]
+    fn the_market_view_copy_button_offers_web_and_discord() {
+        let html = market_view_page("89.9");
+        assert!(
+            html.contains(
+                "data-copy-discord=\"Q &#60;b&#62;&#38;&#34;?\n```https://polymarket.com/event/e/m```\""
+            ),
+            "{html}"
+        );
+        assert!(html.contains(r#"data-copy="" title="Copy Polymarket link""#), "{html}");
+        assert!(html.contains(r#"data-copy-as="web">Copy for Web</button>"#), "{html}");
+        assert!(html.contains(r#"data-copy-as="discord">Copy for Discord</button>"#), "{html}");
+        assert!(!html.contains("<b>&"), "{html}");
     }
 
     /// The `<input ...>` tag with this id.
