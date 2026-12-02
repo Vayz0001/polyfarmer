@@ -839,7 +839,9 @@ mod tests {
                 state.caches.reward_markets.put(&day.to_string(), Arc::clone(&entries));
             }
             let Html(html) = super::super::dashboard::overview_kpis(State(state.clone())).await;
-            let tile = format!("Rewards today</div>\n    <div class=\"v pos\">{expected}</div>");
+            // Line endings differ by checkout (CRLF on Windows): compare with whitespace collapsed.
+            let html = html.split_whitespace().collect::<Vec<_>>().join(" ");
+            let tile = format!("Rewards today</div> <div class=\"v pos\">{expected}</div>");
             assert!(html.contains(&tile), "{amount}: expected {expected} for rewards today: {html}");
         }
     }
