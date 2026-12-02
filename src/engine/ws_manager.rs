@@ -67,6 +67,60 @@ pub struct PlacedOrder {
     pub released_at: Option<tokio::time::Instant>,
 }
 
+/// How many recent book messages the feed lag's median covers: enough to
+/// smooth one late message, few enough to follow a real slowdown in seconds.
+const FEED_LAG_SAMPLES: usize = 16;
+
+/// The lags of the last [`FEED_LAG_SAMPLES`] book messages, in a fixed ring:
+/// recording never allocates and the size never grows.
+#[derive(Debug, Clone, Default)]
+pub struct FeedLag {
+    samples: [Duration; FEED_LAG_SAMPLES],
+    len: usize,
+    next: usize,
+}
+
+impl FeedLag {
+    pub fn record(&mut self, lag: Duration) {
+        if let Some(slot) = self.samples.get_mut(self.next) {
+            *slot = lag;
+        }
+        self.next = (self.next + 1) % FEED_LAG_SAMPLES;
+        self.len = (self.len + 1).min(FEED_LAG_SAMPLES);
+    }
+
+    /// The median of the recorded lags (the upper one of an even count);
+    /// `None` before the first.
+    pub fn median(&self) -> Option<Duration> {
+        let mut sorted = self.samples;
+        let recorded = sorted.get_mut(..self.len)?;
+        recorded.sort_unstable();
+        recorded.get(self.len / 2).copied()
+    }
+}
+
+/// How old a book or price_change message was when it arrived: `received`
+/// minus its `timestamp` (Polymarket's send time, milliseconds since the
+/// epoch as a string of digits), clamped at zero for clock skew. `None` for a
+/// message without one, or with one that doesn't parse; the subscribe
+/// snapshot array carries no top-level timestamp, so it is left out too.
+fn feed_lag(value: &Value, received: std::time::SystemTime) -> Option<Duration> {
+    let digits = value.get("timestamp")?.as_str()?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let sent = std::time::UNIX_EPOCH.checked_add(Duration::from_millis(digits.parse().ok()?))?;
+    Some(received.duration_since(sent).unwrap_or(Duration::ZERO))
+}
+
+/// Record a message's lag for the status strip, if it has one. Display only:
+/// a message without a usable timestamp records nothing.
+async fn note_feed_lag(state: &RwLock<AppState>, value: &Value, received: std::time::SystemTime) {
+    if let Some(lag) = feed_lag(value, received) {
+        state.write().await.feed_lag.record(lag);
+    }
+}
+
 /// Shared application state — all tasks hold an Arc clone of this.
 pub struct AppState {
     /// Tokens that have received their initial book snapshot.
@@ -158,6 +212,11 @@ pub struct AppState {
     pub last_ws_msg: Option<std::time::Instant>,
     /// When the last successful heartbeat completed (display only).
     pub last_heartbeat_ok: Option<std::time::Instant>,
+    /// The last heartbeat's round trip, send to answer; `None` until one is
+    /// answered and after one fails (display only, status strip).
+    pub api_ping: Option<Duration>,
+    /// How old recent book messages were on arrival (display only, status strip).
+    pub feed_lag: FeedLag,
     /// Two-sided rule (`engine::pairing`): since when a live leg has been
     /// without a live order on the other outcome.
     pub pair_alone_since: HashMap<String, crate::engine::pairing::AloneClock>,
@@ -242,6 +301,8 @@ impl AppState {
             ws_connected: false,
             last_ws_msg: None,
             last_heartbeat_ok: None,
+            api_ping: None,
+            feed_lag: FeedLag::default(),
             pair_alone_since: HashMap::new(),
             pair_pulls: HashMap::new(),
             pair_retry_at: HashMap::new(),
@@ -700,6 +761,8 @@ async fn handle_message(
     alerter: &Arc<Alerter>,
     nudge: &Arc<tokio::sync::Notify>,
 ) {
+    // Before parsing, so the feed lag leaves out our own handling time.
+    let received = std::time::SystemTime::now();
     let value: Value = match serde_json::from_str(text) {
         Ok(v) => v,
         Err(e) => {
@@ -709,6 +772,8 @@ async fn handle_message(
     };
 
     if handle_book_message(text, &value, state, executor, alerter, nudge).await {
+        // After the book is handled, so measuring never delays acting on it.
+        note_feed_lag(state, &value, received).await;
         return;
     }
 
@@ -1644,7 +1709,8 @@ mod feed_lag_tests {
         let state = RwLock::new(AppState::new("unused.json".into()));
         note_feed_lag(&state, &sent_at(SENT_MS), received(120)).await;
         assert_eq!(state.read().await.feed_lag.median(), Some(Duration::from_millis(120)));
-        let book = json!({"event_type": "book", "asset_id": "1", "bids": [], "asks": [], "timestamp": SENT_MS.to_string()});
+        let book =
+            json!({"event_type": "book", "asset_id": "1", "bids": [], "asks": [], "timestamp": SENT_MS.to_string()});
         for ms in [40, 500] {
             note_feed_lag(&state, &book, received(ms)).await;
         }
@@ -1666,7 +1732,15 @@ mod feed_lag_tests {
             json!({"event_type": "price_change", "price_changes": []}),
             json!([{"event_type": "book", "timestamp": SENT_MS.to_string()}]),
         ];
-        for ts in [json!(""), json!("abc"), json!("-5"), json!("12.5"), json!(null), json!(SENT_MS), json!("99999999999999999999999")] {
+        for ts in [
+            json!(""),
+            json!("abc"),
+            json!("-5"),
+            json!("12.5"),
+            json!(null),
+            json!(SENT_MS),
+            json!("99999999999999999999999"),
+        ] {
             msgs.push(json!({"event_type": "price_change", "price_changes": [], "timestamp": ts}));
         }
         for msg in &msgs {

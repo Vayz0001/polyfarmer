@@ -53,6 +53,12 @@ pub struct EngineStatus {
     pub ws_tone: &'static str,
     pub hb_label: String,
     pub hb_tone: &'static str,
+    /// The last heartbeat's round trip ("48 ms"), or "—".
+    pub ping_label: String,
+    pub ping_tone: &'static str,
+    /// Median age of recent book messages on arrival ("120 ms"), or "—".
+    pub feed_lag_label: String,
+    pub feed_lag_tone: &'static str,
     pub live_orders: usize,
     pub markets: usize,
     pub paused_legs: usize,
@@ -62,6 +68,26 @@ pub struct EngineStatus {
 const WS_QUIET_AFTER: Duration = Duration::from_secs(30);
 /// Heartbeats run every 5s; flag one that's overdue.
 const HEARTBEAT_LATE_AFTER: Duration = Duration::from_secs(15);
+/// API ping: good below the first, bad above the second (milliseconds).
+const PING_LIMITS: (u128, u128) = (100, 300);
+/// Feed lag: good below the first, bad above the second (milliseconds).
+const FEED_LAG_LIMITS: (u128, u128) = (300, 1000);
+
+/// A measured latency as the strip shows it, with its dot tone: "—" when
+/// unknown; milliseconds below ten seconds (so a value either side of a
+/// limit never reads the same), whole seconds from there.
+fn latency_display(latency: Option<Duration>, (warn_from, bad_above): (u128, u128)) -> (String, &'static str) {
+    let Some(ms) = latency.map(|d| d.as_millis()) else { return ("—".to_string(), "idle") };
+    let label = if ms < 10_000 { format!("{ms} ms") } else { format!("{} s", ms / 1000) };
+    let tone = if ms < warn_from {
+        "ok"
+    } else if ms <= bad_above {
+        "warn"
+    } else {
+        "err"
+    };
+    (label, tone)
+}
 
 pub async fn engine_status(state: &WebState) -> EngineStatus {
     let s = state.engine.read().await;
@@ -97,6 +123,9 @@ pub async fn engine_status(state: &WebState) -> EngineStatus {
             None => ("Waiting".to_string(), "warn"),
         }
     };
+    let (ping_label, ping_tone) = latency_display(s.api_ping.filter(|_| running), PING_LIMITS);
+    let (feed_lag_label, feed_lag_tone) =
+        latency_display(s.feed_lag.median().filter(|_| running && s.ws_connected), FEED_LAG_LIMITS);
     let live_orders = s.order_status.values().filter(|st| matches!(st, OrderStatus::Live { .. })).count();
     let markets = {
         let mut cids: Vec<&str> = s.configs.iter().map(|c| c.condition_id.as_str()).collect();
@@ -113,6 +142,10 @@ pub async fn engine_status(state: &WebState) -> EngineStatus {
         ws_tone,
         hb_label,
         hb_tone,
+        ping_label,
+        ping_tone,
+        feed_lag_label,
+        feed_lag_tone,
         live_orders,
         markets,
         paused_legs,

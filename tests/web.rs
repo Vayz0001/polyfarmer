@@ -3654,7 +3654,9 @@ async fn the_status_strip_shows_the_api_ping_and_the_feed_lag() {
     let (_, body, _) = get_authed(&app, &cookie, "/status/strip").await;
     assert!(body.contains(&ping("idle", "—")) && body.contains(&feed("idle", "—")), "nothing measured yet: {body}");
     assert!(body.contains("Engine <b>Running</b>") && body.contains("Heartbeat <b>OK</b>"), "{body}");
-    assert!(body.contains("title=\"Time for Polymarket to answer the bot's heartbeat (how fast orders and cancels reach it)\""));
+    assert!(body.contains(
+        "title=\"Time for Polymarket to answer the bot's heartbeat (how fast orders and cancels reach it)\""
+    ));
     assert!(body.contains("title=\"How old the order book is when the bot sees it\""));
 
     for (api_ms, feed_ms, want_ping, want_feed) in [
@@ -3662,8 +3664,8 @@ async fn the_status_strip_shows_the_api_ping_and_the_feed_lag() {
         (99, 299, ping("ok", "99 ms"), feed("ok", "299 ms")),
         (100, 300, ping("warn", "100 ms"), feed("warn", "300 ms")),
         (300, 1000, ping("warn", "300 ms"), feed("warn", "1000 ms")),
-        (301, 1001, ping("err", "301 ms"), feed("err", "1.0 s")),
-        (2500, 4250, ping("err", "2.5 s"), feed("err", "4.2 s")),
+        (301, 1001, ping("err", "301 ms"), feed("err", "1001 ms")),
+        (2500, 12_400, ping("err", "2500 ms"), feed("err", "12 s")),
     ] {
         {
             let mut s = engine.write().await;
@@ -3678,5 +3680,5 @@ async fn the_status_strip_shows_the_api_ping_and_the_feed_lag() {
 
     engine.write().await.ws_connected = false;
     let (_, body, _) = get_authed(&app, &cookie, "/status/strip").await;
-    assert!(body.contains(&feed("idle", "—")) && body.contains(&ping("err", "2.5 s")), "feed down: {body}");
+    assert!(body.contains(&feed("idle", "—")) && body.contains(&ping("err", "2500 ms")), "feed down: {body}");
 }

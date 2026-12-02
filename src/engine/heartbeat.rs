@@ -37,9 +37,10 @@ pub fn spawn(
     });
 }
 
-/// One heartbeat: send it and, on the MAX_CONSECUTIVE_FAILURES-th failure
-/// in a row, cancel the bot's orders and pause placement. Generic over the
-/// send and [`OrderApi`] so it runs against the test fake too.
+/// One heartbeat: send it, timing it for the status strip's API ping, and,
+/// on the MAX_CONSECUTIVE_FAILURES-th failure in a row, cancel the bot's
+/// orders and pause placement. Generic over the send and [`OrderApi`] so it
+/// runs against the test fake too.
 async fn beat<A: OrderApi>(
     send: impl std::future::Future<Output = eyre::Result<()>>,
     api: &A,
@@ -47,13 +48,21 @@ async fn beat<A: OrderApi>(
     alerter: &Alerter,
     failures: &mut u32,
 ) {
-    match send.await {
+    // tokio's clock, so a paused-time test measures exactly.
+    let sent = tokio::time::Instant::now();
+    let answer = send.await;
+    let ping = sent.elapsed();
+    match answer {
         Ok(_) => {
             if *failures > 0 {
                 info!("Heartbeat recovered after {} failures", failures);
             }
             *failures = 0;
-            state.write().await.last_heartbeat_ok = Some(std::time::Instant::now());
+            {
+                let mut s = state.write().await;
+                s.last_heartbeat_ok = Some(std::time::Instant::now());
+                s.api_ping = Some(ping);
+            }
 
             let was_paused = {
                 let s = state.read().await;
@@ -67,6 +76,7 @@ async fn beat<A: OrderApi>(
             }
         }
         Err(e) => {
+            state.write().await.api_ping = None;
             *failures += 1;
             warn!("Heartbeat failed ({}/{}): {}", failures, MAX_CONSECUTIVE_FAILURES, e);
 
