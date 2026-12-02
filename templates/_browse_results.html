@@ -14,7 +14,7 @@
         <div class="mkt-title">
           {% if let Some(img) = row.image %}<img class="thumb" src="{{ img }}" alt="" loading="lazy" />{% endif %}
           <div style="min-width:0">
-            <a class="name" href="/markets/view?slug={{ row.market_slug }}" title="{{ row.question }}">{{ row.question }}</a>
+            <a class="name" href="/markets/view?slug={{ row.market_slug }}" target="_blank" rel="noopener" title="{{ row.question }}">{{ row.question }}</a>
             <div class="mkt-sub">
               {% for (o, p) in row.outcomes.iter().zip(row.prices_cents.iter()) %}{{ o }} <span class="num">{{ p }}¢</span>{% if !loop.last %} · {% endif %}{% endfor %}
               {% if row.needs_two_sided %} · <span class="tag warn" title="Midpoint is outside 10–90¢: only two-sided liquidity scores">2-sided only</span>{% endif %}
@@ -29,7 +29,7 @@
       <td class="num"><span class="{% if row.qualifies_now %}pos{% else %}faint{% endif %}" title="{% if row.qualifies_now %}Current spread is inside the reward zone{% else %}Spread is wider than the reward zone right now{% endif %}">{{ row.spread_now }}</span></td>
       <td class="num">{{ row.volume_24hr }}</td>
       <td class="nowrap muted">{{ row.ends }}</td>
-      <td class="right"><a class="btn sm" href="/markets/view?slug={{ row.market_slug }}">Open<svg class="i sm"><use href="#i-chev"/></svg></a></td>
+      <td class="right"><a class="btn sm" href="/markets/view?slug={{ row.market_slug }}" target="_blank" rel="noopener">Open<svg class="i sm"><use href="#i-chev"/></svg></a></td>
     </tr>
     {% endfor %}
     {% if rows.is_empty() && !append %}

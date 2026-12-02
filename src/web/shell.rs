@@ -16,8 +16,8 @@ use super::state::WebState;
 
 /// Data `base.html` reads from every page template (`shell.*`).
 pub struct Shell {
-    /// Which nav item is highlighted: "overview" | "markets" | "positions" |
-    /// "rewards" | "activity" | "settings".
+    /// Which nav item is highlighted: "overview" | "markets" (Farms) | "find" |
+    /// "positions" | "rewards" | "activity" | "settings".
     pub active: &'static str,
     /// Per-session CSRF token, for the shell-level forms (logout).
     pub csrf: String,
