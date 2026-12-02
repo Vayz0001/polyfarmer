@@ -3236,11 +3236,10 @@ mod tests {
             format!("key: 0X{} done", hex64.to_uppercase()),
             format!("https://polymarket.com/event/{hex64}"),
             format!("http://friends-box/markets/view?slug={hex64}"),
-            "Zq7".repeat(14),
             format!("-----BEGIN {} KEY-----", "PRIVATE"),
-            ["apple"; 12].join(" "),
-            ["zebra"; 24].join(" "),
-            format!(" {} ", ["apple"; 12].join("  ")),
+            // A key split by a tab or a newline is still one key.
+            format!("0x{}\t{}", &hex64[..32], &hex64[32..]),
+            format!("{}\n{}", &hex64[..40], &hex64[40..]),
         ] {
             assert_eq!(read_pasted(&secret), refused, "{secret}");
         }
@@ -3256,6 +3255,11 @@ mod tests {
         ];
         for text in not_secret {
             assert_ne!(read_pasted(text), refused, "{text}");
+        }
+        // Only keys are refused: seed-like words, long tokens and addresses search.
+        let address = format!("0x{}", "9f".repeat(20));
+        for words in [["apple"; 12].join(" "), ["zebra"; 24].join(" "), "Zq7".repeat(14), address] {
+            assert_eq!(read_pasted(&words), Ok(Pasted::Search(words.clone())), "{words}");
         }
     }
 

@@ -3393,8 +3393,9 @@ async fn the_strip_has_the_search_box_on_every_page() {
         assert_eq!(status, StatusCode::OK, "{path}");
         let strip = page.split("class=\"strip\"").nth(1).and_then(|s| s.split("<main").next()).unwrap_or("");
         assert!(
-            strip
-                .contains(r#"<form class="qbar" id="pf-search" action="/markets/resolve" method="get" role="search">"#),
+            strip.contains(
+                r#"<form class="qbar" id="pf-search" action="/markets/resolve" method="post" role="search">"#
+            ),
             "{path}: {strip}"
         );
         assert!(
@@ -3514,31 +3515,112 @@ async fn the_settings_page_has_no_search_box() {
     assert!(!page.contains("pf-search") && !page.contains("class=\"qbar\""), "{page}");
 }
 
-/// Text shaped like a key or seed phrase, pasted or typed, is refused: no
-/// redirect (so it never reaches a URL or Polymarket), and it isn't echoed back.
+/// POST a form as a logged-in user without following a redirect: status, `Location`, body.
+async fn post_no_follow(app: &Router, cookie: &str, uri: &str, body: String) -> (StatusCode, Option<String>, String) {
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header(header::COOKIE, cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = res.status();
+    let location = res.headers().get(header::LOCATION).map(|v| v.to_str().unwrap().to_string());
+    (status, location, body_string(res).await)
+}
+
+/// A wallet key, pasted or typed into any market box (POST) or arriving in an
+/// old-style GET link, is refused with a redirect to a clean page: the key is
+/// never in the answer's Location or body, and the clean page says why.
 #[tokio::test]
-async fn a_secret_shaped_text_is_refused_and_never_echoed() {
+async fn a_key_is_refused_with_a_redirect_to_a_clean_page() {
     let (app, pw) = test_app();
-    let cookie = login(&app, &pw).await;
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
     let hex64 = "9f".repeat(32);
     let pem = format!("-----BEGIN {} KEY-----\nAbCdEf\n-----END {} KEY-----", "PRIVATE", "PRIVATE");
-    let seed12 = ["apple"; 12].join(" ");
-    let seed24 = ["zebra"; 24].join(" ");
-    let secrets = [
-        (format!("0x{hex64}"), format!("0x{hex64}")),
-        (hex64.clone(), hex64.clone()),
-        (format!(" my key is 0x{hex64} "), hex64.clone()),
-        (format!("http://friends-box/markets/view?slug=0x{hex64}"), hex64.clone()),
-        ("Zq7".repeat(15), "Zq7".repeat(15)),
-        (pem.clone(), "AbCdEf".to_string()),
-        (seed12.clone(), seed12.clone()),
-        (seed24.clone(), seed24.clone()),
+    let keys = [
+        format!("0x{hex64}"),
+        hex64.clone(),
+        format!(" my key is 0x{hex64} "),
+        format!("0x{}\t{}", &hex64[..32], &hex64[32..]),
+        format!("http://friends-box/markets/view?slug=0x{hex64}"),
+        pem,
     ];
-    for (text, value) in &secrets {
-        let (status, location, body) =
-            get_no_follow(&app, &cookie, &format!("/markets/resolve?url={}", enc(text))).await;
-        assert_eq!((status, location.as_deref()), (StatusCode::OK, None), "{text}");
-        assert!(body.contains("That looks like a key or secret, so it wasn&#39;t pasted."), "{text}: {body}");
-        assert!(!body.contains(value.as_str()), "{text}: echoed");
+    for key in &keys {
+        let post = post_no_follow(&app, &cookie, "/markets/resolve", format!("csrf={csrf}&url={}", enc(key))).await;
+        let get = get_no_follow(&app, &cookie, &format!("/markets/resolve?url={}", enc(key))).await;
+        for (how, (status, location, body)) in [("POST", post), ("GET", get)] {
+            assert_eq!(status, StatusCode::SEE_OTHER, "{how} {key}");
+            let location = location.unwrap_or_default();
+            assert_eq!(location, "/markets/resolve?notice=key", "{how} {key}");
+            assert!(!body.contains(&hex64[..32]) && !body.contains(&hex64[32..]) && !body.contains("AbCdEf"), "{how}");
+        }
+    }
+    let (status, page, _) = get_authed(&app, &cookie, "/markets/resolve?notice=key").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("That looks like a key or secret, so it wasn&#39;t pasted."), "{page}");
+}
+
+/// Every market box sends its text by POST, so it never lands in a URL.
+#[tokio::test]
+async fn market_boxes_post_their_text_with_the_csrf_token() {
+    let (app, pw) = test_app_with_market();
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    let (_, markets, _) = get_authed(&app, &cookie, "/markets").await;
+    let (_, error, _) = get_authed(&app, &cookie, &format!("/markets/view?slug={}", "x".repeat(300))).await;
+    let hidden = format!(r#"<input type="hidden" name="csrf" value="{csrf}" />"#);
+    for (page, form) in [
+        (&markets, r#"<form class="qbar" id="pf-search" action="/markets/resolve" method="post" role="search">"#),
+        (&markets, r#"<form class="url-form" action="/markets/resolve" method="post">"#),
+        (&error, r#"<form class="url-form" action="/markets/resolve" method="post">"#),
+    ] {
+        let after = page.split(form).nth(1).unwrap_or_else(|| panic!("{form} missing: {page}"));
+        let body = after.split("</form>").next().unwrap_or("");
+        assert!(body.contains(&hidden), "{form}: {body}");
+    }
+    assert!(!markets.contains(r#"action="/markets/resolve" method="get""#));
+}
+
+/// POST /markets/resolve answers with a 303 to the clean destination, and
+/// refuses a missing or wrong CSRF token the way other forms do.
+#[tokio::test]
+async fn resolve_by_post_redirects_to_the_destination_and_needs_the_csrf_token() {
+    let (app, pw) = test_app();
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    let cases = [
+        ("http://friends-box:8080/markets/view?slug=will-x-happen", "/markets/view?slug=will-x-happen"),
+        ("trump election", "/markets/browse?q=trump%20election"),
+        ("bitcoin", "/markets/browse?q=bitcoin"),
+    ];
+    for (text, want) in cases {
+        let (status, location, _) =
+            post_no_follow(&app, &cookie, "/markets/resolve", format!("csrf={csrf}&url={}", enc(text))).await;
+        assert_eq!((status, location.as_deref()), (StatusCode::SEE_OTHER, Some(want)), "{text}");
+    }
+    // The browse page the words land on renders their query.
+    let (status, browse, _) = get_authed(&app, &cookie, "/markets/browse?q=trump%20election").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(browse.contains(r#"value="trump election""#));
+
+    // Ordinary text that only resembles a secret searches as normal.
+    let address = format!("0x{}", "9f".repeat(20));
+    for words in [["apple"; 12].join(" "), address] {
+        let (status, location, _) =
+            post_no_follow(&app, &cookie, "/markets/resolve", format!("csrf={csrf}&url={}", enc(&words))).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{words}");
+        assert!(location.unwrap_or_default().starts_with("/markets/browse?q="), "{words}");
+    }
+
+    let friend = enc("http://friends-box:8080/markets/view?slug=will-x-happen");
+    for body in [format!("url={friend}"), format!("csrf=not-the-token&url={friend}")] {
+        let (status, location, page) = post_no_follow(&app, &cookie, "/markets/resolve", body).await;
+        assert_eq!((status, location), (StatusCode::OK, None));
+        assert!(page.contains("Invalid session — reload the page."), "{page}");
     }
 }
