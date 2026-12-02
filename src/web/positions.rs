@@ -82,6 +82,13 @@ fn tone(v: Decimal) -> &'static str {
     }
 }
 
+/// "+12.3%" / "-0.0%": 1 decimal, rounded half away from zero. The sign comes
+/// from the unrounded value because rounding a tiny loss to zero drops its sign.
+fn pnl_percent(v: Decimal) -> String {
+    let sign = if v < Decimal::ZERO { "-" } else { "+" };
+    format!("{sign}{:.1}%", v.abs().round_dp_with_strategy(1, RoundingStrategy::MidpointAwayFromZero))
+}
+
 /// One row of the open positions table.
 fn position_row(p: &portfolio::Position, tracked: &[String]) -> PositionRow {
     PositionRow {
@@ -93,7 +100,7 @@ fn position_row(p: &portfolio::Position, tracked: &[String]) -> PositionRow {
         current: cents(p.current_price),
         value: usd(p.current_value),
         pnl: format!("{}{}", if p.unrealized_pnl >= Decimal::ZERO { "+" } else { "−" }, usd(p.unrealized_pnl.abs())),
-        pnl_pct: format!("{:+.1}%", p.percent_pnl.round_dp_with_strategy(1, RoundingStrategy::MidpointAwayFromZero)),
+        pnl_pct: pnl_percent(p.percent_pnl),
         pnl_tone: tone(p.unrealized_pnl),
         tracked: tracked.iter().any(|c| c.eq_ignore_ascii_case(&p.condition_id)),
         redeemable: p.redeemable,
