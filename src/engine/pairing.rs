@@ -195,23 +195,10 @@ pub fn decide(s: &mut AppState, select: impl Fn(&MarketConfig) -> bool, now: Ins
 /// here goes through it, so [`decide`], the partner probes and
 /// [`place_stands`] agree.
 fn evaluate_leg(s: &AppState, c: &MarketConfig, book: &TokenBook, status: &OrderStatus, now: Instant) -> QuoteAction {
-    evaluate_leg_but(s, c, book, status, None, now)
-}
-
-/// [`evaluate_leg`] with leg `placing`'s placement in flight left out of our
-/// own orders on `c`'s token, with the reward zone in play.
-fn evaluate_leg_but(
-    s: &AppState,
-    c: &MarketConfig,
-    book: &TokenBook,
-    status: &OrderStatus,
-    placing: Option<&str>,
-    now: Instant,
-) -> QuoteAction {
+    let own = own_orders(s, &c.token_id);
     let Some(terms) = zone_terms(s, c, now) else {
-        return quoter::evaluate(c, book, status, &own_orders(s, &c.token_id));
+        return quoter::evaluate(c, book, status, &own);
     };
-    let own = own_orders_but(s, &c.token_id, placing, |_| true);
     // Our orders on the market's other outcome show in this book as asks.
     let tokens: HashSet<&str> = partners(s, c).map(|p| p.token_id.as_str()).collect();
     let other_outcome: Vec<_> = tokens.into_iter().flat_map(|t| own_orders(s, t)).collect();
@@ -258,19 +245,7 @@ fn held_orders(statuses: &HashMap<String, OrderStatus>) -> HashSet<&str> {
 /// Inside [`decide`], which stamps every one no leg holds first, both are the
 /// stamped ones.
 pub fn own_orders(s: &AppState, token: &str) -> Vec<(Decimal, Decimal)> {
-    own_orders_but(s, token, None, |_| true)
-}
-
-/// [`own_orders`] without leg `placing`'s placement in flight, if it has
-/// one, and without the released orders `released` refuses.
-fn own_orders_but(
-    s: &AppState,
-    token: &str,
-    placing: Option<&str>,
-    released: impl Fn(&PlacedOrder) -> bool,
-) -> Vec<(Decimal, Decimal)> {
     let held = s.configs.iter().filter(|c| c.token_id == token).filter_map(|c| match s.order_status.get(&c.id) {
-        Some(OrderStatus::Placing { .. }) if placing == Some(c.id.as_str()) => None,
         Some(OrderStatus::Placing { price }) => {
             Some((*price, s.placing_usd.get(&c.id).copied().unwrap_or(c.order_size)))
         }
@@ -284,9 +259,7 @@ fn own_orders_but(
     let released = s
         .placed_orders
         .iter()
-        .filter(|(id, o)| {
-            (o.released_at.is_some() || !held_ids.contains(id.as_str())) && o.token_id == token && released(o)
-        })
+        .filter(|(id, o)| (o.released_at.is_some() || !held_ids.contains(id.as_str())) && o.token_id == token)
         .map(|(_, o)| (o.price, o.usd));
     held.chain(released).collect()
 }
