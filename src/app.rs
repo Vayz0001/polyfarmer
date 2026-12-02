@@ -12,7 +12,7 @@ use crate::types::{EnginePhase, MarketConfig, OrderStatus, WsCommand};
 
 use eyre::Result;
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch, Notify, RwLock};
@@ -102,7 +102,6 @@ pub async fn run() -> Result<()> {
     // Before the dashboard or any task starts: the bot never runs with other
     // reward-zone switches than the owner's, nor saves over a file it can't read.
     let zone_on = load_zone_switches(&config.markets_file, &config.alerts_file, &initial_configs)?;
-    info!("Reward zone on for {} markets", zone_on.len());
     let load_alerts = paused_on_load(&initial_configs);
     let state = Arc::new(RwLock::new({
         let mut s = AppState::new(config.markets_file.clone());
@@ -510,9 +509,40 @@ fn tracked_orders(s: &AppState) -> Vec<String> {
 
 // ── Boot helpers ────────────────────────────────────────────────────────────
 
+/// `path` with its links and `..` resolved as far as it exists (the file,
+/// else its folder), so two names for one file compare equal; as given if
+/// neither exists.
+fn resolved(path: &Path) -> PathBuf {
+    if let Ok(p) = std::fs::canonicalize(path) {
+        return p;
+    }
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return path.to_path_buf() };
+    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    std::fs::canonicalize(dir).map_or_else(|_| path.to_path_buf(), |d| d.join(name))
+}
+
+/// The reward-zone switches at startup: zone.json beside the markets file
+/// (`zone_data::load_on`). MARKETS_FILE and ALERTS_FILE can name that very
+/// file, under that name or another: it is then neither read nor ever
+/// written, and startup stops with which setting to change. Logs how many
+/// markets have the zone on, only when some do.
 fn load_zone_switches(markets_file: &Path, alerts_file: &Path, configs: &[MarketConfig]) -> Result<HashSet<String>> {
-    let _ = alerts_file;
-    zone_data::load_on(&crate::storage::zone_file(markets_file), configs)
+    let zone_file = crate::storage::zone_file(markets_file);
+    let zone_resolved = resolved(&zone_file);
+    for (which, setting, file) in [("markets", "MARKETS_FILE", markets_file), ("alerts", "ALERTS_FILE", alerts_file)] {
+        if file == zone_file || resolved(file) == zone_resolved {
+            eyre::bail!(
+                "The reward-zone switch file {} is the {which} file ({setting}). Give the {which} file another name: \
+                 the switches are kept in zone.json beside the markets file.",
+                zone_file.display()
+            );
+        }
+    }
+    let on = zone_data::load_on(&zone_file, configs)?;
+    if !on.is_empty() {
+        info!("Reward zone on for {} markets", on.len());
+    }
+    Ok(on)
 }
 
 /// One Activity alert per leg that `load_markets` paused for an invalid value.

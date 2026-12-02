@@ -250,18 +250,20 @@ fn has_leg(configs: &[MarketConfig], key: &str) -> bool {
 /// `zone_file` lists ([`crate::storage::load_zone_markets`]) that a leg in
 /// `configs` farms. One without a leg (its last leg removed while saving
 /// the switch failed, or a hand edit) stays off and is dropped here only:
-/// the next switch change saves the file without it. A file that can't be
-/// loaded is an error, for the start to stop on.
+/// the next switch change saves the file without it. Those are counted in
+/// the log, not named: the file can be edited by hand, and a pasted secret
+/// has a condition id's shape. A file that can't be loaded is an error, for
+/// the start to stop on.
 pub fn load_on(zone_file: &Path, configs: &[MarketConfig]) -> Result<HashSet<String>> {
     let saved = crate::storage::load_zone_markets(zone_file).wrap_err(
         "The reward-zone switches can't be loaded. Fix the file, or delete it to start with the reward zone off on \
          every market",
     )?;
-    let (on, without_leg): (HashSet<String>, HashSet<String>) = saved.into_iter().partition(|id| has_leg(configs, id));
-    for id in &without_leg {
-        info!("The reward zone of market {id} is on in zone.json, but no leg farms it: it stays off");
+    let ignored = saved.iter().filter(|id| !has_leg(configs, id)).count();
+    if ignored > 0 {
+        info!("Reward-zone switches with no farmed market, ignored: {ignored}");
     }
-    Ok(on)
+    Ok(saved.into_iter().filter(|id| has_leg(configs, id)).collect())
 }
 
 /// Turns the reward-zone fallback of market `condition_id` (any case) on or
