@@ -1,5 +1,5 @@
 {% if let Some(row) = row %}
-<section class="panel" id="position-panel" data-farmed="{{ farmed_tokens }}">
+<section class="panel" id="position-panel" data-farmed="{{ farmed_tokens }}"{% if let Some(d) = discord %} data-copy-discord="{{ d }}"{% endif %}>
   <div class="panel-head">
     <h2>You're farming this</h2>
     {% match scoring %}{% when Some(true) %}<span class="pill ok">Scoring</span>{% when Some(false) %}<span class="pill warn">Not scoring</span>{% when None %}{% endmatch %}

@@ -432,6 +432,9 @@ struct MarketViewTemplate {
     /// Trade-size filter buttons and the one the panel loads with.
     trade_filters: Vec<GroupOpt>,
     default_trade_filter: u32,
+    /// The header copy button's "Copy for Discord" text when the position
+    /// panel has none: the market's title and link.
+    copy_discord: String,
 }
 
 #[derive(Template)]
@@ -505,11 +508,15 @@ pub async fn market_view(State(state): State<WebState>, session: Session, Query(
 
     let now = Utc::now();
     let farming = state.engine.read().await.configs.iter().any(|c| c.condition_id == mr.condition_id);
+    let url = poly_event_url(&mr.event_slug, &mr.market_slug);
+    // Title and link only; while you farm it, the position panel's text (kept
+    // current by its refresh) is copied instead.
+    let copy_discord = super::dashboard::discord_text(&mr.question, &url, None, &[]);
     let tpl = MarketViewTemplate {
         shell: shell(&session, "markets").await,
         csrf_token: csrf_token(&session).await,
         slug: p.slug.clone(),
-        url: poly_event_url(&mr.event_slug, &mr.market_slug),
+        url,
         condition_id: mr.condition_id.clone(),
         question: mr.question.clone(),
         image: mr.image.clone().filter(|s| !s.is_empty()),
@@ -562,6 +569,7 @@ pub async fn market_view(State(state): State<WebState>, session: Session, Query(
             })
             .collect(),
         default_trade_filter: market_flow::DEFAULT_TRADE_FILTER,
+        copy_discord,
     };
     render(&tpl).into_response()
 }
@@ -924,6 +932,9 @@ pub async fn view_book_stream(
 #[derive(Deserialize)]
 pub struct PositionParams {
     pub cid: String,
+    /// The market page's slug, to find the resolved market for the Discord copy.
+    #[serde(default)]
+    pub slug: String,
 }
 
 /// The market page's "You're farming this" panel: the same legs, statuses and
@@ -931,9 +942,13 @@ pub struct PositionParams {
 #[derive(Template)]
 #[template(path = "_your_position.html")]
 struct YourPositionTemplate {
-    /// The actions' form values ({"csrf", "view"}) as JSON, built with a JSON
-    /// encoder so a stored condition id can never break out of it.
+    /// The actions' form values ({"csrf", "slug", "view"}) as JSON, built with
+    /// a JSON encoder so a stored condition id can never break out of it.
     vals: String,
+    /// The header's "Copy for Discord" text: the resolved market's question
+    /// and link with these legs as they are now. `None` without a resolved
+    /// market (the header then copies its title and link).
+    discord: Option<String>,
     /// `None`: you don't farm this market (nothing is shown).
     row: Option<super::dashboard::MarketRow>,
     /// Token ids with a leg here, for the order form's "already farming" note.
@@ -948,7 +963,31 @@ struct YourPositionTemplate {
 /// Render the panel for one market, with an error toast when `flash` is set.
 /// Never waits on Polymarket: scoring and today's rewards come from caches
 /// refreshed in the background, so the 5s refresh stays cheap.
-pub(super) async fn render_position(state: &WebState, session: &Session, cid: &str, flash: Option<String>) -> Response {
+pub(super) async fn render_position(
+    state: &WebState,
+    session: &Session,
+    cid: &str,
+    slug: &str,
+    flash: Option<String>,
+) -> Response {
+    let market = cached_market(slug);
+    let tpl = position_view(state, cid, market.as_ref(), csrf_token(session).await).await;
+    super::dashboard::with_error_toast(render(&tpl).into_response(), flash.as_deref())
+}
+
+/// The market page's market (by its `slug`) from the shared Gamma cache.
+/// Never waits on Gamma.
+fn cached_market(slug: &str) -> Option<MarketRef> {
+    if slug.is_empty() || slug.len() > input::MAX_SLUG_LEN {
+        return None;
+    }
+    gamma_resolve::market_by_slug_swr(slug)
+}
+
+/// The panel's view of the `cid` market; `market` is the page's resolved
+/// market, used only when it is that same market.
+async fn position_view(state: &WebState, cid: &str, market: Option<&MarketRef>, csrf: String) -> YourPositionTemplate {
+    let market = market.filter(|m| m.condition_id.eq_ignore_ascii_case(cid));
     let row = super::dashboard::market_row(state, cid).await;
     let (farmed_tokens, scoring) = match &row {
         Some(r) => {
@@ -965,24 +1004,28 @@ pub(super) async fn render_position(state: &WebState, session: &Session, cid: &s
         (Some(_), Some(entries)) => entries
             .iter()
             .find(|e| e.condition_id.to_string().eq_ignore_ascii_case(cid))
-            .map(|e| (Some(format!("{:.2}%", e.earning_percentage)), Some(format!("${:.2}", rewards::earned(e)))))
+            .map(|e| (Some(format!("{:.2}%", e.earning_percentage)), Some(super::dashboard::earned_label(e))))
             .unwrap_or((None, None)),
         _ => (None, None),
     };
+    let discord = market.zip(row.as_ref()).map(|(m, r)| {
+        let url = poly_event_url(&m.event_slug, &m.market_slug);
+        super::dashboard::discord_text(&m.question, &url, earnings_today.as_deref(), &r.legs)
+    });
     let view = row.as_ref().map(|r| r.condition_id.as_str()).unwrap_or_default();
-    let vals = serde_json::json!({ "csrf": csrf_token(session).await, "view": view }).to_string();
-    let tpl = YourPositionTemplate { vals, row, farmed_tokens, scoring, reward_pct, earnings_today };
-    super::dashboard::with_error_toast(render(&tpl).into_response(), flash.as_deref())
+    let slug = market.map(|m| m.market_slug.as_str()).unwrap_or_default();
+    let vals = serde_json::json!({ "csrf": csrf, "slug": slug, "view": view }).to_string();
+    YourPositionTemplate { vals, discord, row, farmed_tokens, scoring, reward_pct, earnings_today }
 }
 
-/// GET /markets/view/position?cid= — the panel, loaded after the page and
-/// refreshed every 5s and after every change.
+/// GET /markets/view/position?cid=&slug= — the panel, loaded after the page
+/// and refreshed every 5s and after every change.
 pub async fn view_position(
     State(state): State<WebState>,
     session: Session,
     Query(p): Query<PositionParams>,
 ) -> Response {
-    render_position(&state, &session, &p.cid, None).await
+    render_position(&state, &session, &p.cid, &p.slug, None).await
 }
 
 // ── Live placement preview ──────────────────────────────────────────────────
@@ -2150,14 +2193,17 @@ pub struct MarketActionForm {
     /// that panel instead of the Markets table. Only picks what to render.
     #[serde(default)]
     view: String,
+    /// The market page's slug, for the panel's Discord copy.
+    #[serde(default)]
+    slug: String,
 }
 
 /// The fragment a leg action answers with: the panel it was clicked in.
-async fn reply(state: &WebState, session: &Session, view: &str, flash: Option<String>) -> Response {
-    if view.is_empty() {
+async fn reply(state: &WebState, session: &Session, form: &MarketActionForm, flash: Option<String>) -> Response {
+    if form.view.is_empty() {
         render_markets_table(state, session, flash).await
     } else {
-        render_position(state, session, view, flash).await
+        render_position(state, session, &form.view, &form.slug, flash).await
     }
 }
 
@@ -2215,25 +2261,25 @@ pub async fn remove_market(
     Form(form): Form<MarketActionForm>,
 ) -> Response {
     if !verify_csrf(&session, &form.csrf).await {
-        return reply(&state, &session, &form.view, Some("Invalid session — reload the page.".into())).await;
+        return reply(&state, &session, &form, Some("Invalid session — reload the page.".into())).await;
     }
     if startup_check_pending(&state, &id).await {
         let flash = "The bot is still checking for orders left from its last run — try again in a moment.";
-        return reply(&state, &session, &form.view, Some(flash.into())).await;
+        return reply(&state, &session, &form, Some(flash.into())).await;
     }
     // Set once at boot and never cleared, so one read serves the whole remove.
     let (handle, alerter) = (state.engine_handle.get().await, state.engine_handle.alerter().await);
     let api = handle.as_ref().zip(alerter.as_deref()).map(|((executor, _), alerter)| (executor.as_ref(), alerter));
     match remove_leg(&state.engine, api, &id).await {
-        Removal::Missing => reply(&state, &session, &form.view, None).await,
-        Removal::Kept(flash) => reply(&state, &session, &form.view, Some(flash)).await,
+        Removal::Missing => reply(&state, &session, &form, None).await,
+        Removal::Kept(flash) => reply(&state, &session, &form, Some(flash)).await,
         Removal::Removed { unsubscribe } => {
             if !unsubscribe.is_empty() {
                 if let Some((_, ws_cmd_tx)) = &handle {
                     let _ = ws_cmd_tx.send(WsCommand::Unsubscribe(unsubscribe)).await;
                 }
             }
-            reply(&state, &session, &form.view, None).await
+            reply(&state, &session, &form, None).await
         }
     }
 }
@@ -2621,14 +2667,14 @@ async fn pause_resume(
     pausing: bool,
 ) -> Response {
     if !verify_csrf(&session, &form.csrf).await {
-        return reply(&state, &session, &form.view, Some("Invalid session — reload the page.".into())).await;
+        return reply(&state, &session, form, Some("Invalid session — reload the page.".into())).await;
     }
     // A leg loaded paused for an invalid value stays paused until Edit fixes
     // it. Checked before anything else, so nothing changes or is saved, and no
     // best bid is looked up for a leg without a token.
     if !pausing {
         if let Some(problem) = invalid_leg(&state, &ids).await {
-            return reply(&state, &session, &form.view, Some(format!("Can't resume {problem}"))).await;
+            return reply(&state, &session, form, Some(format!("Can't resume {problem}"))).await;
         }
     }
     // Read every restart price before resuming anything, so a failed lookup
@@ -2638,11 +2684,11 @@ async fn pause_resume(
     for id in ids {
         match if pausing { Ok(None) } else { restart_price(&state, &id).await } {
             Ok(p) => legs.push((id, p)),
-            Err(e) => return reply(&state, &session, &form.view, Some(e)).await,
+            Err(e) => return reply(&state, &session, form, Some(e)).await,
         }
     }
     let flash = set_paused(&state, &legs, pausing).await.err();
-    reply(&state, &session, &form.view, flash).await
+    reply(&state, &session, form, flash).await
 }
 
 /// The first of `ids` whose values are invalid, described for the user.
@@ -2802,9 +2848,81 @@ mod tests {
             reward_max_spread_cents: "3".into(),
             trade_filters: vec![],
             default_trade_filter: market_flow::DEFAULT_TRADE_FILTER,
+            copy_discord: "Q <b>&\"?\n```https://polymarket.com/event/e/m```".into(),
         }
         .render()
         .unwrap()
+    }
+
+    /// The header's copy button carries the link for Web and the server-built
+    /// text for Discord (escaped, newlines kept), with a menu to pick either.
+    #[test]
+    fn the_market_view_copy_button_offers_web_and_discord() {
+        let html = market_view_page("89.9");
+        assert!(
+            html.contains("data-copy-discord=\"Q &#60;b&#62;&#38;&#34;?\n```https://polymarket.com/event/e/m```\""),
+            "{html}"
+        );
+        assert!(html.contains(r#"data-copy="" title="Copy Polymarket link""#), "{html}");
+        // When you farm it, the text comes from the refreshed position panel.
+        assert!(html.contains(r##"data-copy-discord-from="#position-panel""##), "{html}");
+        assert!(html.contains(r#"hx-get="/markets/view/position?cid=0xabc&amp;slug=q""#), "{html}");
+        for (as_, label) in [("web", "Copy for Web"), ("discord", "Copy for Discord")] {
+            let item = format!(r#"data-copy-as="{as_}" title="{label}" aria-label="{label}"><svg"#);
+            assert!(html.contains(&item), "{item}: {html}");
+            assert!(!html.contains(&format!(">{label}<")), "icons only: {html}");
+        }
+        assert!(!html.contains("<b>&"), "{html}");
+    }
+
+    /// The market page's position panel carries the Discord text for the
+    /// resolved market (its question and link, never the saved leg's label or
+    /// URL) with the legs as they are now, so it follows a pause at once.
+    #[tokio::test]
+    async fn the_position_panel_copies_the_resolved_market_with_its_current_legs() {
+        use crate::creds::CredentialStore;
+        use crate::engine::test_support::{env, leg};
+        let e = env(vec![leg("a", dec!(0.01))]);
+        e.state
+            .write()
+            .await
+            .order_status
+            .insert("a".into(), OrderStatus::Live { order_id: "o".into(), price: dec!(0.3) });
+        let state = WebState::new(Arc::new(CredentialStore::open(e.dir.join("data")).unwrap()), Arc::clone(&e.state));
+        let mr = MarketRef {
+            condition_id: "0xABC".into(),
+            question: "Will it rain?".into(),
+            event_slug: "rain".into(),
+            market_slug: "will-it-rain".into(),
+            ..two_outcome_market()
+        };
+        let panel = |market: Option<MarketRef>| {
+            let state = state.clone();
+            async move { position_view(&state, "0xabc", market.as_ref(), "t".into()).await.render().unwrap() }
+        };
+        let text = |legs: &str| {
+            format!("data-copy-discord=\"Will it rain?\n{legs}\n```https://polymarket.com/event/rain/will-it-rain```\"")
+        };
+        let exp =
+            |html: &str| html.split(" · exp ").nth(1).and_then(|s| s.split('\n').next()).unwrap_or("").to_string();
+
+        let html = panel(Some(mr.clone())).await;
+        let live = format!("Yes 30¢ · $150.00 · depth $500.00 · vol off · exp {}", exp(&html));
+        assert!(html.contains(&text(&live)), "{html}");
+        // The panel itself shows the saved label; the copied text never does.
+        let copied = html.split("data-copy-discord=\"").nth(1).and_then(|s| s.split('"').next()).unwrap_or("");
+        assert!(!copied.contains("leg a") && !copied.contains("/event/x"), "{copied}");
+
+        e.state.write().await.configs[0].paused = true;
+        e.state.write().await.order_status.insert("a".into(), OrderStatus::Idle);
+        let html = panel(Some(mr.clone())).await;
+        let paused = format!("Yes paused · $150.00 · depth $500.00 · vol off · exp {}", exp(&html));
+        assert!(html.contains(&text(&paused)), "{html}");
+
+        // Another market's page, or none resolved: no text from this panel.
+        let other = MarketRef { condition_id: "0xother".into(), ..mr };
+        assert!(!panel(Some(other)).await.contains("data-copy-discord"));
+        assert!(!panel(None).await.contains("data-copy-discord"));
     }
 
     /// The `<input ...>` tag with this id.

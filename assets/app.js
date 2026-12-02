@@ -1160,11 +1160,18 @@
     });
   }
 
-  // ── copy a Polymarket link ──────────────────────────────────────────────
+  // ── copy a Polymarket link, or the market for Discord ───────────────────
+  // A copy button with a Discord text copies in the format picked last from
+  // its ▾ menu ("web" or "discord") and shows that format's icon. Kept in
+  // memory too, so picking works when localStorage doesn't.
+  var copyAs = pref("pf-copy-as", "web") === "discord" ? "discord" : "web";
+  var COPY_TITLES = { web: "Copy Polymarket link", discord: "Copy for Discord" };
+  var COPY_ICONS = { web: "#i-globe", discord: "#i-discord" };
+  function copyIcon(btn) { return btn.hasAttribute("data-copy-discord") ? COPY_ICONS[copyAs] : "#i-copy"; }
   function copyNote(btn, note) {
     btn.setAttribute("data-note", note);
     clearTimeout(btn._copyTimer);
-    btn._copyTimer = setTimeout(function () { btn.removeAttribute("data-note"); btn.classList.remove("copied"); $("use", btn).setAttribute("href", "#i-copy"); }, 1500);
+    btn._copyTimer = setTimeout(function () { btn.removeAttribute("data-note"); btn.classList.remove("copied"); $("use", btn).setAttribute("href", copyIcon(btn)); }, 1500);
   }
   // Plain http is not a secure context: no navigator.clipboard there.
   function copyByCommand(text) {
@@ -1176,13 +1183,17 @@
     ta.remove();
     return ok;
   }
-  // Last resort: show the link selected, for Ctrl+C.
+  // Last resort: show the text selected, for Ctrl+C. A textarea, so the
+  // Discord text keeps its lines.
   function copyByHand(btn, text) {
     var old = $(".copy-fallback"); if (old) old.remove();
     var box = document.createElement("div");
     box.className = "copy-fallback";
-    box.innerHTML = "Press Ctrl+C<input class=\"input\" readonly />";
-    var input = $("input", box); input.value = text;
+    box.textContent = "Press Ctrl+C";
+    var input = document.createElement("textarea");
+    input.className = "input"; input.readOnly = true; input.value = text;
+    input.rows = Math.min(8, text.split("\n").length);
+    box.appendChild(input);
     var r = btn.getBoundingClientRect();
     box.style.left = Math.max(8, Math.min(r.left + scrollX, innerWidth - 336)) + "px";
     box.style.top = r.bottom + scrollY + 6 + "px";
@@ -1191,13 +1202,95 @@
     input.focus(); input.select();
   }
   function copied(btn) { btn.classList.add("copied"); $("use", btn).setAttribute("href", "#i-check"); copyNote(btn, "Copied"); }
-  document.addEventListener("click", function (e) {
-    var btn = e.target.closest && e.target.closest("button[data-copy]"); if (!btn) return;
-    var text = btn.getAttribute("data-copy");
+  function copyText(btn, text) {
     var fallback = function () { if (copyByCommand(text)) copied(btn); else copyByHand(btn, text); };
     if (navigator.clipboard && navigator.clipboard.writeText && window.isSecureContext) {
       navigator.clipboard.writeText(text).then(function () { copied(btn); }, fallback);
     } else fallback();
+  }
+  function syncCopyButtons(root) {
+    $$("button[data-copy-discord]", root).forEach(function (b) {
+      b.title = COPY_TITLES[copyAs]; b.setAttribute("aria-label", COPY_TITLES[copyAs]);
+      // Keyed on the icon, not the "copied" class: htmx's settle lends a
+      // swapped-in button the old one's class for a moment.
+      var use = $("use", b); if (use.getAttribute("href") !== "#i-check") use.setAttribute("href", COPY_ICONS[copyAs]);
+    });
+    $$("[data-copy-as]", root).forEach(function (i) { i.setAttribute("aria-checked", String(i.getAttribute("data-copy-as") === copyAs)); });
+  }
+  // Read at click time: the market page takes its Discord text from the
+  // position panel, which refreshes, and its own (title and link) when the
+  // panel has none.
+  function textFor(btn, as) {
+    if (as !== "discord") return btn.getAttribute("data-copy");
+    var from = btn.getAttribute("data-copy-discord-from");
+    var src = from && $(from);
+    return (src && src.getAttribute("data-copy-discord")) || btn.getAttribute("data-copy-discord") || btn.getAttribute("data-copy");
+  }
+  function closeCopyMenus() {
+    $$(".copy-menu:not([hidden])").forEach(function (m) {
+      m.hidden = true;
+      var more = $(".copy-more", m.parentNode); if (more) more.setAttribute("aria-expanded", "false");
+    });
+  }
+  // Fixed, so a table's scroll box can't clip it; below its ▾, or above when
+  // there's no room below.
+  function placeCopyMenu(menu, more) {
+    var r = more.getBoundingClientRect();
+    var below = r.bottom + 4, above = r.top - 4 - menu.offsetHeight;
+    menu.style.top = (below + menu.offsetHeight > innerHeight - 8 && above >= 8 ? above : below) + "px";
+    menu.style.left = Math.max(8, Math.min(r.right - menu.offsetWidth, innerWidth - menu.offsetWidth - 8)) + "px";
+  }
+  function openCopyMenu(more) {
+    var menu = $(".copy-menu", more.parentNode); if (!menu) return;
+    menu.hidden = false;
+    placeCopyMenu(menu, more);
+    more.setAttribute("aria-expanded", "true");
+    var current = $('[data-copy-as="' + copyAs + '"]', menu); if (current) current.focus({ preventScroll: true });
+  }
+  document.addEventListener("click", function (e) {
+    if (!e.target.closest) return;
+    var more = e.target.closest(".copy-more");
+    var item = e.target.closest("[data-copy-as]");
+    var wasOpen = more && more.getAttribute("aria-expanded") === "true";
+    if (!e.target.closest(".copy-menu")) closeCopyMenus();
+    if (more) { if (!wasOpen) openCopyMenu(more); return; }
+    if (item) {
+      var main = $("button[data-copy]", item.closest(".copy-split"));
+      copyAs = item.getAttribute("data-copy-as") === "discord" ? "discord" : "web";
+      setPref("pf-copy-as", copyAs);
+      syncCopyButtons(document);
+      closeCopyMenus();
+      if (main) copyText(main, textFor(main, copyAs));
+      return;
+    }
+    var btn = e.target.closest("button[data-copy]"); if (!btn) return;
+    copyText(btn, textFor(btn, copyAs));
+  });
+  document.addEventListener("keydown", function (e) {
+    var open = e.key === "Escape" && $(".copy-menu:not([hidden])"); if (!open) return;
+    var more = $(".copy-more", open.parentNode);
+    var hadFocus = open.contains(document.activeElement);
+    closeCopyMenus();
+    if (more && hadFocus) more.focus();
+  });
+  // Tabbing out closes it. A click elsewhere is handled above; a click on
+  // something that takes no focus has no relatedTarget and is left to that.
+  document.addEventListener("focusout", function (e) {
+    var split = e.target.closest && e.target.closest(".copy-split");
+    if (!split || !$(".copy-menu:not([hidden])", split)) return;
+    if (e.relatedTarget && !split.contains(e.relatedTarget)) closeCopyMenus();
+  });
+  // Scrolling the window closes it. An inner box's scroll (a table's, or one
+  // the page makes itself) keeps it open, moved along with its ▾.
+  addEventListener("scroll", function (e) {
+    if (e.target === document) { closeCopyMenus(); return; }
+    $$(".copy-menu:not([hidden])").forEach(function (m) { var more = $(".copy-more", m.parentNode); if (more) placeCopyMenu(m, more); });
+  }, true);
+  // The Markets table refreshes every few seconds: hold the refresh while its
+  // menu is open, so the menu isn't swapped away under the pointer.
+  document.addEventListener("htmx:beforeRequest", function (e) {
+    var open = $(".copy-menu:not([hidden])");
+    if (open && e.target.contains && e.target.contains(open)) e.preventDefault();
   });
 
   // ── boot ────────────────────────────────────────────────────────────────
@@ -1216,8 +1309,8 @@
     PF.relTime();
     PF.localTimes();
     setInterval(function () { PF.relTime(); }, 30000);
-    document.body.addEventListener("htmx:afterSwap", function (e) { PF.relTime(e.target); PF.localTimes(e.target); applyActivityFilter(); syncExpiry(e.target); chartHover(e.target); });
-    syncCollapseButtons(); chartHover(document);
+    document.body.addEventListener("htmx:afterSwap", function (e) { PF.relTime(e.target); PF.localTimes(e.target); applyActivityFilter(); syncExpiry(e.target); chartHover(e.target); syncCopyButtons(e.target); });
+    syncCollapseButtons(); chartHover(document); syncCopyButtons(document);
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot); else boot();
 })();
