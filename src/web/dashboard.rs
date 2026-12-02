@@ -1415,10 +1415,12 @@ mod tests {
     /// the bold around size and side stays intact.
     #[test]
     fn a_side_label_with_markdown_keeps_the_discord_bold_intact() {
+        // One config for every row, so each row's expiry is the `ts` below.
+        let base = absurd_base();
         let row = |label: &str| {
-            leg_row(&MarketConfig { token_label: label.into(), ..absurd_base() }, 0, None, None, None, &HashMap::new())
+            leg_row(&MarketConfig { token_label: label.into(), ..base.clone() }, 0, None, None, None, &HashMap::new())
         };
-        let ts = absurd_base().expires_at.timestamp();
+        let ts = base.expires_at.timestamp();
         let second_line = format!("\nDepth **`off`** · **`±5¢`** · expires <t:{ts}:R>");
         assert_eq!(
             discord_leg(&row("North** (home)_x")),

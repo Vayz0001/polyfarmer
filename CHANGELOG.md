@@ -16,9 +16,11 @@ anything may change between releases.
   heartbeat is answered, and again once the last answer is 10 seconds old or the heartbeat is paused. Measuring it adds
   no new call to Polymarket and no extra wait on the bot's state.
 - **Copy for Web or Discord.** A small menu next to each "Copy Polymarket link" button (market page and Markets rows)
-  offers a globe (Web: the link) and the Discord logo (Discord: a farming summary). The Discord text has the market
-  title, rewards earned today, one line per leg (side, price or status, size, depth and volatility filters, expiry) and
-  the link in triple backticks. The last choice becomes the button's default, and on the market page the summary follows
+  offers a globe (Web: the link) and the Discord logo (Discord: a farming summary). The Discord text starts with the
+  link in triple backticks (no preview), then two lines per leg: size, shares, side and price (or status, in italics),
+  then depth, volatility filter and expiry as a Discord timestamp, so each reader sees it in their own time zone. Today's
+  rewards come last. A market you don't farm copies only its link. Market labels are escaped, so they can't break the
+  formatting or ping anyone. The last choice becomes the button's default, and on the market page the summary follows
   the position panel, so a pause or edit shows at once.
 - **Search box in the top strip.** Paste or type a Polymarket link or market slug, a friend's dashboard link (only its
   market is kept, and it opens on your own dashboard), or plain words to search markets. Paste opens a link at once;
