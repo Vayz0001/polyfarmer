@@ -898,6 +898,39 @@
     if (panel && isCollapsed(panel.dataset.key)) { e.preventDefault(); e.target.setAttribute("data-pending", ""); }
   });
 
+  // Keep the loaded rows when changing sort or replacing the Load more row.
+  function sortTrades() {
+    var body = $("#trades-body"), sort = $('#trade-filters input[name="sort"]:checked');
+    if (!body || !sort) return;
+    var rows = $$("tr[data-usd]", body);
+    rows.sort(function (a, b) {
+      return (sort.value === "biggest" && b.dataset.usd.localeCompare(a.dataset.usd)) ||
+        Number(b.dataset.timestamp) - Number(a.dataset.timestamp);
+    });
+    var more = $("#trades-more", body);
+    rows.forEach(function (row) { body.insertBefore(row, more); });
+  }
+  document.addEventListener("change", function (e) {
+    if (e.target.matches('#trade-filters input[name="sort"]')) sortTrades();
+  });
+  document.addEventListener("htmx:afterSwap", function (e) {
+    var id = e.detail.target.id;
+    if (id === "mv-trades" || (id === "trades-more" && e.target === e.target.parentElement.lastElementChild)) sortTrades();
+  });
+  document.addEventListener("htmx:afterRequest", function (e) {
+    var d = e.detail, elt = d.elt;
+    if (!d.failed && d.xhr.status) return;
+    if (elt.id === "trades-more-button") elt.textContent = "Retry";
+    if (elt.id === "trade-filters") {
+      // The old rows are still displayed; leave the local sort untouched.
+      $$(".trade-filter", elt).forEach(function (input) { input.checked = input.defaultChecked; });
+    }
+    if (elt.id === "mv-trades") {
+      $("#trades-first-loading", elt).hidden = true;
+      $("#trades-first-error", elt).hidden = false;
+    }
+  });
+
   // ── price chart hover readout ─────────────────────────────────────────────
   // The server embeds each plotted point ("unix,cents") on the SVG; pointer or
   // arrow keys pick the nearest one and show a line, a dot and its price/time.

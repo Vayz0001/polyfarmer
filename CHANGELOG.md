@@ -9,6 +9,10 @@ anything may change between releases.
 
 ### Added
 
+- **More from the market page's trades box.** "Load more" adds the next 10 trades. Next to the size filter, Buy / Sell
+  and the market's outcomes (for example Yes / No) filter the list, and Newest / Biggest sorts it. Biggest sorts the
+  trades already loaded, since Polymarket lists trades newest first only. A page that fails to load keeps the rows
+  already shown and offers a retry.
 - **Rewards page: payout bars show amounts and dates.** Each paid day in the 30-day chart shows its amount above the
   bar and its date below; days before the first payout are left out. The KPI tiles line up whether or not the rank
   badge is shown, and the PolyRewards link is no longer cut off.

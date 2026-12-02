@@ -1,14 +1,39 @@
+{% macro choice(name, value, label, active) -%}
+<label><input id="trades-{{ name }}-{{ value }}" type="radio" {% if name != "sort" %}class="trade-filter" {% endif %}name="{{ name }}" value="{{ value }}"{% if active %} checked{% endif %}><span>{{ label }}</span></label>
+{%- endmacro %}
+{% if !append %}
+<form id="trade-filters" hx-get="/markets/view/trades" hx-target="#mv-trades" hx-trigger="change target:.trade-filter"
+      hx-sync="#trades-panel:replace" hx-disabled-elt="#trade-filters input" hx-indicator="#mv-trades">
+  <input type="hidden" name="slug" value="{{ slug }}">
+  <div class="seg sm trade-options" role="group" aria-label="Minimum trade size">
+    {% for (v, label) in self.sizes() %}{% call choice("min", v, label, v == min) %}{% endcall %}{% endfor %}
+  </div>
+  <div class="seg sm trade-options" role="group" aria-label="Trade side">
+    {% call choice("side", "all", "All", side == "all") %}{% endcall %}
+    {% call choice("side", "BUY", "Buy", side == "BUY") %}{% endcall %}
+    {% call choice("side", "SELL", "Sell", side == "SELL") %}{% endcall %}
+  </div>
+  <div class="seg sm trade-options" role="group" aria-label="Outcome">
+    {% call choice("outcome", "all", "All", outcome == "all") %}{% endcall %}
+    {% for label in outcomes %}{% call choice("outcome", loop.index0, label, (outcome == "0" && loop.first) || (outcome == "1" && !loop.first)) %}{% endcall %}{% endfor %}
+  </div>
+  <div class="seg sm trade-options" role="group" aria-label="Trade sort" title="Sort loaded trades">
+    {% call choice("sort", "newest", "Newest", !biggest) %}{% endcall %}
+    {% call choice("sort", "biggest", "Biggest", biggest) %}{% endcall %}
+  </div>
+</form>
 {% if let Some(e) = error %}
 <div class="panel-body"><p class="muted">{{ e }}</p></div>
-{% else if rows.is_empty() %}
-<p class="feed-empty">No {{ filter }} trades in this market recently.</p>
 {% else %}
 <div class="tbl-wrap">
 <table class="tbl trades-tbl">
   <thead><tr><th>Time</th><th>Side</th><th>Outcome</th><th class="num">Shares</th><th class="num">Price</th><th class="num">Value</th><th>Trader</th></tr></thead>
-  <tbody>
+  <tbody id="trades-body">
+    {% if rows.is_empty() %}<tr class="trades-empty"><td colspan="7"><p class="feed-empty">No {{ filter }} trades in this market recently.</p></td></tr>{% endif %}
+{% endif %}
+{% endif %}
     {% for t in rows %}
-    <tr>
+    <tr data-usd="{{ t.usd_key }}" data-timestamp="{{ t.timestamp }}">
       <td class="nowrap"><span class="feed-time" data-ts="{{ t.ts_iso }}">{{ t.time }}</span></td>
       <td><span class="{% if t.buy %}pos{% else %}neg{% endif %}">{% if t.buy %}BUY{% else %}SELL{% endif %}</span></td>
       <td>{{ t.outcome }}</td>
@@ -18,6 +43,17 @@
       <td class="who">{% if t.wallet.is_empty() %}<span title="{{ t.name }}">{{ t.name }}</span>{% else %}<a href="https://polymarket.com/profile/{{ t.wallet }}" target="_blank" rel="noopener noreferrer" title="{{ t.name }} · {{ t.wallet }}">{{ t.name }}</a>{% endif %}</td>
     </tr>
     {% endfor %}
+    {% if let Some(c) = cursor %}
+    <tr id="trades-more"><td colspan="7">
+      {% if error.is_some() %}<span class="muted" role="status">Couldn't load more trades. </span>{% endif %}
+      {# hx-vals overrides the live filters. The form still supplies the market and local sort. #}
+      <button type="button" id="trades-more-button" class="btn sm" hx-get="/markets/view/trades?cursor={{ c|urlencode }}"
+              hx-vals='{"min":{{ min }},"side":"{{ side }}","outcome":"{{ outcome }}"}'
+              hx-include="#trade-filters" hx-target="#trades-more" hx-swap="outerHTML" hx-sync="#trades-panel:drop"
+              hx-disabled-elt="this">{% if error.is_some() %}Retry{% else %}Load more{% endif %}</button>
+    </td></tr>
+    {% endif %}
+{% if !append && error.is_none() %}
   </tbody>
 </table>
 </div>
