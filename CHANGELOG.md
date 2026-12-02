@@ -47,6 +47,9 @@ anything may change between releases.
 
 ### Fixed
 
+- **Rewards, balances and fills round instead of cutting digits.** Your market reward share matches the Rewards table.
+  Market earnings, the Overview reward KPIs, and fill amounts round to cents. The status bar balance matches the
+  Overview balance tile, and fills show full share counts like "16,013.50".
 - **The copy menu arrow looks like an arrow.** The button that opens the Web / Discord copy menu (Farms rows and the
   market page) showed a tiny triangle that read as a dot; it is now a down chevron like the other icons.
 - **Top holders no longer lists Polymarket's burn address.** In multi-outcome markets, No shares that people convert away

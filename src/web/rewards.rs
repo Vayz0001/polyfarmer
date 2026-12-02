@@ -21,7 +21,7 @@ use crate::rewards::lp_rank::{self, LpRank};
 use crate::rewards::portfolio::{self, DailyPayout};
 use crate::types::{MarketConfig, OrderStatus};
 
-use super::dashboard::slug_of;
+use super::dashboard::{money, slug_of};
 use super::shell::{render, shell, Shell};
 use super::state::WebState;
 
@@ -189,10 +189,9 @@ fn thousands(n: u64) -> String {
     out
 }
 
-/// Dollars and cents, rounded half away from zero (`{:.2}` on a Decimal
-/// truncates). Used everywhere on the Rewards page.
-fn money(v: Decimal) -> String {
-    format!("${:.2}", v.round_dp_with_strategy(2, rust_decimal::RoundingStrategy::MidpointAwayFromZero))
+/// A reward share already expressed as a percentage, rounded to two decimals.
+pub(super) fn share_percent(pct: Decimal) -> String {
+    format!("{:.2}%", pct.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero))
 }
 
 /// [`money`] for per-market and per-day amounts, which can be fractions of a
@@ -553,10 +552,7 @@ fn build_table(
                 label: e.question.clone(),
                 slug: e.market_slug.clone(),
                 status,
-                share: format!(
-                    "{:.2}%",
-                    e.earning_percentage.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero)
-                ),
+                share: share_percent(e.earning_percentage),
                 earned_today: money_fine(paid),
                 earned_exact: money_exact(paid),
                 pool_per_day: match super::dashboard::daily_rewards(pool) {
@@ -768,6 +764,118 @@ mod tests {
         assert_eq!(share(dec!(1.5)), "1.50%");
         assert_eq!(share(dec!(0)), "0.00%");
         assert_eq!(share(dec!(100)), "100.00%");
+    }
+
+    fn position_reward_state() -> (crate::engine::test_support::Env, WebState) {
+        let env = crate::engine::test_support::env(vec![config("a", 1, false)]);
+        let store = crate::creds::CredentialStore::open(env.dir.join("data")).unwrap();
+        let state = WebState::new(Arc::new(store), Arc::clone(&env.state));
+        (env, state)
+    }
+
+    async fn position_reward_html(state: &WebState, entry: UserRewardsEarningResponse) -> String {
+        let cid = entry.condition_id.to_string();
+        let entries = Arc::new(vec![entry]);
+        let today = Utc::now().date_naive();
+        // The handlers can run on either side of midnight UTC.
+        for day in [today, today.succ_opt().unwrap()] {
+            state.caches.reward_markets.put(&day.to_string(), Arc::clone(&entries));
+        }
+        let session = Session::new(None, Arc::new(state.sessions.clone()), None);
+        // Keep the current-thread test from yielding to the Gamma cache refresh.
+        tokio::task::unconstrained(async {
+            let response = super::super::markets::render_position(state, &session, &cid, "", None, None).await;
+            let body = axum::body::to_bytes(response.into_body(), 8192).await.unwrap();
+            String::from_utf8(body.to_vec()).unwrap()
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn market_share_matches_rewards_table() {
+        let (_env, state) = position_reward_state();
+        let cases = [
+            (dec!(4.129), "4.13%"),
+            (dec!(4.125), "4.13%"),
+            (dec!(4.124), "4.12%"),
+            (dec!(0), "0.00%"),
+            (dec!(-4.125), "-4.13%"),
+        ];
+        for (pct, expected) in cases {
+            let mut earning = entry(1, &["1.239"]);
+            earning.earning_percentage = pct;
+            let panel = position_reward_html(&state, earning).await;
+            let Html(rewards) = table(State(state.clone())).await;
+            assert!(rewards.contains(&format!("<b>{expected}</b>")), "{pct}: {rewards}");
+            let text = format!("Your share of today's rewards</span><span class=\"v\">{expected}</span>");
+            assert!(panel.contains(&text), "{pct}: expected {expected} in the position panel");
+        }
+    }
+
+    #[tokio::test]
+    async fn market_earned_today_rounds_to_cents() {
+        let (_env, state) = position_reward_state();
+        for (parts, expected) in [
+            (&["1.237", "0.002"][..], "$1.24"),
+            (&["1.235"][..], "$1.24"),
+            (&["999.995"][..], "$1000.00"),
+            (&[][..], "$0.00"),
+            (&["-1.235"][..], "$-1.24"),
+        ] {
+            let panel = position_reward_html(&state, entry(1, parts)).await;
+            let text = format!("Earned today</span><span class=\"v\">{expected}</span>");
+            assert!(panel.contains(&text), "{parts:?}: expected {expected} in the position panel");
+        }
+    }
+
+    #[tokio::test]
+    async fn overview_rewards_today_rounds_to_cents() {
+        let (_env, state) = position_reward_state();
+        for (amount, expected) in [("1.239", "$1.24"), ("1.235", "$1.24"), ("0", "$0.00"), ("999.995", "$1000.00")] {
+            let entries = Arc::new(vec![entry(1, &[amount])]);
+            let today = Utc::now().date_naive();
+            // The handler can run on either side of midnight UTC.
+            for day in [today, today.succ_opt().unwrap()] {
+                state.caches.reward_markets.put(&day.to_string(), Arc::clone(&entries));
+            }
+            let Html(html) = super::super::dashboard::overview_kpis(State(state.clone())).await;
+            // Line endings differ by checkout (CRLF on Windows): compare with whitespace collapsed.
+            let html = html.split_whitespace().collect::<Vec<_>>().join(" ");
+            let tile = format!("Rewards today</div> <div class=\"v pos\">{expected}</div>");
+            assert!(html.contains(&tile), "{amount}: expected {expected} for rewards today: {html}");
+        }
+    }
+
+    #[tokio::test]
+    async fn overview_rewards_yesterday_rounds_to_cents() {
+        let (_env, state) = position_reward_state();
+        let wallet = "0x0000000000000000000000000000000000000000";
+        state.set_wallet_address(Some(wallet.into()));
+        state.caches.balance.put("balance", Decimal::ZERO);
+        state.caches.value.put(wallet, Decimal::ZERO);
+        for (amount, expected) in
+            [(dec!(1.239), "$1.24"), (dec!(1.235), "$1.24"), (dec!(0), "$0.00"), (dec!(999.995), "$1000.00")]
+        {
+            let today = Utc::now().date_naive();
+            // Payouts are dated the day after they were earned. Cover UTC rollover.
+            let payouts = [today, today.succ_opt().unwrap()]
+                .into_iter()
+                .map(|day| {
+                    serde_json::from_value(serde_json::json!({
+                        "timestamp": day.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp(),
+                        "type": "REWARD",
+                        "usdc_size": amount,
+                    }))
+                    .unwrap()
+                })
+                .collect();
+            state.caches.reward_payouts.put(wallet, payouts);
+            let Html(html) = super::super::dashboard::overview_kpis(State(state.clone())).await;
+            assert!(
+                html.contains(&format!("yesterday: {expected} ·")),
+                "{amount}: expected {expected} for yesterday: {html}"
+            );
+        }
     }
 
     #[test]

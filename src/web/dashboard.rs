@@ -85,8 +85,9 @@ pub(super) fn usd(v: Decimal) -> String {
     }
 }
 
-/// USD rounded to cents without compacting large amounts.
-fn money(v: Decimal) -> String {
+/// USD rounded to cents, half away from zero (`{:.2}` on a Decimal
+/// truncates), without compacting large amounts: "$1234.57".
+pub(super) fn money(v: Decimal) -> String {
     format!("${:.2}", v.round_dp_with_strategy(2, rust_decimal::RoundingStrategy::MidpointAwayFromZero))
 }
 
@@ -320,7 +321,7 @@ pub(super) async fn build_rows(state: &WebState) -> Vec<MarketRow> {
 
 /// What one market has paid so far today, as the market page shows it: "$1.83".
 pub(super) fn earned_label(e: &UserRewardsEarningResponse) -> String {
-    format!("${:.2}", earned(e))
+    money(earned(e))
 }
 
 /// Markdown for Discord: a link without a preview, two lines per farmed leg,
@@ -761,8 +762,8 @@ pub async fn overview_kpis(State(state): State<WebState>) -> Html<String> {
         bids,
         cancelling,
         portfolio_value: value.map(usd),
-        rewards_today: today.map(|t| format!("${t:.2}")),
-        rewards_yesterday: yesterday_payout_swr(&state).map(|y| format!("${y:.2}")),
+        rewards_today: today.map(money),
+        rewards_yesterday: yesterday_payout_swr(&state).map(money),
         markets: st.markets,
         paused_legs: st.paused_legs,
     })
@@ -795,9 +796,9 @@ pub(super) fn fill_rows(acts: &[portfolio::Activity], tracked: &[String], limit:
                 slug: a.slug.clone(),
                 side: a.side.clone(),
                 outcome: a.outcome.clone(),
-                size: format!("{:.1}", a.size),
+                size: market_data::fmt_shares(a.size),
                 price: cents(a.price),
-                usdc: format!("${:.2}", a.usdc_size),
+                usdc: money(a.usdc_size),
                 tracked: tracked.iter().any(|c| c.eq_ignore_ascii_case(&a.condition_id)),
             }
         })
@@ -923,6 +924,47 @@ pub async fn markets_table(State(state): State<WebState>, session: Session) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fill_html(size: Decimal, usdc_size: Decimal, compact: bool) -> String {
+        let activity = serde_json::from_value(serde_json::json!({
+            "type": "TRADE", "side": "BUY", "outcome": "Yes", "price": "0.25",
+            "size": size, "usdc_size": usdc_size,
+        }))
+        .unwrap();
+        FillsTemplate { rows: fill_rows(&[activity], &[], 1), error: None, compact }.render().unwrap()
+    }
+
+    #[test]
+    fn fill_sizes_show_full_share_counts() {
+        for (size, expected) in [
+            (dec!(12.99), "12.99"),
+            (dec!(16013.5), "16,013.50"),
+            (dec!(12.995), "13.00"),
+            (dec!(0), "0.00"),
+            (dec!(-12.995), "-13.00"),
+        ] {
+            let activity = fill_html(size, dec!(1), false);
+            assert!(activity.contains(&format!("<td class=\"num\">{expected}</td>")), "{size}: {activity}");
+            let recent = fill_html(size, dec!(1), true);
+            assert!(recent.contains(&format!(">BUY</span> {expected} Yes")), "{size}: {recent}");
+        }
+    }
+
+    #[test]
+    fn fill_amounts_round_to_cents() {
+        for (usdc, expected) in [
+            (dec!(3.249), "$3.25"),
+            (dec!(3.245), "$3.25"),
+            (dec!(999.995), "$1000.00"),
+            (dec!(0), "$0.00"),
+            (dec!(-3.245), "$-3.25"),
+        ] {
+            for compact in [false, true] {
+                let html = fill_html(dec!(1), usdc, compact);
+                assert!(html.contains(&format!("<td class=\"num\">{expected}</td>")), "{usdc}: {html}");
+            }
+        }
+    }
 
     #[tokio::test]
     async fn quote_details_render_on_farms_and_in_position() {
