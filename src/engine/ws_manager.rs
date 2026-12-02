@@ -113,14 +113,6 @@ fn feed_lag(value: &Value, received: std::time::SystemTime) -> Option<Duration> 
     Some(received.duration_since(sent).unwrap_or(Duration::ZERO))
 }
 
-/// Record a message's lag for the status strip, if it has one. Display only:
-/// a message without a usable timestamp records nothing.
-async fn note_feed_lag(state: &RwLock<AppState>, value: &Value, received: std::time::SystemTime) {
-    if let Some(lag) = feed_lag(value, received) {
-        state.write().await.feed_lag.record(lag);
-    }
-}
-
 /// Shared application state — all tasks hold an Arc clone of this.
 pub struct AppState {
     /// Tokens that have received their initial book snapshot.
@@ -212,8 +204,9 @@ pub struct AppState {
     pub last_ws_msg: Option<std::time::Instant>,
     /// When the last successful heartbeat completed (display only).
     pub last_heartbeat_ok: Option<std::time::Instant>,
-    /// The last heartbeat's round trip, send to answer; `None` until one is
-    /// answered and after one fails (display only, status strip).
+    /// The last answered heartbeat's round trip, send to answer; `None` until
+    /// one is answered. A failure leaves it as it was (display only: the
+    /// status strip hides it once `last_heartbeat_ok` is late).
     pub api_ping: Option<Duration>,
     /// How old recent book messages were on arrival (display only, status strip).
     pub feed_lag: FeedLag,
@@ -601,12 +594,14 @@ pub(crate) async fn apply_command<S: Sink<Message> + Unpin>(
 
 /// The feed dropped: block placement first, then collect the orders to cancel
 /// — in one step, so nothing can be placed between the two. The books are
-/// stale from here on and are rebuilt from snapshots on reconnect. Cancelling
-/// ones are included: a cancel may not have completed before the disconnect,
-/// and re-cancelling is idempotent.
+/// stale from here on and are rebuilt from snapshots on reconnect, and the
+/// feed lag (display) restarts with them. Cancelling ones are included: a
+/// cancel may not have completed before the disconnect, and re-cancelling is
+/// idempotent.
 fn stop_for_disconnect(s: &mut AppState) -> Vec<String> {
     s.feed_down = true;
     s.books.clear();
+    s.feed_lag = FeedLag::default();
     s.snapshotted.clear();
     s.order_status
         .values()
@@ -761,8 +756,6 @@ async fn handle_message(
     alerter: &Arc<Alerter>,
     nudge: &Arc<tokio::sync::Notify>,
 ) {
-    // Before parsing, so the feed lag leaves out our own handling time.
-    let received = std::time::SystemTime::now();
     let value: Value = match serde_json::from_str(text) {
         Ok(v) => v,
         Err(e) => {
@@ -772,8 +765,6 @@ async fn handle_message(
     };
 
     if handle_book_message(text, &value, state, executor, alerter, nudge).await {
-        // After the book is handled, so measuring never delays acting on it.
-        note_feed_lag(state, &value, received).await;
         return;
     }
 
@@ -826,6 +817,9 @@ async fn handle_book_message<A: OrderApi>(
     alerter: &Arc<Alerter>,
     nudge: &Arc<tokio::sync::Notify>,
 ) -> bool {
+    // For the status strip; recorded in the write that applies the message,
+    // so measuring adds no lock of its own.
+    let lag = feed_lag(value, std::time::SystemTime::now());
     // Full book snapshots: an array on subscribe, single `book` objects later
     // (after trades). Both replace the token's book, and are acted on like a
     // price change: a trade can sweep the bids ahead of us with no price_change.
@@ -834,6 +828,9 @@ async fn handle_book_message<A: OrderApi>(
         let affected_tokens: HashSet<String> = snapshots.iter().map(|snap| snap.asset_id.clone()).collect();
         {
             let mut s = state.write().await;
+            if let Some(lag) = lag {
+                s.feed_lag.record(lag);
+            }
             for snap in snapshots {
                 let asset_id = snap.asset_id.clone();
                 let book = s.books.entry(asset_id.clone()).or_default();
@@ -873,6 +870,9 @@ async fn handle_book_message<A: OrderApi>(
     // arrives (apply_snapshot calls clear()), leaving the book in an inconsistent state.
     {
         let mut s = state.write().await;
+        if let Some(lag) = lag {
+            s.feed_lag.record(lag);
+        }
         for change in &event.price_changes {
             if !s.snapshotted.contains(&change.asset_id) {
                 continue; // snapshot hasn't arrived yet — will get authoritative state soon

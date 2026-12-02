@@ -68,20 +68,24 @@ pub struct EngineStatus {
 const WS_QUIET_AFTER: Duration = Duration::from_secs(30);
 /// Heartbeats run every 5s; flag one that's overdue.
 const HEARTBEAT_LATE_AFTER: Duration = Duration::from_secs(15);
-/// API ping: good below the first, bad above the second (milliseconds).
-const PING_LIMITS: (u128, u128) = (100, 300);
-/// Feed lag: good below the first, bad above the second (milliseconds).
-const FEED_LAG_LIMITS: (u128, u128) = (300, 1000);
+/// The API ping is hidden once the last answered heartbeat is two beats
+/// (5s each) old: a failed heartbeat doesn't touch it.
+const PING_STALE_AFTER: Duration = Duration::from_secs(10);
+/// API ping: good below the first, bad above the second.
+const PING_LIMITS: (Duration, Duration) = (Duration::from_millis(100), Duration::from_millis(300));
+/// Feed lag: good below the first, bad above the second.
+const FEED_LAG_LIMITS: (Duration, Duration) = (Duration::from_millis(300), Duration::from_millis(1000));
 
 /// A measured latency as the strip shows it, with its dot tone: "—" when
-/// unknown; milliseconds below ten seconds (so a value either side of a
-/// limit never reads the same), whole seconds from there.
-fn latency_display(latency: Option<Duration>, (warn_from, bad_above): (u128, u128)) -> (String, &'static str) {
-    let Some(ms) = latency.map(|d| d.as_millis()) else { return ("—".to_string(), "idle") };
+/// unknown; whole milliseconds below ten seconds, whole seconds from there.
+/// The tone is decided on the exact value.
+fn latency_display(latency: Option<Duration>, (warn_from, bad_above): (Duration, Duration)) -> (String, &'static str) {
+    let Some(latency) = latency else { return ("—".to_string(), "idle") };
+    let ms = latency.as_millis();
     let label = if ms < 10_000 { format!("{ms} ms") } else { format!("{} s", ms / 1000) };
-    let tone = if ms < warn_from {
+    let tone = if latency < warn_from {
         "ok"
-    } else if ms <= bad_above {
+    } else if latency <= bad_above {
         "warn"
     } else {
         "err"
@@ -123,7 +127,9 @@ pub async fn engine_status(state: &WebState) -> EngineStatus {
             None => ("Waiting".to_string(), "warn"),
         }
     };
-    let (ping_label, ping_tone) = latency_display(s.api_ping.filter(|_| running), PING_LIMITS);
+    let ping_current =
+        running && !s.heartbeat_paused && s.last_heartbeat_ok.is_some_and(|t| t.elapsed() < PING_STALE_AFTER);
+    let (ping_label, ping_tone) = latency_display(s.api_ping.filter(|_| ping_current), PING_LIMITS);
     let (feed_lag_label, feed_lag_tone) =
         latency_display(s.feed_lag.median().filter(|_| running && s.ws_connected), FEED_LAG_LIMITS);
     let live_orders = s.order_status.values().filter(|st| matches!(st, OrderStatus::Live { .. })).count();

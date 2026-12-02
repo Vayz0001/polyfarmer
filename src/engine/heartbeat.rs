@@ -58,9 +58,11 @@ async fn beat<A: OrderApi>(
                 info!("Heartbeat recovered after {} failures", failures);
             }
             *failures = 0;
+            // Stamped on the answer, before waiting for the lock.
+            let answered = std::time::Instant::now();
             {
                 let mut s = state.write().await;
-                s.last_heartbeat_ok = Some(std::time::Instant::now());
+                s.last_heartbeat_ok = Some(answered);
                 s.api_ping = Some(ping);
             }
 
@@ -76,7 +78,9 @@ async fn beat<A: OrderApi>(
             }
         }
         Err(e) => {
-            state.write().await.api_ping = None;
+            // The ping is left as it was: no lock here, where one would let a
+            // placement queued for it in before the sweep pauses placing. The
+            // strip hides a ping whose heartbeat is late or paused.
             *failures += 1;
             warn!("Heartbeat failed ({}/{}): {}", failures, MAX_CONSECUTIVE_FAILURES, e);
 
