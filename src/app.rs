@@ -1007,6 +1007,7 @@ mod quote_loop_tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use tokio::sync::{watch, Notify};
+    use tokio::task::JoinHandle;
 
     const OTHER_TOKEN: &str = "other-token";
 
@@ -1125,6 +1126,81 @@ mod quote_loop_tests {
         tokio::time::sleep(Duration::from_secs(1)).await;
         let cancelled = api.cancelled.lock().unwrap().clone();
         assert_eq!(cancelled, vec!["0xorder".to_string()], "not pulled within a second of landing");
+
+        stop_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
+    }
+
+    /// Leg `a` quotes 2¢ under the best bid and needs $400 ahead.
+    fn released_case() -> crate::engine::test_support::Env {
+        let mut a = leg("a", dec!(0.01));
+        (a.distance, a.min_depth_between) = (dec!(0.02), dec!(400));
+        env(vec![a])
+    }
+
+    /// The feed shows 1500 shares (other people's $450) at a 30¢ best bid,
+    /// where our cancelled $600 (2000 shares) rested: those could still be
+    /// ours, so `a` holds until the order's RELEASED_ORDER_LIMIT runs out.
+    fn shared_level(s: &mut crate::engine::ws_manager::AppState) {
+        use crate::engine::orderbook::TokenBook;
+        use crate::engine::ws_manager::PlacedOrder;
+        let mut b = TokenBook { best_bid: Some(dec!(0.30)), best_ask: Some(dec!(0.31)), ..Default::default() };
+        b.bids.insert(dec!(0.30), dec!(1500));
+        s.books.insert(TOKEN.into(), b);
+        let o = PlacedOrder { token_id: TOKEN.into(), price: dec!(0.30), usd: dec!(600), released_at: None };
+        s.placed_orders.insert("0xold".into(), o);
+    }
+
+    fn spawn_loop(e: &crate::engine::test_support::Env, api: &Arc<Fake>) -> (watch::Sender<bool>, JoinHandle<()>) {
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let task = tokio::spawn(super::quote_loop(
+            Arc::clone(&e.state),
+            Arc::clone(api),
+            Arc::clone(&e.alerter),
+            Arc::new(Notify::new()),
+            stop_rx,
+        ));
+        (stop_tx, task)
+    }
+
+    /// The first tick finds the order released and holds. Ten seconds on,
+    /// with no book update, nudge or 30 s tick, the loop wakes and places.
+    #[tokio::test(start_paused = true)]
+    async fn a_released_order_running_out_wakes_the_quote_loop() {
+        let e = released_case();
+        shared_level(&mut *e.state.write().await);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        let (stop_tx, task) = spawn_loop(&e, &api);
+        tokio::time::sleep(Duration::from_secs(9)).await;
+        assert!(api.placed.lock().unwrap().is_empty(), "placed while our order may still rest");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.28)], "not placed when the order's time ran out");
+
+        stop_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
+    }
+
+    /// The same, with the order first found released by a pass outside the
+    /// quote loop (the market feed's) while the loop waits for its next tick.
+    #[tokio::test(start_paused = true)]
+    async fn a_released_order_another_pass_found_still_wakes_the_quote_loop() {
+        use crate::engine::orderbook::TokenBook;
+        let e = released_case();
+        let mut thin = TokenBook { best_bid: Some(dec!(0.30)), best_ask: Some(dec!(0.31)), ..Default::default() };
+        thin.bids.insert(dec!(0.30), dec!(1000)); // $300: too thin
+        e.state.write().await.books.insert(TOKEN.into(), thin);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        let (stop_tx, task) = spawn_loop(&e, &api);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        {
+            let mut s = e.state.write().await;
+            shared_level(&mut s);
+            crate::engine::pairing::decide(&mut s, |_| true, tokio::time::Instant::now());
+        }
+        tokio::time::sleep(Duration::from_secs(9)).await;
+        assert!(api.placed.lock().unwrap().is_empty(), "placed while our order may still rest");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.28)], "not placed when the order's time ran out");
 
         stop_tx.send(true).unwrap();
         tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
