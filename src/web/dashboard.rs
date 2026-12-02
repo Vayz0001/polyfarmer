@@ -198,6 +198,7 @@ pub struct MarketRow {
     pub max_spread: Option<String>,
     pub legs: Vec<LegRow>,
     pub all_paused: bool,
+    pub zone_on: bool,
     /// The "Copy for Discord" text (see [`discord_text`]).
     pub discord: String,
 }
@@ -226,12 +227,19 @@ async fn scoring_swr(state: &WebState, mut live_ids: Vec<String>) -> HashMap<Str
 }
 
 pub(super) async fn build_rows(state: &WebState) -> Vec<MarketRow> {
-    let (configs, order_status, tops, pair_wait, low_balance) = {
+    let (configs, order_status, tops, pair_wait, low_balance, zone_on) = {
         let s = state.engine.read().await;
         // Top of book per token, from the engine's live WS-fed books.
         let tops: HashMap<String, (Option<Decimal>, Option<Decimal>)> =
             s.books.iter().map(|(t, b)| (t.clone(), (b.best_bid, b.best_ask))).collect();
-        (s.configs.clone(), s.order_status.clone(), tops, s.pair_wait.clone(), s.low_balance_paused.clone())
+        (
+            s.configs.clone(),
+            s.order_status.clone(),
+            tops,
+            s.pair_wait.clone(),
+            s.low_balance_paused.clone(),
+            s.zone_fallback.clone(),
+        )
     };
 
     let live_ids: Vec<String> = order_status
@@ -276,9 +284,11 @@ pub(super) async fn build_rows(state: &WebState) -> Vec<MarketRow> {
                 })
                 .collect();
             apply_two_sided(&mut legs);
-            let earned_today = earned_by_market.get(&cid.to_lowercase()).map(String::as_str);
+            let key = cid.to_ascii_lowercase();
+            let earned_today = earned_by_market.get(&key).map(String::as_str);
             MarketRow {
                 discord: discord_text(&first.url, earned_today, &legs),
+                zone_on: zone_on.contains(&key),
                 condition_id: cid,
                 label: first.label.clone(),
                 url: first.url.clone(),
@@ -831,6 +841,26 @@ pub async fn markets_table(State(state): State<WebState>, session: Session) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zone_tag_shows_on_every_leg_only_when_the_market_switch_is_on() {
+        let c = crate::engine::test_support::leg("a", dec!(0.01));
+        for on in [false, true] {
+            let rows = vec![MarketRow {
+                condition_id: c.condition_id.clone(),
+                label: c.label.clone(),
+                url: c.url.clone(),
+                slug: "x".into(),
+                max_spread: None,
+                all_paused: false,
+                zone_on: on,
+                discord: String::new(),
+                legs: (0..2).map(|i| leg_row(&c, i, None, None, None, &HashMap::new())).collect(),
+            }];
+            let html = MarketsTableTemplate { csrf_token: "test".into(), rows, flash: None }.render().unwrap();
+            assert_eq!(html.matches(">zone</span>").count(), if on { 2 } else { 0 });
+        }
+    }
 
     #[test]
     fn auto_pause_tag_names_the_trigger_prices() {

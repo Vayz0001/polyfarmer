@@ -20,15 +20,15 @@ use rust_decimal::{Decimal, RoundingStrategy};
 use rust_decimal_macros::dec;
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::RwLock;
+use tokio::sync::{Notify, RwLock};
 use tower_sessions::Session;
 
 use crate::cache::TtlCache;
 use crate::engine::alerts::Alerter;
 use crate::engine::executor::Executor;
-use crate::engine::pairing;
 use crate::engine::placer::{Fate, OrderApi};
 use crate::engine::ws_manager::AppState;
+use crate::engine::{pairing, zone_data};
 use crate::rewards::gamma_resolve::{self, MarketRef};
 use crate::rewards::{market_data, market_flow, markets_browse};
 use crate::types::{EnginePhase, MarketConfig, OrderStatus, WsCommand};
@@ -415,6 +415,8 @@ struct MarketViewTemplate {
     selected_label: String,
     group_opts: Vec<GroupOpt>,
     sides_both: bool,
+    zone_on: bool,
+    zone_both: bool,
     ladder: market_data::Ladder,
     default_size: String,
     /// The safeguards the form starts with (Settings → Defaults for new markets).
@@ -504,7 +506,14 @@ pub async fn market_view(State(state): State<WebState>, session: Session, Query(
     };
 
     let now = Utc::now();
-    let farming = state.engine.read().await.configs.iter().any(|c| c.condition_id == mr.condition_id);
+    let sides_both = p.sides.as_deref() == Some("both");
+    let (farming, zone_on, zone_both) = {
+        let s = state.engine.read().await;
+        let mut legs = s.configs.iter().filter(|c| c.condition_id.eq_ignore_ascii_case(&mr.condition_id)).peekable();
+        let farming = legs.peek().is_some();
+        let on = farming && s.zone_fallback.contains(&mr.condition_id.to_ascii_lowercase());
+        (farming, on, sides_both || legs.any(|c| c.token_id == mr.token_ids[1 - side]))
+    };
     let url = poly_event_url(&mr.event_slug, &mr.market_slug);
     // The link only; while you farm it, the position panel's text (kept
     // current by its refresh) is copied instead.
@@ -543,7 +552,9 @@ pub async fn market_view(State(state): State<WebState>, session: Session, Query(
         farming,
         selected_label: mr.outcomes.get(side).cloned().unwrap_or_default(),
         group_opts: group_options(mr.tick_size),
-        sides_both: p.sides.as_deref() == Some("both"),
+        sides_both,
+        zone_on,
+        zone_both,
         sides,
         selected_idx: side,
         ladder,
@@ -987,6 +998,8 @@ pub struct PositionParams {
     /// The market page's slug, to find the resolved market for the Discord copy.
     #[serde(default)]
     pub slug: String,
+    side: Option<usize>,
+    sides: Option<String>,
 }
 
 /// The market page's "You're farming this" panel: the same legs, statuses and
@@ -1012,6 +1025,12 @@ struct YourPositionTemplate {
     earnings_today: Option<String>,
 }
 
+#[derive(Template)]
+#[template(path = "market_view.html", block = "zone_warning")]
+struct StartZoneWarning {
+    zone_both: bool,
+}
+
 /// Render the panel for one market, with an error toast when `flash` is set.
 /// Never waits on Polymarket: scoring and today's rewards come from caches
 /// refreshed in the background, so the 5s refresh stays cheap.
@@ -1021,10 +1040,19 @@ pub(super) async fn render_position(
     cid: &str,
     slug: &str,
     flash: Option<String>,
+    selection: Option<(usize, bool)>,
 ) -> Response {
     let market = cached_market(slug);
     let tpl = position_view(state, cid, market.as_ref(), csrf_token(session).await).await;
-    super::dashboard::with_error_toast(render(&tpl).into_response(), flash.as_deref())
+    let mut html = render(&tpl);
+    if let Some((side, both)) = selection {
+        let zone_both = both
+            || market.as_ref().zip(tpl.row.as_ref()).is_some_and(|(m, row)| {
+                m.token_ids.get(1 - side.min(1)).is_some_and(|token| row.legs.iter().any(|l| l.token_id() == token))
+            });
+        html.0.push_str(&render(&StartZoneWarning { zone_both }).0);
+    }
+    super::dashboard::with_error_toast(html.into_response(), flash.as_deref())
 }
 
 /// The market page's market (by its `slug`) from the shared Gamma cache.
@@ -1077,7 +1105,8 @@ pub async fn view_position(
     session: Session,
     Query(p): Query<PositionParams>,
 ) -> Response {
-    render_position(&state, &session, &p.cid, &p.slug, None).await
+    let selection = p.side.map(|side| (side, p.sides.as_deref() == Some("both")));
+    render_position(&state, &session, &p.cid, &p.slug, None, selection).await
 }
 
 // ── Live placement preview ──────────────────────────────────────────────────
@@ -1320,6 +1349,9 @@ pub struct StartFarmingForm {
     expires_custom_unit: String,
     #[serde(default)]
     max_volatility_cents: String,
+    zone_shown: Option<bool>,
+    #[serde(default)]
+    zone_on: bool,
 }
 
 #[derive(Template)]
@@ -1523,10 +1555,12 @@ pub async fn start_farming(
         Err(e) => return render_start_error(&e),
     };
 
-    let newly_subscribed = match add_legs(&state.engine, &new_configs).await {
-        Ok(tokens) => tokens,
+    let choice = zone_choice(form.zone_shown, form.zone_on);
+    let (newly_subscribed, zone) = match save_start(&state.engine, &new_configs, choice).await {
+        Ok(saved) => saved,
         Err(e) => return render_start_error(&e),
     };
+    let zone = notify_zone_save(&state, zone);
 
     if !newly_subscribed.is_empty() {
         if let Some((_, ws_cmd_tx)) = state.engine_handle.get().await {
@@ -1535,18 +1569,50 @@ pub async fn start_farming(
         // Engine not running yet: ws_manager derives its subscriptions from
         // AppState.configs on its first connect.
     }
+    if let Err(e) = zone {
+        return render_start_error(&format!("{e} To retry the switch, use Edit in Farms."));
+    }
 
     let mut resp = Html(String::new()).into_response();
     resp.headers_mut().insert("HX-Redirect", axum::http::HeaderValue::from_static("/markets"));
     resp
 }
 
+type ZoneSave = eyre::Result<Option<Arc<Notify>>>;
+
+fn zone_choice(shown: Option<bool>, on: bool) -> Option<bool> {
+    (shown == Some(!on)).then_some(on)
+}
+
+fn save_zone_choice(s: &mut AppState, cid: &str, choice: Option<bool>) -> ZoneSave {
+    match choice {
+        Some(on) if zone_data::set_zone(s, cid, on)? => Ok(Some(Arc::clone(&s.zone_wake))),
+        _ => Ok(None),
+    }
+}
+
+fn notify_zone_save(state: &WebState, zone: ZoneSave) -> Result<bool, String> {
+    let wake =
+        zone.map_err(|e| format!("Leg settings saved, but saving the reward-zone switch to zone.json failed: {e}"))?;
+    Ok(wake.is_some_and(|wake| {
+        wake.notify_one();
+        state.quote_nudge.notify_one();
+        true
+    }))
+}
+
 /// Add a Start's legs, Idle, and save them; if the save fails nothing is
 /// added, so disk and memory never diverge. A leg whose id another leg has
-/// (a saved one, or one earlier in this Start) gets a fresh id. Returns the
-/// legs' tokens that no leg farmed before: the ones the feed must subscribe to.
-async fn add_legs(engine: &RwLock<AppState>, new_configs: &[MarketConfig]) -> Result<Vec<String>, String> {
+/// (a saved one, or one earlier in this Start) gets a fresh id. The nonempty
+/// batch farms one market. Returns new subscriptions even if its zone save fails.
+async fn save_start(
+    engine: &RwLock<AppState>,
+    new_configs: &[MarketConfig],
+    choice: Option<bool>,
+) -> Result<(Vec<String>, ZoneSave), String> {
     let mut s = engine.write().await;
+    let cid = &new_configs[0].condition_id;
+    let first = !s.configs.iter().any(|c| c.condition_id.eq_ignore_ascii_case(cid));
     // Under the write lock, so two Starts at once can't both take one id.
     let mut legs: Vec<MarketConfig> = Vec::with_capacity(new_configs.len());
     for cfg in new_configs {
@@ -1569,7 +1635,21 @@ async fn add_legs(engine: &RwLock<AppState>, new_configs: &[MarketConfig]) -> Re
         }
         return Err(format!("Failed to save markets.json: {e}"));
     }
-    Ok(newly_subscribed)
+    let zone = (|| {
+        if first {
+            let key = cid.to_ascii_lowercase();
+            s.zone_fallback.remove(&key);
+            // Startup may have ignored an orphan switch without clearing it on disk.
+            if choice != Some(true) {
+                let mut saved = crate::storage::load_zone_markets(&s.zone_file)?;
+                if saved.remove(&key) {
+                    crate::storage::save_zone_markets(&s.zone_file, &saved)?;
+                }
+            }
+        }
+        save_zone_choice(&mut s, cid, choice)
+    })();
+    Ok((newly_subscribed, zone))
 }
 
 fn new_config_id() -> String {
@@ -1934,6 +2014,8 @@ struct EditTemplate {
     distance_step: Option<String>,
     min_depth_usd: String,
     max_volatility_cents: String,
+    zone_on: bool,
+    zone_both: bool,
     expires: String,
     /// Selected "Expires" option and the custom amount/unit shown with it.
     expires_choice: String,
@@ -1987,6 +2069,7 @@ async fn edit_template(
     error: Option<String>,
     typed: Option<&TypedEdit>,
 ) -> Option<EditTemplate> {
+    let csrf_token = csrf_token(session).await;
     let s = state.engine.read().await;
     let c = s.configs.iter().find(|c| c.id == id)?;
     let saved = TypedEdit {
@@ -2006,7 +2089,7 @@ async fn edit_template(
     };
     let v = typed.unwrap_or(&saved);
     Some(EditTemplate {
-        csrf_token: csrf_token(session).await,
+        csrf_token,
         id: c.id.clone(),
         label: c.label.clone(),
         side_label: c.token_label.clone(),
@@ -2018,6 +2101,11 @@ async fn edit_template(
             .map(|_| (c.tick_size * dec!(100)).normalize().to_string()),
         min_depth_usd: v.min_depth_usd.clone(),
         max_volatility_cents: v.max_volatility_cents.clone(),
+        zone_on: s.zone_fallback.contains(&c.condition_id.to_ascii_lowercase()),
+        zone_both: s
+            .configs
+            .iter()
+            .any(|other| other.token_id != c.token_id && other.condition_id.eq_ignore_ascii_case(&c.condition_id)),
         expires: until(c.expires_at),
         expires_choice: v.expires_choice.clone(),
         expires_custom: v.expires_custom.clone(),
@@ -2066,6 +2154,9 @@ pub struct EditForm {
     expires_custom: String,
     #[serde(default)]
     expires_custom_unit: String,
+    zone_shown: Option<bool>,
+    #[serde(default)]
+    zone_on: bool,
 }
 
 /// POST /markets/{id}/edit — write-through update of one leg. Size/distance
@@ -2161,16 +2252,27 @@ pub async fn edit_submit(
     };
 
     let values = EditValues { order_size, distance, min_depth, max_volatility, expires_at, new_benchmark };
-    let committed = commit_edit(&mut *state.engine.write().await, &id, &leg, &values);
-    let claimed = match committed {
-        Ok(claimed) => claimed,
+    let committed = {
+        let mut s = state.engine.write().await;
+        commit_edit(&mut s, &id, &leg, &values).map(|claimed| {
+            (claimed, save_zone_choice(&mut s, &leg.condition_id, zone_choice(form.zone_shown, form.zone_on)))
+        })
+    };
+    let (claimed, zone) = match committed {
+        Ok(saved) => saved,
         Err(e) => return fail(e).await,
     };
 
-    if let Some(order_id) = claimed {
-        cancel_claimed(&state, &id, &order_id).await;
+    let zone = notify_zone_save(&state, zone);
+    if let Some(order_id) = &claimed {
+        cancel_claimed(&state, &id, order_id).await;
     }
-    state.quote_nudge.notify_one();
+    if claimed.is_some() || !matches!(zone, Ok(true)) {
+        state.quote_nudge.notify_one();
+    }
+    if let Err(e) = zone {
+        return fail(e).await;
+    }
 
     let mut resp = Html(String::new()).into_response();
     resp.headers_mut().insert("HX-Trigger", axum::http::HeaderValue::from_static(r#"{"pf-saved":"Changes saved"}"#));
@@ -2255,7 +2357,7 @@ async fn reply(state: &WebState, session: &Session, form: &MarketActionForm, fla
     if form.view.is_empty() {
         render_markets_table(state, session, flash).await
     } else {
-        render_position(state, session, &form.view, &form.slug, flash).await
+        render_position(state, session, &form.view, &form.slug, flash, None).await
     }
 }
 
@@ -2322,18 +2424,18 @@ pub async fn remove_market(
     // Set once at boot and never cleared, so one read serves the whole remove.
     let (handle, alerter) = (state.engine_handle.get().await, state.engine_handle.alerter().await);
     let api = handle.as_ref().zip(alerter.as_deref()).map(|((executor, _), alerter)| (executor.as_ref(), alerter));
-    match remove_leg(&state.engine, api, &id).await {
-        Removal::Missing => reply(&state, &session, &form, None).await,
-        Removal::Kept(flash) => reply(&state, &session, &form, Some(flash)).await,
-        Removal::Removed { unsubscribe } => {
-            if !unsubscribe.is_empty() {
-                if let Some((_, ws_cmd_tx)) = &handle {
-                    let _ = ws_cmd_tx.send(WsCommand::Unsubscribe(unsubscribe)).await;
-                }
-            }
-            reply(&state, &session, &form, None).await
+    let (unsubscribe, flash) = match remove_leg(&state.engine, api, &id).await {
+        Removal::Missing => return reply(&state, &session, &form, None).await,
+        Removal::Kept(flash) => return reply(&state, &session, &form, Some(flash)).await,
+        Removal::Removed { unsubscribe } => (unsubscribe, None),
+        Removal::RemovedWithWarning { unsubscribe, flash } => (unsubscribe, Some(flash)),
+    };
+    if !unsubscribe.is_empty() {
+        if let Some((_, ws_cmd_tx)) = &handle {
+            let _ = ws_cmd_tx.send(WsCommand::Unsubscribe(unsubscribe)).await;
         }
     }
+    reply(&state, &session, &form, flash).await
 }
 
 /// Whether removing leg `id` must wait: a wallet is saved but this run's
@@ -2371,6 +2473,8 @@ enum Removal {
     Missing,
     /// Removed. `unsubscribe` lists its tokens that no other leg farms.
     Removed { unsubscribe: Vec<String> },
+    /// The leg is gone, but forgetting its reward-zone switch failed.
+    RemovedWithWarning { unsubscribe: Vec<String>, flash: String },
     /// Kept; the flash says why.
     Kept(String),
 }
@@ -2451,7 +2555,7 @@ async fn remove_leg<A: OrderApi>(engine: &RwLock<AppState>, api: Option<(&A, &Al
         let label = s.configs.iter().find(|c| c.id == id).map(|c| c.label.clone());
         let removal = finish_remove(&mut s, id, order_id.as_deref());
         let fill = match (order_id.as_deref().filter(|_| filled), &removal, label) {
-            (Some(order_id), Removal::Removed { .. }, Some(label)) => {
+            (Some(order_id), Removal::Removed { .. } | Removal::RemovedWithWarning { .. }, Some(label)) => {
                 crate::engine::placer::removed_leg_fill(&mut s, &label, order_id)
             }
             (Some(order_id), ..) => crate::engine::placer::stop_for_fill(&mut s, id, order_id),
@@ -2513,6 +2617,10 @@ fn finish_remove(s: &mut AppState, id: &str, order_id: Option<&str>) -> Removal 
         return Removal::Kept(format!("Its order was cancelled, but saving failed: {e}"));
     }
     s.fill_pause_unsaved.remove(id);
+    if let Some(e) = removed.iter().find_map(|c| zone_data::prune_zone_if_no_legs(s, &c.condition_id).err()) {
+        let flash = format!("Leg removed, but forgetting its reward-zone switch in zone.json failed: {e}");
+        return Removal::RemovedWithWarning { unsubscribe, flash };
+    }
     Removal::Removed { unsubscribe }
 }
 
@@ -2796,6 +2904,45 @@ pub async fn resume_group(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn add_legs(engine: &RwLock<AppState>, configs: &[MarketConfig]) -> Result<Vec<String>, String> {
+        let (tokens, zone) = save_start(engine, configs, None).await?;
+        zone.unwrap();
+        Ok(tokens)
+    }
+
+    fn zone_leg() -> MarketConfig {
+        MarketConfig {
+            condition_id: format!("0x{}", "ab".repeat(32)),
+            ..crate::engine::test_support::leg("zone", dec!(0.01))
+        }
+    }
+
+    #[tokio::test]
+    async fn zone_start_defaults_off_after_readd_and_applies_only_an_explicit_change() {
+        let leg = zone_leg();
+        let e = crate::engine::test_support::env(vec![]);
+        let file = e.dir.join("zone.json");
+        crate::storage::save_zone_markets(&file, &[leg.condition_id.clone()].into()).unwrap();
+        for (choice, on) in [(None, false), (Some(true), true), (None, true), (Some(false), false)] {
+            save_start(&e.state, std::slice::from_ref(&leg), choice).await.unwrap().1.unwrap();
+            let s = e.state.read().await;
+            assert_eq!(s.zone_fallback.contains(&leg.condition_id), on, "Start choice {choice:?}");
+            assert_eq!(crate::storage::load_zone_markets(&s.zone_file).unwrap().contains(&leg.condition_id), on);
+        }
+    }
+
+    #[tokio::test]
+    async fn zone_start_reports_a_failed_zone_write_without_losing_the_leg() {
+        let e = crate::engine::test_support::env(vec![]);
+        std::fs::create_dir(e.dir.join("zone.json")).unwrap();
+        let (tokens, zone) = save_start(&e.state, &[zone_leg()], Some(true)).await.unwrap();
+        assert!(zone.unwrap_err().to_string().contains("zone.json"));
+        let s = e.state.read().await;
+        assert!(s.zone_fallback.is_empty());
+        assert_eq!(tokens, [s.configs[0].token_id.clone()]);
+        assert_eq!(crate::storage::load_markets(&s.markets_file).unwrap()[0].id, s.configs[0].id);
+    }
 
     #[tokio::test]
     async fn trades_paging_fragment_keeps_filters_and_next_cursor() {
@@ -3123,6 +3270,10 @@ mod tests {
     }
 
     fn market_view_page(default_price_cents: &str) -> String {
+        market_view_fixture(default_price_cents).render().unwrap()
+    }
+
+    fn market_view_fixture(default_price_cents: &str) -> MarketViewTemplate {
         let sides = ["Yes", "No"]
             .iter()
             .enumerate()
@@ -3158,6 +3309,8 @@ mod tests {
             selected_label: "Yes".into(),
             group_opts: group_options(dec!(0.001)),
             sides_both: false,
+            zone_on: false,
+            zone_both: false,
             ladder: empty_ladder(dec!(0.9)),
             default_size: "100".into(),
             d: super::super::defaults::FormDefaults::default(),
@@ -3168,8 +3321,17 @@ mod tests {
             reward_max_spread_cents: "3".into(),
             copy_discord: "Q <b>&\"?\n```https://polymarket.com/event/e/m```".into(),
         }
-        .render()
-        .unwrap()
+    }
+
+    #[test]
+    fn zone_start_form_explains_the_switch_and_warns_for_both_sides() {
+        let mut t = market_view_fixture("89.9");
+        let html = t.render().unwrap();
+        assert!(html.contains(r#"type="checkbox" name="zone_on""#));
+        assert!(html.contains("rest at a farther tick that still earns rewards"));
+        assert!(!html.contains("This switch applies to both sides."));
+        t.zone_both = true;
+        assert!(t.render().unwrap().contains("This switch applies to both sides."));
     }
 
     /// The header's copy button carries the link for Web and the server-built
@@ -4531,6 +4693,8 @@ mod tests {
                 expires_in: "keep".into(),
                 expires_custom: String::new(),
                 expires_custom_unit: String::new(),
+                zone_shown: None,
+                zone_on: false,
             };
             edit_submit(State(state.clone()), session, Path("a".into()), Form(form)).await;
             assert_eq!(state.engine.read().await.configs[0].order_size, dec!(100), "the Edit saved");
@@ -4677,7 +4841,7 @@ mod tests {
         use rust_decimal_macros::dec;
         use tokio_tungstenite::tungstenite::Message;
 
-        use super::super::{add_legs, remove_leg, Removal};
+        use super::{add_legs, remove_leg, Removal};
         use crate::engine::orderbook::TokenBook;
         use crate::engine::test_support::{env, leg, Env, Fake, TOKEN};
         use crate::engine::ws_manager::apply_command;
@@ -4810,7 +4974,7 @@ mod tests {
     mod start_ids {
         use rust_decimal_macros::dec;
 
-        use super::super::{add_legs, new_config_id, unique_id, FRESH_ID_ATTEMPTS};
+        use super::{add_legs, new_config_id, unique_id, FRESH_ID_ATTEMPTS};
         use crate::engine::test_support::{env, leg, Env};
         use crate::types::{MarketConfig, OrderStatus};
 

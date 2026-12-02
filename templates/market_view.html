@@ -88,7 +88,7 @@
   </div>
 
   <div class="stack-lg">
-    <div id="your-position" tabindex="-1" hx-get="/markets/view/position?cid={{ condition_id }}&amp;slug={{ slug }}" hx-trigger="load, every 5s, pf:state from:body" hx-swap="innerHTML"></div>
+    <div id="your-position" tabindex="-1" hx-get="/markets/view/position?cid={{ condition_id }}&amp;slug={{ slug }}" hx-include="#f-side,#f-sides" hx-trigger="load, every 5s, pf:state from:body, click delay:100ms from:#side-toggle, click delay:100ms from:#mode-toggle" hx-swap="innerHTML"></div>
 
     <section class="panel">
       <div class="panel-head"><h2>New farming order</h2>{% if !has_rewards %}<span class="pill warn">no rewards</span>{% endif %}</div>
@@ -145,6 +145,12 @@
               <label class="label" for="min_depth_usd">Depth ahead <span class="hint">minimum, USD</span></label>
               <div class="affix"><span class="pre">$</span><input class="input mono" type="number" step="any" min="0" name="min_depth_usd" id="min_depth_usd" value="{{ d.depth() }}" /><span class="suf">USD</span></div>
               <p class="help">Bids above yours, up to and including the best bid. With less than this ahead of you, your order is pulled or not placed.</p>
+            </div>
+            <div class="field">
+              <input type="hidden" name="zone_shown" value="{{ zone_on }}" />
+              <label class="label"><input type="checkbox" name="zone_on" value="true"{% if zone_on %} checked{% endif %} /> Reward-zone fallback</label>
+              <p class="help">When the depth ahead at your distance is too thin, rest at a farther tick that still earns rewards, and come back when it's thick again.</p>
+              {% block zone_warning %}<p id="zone-warning" hx-swap-oob="true" class="help"{% if !zone_both %} hidden{% endif %}>{% if zone_both %}This switch applies to both sides.{% endif %}</p>{% endblock %}
             </div>
             <div class="field">
               <label class="label" for="max_volatility_cents">Auto-pause <span class="hint">¢ either way, optional</span></label>
