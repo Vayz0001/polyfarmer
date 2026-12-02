@@ -10,8 +10,7 @@ anything may change between releases.
 ### Added
 
 - **Why a leg is waiting.** Farms and the market page's position panel show why a leg has no order (for example "Only
-  $73 ahead at 15¢, needs $250") and when a bid rests below your price, at a reward-zone fallback or held because your
-  price isn't safe yet.
+  $73.00 ahead at 15¢, needs $250.00") and when a bid rests below your price (for example at a reward-zone fallback).
 - **Reward-zone fallback switch on the dashboard.** Start farming and Edit have a "Reward-zone fallback" box, one per
   market and off by default. When the depth ahead at your distance is too thin, the order may rest at a farther tick
   that still earns rewards, and comes back when depth recovers. Both sides of a market share the switch; it survives
