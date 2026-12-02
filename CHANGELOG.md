@@ -9,6 +9,9 @@ anything may change between releases.
 
 ### Added
 
+- **Rewards page: payout bars show amounts and dates.** Each paid day in the 30-day chart shows its amount above the
+  bar and its date below; days before the first payout are left out. The KPI tiles line up whether or not the rank
+  badge is shown, and the PolyRewards link is no longer cut off.
 - **Reward-zone switches are saved in `zone.json`.** Groundwork for the per-market reward-zone switch: the switches are
   kept in `zone.json` beside `markets.json`. Without the file the zone stays off on every market, as before. A file the
   bot can't read stops startup with a message naming it, and so does a `MARKETS_FILE` or `ALERTS_FILE` setting that
