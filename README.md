@@ -49,6 +49,7 @@ manage everything from a local web dashboard.
 | **Depth ahead** (USD) | The minimum of other bids above yours, up to and including the best bid, so others get filled first. With less, the order is pulled or not placed. |
 | **Auto-pause** | Pauses the leg and cancels its order if the best bid moves this many cents either way. Resuming restarts it from the price then. |
 | **Expires** | After this time the order is cancelled and the leg stops; edit it to extend. |
+| **Reward-zone fallback** | Off by default; one switch per market, shared by both sides (Start or Edit). When there is not enough depth ahead at your distance, a new order goes to the closest lower price that has enough depth ahead, is inside the market's reward zone (estimated from the order book) and buys at least the reward minimum size; if no price qualifies, the leg waits. Such an order stays while it is protected and still in the zone, and moves back to your price once that is safe. Turning the switch off stops new fallback placements; an order already resting keeps following the normal rules. It uses the market's reward terms from Polymarket, refreshed in the background; once they could not be refreshed for 15 minutes, the fallback is skipped. |
 | **Shutdown, disconnect, heartbeat failure** | All resting orders are cancelled. |
 
 ## The dashboard
@@ -185,7 +186,7 @@ git checkout v0.2.0    # the version you are updating to
 cargo run --release
 ```
 
-Your settings, wallet and markets are in the `data` folder and are kept. If you run it as a service, rebuild
+Your settings, wallet, markets and reward-zone switches (`zone.json`) are in the `data` folder (by default) and are kept. If you run it as a service, rebuild
 with `cargo build --release` and restart the service instead of `cargo run`.
 
 ## First run
