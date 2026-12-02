@@ -17,7 +17,10 @@
       {% if farming %}<span class="mi"><span class="tag accent">farming</span></span>{% endif %}
     </div>
   </div>
-  <a class="btn" href="{{ url }}" target="_blank" rel="noopener noreferrer"><svg class="i sm"><use href="#i-ext"/></svg>Polymarket</a>
+  <div class="btn-row">
+    <a class="btn" href="{{ url }}" target="_blank" rel="noopener noreferrer"><svg class="i sm"><use href="#i-ext"/></svg>Polymarket</a>
+    <button type="button" class="btn square copy" data-copy="{{ url }}" title="Copy Polymarket link" aria-label="Copy Polymarket link"><svg class="i sm"><use href="#i-copy"/></svg></button>
+  </div>
 </header>
 
 <div class="grid main-side" id="mv"

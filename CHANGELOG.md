@@ -7,6 +7,14 @@ anything may change between releases.
 
 ## [Unreleased]
 
+### Added
+
+- **Search box in the top strip.** Paste or type a Polymarket link or market slug, a friend's dashboard link (only its
+  market is kept, and it opens on your own dashboard), or plain words to search markets. Paste opens a link at once;
+  other text waits for Enter. What you type is sent in the request body, so it never lands in the address bar, and a
+  wallet key is never pasted or sent. Settings has no search box. Market pages and Markets rows get a "Copy
+  Polymarket link" button, and the Alerts bell is now an icon.
+
 ### Fixed
 
 - **Prices show the way Polymarket shows them, never cut short.** Prices were cut to one decimal, so on markets that

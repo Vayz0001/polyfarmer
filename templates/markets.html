@@ -7,7 +7,8 @@
     <div class="sub">Each leg is a resting BUY the engine keeps pegged below the best bid.</div>
   </div>
   <div class="actions">
-    <form class="url-form" action="/markets/resolve" method="get">
+    <form class="url-form" action="/markets/resolve" method="post">
+      <input type="hidden" name="csrf" value="{{ shell.csrf }}" />
       <input class="input" type="text" name="url" placeholder="Paste a Polymarket URL…" required />
       <button class="btn" type="submit">Open link</button>
     </form>

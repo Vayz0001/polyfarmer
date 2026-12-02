@@ -1049,6 +1049,157 @@
     if (sel.value === "custom") { var n = $(".exp-custom input", f); if (n) n.focus(); }
   });
 
+  // ── top-strip market box ────────────────────────────────────────────────
+  // The server decides what the text opens (/markets/resolve); this only
+  // previews it, with no request per keystroke. Mirrors read_pasted in
+  // src/web/markets.rs closely enough for a hint.
+  var SLUG_RE = /^[A-Za-z0-9_-]{1,200}$/;
+  var SECRET_NOTE = "That looks like a key or secret, so it wasn’t pasted.";
+  // A wallet key, as looks_secret on the server sees it (also with control
+  // characters removed, so a tab- or newline-split key counts): never shown,
+  // pasted or sent.
+  function looksSecret(t) {
+    var isKey = function (s) { return /[0-9a-fA-F]{64}/.test(s) || s.indexOf("PRIVATE KEY") >= 0; };
+    return isKey(t) || isKey(t.replace(/[\u0000-\u001f\u007f-\u009f]/g, ""));
+  }
+  function isHyphenSlug(t) { return SLUG_RE.test(t) && t.indexOf("-") >= 0; }
+  // An http(s) URL, or a scheme-less polymarket.com one; else null.
+  function webUrl(t) {
+    var abs = /^https?:/i.test(t) ? t : /^(www\.)?polymarket\.com([\/?#:]|$)/i.test(t) ? "https://" + t : "";
+    if (!abs) return null;
+    try { var u = new URL(abs); return /^https?:$/.test(u.protocol) && u.hostname ? u : null; } catch (e) { return null; }
+  }
+  function knownTitle(slug) {
+    var a = $$("a[href][title]").filter(function (el) { return el.getAttribute("href") === "/markets/view?slug=" + slug; })[0];
+    return a ? a.getAttribute("title") : "";
+  }
+  function readBox(text) {
+    var t = text.trim();
+    if (!t) return null;
+    if (looksSecret(t)) return { secret: true };
+    var u = webUrl(t);
+    if (u && /^\/markets\/view\/?$/.test(u.pathname)) {
+      var s = u.searchParams.get("slug") || "";
+      return SLUG_RE.test(s) ? { slug: s, friend: u.host !== location.host } : null;
+    }
+    if (u) {
+      var segs = u.pathname.split("/").filter(Boolean), last = segs[segs.length - 1] || "";
+      return /^(www\.)?polymarket\.com$/.test(u.hostname) && SLUG_RE.test(last) ? { slug: last } : null;
+    }
+    // A bare slug needs a hyphen (as on the server): "bitcoin" is a search.
+    if (isHyphenSlug(t)) return { slug: t };
+    if (/\s/.test(t) || !/^[A-Za-z][A-Za-z0-9+.-]*:|[\/.]/.test(t)) return { words: t };
+    return null;
+  }
+  // One hint row from text and <b> parts, built as DOM (never as HTML).
+  function hintRow(parts, enter) {
+    var row = document.createElement("div"), label = document.createElement("span");
+    row.className = enter ? "row go" : "row";
+    parts.forEach(function (p) {
+      if (typeof p === "string") { label.appendChild(document.createTextNode(p)); return; }
+      var b = document.createElement("b"); b.textContent = p.b; label.appendChild(b);
+    });
+    row.appendChild(label);
+    if (enter) { var key = document.createElement("span"); key.className = "key"; key.textContent = "Enter"; row.appendChild(key); }
+    return row;
+  }
+  function initSearch() {
+    var form = $("#pf-search"); if (!form) return;
+    var box = $("#pf-search-q", form), hint = $("#pf-search-hint", form), paste = $("#pf-search-paste", form);
+    function show(row) { hint.textContent = ""; if (row) hint.appendChild(row); hint.hidden = !row; }
+    function refuseSecret() { box.value = ""; box.focus(); show(hintRow([SECRET_NOTE], false)); }
+    function go() {
+      if (looksSecret(box.value)) return refuseSecret();
+      if (box.value.trim()) form.submit();
+    }
+    function preview() {
+      var r = readBox(box.value);
+      if (!r) return show(null);
+      if (r.secret) return show(hintRow([SECRET_NOTE], false));
+      if (r.words) return show(hintRow(["Search markets for “", { b: r.words }, "”"], true));
+      var title = knownTitle(r.slug);
+      var parts = title ? ["Open ", { b: title }] : ["Open market ", { b: r.slug }];
+      if (r.friend) parts.push(" · from a friend’s link");
+      show(hintRow(parts, true));
+    }
+    function pasteHint() { box.focus(); show(hintRow(["Press Ctrl+V (long-press on touch) to paste"], false)); }
+    box.addEventListener("input", preview);
+    box.addEventListener("focus", preview);
+    box.addEventListener("blur", function () { show(null); });
+    box.addEventListener("keydown", function (e) { if (e.key === "Escape") { show(null); box.blur(); } });
+    // A typed key is caught before it reaches the URL bar or history.
+    form.addEventListener("submit", function (e) { if (looksSecret(box.value)) { e.preventDefault(); refuseSecret(); } });
+    // Ctrl+V of a key (the plain-http path) never lands in the box.
+    box.addEventListener("paste", function (e) {
+      var t = e.clipboardData ? e.clipboardData.getData("text") : "";
+      if (looksSecret(t)) { e.preventDefault(); refuseSecret(); }
+    });
+    // mousedown, not click: the box would lose focus (and the hint) first.
+    hint.addEventListener("mousedown", function (e) { e.preventDefault(); if (e.target.closest(".row.go")) go(); });
+    paste.addEventListener("click", function () {
+      // Only on https or localhost; elsewhere, or if refused, the user pastes by hand.
+      if (!(navigator.clipboard && navigator.clipboard.readText)) return pasteHint();
+      navigator.clipboard.readText().then(function (text) {
+        var t = text.trim();
+        if (!t) return pasteHint();
+        if (looksSecret(t)) return refuseSecret();
+        box.value = t;
+        // Only a link or slug opens at once; other text waits for Enter.
+        if (webUrl(t) || isHyphenSlug(t)) return go();
+        box.focus(); preview();
+      }).catch(pasteHint);
+    });
+    document.addEventListener("keydown", function (e) {
+      if (e.key !== "/" || e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return;
+      var modal = $("#pf-modal");
+      if ((modal && !modal.hidden) || drawerIsOpen()) return;
+      var t = e.target;
+      if (t.closest && t.closest("input, textarea, select, [contenteditable]:not([contenteditable=false])")) return;
+      e.preventDefault();
+      box.focus();
+    });
+  }
+
+  // ── copy a Polymarket link ──────────────────────────────────────────────
+  function copyNote(btn, note) {
+    btn.setAttribute("data-note", note);
+    clearTimeout(btn._copyTimer);
+    btn._copyTimer = setTimeout(function () { btn.removeAttribute("data-note"); btn.classList.remove("copied"); $("use", btn).setAttribute("href", "#i-copy"); }, 1500);
+  }
+  // Plain http is not a secure context: no navigator.clipboard there.
+  function copyByCommand(text) {
+    var ta = document.createElement("textarea");
+    ta.value = text; ta.setAttribute("readonly", ""); ta.style.position = "fixed"; ta.style.opacity = "0";
+    document.body.appendChild(ta); ta.select();
+    var ok = false;
+    try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+    ta.remove();
+    return ok;
+  }
+  // Last resort: show the link selected, for Ctrl+C.
+  function copyByHand(btn, text) {
+    var old = $(".copy-fallback"); if (old) old.remove();
+    var box = document.createElement("div");
+    box.className = "copy-fallback";
+    box.innerHTML = "Press Ctrl+C<input class=\"input\" readonly />";
+    var input = $("input", box); input.value = text;
+    var r = btn.getBoundingClientRect();
+    box.style.left = Math.max(8, Math.min(r.left + scrollX, innerWidth - 336)) + "px";
+    box.style.top = r.bottom + scrollY + 6 + "px";
+    document.body.appendChild(box);
+    input.addEventListener("blur", function () { box.remove(); });
+    input.focus(); input.select();
+  }
+  function copied(btn) { btn.classList.add("copied"); $("use", btn).setAttribute("href", "#i-check"); copyNote(btn, "Copied"); }
+  document.addEventListener("click", function (e) {
+    var btn = e.target.closest && e.target.closest("button[data-copy]"); if (!btn) return;
+    var text = btn.getAttribute("data-copy");
+    var fallback = function () { if (copyByCommand(text)) copied(btn); else copyByHand(btn, text); };
+    if (navigator.clipboard && navigator.clipboard.writeText && window.isSecureContext) {
+      navigator.clipboard.writeText(text).then(function () { copied(btn); }, fallback);
+    } else fallback();
+  });
+
   // ── boot ────────────────────────────────────────────────────────────────
   function boot() {
     syncPrefSegs();
@@ -1060,6 +1211,7 @@
     initStreams();
     syncExpiry();
     initPicker();
+    initSearch();
     startedToast();
     PF.relTime();
     PF.localTimes();

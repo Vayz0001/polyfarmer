@@ -57,7 +57,7 @@ pub fn router(state: WebState) -> Router {
         .route("/markets/view/position", get(markets::view_position))
         .route("/markets/view/preview", post(markets::view_preview))
         .route("/markets/start", post(markets::start_farming))
-        .route("/markets/resolve", get(markets::resolve_url))
+        .route("/markets/resolve", get(markets::resolve_url).post(markets::resolve_post))
         .route("/markets/{id}/edit", get(markets::edit_form).post(markets::edit_submit))
         .route("/markets/{id}/remove", post(markets::remove_market))
         .route("/markets/{id}/pause", post(markets::pause_market))

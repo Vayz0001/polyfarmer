@@ -4,7 +4,8 @@
 <a class="crumb" href="/markets"><svg class="i sm"><use href="#i-back"/></svg>Markets</a>
 <div class="stack" style="max-width:640px">
   <div class="alert err"><svg class="i"><use href="#i-warn"/></svg>{{ message }}</div>
-  <form class="url-form" action="/markets/resolve" method="get">
+  <form class="url-form" action="/markets/resolve" method="post">
+    <input type="hidden" name="csrf" value="{{ shell.csrf }}" />
     <input class="input" type="text" name="url" placeholder="Paste a Polymarket URL…" aria-label="Polymarket market or event link" required />
     <button class="btn" type="submit">Open link</button>
   </form>

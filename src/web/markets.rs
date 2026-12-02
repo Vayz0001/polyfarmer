@@ -120,6 +120,100 @@ fn sanitize_market_url(raw: &str) -> Result<String, String> {
     Ok(path_only.to_string())
 }
 
+/// What text pasted or typed into a market box asks for.
+#[derive(Debug, PartialEq)]
+enum Pasted {
+    /// A market view on a polyfarmer dashboard (ours or a friend's): only the
+    /// validated slug is kept, so opening it never leaves this dashboard.
+    DashboardSlug(String),
+    /// A Polymarket link or bare slug, cleaned by [`sanitize_market_url`].
+    PolymarketUrl(String),
+    /// Plain words for the market search.
+    Search(String),
+}
+
+/// The message for refused secret-shaped text. It never repeats the text.
+const SECRET_REFUSED: &str = "That looks like a key or secret, so it wasn't pasted.";
+
+/// Read a market box's text: a dashboard market link, plain words (with a space,
+/// or one word that is neither a slug nor link-shaped), else a Polymarket link.
+/// A bare slug needs a hyphen: Polymarket slugs always have one, so a lone
+/// word such as "bitcoin" is a search, not a slug. Secret-shaped text is
+/// refused first, so it never reaches a redirect, a search or Polymarket.
+fn read_pasted(raw: &str) -> Result<Pasted, String> {
+    if looks_secret(raw) {
+        return Err(SECRET_REFUSED.into());
+    }
+    let cleaned: String = raw.chars().filter(|&c| !c.is_control()).collect();
+    let text = cleaned.trim();
+    if let Some(slug) = dashboard_view_slug(text) {
+        return slug.map(Pasted::DashboardSlug);
+    }
+    // A web link may carry spaces in its query or fragment, so it is a link
+    // before the "a space means words" rule applies.
+    let web_link = is_polymarket_host(text)
+        || split_scheme(text).is_some_and(|(scheme, _)| ALLOWED_URL_SCHEMES.contains(&scheme.as_str()));
+    let bare_slug = gamma_resolve::valid_slug(text) && text.contains('-');
+    let link_shaped = web_link
+        || (!text.contains(char::is_whitespace)
+            && (bare_slug || split_scheme(text).is_some() || text.contains(['/', '.'])));
+    if !text.is_empty() && !link_shaped {
+        return Ok(Pasted::Search(text.to_string()));
+    }
+    sanitize_market_url(text).map(Pasted::PolymarketUrl)
+}
+
+/// Scheme-less text starting with the Polymarket host (`polymarket.com/…`).
+fn is_polymarket_host(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    ["polymarket.com", "www.polymarket.com"].iter().any(|host| {
+        lower.strip_prefix(host).is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#', ':']))
+    })
+}
+
+/// Whether text holds a wallet key: a run of 64+ hex digits (with or without
+/// `0x`) or a PEM private key. Checked as given and with control characters
+/// removed, so a key split by a tab or newline is still caught.
+fn looks_secret(raw: &str) -> bool {
+    let is_key = |text: &str| {
+        text.split(|c: char| !c.is_ascii_hexdigit()).any(|run| run.len() >= 64) || text.contains("PRIVATE KEY")
+    };
+    let cleaned: String = raw.chars().filter(|&c| !c.is_control()).collect();
+    is_key(raw) || is_key(&cleaned)
+}
+
+/// The market slug of a dashboard link (`http(s)://<any host>/markets/view?slug=…`),
+/// or `None` when the text is not such a link. The host is ignored on purpose:
+/// only the slug is used, and it must pass [`gamma_resolve::valid_slug`].
+fn dashboard_view_slug(text: &str) -> Option<Result<String, String>> {
+    let url = reqwest::Url::parse(text).ok()?;
+    let is_view = matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some_and(|h| !h.is_empty())
+        && matches!(url.path(), "/markets/view" | "/markets/view/");
+    if !is_view {
+        return None;
+    }
+    let slug = url.query_pairs().find(|(k, _)| k == "slug").map(|(_, v)| v.into_owned()).unwrap_or_default();
+    Some(if gamma_resolve::valid_slug(&slug) {
+        Ok(slug)
+    } else {
+        Err("This dashboard link doesn't name a valid market.".into())
+    })
+}
+
+/// `/markets/browse` searching for `words` (cut like the browse page cuts them),
+/// percent-encoded so the words stay one query value.
+fn browse_search_path(words: &str) -> String {
+    let q: String = input::search_text(words)
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => char::from(b).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect();
+    format!("/markets/browse?q={q}")
+}
+
 /// Splits a leading URI scheme off `input` per RFC 3986
 /// (`^[a-zA-Z][a-zA-Z0-9+.-]*:`), returning `(scheme_lowercased, rest)`.
 /// A dotted head (e.g. `polymarket.com:443`) is a host:port, not a scheme,
@@ -1609,7 +1703,22 @@ fn to_browse_row(m: markets_browse::RewardsMultiMarket, tracked: &[String]) -> B
 pub struct ResolveUrlParams {
     #[serde(default)]
     pub url: String,
+    /// A fixed notice to show instead of resolving; see [`KEY_REFUSED_PAGE`].
+    pub notice: Option<String>,
 }
+
+/// The market boxes' form (POST, so typed text never travels in a URL).
+#[derive(Deserialize)]
+pub struct ResolveForm {
+    #[serde(default)]
+    pub csrf: String,
+    #[serde(default)]
+    pub url: String,
+}
+
+/// Where a refused key is sent: a clean URL that names the notice by a code,
+/// never the text, so the key stays out of the address bar and history.
+const KEY_REFUSED_PAGE: &str = "/markets/resolve?notice=key";
 
 pub struct PickerCandidate {
     pub market_slug: String,
@@ -1630,13 +1739,38 @@ struct MarketPickerTemplate {
     rewarded: usize,
 }
 
-/// GET /markets/resolve?url= — paste-a-URL entry point. A market URL (or an
-/// event with one tradeable market) goes straight to the view; an event with
-/// several candidates shows a picker instead of guessing.
+/// GET /markets/resolve?url= — the paste-a-URL entry point kept for old links
+/// and bookmarks; the market boxes POST to [`resolve_post`]. `?notice=key` is
+/// the clean page a refused key lands on.
 pub async fn resolve_url(session: Session, Query(p): Query<ResolveUrlParams>) -> Response {
-    let url = match sanitize_market_url(&p.url) {
-        Ok(u) => u,
-        Err(msg) => return view_error(&session, &msg).await,
+    if p.notice.as_deref() == Some("key") && p.url.is_empty() {
+        return view_error(&session, SECRET_REFUSED).await;
+    }
+    resolve_text(&session, &p.url).await
+}
+
+/// POST /markets/resolve — what a market box sends. Answers with a 303 to the
+/// clean destination (or the picker / error view), never echoing the text.
+pub async fn resolve_post(session: Session, Form(form): Form<ResolveForm>) -> Response {
+    if !verify_csrf(&session, &form.csrf).await {
+        return view_error(&session, "Invalid session — reload the page.").await;
+    }
+    resolve_text(&session, &form.url).await
+}
+
+/// Open what a market box holds. A market URL (or an event with one tradeable
+/// market) goes straight to the view; an event with several candidates shows a
+/// picker instead of guessing. A dashboard market link (a friend's too) opens
+/// that slug here; plain words search the markets; a key goes to a clean page.
+async fn resolve_text(session: &Session, text: &str) -> Response {
+    if looks_secret(text) {
+        return Redirect::to(KEY_REFUSED_PAGE).into_response();
+    }
+    let url = match read_pasted(text) {
+        Ok(Pasted::PolymarketUrl(u)) => u,
+        Ok(Pasted::DashboardSlug(slug)) => return Redirect::to(&format!("/markets/view?slug={slug}")).into_response(),
+        Ok(Pasted::Search(words)) => return Redirect::to(&browse_search_path(&words)).into_response(),
+        Err(msg) => return view_error(session, &msg).await,
     };
     match tokio::time::timeout(NETWORK_TIMEOUT, gamma_resolve::resolve_url(&url)).await {
         Ok(Ok(gamma_resolve::Resolved::Single(mr))) => {
@@ -1657,11 +1791,11 @@ pub async fn resolve_url(session: Session, Query(p): Query<ResolveUrlParams>) ->
                 })
                 .collect();
             let rewarded = candidates.iter().filter(|c| c.has_rewards).count();
-            render(&MarketPickerTemplate { shell: shell(&session, "markets").await, candidates, rewarded })
+            render(&MarketPickerTemplate { shell: shell(session, "markets").await, candidates, rewarded })
                 .into_response()
         }
-        Ok(Err(e)) => view_error(&session, &format!("Could not resolve this URL: {e}")).await,
-        Err(_) => view_error(&session, "Request to Polymarket timed out — try again.").await,
+        Ok(Err(e)) => view_error(session, &format!("Could not resolve this URL: {e}")).await,
+        Err(_) => view_error(session, "Request to Polymarket timed out — try again.").await,
     }
 }
 
@@ -3068,6 +3202,103 @@ mod tests {
         // Scheme-less with trailing slash is normalised.
         let with_slash = sanitize_market_url("polymarket.com/event/x/").unwrap();
         assert_eq!(with_slash, "https://polymarket.com/event/x/");
+    }
+
+    #[test]
+    fn pasted_text_is_read_as_a_dashboard_market_a_polymarket_link_or_words() {
+        let dash = |s: &str| Ok(Pasted::DashboardSlug(s.to_string()));
+        assert_eq!(read_pasted("http://friends-box:8080/markets/view?slug=will-x"), dash("will-x"));
+        assert_eq!(read_pasted("HTTPS://FRIEND.example:1/markets/view/?a=1&slug=will-x#b"), dash("will-x"));
+        assert!(read_pasted("http://friends-box/markets/view?slug=%3Cb%3E").is_err());
+        assert!(read_pasted("http://friends-box/markets/view").is_err());
+
+        // Polymarket links and bare slugs read exactly as the sanitizer reads them.
+        for link in [
+            "https://polymarket.com/event/2024-elections/donald-trump",
+            "polymarket.com/event/some-market?tid=1",
+            " lol-blg-gen-2026-11-14 ",
+            "//evil.com/markets/view?slug=x",
+            "https://polymarket.com/sports/nba/nba-chi-min-2026-11-14",
+        ] {
+            assert_eq!(read_pasted(link), sanitize_market_url(link).map(Pasted::PolymarketUrl), "{link}");
+        }
+        assert!(read_pasted("javascript:alert(1)").is_err());
+
+        assert_eq!(read_pasted(" fed  rates\u{7} "), Ok(Pasted::Search("fed  rates".into())));
+        assert_eq!(read_pasted("bitcoin?"), Ok(Pasted::Search("bitcoin?".into())));
+        assert!(read_pasted(" \n ").is_err());
+    }
+
+    #[test]
+    fn a_single_word_without_a_hyphen_searches_and_a_hyphenated_one_is_a_slug() {
+        assert_eq!(read_pasted("bitcoin"), Ok(Pasted::Search("bitcoin".into())));
+        assert_eq!(read_pasted(" Trump "), Ok(Pasted::Search("Trump".into())));
+        assert_eq!(read_pasted("le_pen"), Ok(Pasted::Search("le_pen".into())));
+        assert_eq!(
+            read_pasted("will-x-happen"),
+            Ok(Pasted::PolymarketUrl("https://polymarket.com/event/will-x-happen".into()))
+        );
+        assert_eq!(
+            read_pasted("http://friends-box:8080/markets/view?slug=bitcoin"),
+            Ok(Pasted::DashboardSlug("bitcoin".into()))
+        );
+    }
+
+    #[test]
+    fn a_polymarket_link_with_spaces_after_its_path_still_resolves() {
+        let url = |s: &str| Ok(Pasted::PolymarketUrl(s.to_string()));
+        assert_eq!(
+            read_pasted("https://polymarket.com/event/will-x?ref=a b"),
+            url("https://polymarket.com/event/will-x")
+        );
+        assert_eq!(read_pasted("polymarket.com/event/will-x#a b"), url("https://polymarket.com/event/will-x"));
+        assert_eq!(read_pasted("WWW.Polymarket.com/event/will-x?a b"), url("https://WWW.Polymarket.com/event/will-x"));
+        // Words that only look like they start with a scheme stay words.
+        assert_eq!(read_pasted("trump: will he win"), Ok(Pasted::Search("trump: will he win".into())));
+        assert_eq!(read_pasted("fed rates"), Ok(Pasted::Search("fed rates".into())));
+    }
+
+    #[test]
+    fn secret_shaped_text_is_refused_and_ordinary_text_is_not() {
+        let refused = Err("That looks like a key or secret, so it wasn't pasted.".to_string());
+        let hex64 = "9f".repeat(32);
+        for secret in [
+            format!("0x{hex64}"),
+            hex64.clone(),
+            format!("key: 0X{} done", hex64.to_uppercase()),
+            format!("https://polymarket.com/event/{hex64}"),
+            format!("http://friends-box/markets/view?slug={hex64}"),
+            format!("-----BEGIN {} KEY-----", "PRIVATE"),
+            // A key split by a tab or a newline is still one key.
+            format!("0x{}\t{}", &hex64[..32], &hex64[32..]),
+            format!("{}\n{}", &hex64[..40], &hex64[40..]),
+        ] {
+            assert_eq!(read_pasted(&secret), refused, "{secret}");
+        }
+        let not_secret = [
+            "will-x-happen",
+            "will-the-fed-cut-rates-at-the-december-2026-meeting",
+            "https://polymarket.com/event/bitcoinabovehundredthousandbyjune2027",
+            "http://100.64.1.2:18080/markets/view?slug=will-x-happen",
+            &"9f".repeat(19),
+            "what will the fed do next year in rates",
+            "Will the fed cut rates in december after the jobs report data",
+            &["apple"; 13].join(" "),
+        ];
+        for text in not_secret {
+            assert_ne!(read_pasted(text), refused, "{text}");
+        }
+        // Only keys are refused: seed-like words, long tokens and addresses search.
+        let address = format!("0x{}", "9f".repeat(20));
+        for words in [["apple"; 12].join(" "), ["zebra"; 24].join(" "), "Zq7".repeat(14), address] {
+            assert_eq!(read_pasted(&words), Ok(Pasted::Search(words.clone())), "{words}");
+        }
+    }
+
+    #[test]
+    fn search_redirect_escapes_the_query() {
+        assert_eq!(browse_search_path("a b&c=d/é"), "/markets/browse?q=a%20b%26c%3Dd%2F%C3%A9");
+        assert_eq!(browse_search_path("x".repeat(500).as_str()).len(), "/markets/browse?q=".len() + 200);
     }
 
     #[test]
