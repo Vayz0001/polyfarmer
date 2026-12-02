@@ -442,7 +442,8 @@ impl Captured {
     pub(crate) fn install(&self) -> tracing::subscriber::DefaultGuard {
         static FALLBACK: Once = Once::new();
         FALLBACK.call_once(|| {
-            tracing::subscriber::set_global_default(tracing_subscriber::registry().with(SilentFallback)).unwrap();
+            // An existing global logger is registered for good too, which is all the fallback is for.
+            let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry().with(SilentFallback));
         });
 
         let writer = self.clone();
