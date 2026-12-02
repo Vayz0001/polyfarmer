@@ -775,7 +775,12 @@ mod tests {
 
     async fn position_reward_html(state: &WebState, entry: UserRewardsEarningResponse) -> String {
         let cid = entry.condition_id.to_string();
-        state.caches.reward_markets.put(&today_key(), Arc::new(vec![entry]));
+        let entries = Arc::new(vec![entry]);
+        let today = Utc::now().date_naive();
+        // The handlers can run on either side of midnight UTC.
+        for day in [today, today.succ_opt().unwrap()] {
+            state.caches.reward_markets.put(&day.to_string(), Arc::clone(&entries));
+        }
         let session = Session::new(None, Arc::new(state.sessions.clone()), None);
         // Keep the current-thread test from yielding to the Gamma cache refresh.
         tokio::task::unconstrained(async {
