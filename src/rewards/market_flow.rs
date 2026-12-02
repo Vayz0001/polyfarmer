@@ -19,10 +19,12 @@ use serde::Deserialize;
 
 const DATA_API: &str = "https://data-api.polymarket.com/v2";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
-/// A page of 10–20 rows is a few KB; anything far bigger is not what we asked for.
+/// A page of a few dozen rows is a few KB; anything far bigger is not what we asked for.
 const MAX_BODY_BYTES: usize = 1 << 20;
 /// Longest display name we show, in characters.
 const NAME_MAX_CHARS: usize = 24;
+/// The NegRiskAdapter sends converted-away No shares here; it is a burn address, not a holder.
+const NO_TOKEN_BURN_ADDRESS: &str = "0xa5ef39c3d3e10d0b270233af41cac69796b12966";
 
 /// Holders shown per outcome.
 pub const HOLDERS_PER_OUTCOME: u32 = 10;
@@ -174,9 +176,12 @@ pub async fn top_holders(condition_id: &str) -> Result<Vec<OutcomeHolders>> {
     if !valid_condition_id(condition_id) {
         return Err(eyre!("not a market id"));
     }
-    let page: Page<RawTokenHolders> =
-        get_json("holders", &[("condition", condition_id.to_string()), ("limit", HOLDERS_PER_OUTCOME.to_string())])
-            .await?;
+    // Leave room for the burn wallet without reducing the displayed count.
+    let page: Page<RawTokenHolders> = get_json(
+        "holders",
+        &[("condition", condition_id.to_string()), ("limit", (HOLDERS_PER_OUTCOME + 1).to_string())],
+    )
+    .await?;
     Ok(holders_from(page))
 }
 
@@ -191,10 +196,16 @@ fn holders_from(page: Page<RawTokenHolders>) -> Vec<OutcomeHolders> {
             .holders
             .into_iter()
             .filter(|h| h.outcome_index as usize == index && h.amount > Decimal::ZERO)
-            .map(|h| Holder {
-                name: display_name(&h.name, &h.pseudonym, h.display_username_public, &h.proxy_wallet),
-                wallet: clean_wallet(&h.proxy_wallet),
-                shares: h.amount,
+            .filter_map(|h| {
+                let wallet = clean_wallet(&h.proxy_wallet);
+                if wallet == NO_TOKEN_BURN_ADDRESS {
+                    return None;
+                }
+                Some(Holder {
+                    name: display_name(&h.name, &h.pseudonym, h.display_username_public, &h.proxy_wallet),
+                    wallet,
+                    shares: h.amount,
+                })
             })
             .collect();
         holders.sort_by_key(|h| std::cmp::Reverse(h.shares));
