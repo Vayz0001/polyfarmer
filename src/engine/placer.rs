@@ -672,7 +672,7 @@ pub fn free_if_cancelling(s: &mut AppState, config_id: &str, order_id: &str) -> 
 /// that landed while the feed or the heartbeat was down (`run_place`).
 /// The leg goes back to Idle only once the cancel is confirmed. If it can't be
 /// confirmed the leg stays Cancelling and the timer retries it
-/// ([`confirm_stuck_cancel`]); freeing it anyway would let the quoter forget an
+/// ([`retry_stuck_cancel`]); freeing it anyway would let the quoter forget an
 /// order that may still be resting while the leg shows as paused. An order
 /// found filled stops the leg instead ([`pause_for_fill`]).
 pub async fn cancel_deactivated<A: OrderApi>(
@@ -713,18 +713,17 @@ pub fn claim_stuck_cancels(s: &mut AppState) -> Vec<(String, String)> {
 /// confirmation could leave the old order resting beside a new one. An order
 /// found filled stops the leg instead ([`pause_for_fill`]), with no "Cancel
 /// confirmed": the leg can't quote again until it is resumed.
-/// Returns whether the order is confirmed gone.
-pub async fn confirm_stuck_cancel<A: OrderApi>(
+pub async fn retry_stuck_cancel<A: OrderApi>(
     api: &A,
     state: &RwLock<AppState>,
     alerter: &Alerter,
     config_id: &str,
     order_id: &str,
-) -> bool {
+) -> StuckCancel {
     let fate = confirmed_gone(api, order_id).await;
     if fate == Fate::Filled {
         pause_for_fill(state, alerter, config_id, order_id).await;
-        return true;
+        return StuckCancel::Settled;
     }
     let gone = fate == Fate::Gone;
     let mut s = state.write().await;
@@ -750,17 +749,17 @@ The leg can quote again.",
                 label.unwrap_or_default()
             ));
         }
-        return true;
+        return if freed { StuckCancel::Freed } else { StuckCancel::Settled };
     }
     let still = matches!(s.order_status.get(config_id),
         Some(OrderStatus::Cancelling { order_id: o, .. }) if o == order_id);
     if !still {
-        return false; // resolved elsewhere (reconnect, removal) meanwhile
+        return StuckCancel::Unconfirmed; // resolved elsewhere (reconnect, removal) meanwhile
     }
     if s.heartbeat_paused {
         // Polymarket is unreachable and the user already has the heartbeat
         // alert: keep retrying, but don't count tries or add an alert per leg.
-        return false;
+        return StuckCancel::Unconfirmed;
     }
     let tries = match s.cancel_failures.get_mut(config_id) {
         Some((o, n)) if o == order_id => {
@@ -782,7 +781,31 @@ The leg can quote again.",
             label.unwrap_or_default()
         ));
     }
-    false
+    StuckCancel::Unconfirmed
+}
+
+/// What a retry of a stuck cancel ([`retry_stuck_cancel`]) found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StuckCancel {
+    /// Confirmed gone, and the retry freed the leg (Idle): it may quote again.
+    Freed,
+    /// Off the book, but no leg freed to quote: filled (the leg is paused),
+    /// or the leg had already moved on.
+    Settled,
+    /// Not confirmed: a leg still cancelling it stays Cancelling.
+    Unconfirmed,
+}
+
+/// [`retry_stuck_cancel`], as whether the order is confirmed off the book.
+#[cfg(test)]
+pub async fn confirm_stuck_cancel<A: OrderApi>(
+    api: &A,
+    state: &RwLock<AppState>,
+    alerter: &Alerter,
+    config_id: &str,
+    order_id: &str,
+) -> bool {
+    retry_stuck_cancel(api, state, alerter, config_id, order_id).await != StuckCancel::Unconfirmed
 }
 
 /// Cancel an order placed after its leg `config_id` moved on (the "orphan" of
@@ -1200,7 +1223,7 @@ pub async fn run_place<A: OrderApi>(
             // meanwhile, and their sweep takes our orders down: nothing can
             // check this one now (no book, or Polymarket unreachable). Either
             // way it comes down. Only a confirmed cancel frees the leg; until
-            // then the timer retries it (`confirm_stuck_cancel`).
+            // then the timer retries it (`retry_stuck_cancel`).
             let called_off = s.cancel_on_landing.remove(&config_id);
             let feed_lost = s.feed_down || s.heartbeat_paused;
             let pull = called_off || feed_lost || filled_first;
@@ -2933,6 +2956,31 @@ mod tests {
         assert_eq!((s.order_status.get("a"), s.configs[0].paused), (Some(&OrderStatus::Idle), false));
         drop(s);
         assert!(!alerts(&e).contains("Order filled"));
+    }
+
+    /// A stuck cancel's retry says it freed the leg (the engine is nudged)
+    /// only when it did: not when the order filled (the leg is paused), when
+    /// it is still open, or when the leg had already moved on to a newer order.
+    #[tokio::test]
+    async fn a_stuck_cancel_retry_reports_freed_only_when_it_frees_the_leg() {
+        let retry = |setup: fn(&mut AppState, &Fake)| async move {
+            let e = env(vec![leg("a", dec!(0.01))]);
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            cancelling(&mut *e.state.write().await, "a", "ord1", 31);
+            setup(&mut *e.state.write().await, &api);
+            retry_stuck_cancel(&*api, &e.state, &e.alerter, "a", "ord1").await
+        };
+        assert_eq!(retry(|_, _| {}).await, StuckCancel::Freed, "gone");
+        assert_eq!(retry(|_, api| api.fill("ord1")).await, StuckCancel::Settled, "filled");
+        assert_eq!(
+            retry(|_, api| api.verify.lock().unwrap().push_back(Ok(false))).await,
+            StuckCancel::Unconfirmed,
+            "still open"
+        );
+        let moved_on = |s: &mut AppState, _: &Fake| {
+            s.order_status.insert("a".into(), OrderStatus::Live { order_id: "ord2".into(), price: dec!(0.5) });
+        };
+        assert_eq!(retry(moved_on).await, StuckCancel::Settled, "gone, the leg holds a newer order");
     }
 
     #[tokio::test]

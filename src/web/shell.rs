@@ -53,6 +53,9 @@ pub struct EngineStatus {
     pub ws_tone: &'static str,
     pub hb_label: String,
     pub hb_tone: &'static str,
+    /// The last heartbeat's round trip ("48 ms"), or "—".
+    pub ping_label: String,
+    pub ping_tone: &'static str,
     pub live_orders: usize,
     pub markets: usize,
     pub paused_legs: usize,
@@ -62,6 +65,28 @@ pub struct EngineStatus {
 const WS_QUIET_AFTER: Duration = Duration::from_secs(30);
 /// Heartbeats run every 5s; flag one that's overdue.
 const HEARTBEAT_LATE_AFTER: Duration = Duration::from_secs(15);
+/// The API ping is hidden once the last answered heartbeat is two beats
+/// (5s each) old: a failed heartbeat doesn't touch it.
+const PING_STALE_AFTER: Duration = Duration::from_secs(10);
+/// API ping: good below the first, bad above the second.
+const PING_LIMITS: (Duration, Duration) = (Duration::from_millis(100), Duration::from_millis(300));
+
+/// A measured latency as the strip shows it, with its dot tone: "—" when
+/// unknown; whole milliseconds below ten seconds, whole seconds from there.
+/// The tone is decided on the exact value.
+fn latency_display(latency: Option<Duration>, (warn_from, bad_above): (Duration, Duration)) -> (String, &'static str) {
+    let Some(latency) = latency else { return ("—".to_string(), "idle") };
+    let ms = latency.as_millis();
+    let label = if ms < 10_000 { format!("{ms} ms") } else { format!("{} s", ms / 1000) };
+    let tone = if latency < warn_from {
+        "ok"
+    } else if latency <= bad_above {
+        "warn"
+    } else {
+        "err"
+    };
+    (label, tone)
+}
 
 pub async fn engine_status(state: &WebState) -> EngineStatus {
     let s = state.engine.read().await;
@@ -97,6 +122,9 @@ pub async fn engine_status(state: &WebState) -> EngineStatus {
             None => ("Waiting".to_string(), "warn"),
         }
     };
+    let ping_current =
+        running && !s.heartbeat_paused && s.last_heartbeat_ok.is_some_and(|t| t.elapsed() < PING_STALE_AFTER);
+    let (ping_label, ping_tone) = latency_display(s.api_ping.filter(|_| ping_current), PING_LIMITS);
     let live_orders = s.order_status.values().filter(|st| matches!(st, OrderStatus::Live { .. })).count();
     let markets = {
         let mut cids: Vec<&str> = s.configs.iter().map(|c| c.condition_id.as_str()).collect();
@@ -113,6 +141,8 @@ pub async fn engine_status(state: &WebState) -> EngineStatus {
         ws_tone,
         hb_label,
         hb_tone,
+        ping_label,
+        ping_tone,
         live_orders,
         markets,
         paused_legs,
@@ -153,4 +183,21 @@ pub async fn status_strip(State(state): State<WebState>) -> Html<String> {
     let st = engine_status(&state).await;
     let balance = balance_swr(&state).await.map(|b| format!("${b:.2}"));
     render(&StatusStripTemplate { st, balance })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The tone is decided on the exact latency, not the whole milliseconds
+    /// the label shows: 300.9 ms is past the 300 ms limit.
+    #[test]
+    fn the_tone_compares_the_exact_latency() {
+        let shown = |us: u64, limits| latency_display(Some(Duration::from_micros(us)), limits);
+        assert_eq!(shown(99_900, PING_LIMITS), ("99 ms".to_string(), "ok"));
+        assert_eq!(shown(100_000, PING_LIMITS), ("100 ms".to_string(), "warn"));
+        assert_eq!(shown(300_000, PING_LIMITS), ("300 ms".to_string(), "warn"));
+        assert_eq!(shown(300_900, PING_LIMITS), ("300 ms".to_string(), "err"));
+        assert_eq!(latency_display(None, PING_LIMITS), ("—".to_string(), "idle"));
+    }
 }

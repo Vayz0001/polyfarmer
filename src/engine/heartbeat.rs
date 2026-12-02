@@ -24,41 +24,7 @@ pub fn spawn(
         loop {
             tokio::select! {
                 _ = interval.tick() => {
-                    match executor.send_heartbeat().await {
-                        Ok(_) => {
-                            if failures > 0 {
-                                info!("Heartbeat recovered after {} failures", failures);
-                            }
-                            failures = 0;
-                            state.write().await.last_heartbeat_ok = Some(std::time::Instant::now());
-
-                            let was_paused = {
-                                let s = state.read().await;
-                                s.heartbeat_paused
-                            };
-                            if was_paused {
-                                let mut s = state.write().await;
-                                s.heartbeat_paused = false;
-                                drop(s);
-                                alerter.info("Heartbeat recovered — resuming order placement");
-                            }
-                        }
-                        Err(e) => {
-                            failures += 1;
-                            warn!("Heartbeat failed ({}/{}): {}", failures, MAX_CONSECUTIVE_FAILURES, e);
-
-                            if failures >= MAX_CONSECUTIVE_FAILURES {
-                                error!("Heartbeat failed {} times — cancelling bot orders and pausing placement", failures);
-                                alerter.error(format!(
-                                    "Heartbeat failed {} consecutive times — cancelling orders and pausing",
-                                    failures
-                                ));
-
-                                sweep_after_heartbeat_loss(&*executor, &state, &alerter).await;
-                                failures = 0;
-                            }
-                        }
-                    }
+                    beat(executor.send_heartbeat(), &*executor, &state, &alerter, &mut failures).await;
                 }
                 _ = stop_rx.changed() => {
                     if *stop_rx.borrow() {
@@ -69,6 +35,65 @@ pub fn spawn(
             }
         }
     });
+}
+
+/// One heartbeat: send it, timing it for the status strip's API ping, and,
+/// on the MAX_CONSECUTIVE_FAILURES-th failure in a row, cancel the bot's
+/// orders and pause placement. Generic over the send and [`OrderApi`] so it
+/// runs against the test fake too.
+async fn beat<A: OrderApi>(
+    send: impl std::future::Future<Output = eyre::Result<()>>,
+    api: &A,
+    state: &RwLock<AppState>,
+    alerter: &Alerter,
+    failures: &mut u32,
+) {
+    // tokio's clock, so a paused-time test measures exactly.
+    let sent = tokio::time::Instant::now();
+    let answer = send.await;
+    let ping = sent.elapsed();
+    match answer {
+        Ok(_) => {
+            if *failures > 0 {
+                info!("Heartbeat recovered after {} failures", failures);
+            }
+            *failures = 0;
+            // Stamped on the answer, before waiting for the lock.
+            let answered = std::time::Instant::now();
+            {
+                let mut s = state.write().await;
+                s.last_heartbeat_ok = Some(answered);
+                s.api_ping = Some(ping);
+            }
+
+            let was_paused = {
+                let s = state.read().await;
+                s.heartbeat_paused
+            };
+            if was_paused {
+                let mut s = state.write().await;
+                s.heartbeat_paused = false;
+                drop(s);
+                alerter.info("Heartbeat recovered — resuming order placement");
+            }
+        }
+        Err(e) => {
+            // The ping is left as it was: no lock here, where one would let a
+            // placement queued for it in before the sweep pauses placing. The
+            // strip hides a ping whose heartbeat is late or paused.
+            *failures += 1;
+            warn!("Heartbeat failed ({}/{}): {}", failures, MAX_CONSECUTIVE_FAILURES, e);
+
+            if *failures >= MAX_CONSECUTIVE_FAILURES {
+                error!("Heartbeat failed {} times — cancelling bot orders and pausing placement", failures);
+                alerter
+                    .error(format!("Heartbeat failed {} consecutive times — cancelling orders and pausing", failures));
+
+                sweep_after_heartbeat_loss(api, state, alerter).await;
+                *failures = 0;
+            }
+        }
+    }
 }
 
 /// The heartbeat was lost: stop placing and take down every order the legs
@@ -223,5 +248,102 @@ mod tests {
         api.fill("o1");
         sweep_after_heartbeat_loss(&*api, &e.state, &e.alerter).await;
         assert_paused_for_fill(&e, "a", OrderStatus::Idle, None).await;
+    }
+
+    async fn answered_after(ms: u64) -> eyre::Result<()> {
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+        Ok(())
+    }
+
+    async fn failed() -> eyre::Result<()> {
+        Err(eyre::eyre!("the heartbeat timed out"))
+    }
+
+    /// The strip's API ping is the heartbeat's own round trip, from send to
+    /// answer: one answered after 48 ms shows 48 ms, the next one replaces it.
+    #[tokio::test(start_paused = true)]
+    async fn a_heartbeat_answered_after_n_ms_stores_an_n_ms_ping() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        let mut failures = 0;
+        beat(answered_after(48), &*api, &e.state, &e.alerter, &mut failures).await;
+        let s = e.state.read().await;
+        assert_eq!(s.api_ping, Some(Duration::from_millis(48)));
+        assert!(s.last_heartbeat_ok.is_some());
+        drop(s);
+        beat(answered_after(310), &*api, &e.state, &e.alerter, &mut failures).await;
+        assert_eq!(e.state.read().await.api_ping, Some(Duration::from_millis(310)));
+        assert_eq!(failures, 0);
+    }
+
+    /// Unchanged: a failed heartbeat only counts; the third in a row cancels
+    /// and pauses; the next answer resumes. A failure takes no lock of its
+    /// own (one would let a placement queued for the lock in before the
+    /// sweep's pause): it leaves the ping as it was, and the strip hides a
+    /// ping whose heartbeat is late or paused.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_heartbeat_takes_no_lock_and_the_loss_handling_is_unchanged() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        let ok_at = std::time::Instant::now();
+        {
+            let mut s = e.state.write().await;
+            s.order_status.insert("a".into(), live("o1"));
+            s.last_heartbeat_ok = Some(ok_at);
+            s.api_ping = Some(Duration::from_millis(48));
+        }
+        let mut failures = 0;
+        for n in 1..=2 {
+            let held = e.state.read().await;
+            let strike = beat(failed(), &*api, &e.state, &e.alerter, &mut failures);
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), strike).await.is_ok(),
+                "strike {n} waited for the lock"
+            );
+            drop(held);
+            assert_eq!(failures, n);
+            let s = e.state.read().await;
+            assert_eq!(s.api_ping, Some(Duration::from_millis(48)));
+            assert_eq!(s.last_heartbeat_ok, Some(ok_at));
+            assert!(!s.heartbeat_paused);
+            assert_eq!(s.order_status.get("a"), Some(&live("o1")));
+            drop(s);
+            assert!(api.bulk_cancelled.lock().unwrap().is_empty());
+        }
+        beat(failed(), &*api, &e.state, &e.alerter, &mut failures).await;
+        assert_eq!(failures, 0);
+        let s = e.state.read().await;
+        assert!(s.heartbeat_paused);
+        assert_eq!(s.order_status.get("a"), Some(&OrderStatus::Idle));
+        drop(s);
+        assert_eq!(*api.bulk_cancelled.lock().unwrap(), ["o1".to_string()]);
+        assert!(alerts(&e).contains("Heartbeat failed 3 consecutive times"));
+
+        beat(answered_after(60), &*api, &e.state, &e.alerter, &mut failures).await;
+        let s = e.state.read().await;
+        assert!(!s.heartbeat_paused);
+        assert_eq!(s.api_ping, Some(Duration::from_millis(60)));
+        drop(s);
+        assert!(alerts(&e).contains("Heartbeat recovered"));
+    }
+
+    /// As before the ping: an answered heartbeat is stamped when it is
+    /// answered, not when the state lock comes free after it.
+    #[tokio::test]
+    async fn an_answered_heartbeat_is_stamped_before_waiting_for_the_lock() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        let mut failures = 0;
+        let held = e.state.read().await;
+        let release = async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let at = std::time::Instant::now();
+            drop(held);
+            at
+        };
+        let ((), released_at) =
+            tokio::join!(beat(answered_after(0), &*api, &e.state, &e.alerter, &mut failures), release);
+        let stamped = e.state.read().await.last_heartbeat_ok.unwrap();
+        assert!(stamped < released_at, "stamped after the lock came free");
     }
 }
