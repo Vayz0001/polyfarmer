@@ -432,6 +432,8 @@ struct MarketViewTemplate {
     /// Trade-size filter buttons and the one the panel loads with.
     trade_filters: Vec<GroupOpt>,
     default_trade_filter: u32,
+    /// The header copy button's "Copy for Discord" text.
+    copy_discord: String,
 }
 
 #[derive(Template)]
@@ -504,12 +506,19 @@ pub async fn market_view(State(state): State<WebState>, session: Session, Query(
     };
 
     let now = Utc::now();
-    let farming = state.engine.read().await.configs.iter().any(|c| c.condition_id == mr.condition_id);
+    let url = poly_event_url(&mr.event_slug, &mr.market_slug);
+    // The same text as this market's Markets row when it is farmed.
+    let farmed_row = super::dashboard::market_row(&state, &mr.condition_id).await;
+    let farming = farmed_row.is_some();
+    let copy_discord = match farmed_row {
+        Some(row) => row.discord,
+        None => super::dashboard::discord_text(&mr.question, &url, None, &[]),
+    };
     let tpl = MarketViewTemplate {
         shell: shell(&session, "markets").await,
         csrf_token: csrf_token(&session).await,
         slug: p.slug.clone(),
-        url: poly_event_url(&mr.event_slug, &mr.market_slug),
+        url,
         condition_id: mr.condition_id.clone(),
         question: mr.question.clone(),
         image: mr.image.clone().filter(|s| !s.is_empty()),
@@ -562,6 +571,7 @@ pub async fn market_view(State(state): State<WebState>, session: Session, Query(
             })
             .collect(),
         default_trade_filter: market_flow::DEFAULT_TRADE_FILTER,
+        copy_discord,
     };
     render(&tpl).into_response()
 }
@@ -965,7 +975,7 @@ pub(super) async fn render_position(state: &WebState, session: &Session, cid: &s
         (Some(_), Some(entries)) => entries
             .iter()
             .find(|e| e.condition_id.to_string().eq_ignore_ascii_case(cid))
-            .map(|e| (Some(format!("{:.2}%", e.earning_percentage)), Some(format!("${:.2}", rewards::earned(e)))))
+            .map(|e| (Some(format!("{:.2}%", e.earning_percentage)), Some(super::dashboard::earned_label(e))))
             .unwrap_or((None, None)),
         _ => (None, None),
     };
@@ -2814,9 +2824,7 @@ mod tests {
     fn the_market_view_copy_button_offers_web_and_discord() {
         let html = market_view_page("89.9");
         assert!(
-            html.contains(
-                "data-copy-discord=\"Q &#60;b&#62;&#38;&#34;?\n```https://polymarket.com/event/e/m```\""
-            ),
+            html.contains("data-copy-discord=\"Q &#60;b&#62;&#38;&#34;?\n```https://polymarket.com/event/e/m```\""),
             "{html}"
         );
         assert!(html.contains(r#"data-copy="" title="Copy Polymarket link""#), "{html}");

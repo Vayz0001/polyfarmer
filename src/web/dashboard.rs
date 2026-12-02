@@ -15,6 +15,7 @@ use axum::extract::State;
 use axum::http::HeaderValue;
 use axum::response::{Html, IntoResponse, Response};
 use chrono::{DateTime, Utc};
+use polymarket_client_sdk_v2::clob::types::response::UserRewardsEarningResponse;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use tower_sessions::Session;
@@ -26,8 +27,8 @@ use crate::types::{MarketConfig, OrderStatus};
 use super::activity::{recent_views, AlertView};
 use super::auth::csrf_token;
 use super::rewards::{
-    fetch_today_entries, history_series, load_payouts, rewards_chart_svg, sum_last_days, today_key, total_earned,
-    yesterday_amount, yesterday_payout_swr,
+    earned, fetch_today_entries, history_series, load_payouts, rewards_chart_svg, sum_last_days, today_entries_cached,
+    today_key, total_earned, yesterday_amount, yesterday_payout_swr,
 };
 use super::shell::{balance_swr, engine_status, render, shell, EngineStatus, Shell};
 use super::state::WebState;
@@ -168,6 +169,8 @@ pub struct LegRow {
     pub expires_title: String,
     /// Auto-pause limit ("5¢") and a tooltip naming the prices that trip it.
     pub auto_pause: Option<(String, String)>,
+    /// This leg's line in the market's "Copy for Discord" text.
+    discord: String,
     token_id: String,
     mid_value: Option<Decimal>,
     /// This order's own weight, before the two-sided rule (live legs only).
@@ -192,6 +195,8 @@ pub struct MarketRow {
     pub max_spread: Option<String>,
     pub legs: Vec<LegRow>,
     pub all_paused: bool,
+    /// The "Copy for Discord" text (see [`discord_text`]).
+    pub discord: String,
 }
 
 /// Scoring verdicts for every live order, from a 15s cache — never blocks.
@@ -234,6 +239,10 @@ pub(super) async fn build_rows(state: &WebState) -> Vec<MarketRow> {
         })
         .collect();
     let scoring = scoring_swr(state, live_ids).await;
+    let earned_by_market: HashMap<String, String> = today_entries_cached(state)
+        .await
+        .map(|entries| entries.iter().map(|e| (e.condition_id.to_string().to_lowercase(), earned_label(e))).collect())
+        .unwrap_or_default();
 
     // Group configs by condition_id, preserving first-seen order, so a
     // both-sides farm (2 configs, 1 condition_id) renders as one market.
@@ -264,7 +273,9 @@ pub(super) async fn build_rows(state: &WebState) -> Vec<MarketRow> {
                 })
                 .collect();
             apply_two_sided(&mut legs);
+            let earned_today = earned_by_market.get(&cid.to_lowercase()).map(String::as_str);
             MarketRow {
+                discord: discord_text(&first.label, &first.url, earned_today, &legs),
                 condition_id: cid,
                 label: first.label.clone(),
                 url: first.url.clone(),
@@ -275,6 +286,44 @@ pub(super) async fn build_rows(state: &WebState) -> Vec<MarketRow> {
             }
         })
         .collect()
+}
+
+/// What one market has paid so far today, as the market page shows it: "$1.83".
+pub(super) fn earned_label(e: &UserRewardsEarningResponse) -> String {
+    format!("${:.2}", earned(e))
+}
+
+/// A market as plain text for Discord: its title, today's rewards (when
+/// known), one line per farmed leg, then the link in triple backticks so
+/// Discord shows no preview. A market not farmed is its title and link only.
+pub(super) fn discord_text(title: &str, url: &str, earned_today: Option<&str>, legs: &[LegRow]) -> String {
+    let mut lines = vec![title.to_string()];
+    lines.extend(earned_today.map(|e| format!("Rewards earned today: {e}")));
+    lines.extend(legs.iter().map(|l| l.discord.clone()));
+    lines.push(format!("```{url}```"));
+    lines.join("\n")
+}
+
+/// One leg for [`discord_text`]: "Yes 45.4¢ · $150.00 · depth $250.00 · vol ±5¢
+/// · exp 5d 23h". Without a live order the price is "paused", or where the
+/// leg will bid ("2¢ below bid").
+fn discord_leg(c: &MarketConfig, live_price: Option<Decimal>) -> String {
+    let price = match live_price {
+        Some(p) => format!("{}¢", market_data::exact_cents(p, c.tick_size)),
+        None if c.paused => "paused".to_string(),
+        None => checked_cents(c.distance, c.tick_size).map_or_else(|| "—".to_string(), |d| format!("{d}¢ below bid")),
+    };
+    let depth = if c.min_depth_between > dec!(0) { usd(c.min_depth_between) } else { "off".to_string() };
+    let vol = c.max_volatility.map_or_else(
+        || "off".to_string(),
+        |v| checked_cents(v, c.tick_size).map_or_else(|| "—".to_string(), |l| format!("±{l}¢")),
+    );
+    format!(
+        "{} {price} · {} · depth {depth} · vol {vol} · exp {}",
+        c.token_label,
+        usd(c.order_size),
+        until(c.expires_at)
+    )
 }
 
 /// Polymarket scores a market's two sides together: the weaker side's weight,
@@ -442,6 +491,7 @@ fn leg_row(
             let limit = checked_cents(v, c.tick_size).map_or_else(|| "—".to_string(), |l| format!("{l}¢"));
             (limit, auto_pause_title(v, c.benchmark_bid, c.tick_size))
         }),
+        discord: discord_leg(c, live.as_ref().map(|(_, p)| *p)),
         token_id: c.token_id.clone(),
         mid_value: mid,
         raw_weight,

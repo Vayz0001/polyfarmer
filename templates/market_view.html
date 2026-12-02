@@ -19,7 +19,11 @@
   </div>
   <div class="btn-row">
     <a class="btn" href="{{ url }}" target="_blank" rel="noopener noreferrer"><svg class="i sm"><use href="#i-ext"/></svg>Polymarket</a>
-    <button type="button" class="btn square copy" data-copy="{{ url }}" title="Copy Polymarket link" aria-label="Copy Polymarket link"><svg class="i sm"><use href="#i-copy"/></svg></button>
+    <span class="copy-split">
+      <button type="button" class="btn square copy" data-copy="{{ url }}" title="Copy Polymarket link" aria-label="Copy Polymarket link" data-copy-discord="{{ copy_discord }}"><svg class="i sm"><use href="#i-copy"/></svg></button>
+      <button type="button" class="btn copy-more" title="Copy for Web or Discord" aria-label="Copy for Web or Discord" aria-haspopup="menu" aria-expanded="false">&#9662;</button>
+      <span class="copy-menu" role="menu" hidden><button type="button" role="menuitemradio" aria-checked="false" data-copy-as="web">Copy for Web</button><button type="button" role="menuitemradio" aria-checked="false" data-copy-as="discord">Copy for Discord</button></span>
+    </span>
   </div>
 </header>
 
