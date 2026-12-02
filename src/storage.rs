@@ -1,8 +1,8 @@
 use crate::types::{Alert, MarketConfig};
-use eyre::Result;
-use std::collections::{HashMap, HashSet};
+use eyre::{eyre, Result};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 // ── markets.json ──────────────────────────────────────────────────────────────
@@ -80,6 +80,49 @@ pub fn save_markets(path: &Path, configs: &[MarketConfig]) -> Result<()> {
 /// Writes markets.json for the dashboard's changes: [`save_markets`] in the
 /// app (`AppState::new`). A test swaps it to act at the exact moment of a write.
 pub type MarketsWriter = Arc<dyn Fn(&Path, &[MarketConfig]) -> Result<()> + Send + Sync>;
+
+// ── zone.json ─────────────────────────────────────────────────────────────────
+
+/// Where the reward-zone switches are saved: `zone.json` beside markets.json.
+pub fn zone_file(markets_file: &Path) -> PathBuf {
+    markets_file.with_file_name("zone.json")
+}
+
+/// Load the markets with the reward-zone fallback on: zone.json, a JSON
+/// list of condition ids, returned trimmed, lower-cased and each once. No
+/// file: none, off everywhere. A file that can't be read, isn't such a list
+/// or holds anything but condition ids is an error naming the file: the
+/// start stops rather than run with other switches than the owner's or
+/// save over them. What's wrong is named by its place, not echoed: the file
+/// may have been edited by hand.
+pub fn load_zone_markets(path: &Path) -> Result<BTreeSet<String>> {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(e) => return Err(eyre!("can't read {}: {e}", path.display())),
+    };
+    let ids: Vec<String> = serde_json::from_str(&raw).map_err(|e| {
+        eyre!("{} is not a list of condition ids (line {}, column {})", path.display(), e.line(), e.column())
+    })?;
+    ids.iter()
+        .enumerate()
+        .map(|(i, id)| {
+            let id = id.trim().to_ascii_lowercase();
+            if crate::engine::zone_data::is_condition_id(&id) {
+                Ok(id)
+            } else {
+                Err(eyre!("{}: entry {} is not a condition id", path.display(), i + 1))
+            }
+        })
+        .collect()
+}
+
+/// Save the markets with the reward-zone fallback on to zone.json, sorted,
+/// atomically and owner-only, as markets.json.
+pub fn save_zone_markets(path: &Path, markets: &BTreeSet<String>) -> Result<()> {
+    let data = serde_json::to_string_pretty(markets)? + "\n";
+    crate::fsutil::write_private_atomic(path, data.as_bytes())
+}
 
 // ── alerts.json ───────────────────────────────────────────────────────────────
 
@@ -251,6 +294,114 @@ mod tests {
         append_alert(&dir.join("alerts.json"), &Alert::warn("second")).unwrap();
         assert_eq!(read_recent_alerts(&dir.join("alerts.json"), 10).len(), 2);
         assert!(load_markets(&dir.join("markets.json")).unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The reward-zone switches are created private like the other state files.
+    #[test]
+    fn the_zone_file_is_created_owner_only() {
+        let dir = std::env::temp_dir().join(format!("pf-storage-{}", uuid::Uuid::new_v4()));
+        crate::fsutil::create_private_dir(&dir).unwrap();
+        let path = zone_file(&dir.join("markets.json"));
+        let on = BTreeSet::from([format!("0x{}", "a".repeat(64))]);
+
+        let old = unsafe { libc::umask(0o000) };
+        let saved = save_zone_markets(&path, &on);
+        unsafe { libc::umask(old) };
+        saved.unwrap();
+
+        assert_eq!(mode(&path).unwrap(), 0o600);
+        assert_eq!(load_zone_markets(&path).unwrap(), on);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod zone_tests {
+    use super::*;
+
+    const A: &str = "0x4c325469d9b516ef4e6b8f73a81a12607dec075e3c2fd454f91765aaeafc4760";
+    const B: &str = "0x00000000000000000000000000000000000000000000000000000000000000aa";
+
+    /// A fresh folder with `zone.json` holding `text`, if any.
+    fn zone_json(text: Option<&str>) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("pf-zone-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = zone_file(&dir.join("markets.json"));
+        if let Some(text) = text {
+            fs::write(&path, text).unwrap();
+        }
+        (dir, path)
+    }
+
+    #[test]
+    fn the_zone_file_sits_beside_markets_json() {
+        assert_eq!(zone_file(Path::new("/data/markets.json")), PathBuf::from("/data/zone.json"));
+    }
+
+    /// No file: the switch is off everywhere, as before it existed.
+    #[test]
+    fn a_missing_zone_file_is_off_everywhere() {
+        let (dir, path) = zone_json(None);
+        assert!(load_zone_markets(&path).unwrap().is_empty());
+        assert!(!path.exists(), "loading writes nothing");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_empty_list_is_off_everywhere() {
+        let (dir, path) = zone_json(Some("[]\n"));
+        assert!(load_zone_markets(&path).unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Saved sorted, one id a line, and loaded back as saved.
+    #[test]
+    fn switches_load_as_saved_and_are_saved_sorted() {
+        let (dir, path) = zone_json(None);
+        let on = BTreeSet::from([A.to_string(), B.to_string()]);
+        save_zone_markets(&path, &on).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("[\n  \"{B}\",\n  \"{A}\"\n]\n"));
+        assert_eq!(load_zone_markets(&path).unwrap(), on);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Condition ids are hex: any case, stray spaces and repeats all name one
+    /// market, kept once in lower case.
+    #[test]
+    fn ids_in_any_case_with_spaces_or_twice_name_one_market() {
+        let (upper, prefix) = (A.to_ascii_uppercase(), A.replacen("0x", "0X", 1));
+        let (dir, path) = zone_json(Some(&format!(r#"["{upper}", " {A} ", "{prefix}", "{B}"]"#)));
+        assert_eq!(load_zone_markets(&path).unwrap(), BTreeSet::from([A.to_string(), B.to_string()]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A file that exists but can't be read as switches stops the start: the
+    /// error names the file, and the file is left as it was for the owner.
+    #[test]
+    fn a_zone_file_that_is_not_a_list_of_ids_is_an_error_naming_the_file() {
+        let half_bad = format!(r#"["{A}", "0xabc"]"#);
+        for text in ["", "not json", r#"{"on": []}"#, "[1]", r#"["0xabc"]"#, &half_bad] {
+            let (dir, path) = zone_json(Some(text));
+            let err = format!("{:#}", load_zone_markets(&path).unwrap_err());
+            assert!(err.contains(&path.display().to_string()), "{text:?}: {err}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), text, "left as it was");
+            let _ = fs::remove_dir_all(&dir);
+        }
+        // The bad entry is named by its place, not echoed: the file is hand-edited text.
+        let (dir, path) = zone_json(Some(&half_bad));
+        let err = format!("{:#}", load_zone_markets(&path).unwrap_err());
+        assert!(err.contains("entry 2 is not a condition id") && !err.contains("0xabc"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A zone file that can't be read at all (here a folder) is an error, never "off".
+    #[test]
+    fn an_unreadable_zone_file_is_an_error() {
+        let (dir, path) = zone_json(None);
+        fs::create_dir(&path).unwrap();
+        let err = format!("{:#}", load_zone_markets(&path).unwrap_err());
+        assert!(err.contains(&path.display().to_string()), "{err}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

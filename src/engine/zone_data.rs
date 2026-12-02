@@ -5,17 +5,22 @@
 //! with every market that has the reward-zone fallback on, never the quote
 //! loop; the quote loop only reads [`ZoneCache::get`], which takes one short
 //! lock and never waits on the network. No lock is held across an await.
+//!
+//! The per-market switch itself is saved in zone.json ([`load_on`] at
+//! startup, [`set_zone`] and [`prune_zone_if_no_legs`] after).
 
 use crate::engine::executor::Executor;
 use crate::engine::ws_manager::AppState;
 use crate::engine::zone::ZoneTerms;
 use crate::sync_ext::LockExt as _;
-use eyre::{bail, eyre, Result};
+use crate::types::MarketConfig;
+use eyre::{bail, eyre, Result, WrapErr as _};
 use polymarket_client_sdk_v2::clob::types::response::Rewards;
 use rust_decimal::Decimal;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{watch, Notify, RwLock, Semaphore};
@@ -128,7 +133,7 @@ fn key(condition_id: &str) -> Cow<'_, str> {
 }
 
 /// `0x` and 64 hex digits, as [`key`] gives it: the shape of a condition id.
-fn is_condition_id(key: &str) -> bool {
+pub(crate) fn is_condition_id(key: &str) -> bool {
     key.strip_prefix("0x").is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
@@ -236,18 +241,96 @@ impl ZoneCache {
     }
 }
 
+/// Whether a leg in `configs` farms market `key` (lower-cased).
+fn has_leg(configs: &[MarketConfig], key: &str) -> bool {
+    configs.iter().any(|c| c.condition_id.eq_ignore_ascii_case(key))
+}
+
+/// The markets with the reward-zone fallback on at startup: those
+/// `zone_file` lists ([`crate::storage::load_zone_markets`]) that a leg in
+/// `configs` farms. One without a leg (its last leg removed while saving
+/// the switch failed, or a hand edit) stays off and is dropped here only:
+/// the next switch change saves the file without it. Those are counted in
+/// the log, not named: the file can be edited by hand, and a pasted secret
+/// has a condition id's shape. A file that can't be loaded is an error, for
+/// the start to stop on.
+pub fn load_on(zone_file: &Path, configs: &[MarketConfig]) -> Result<HashSet<String>> {
+    let saved = crate::storage::load_zone_markets(zone_file).wrap_err(
+        "The reward-zone switches can't be loaded. Fix the file, or delete it to start with the reward zone off on \
+         every market",
+    )?;
+    let ignored = saved.iter().filter(|id| !has_leg(configs, id)).count();
+    if ignored > 0 {
+        info!("Reward-zone switches with no farmed market, ignored: {ignored}");
+    }
+    Ok(saved.into_iter().filter(|id| has_leg(configs, id)).collect())
+}
+
+/// Turns the reward-zone fallback of market `condition_id` (any case) on or
+/// off, under the caller's write lock on the engine's state (`s`): no other
+/// change lands between reading the switches and saving them. Saves
+/// zone.json first and turns the switch only once it is saved, so after an
+/// error it is as it was. Returns whether it changed: a switch already as
+/// asked (a stale page) writes nothing.
+///
+/// Only a market a leg farms can be turned on (add its legs first): a
+/// switch without one would never be read nor used. An id that is not a
+/// condition id is an error.
+///
+/// After a change the caller makes the engine react, once it has released
+/// the lock: `AppState::zone_wake.notify_one()` so the terms of a market
+/// turned on are read at once, and the quote loop's nudge so every leg
+/// decides again with the switch as it is now.
+pub fn set_zone(s: &mut AppState, condition_id: &str, on: bool) -> Result<bool> {
+    let id = key(condition_id).into_owned();
+    if !is_condition_id(&id) {
+        bail!("the market's id is not a condition id");
+    }
+    if s.zone_fallback.contains(&id) == on {
+        return Ok(false);
+    }
+    if on && !has_leg(&s.configs, &id) {
+        bail!("no leg farms market {id}");
+    }
+    let mut next: BTreeSet<String> = s.zone_fallback.iter().cloned().collect();
+    if on {
+        next.insert(id);
+    } else {
+        next.remove(&id);
+    }
+    crate::storage::save_zone_markets(&s.zone_file, &next)?;
+    s.zone_fallback = next.into_iter().collect();
+    Ok(true)
+}
+
+/// After the caller removed legs, under the same write lock: forgets market
+/// `condition_id`'s switch once no leg farms it, so adding the market again
+/// starts with it off. Saved first, as [`set_zone`]: after an error the
+/// switch stays, in memory and in the file, where no leg uses it and no
+/// refresh reads it. Returns whether it was forgotten. Nothing to wake or
+/// nudge: the next refresh forgets its terms.
+pub fn prune_zone_if_no_legs(s: &mut AppState, condition_id: &str) -> Result<bool> {
+    let id = key(condition_id);
+    if !s.zone_fallback.contains(id.as_ref()) || has_leg(&s.configs, &id) {
+        return Ok(false);
+    }
+    set_zone(s, &id, false)
+}
+
 /// How often the reward terms are read.
 pub const REFRESH_EVERY: Duration = Duration::from_secs(60);
 
 /// Read the reward terms of the markets with the reward-zone fallback on
-/// (`AppState::zone_fallback`) into `AppState::zone_cache` every
-/// [`REFRESH_EVERY`], on a task of its own until `stop`.
+/// (`AppState::zone_fallback`) that a leg farms into `AppState::zone_cache`
+/// every [`REFRESH_EVERY`], and at once on `AppState::zone_wake`, on a task
+/// of its own until `stop`.
 pub fn spawn(state: Arc<RwLock<AppState>>, executor: Arc<Executor>, nudge: Arc<Notify>, stop: watch::Receiver<bool>) {
     tokio::spawn(refresh_loop(state, executor, nudge, stop));
 }
 
-/// Each round reads every market on at that moment (one switched off is
-/// forgotten; with none on, nothing is read). A refresh changes no decision
+/// Each round reads every market on at that moment that a leg farms (one
+/// switched off or left without a leg is forgotten; with none, nothing is
+/// read). A wake runs the same full round at once. A refresh changes no decision
 /// by itself, so after one that changed a market's answer from what the
 /// engine read just before it the engine is nudged to decide again at once:
 /// terms that went stale between two rounds (unknown since) and come back
@@ -260,12 +343,16 @@ async fn refresh_loop<S: ZoneSource>(
     nudge: Arc<Notify>,
     mut stop: watch::Receiver<bool>,
 ) {
-    let cache = Arc::clone(&state.read().await.zone_cache);
+    let (cache, wake) = {
+        let s = state.read().await;
+        (Arc::clone(&s.zone_cache), Arc::clone(&s.zone_wake))
+    };
     let mut ticker = tokio::time::interval(REFRESH_EVERY);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             _ = ticker.tick() => {}
+            () = wake.notified() => {}
             changed = stop.changed() => {
                 if changed.is_err() || *stop.borrow() {
                     return;
@@ -273,7 +360,10 @@ async fn refresh_loop<S: ZoneSource>(
                 continue;
             }
         }
-        let markets: Vec<String> = state.read().await.zone_fallback.iter().cloned().collect();
+        let markets: Vec<String> = {
+            let s = state.read().await;
+            s.zone_fallback.iter().filter(|id| has_leg(&s.configs, id)).cloned().collect()
+        };
         let ids: Vec<&str> = markets.iter().map(String::as_str).collect();
         let answers = |now: Instant| -> Vec<ZoneInfo> { ids.iter().map(|m| cache.get(m, now)).collect() };
         let before = answers(Instant::now());
@@ -602,10 +692,26 @@ mod tests {
         assert_eq!(logged.matches(&format!("Reading the reward terms of {CID} works again")).count(), 1, "{logged}");
     }
 
-    /// The engine's state with the reward-zone fallback on for `markets`.
+    const OTHER: &str = "0x00000000000000000000000000000000000000000000000000000000000000aa";
+
+    /// A leg on market `cid`, with `cid` as its id too.
+    fn leg_on(cid: &str) -> MarketConfig {
+        let mut c = crate::engine::test_support::leg(cid, dec!(0.01));
+        c.condition_id = cid.to_string();
+        c
+    }
+
+    /// `cid` with its hex digits in upper case.
+    fn upper(cid: &str) -> String {
+        cid.to_ascii_uppercase().replacen("0X", "0x", 1)
+    }
+
+    /// The engine's state with a leg on each of `markets` and the
+    /// reward-zone fallback on for them.
     fn engine(markets: &[&str]) -> Arc<RwLock<AppState>> {
         let mut s = AppState::new(std::path::PathBuf::from("unused.json"));
         s.zone_fallback = markets.iter().map(|m| m.to_ascii_lowercase()).collect();
+        s.configs = markets.iter().map(|m| leg_on(m)).collect();
         Arc::new(RwLock::new(s))
     }
 
@@ -651,7 +757,11 @@ mod tests {
         assert_eq!(fake.calls(), 2);
         tokio::time::sleep_until(t0 + REFRESH_EVERY * 2 + Duration::from_secs(1)).await;
         assert!(nudged(&nudge).await, "known -> no program");
-        state.write().await.zone_fallback = HashSet::from([other.to_string()]);
+        {
+            let mut s = state.write().await;
+            s.zone_fallback = HashSet::from([other.to_string()]);
+            s.configs.push(leg_on(other));
+        }
         tokio::time::sleep_until(t0 + REFRESH_EVERY * 3 + Duration::from_secs(1)).await;
         assert!(!nudged(&nudge).await, "a market switched on and still unknown");
         assert_eq!((fake.calls(), cache.get(CID, Instant::now())), (4, ZoneInfo::Unknown), "switched off: forgotten");
@@ -693,5 +803,169 @@ mod tests {
         assert_eq!(state.read().await.zone_cache.get(CID, Instant::now()), known(dec!(3), dec!(50)));
         tokio::time::sleep(REFRESH_EVERY * 2).await;
         assert_eq!(fake.calls(), 1);
+    }
+
+    /// A switch just turned on wakes the task: the terms of every market on
+    /// are read at once, not at the next round. The stop still ends it.
+    #[tokio::test(start_paused = true)]
+    async fn a_wake_reads_the_terms_at_once_and_the_stop_still_ends_the_task() {
+        let fake = Fake::default()
+            .then(CID, Step::Reply(active(dec!(3), dec!(50))))
+            .then(CID, Step::Reply(active(dec!(3), dec!(50))))
+            .then(OTHER, Step::Reply(active(dec!(2), dec!(20))));
+        let (state, nudge, t0) = (engine(&[CID]), Arc::new(Notify::new()), Instant::now());
+        let (stop, stop_rx) = watch::channel(false);
+        let fake = Arc::new(fake);
+        let task = tokio::spawn(refresh_loop(Arc::clone(&state), Arc::clone(&fake), Arc::clone(&nudge), stop_rx));
+        assert!(nudged(&nudge).await, "the first round");
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let wake = {
+            let mut s = state.write().await;
+            s.configs.push(leg_on(OTHER));
+            s.zone_fallback.insert(OTHER.to_string());
+            Arc::clone(&s.zone_wake)
+        };
+        wake.notify_one();
+        assert!(nudged(&nudge).await, "read at once");
+        assert!(t0.elapsed() < REFRESH_EVERY, "{:?}", t0.elapsed());
+        let cache = Arc::clone(&state.read().await.zone_cache);
+        assert_eq!(cache.get(OTHER, Instant::now()), known(dec!(2), dec!(20)));
+        assert_eq!((fake.calls(), cache.get(CID, Instant::now())), (3, known(dec!(3), dec!(50))), "all on, read again");
+        stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), task).await.unwrap().unwrap();
+        wake.notify_one();
+        tokio::time::sleep(REFRESH_EVERY * 2).await;
+        assert_eq!(fake.calls(), 3, "nothing read after the stop");
+    }
+
+    /// W11: a market on that no leg farms (its last leg removed while the
+    /// switch's save failed) is not read.
+    #[tokio::test(start_paused = true)]
+    async fn a_market_on_without_a_leg_is_not_read() {
+        let fake = Fake::default().then(CID, Step::Reply(active(dec!(3), dec!(50)))).then(OTHER, Step::Fail);
+        let state = engine(&[CID]);
+        state.write().await.zone_fallback.insert(OTHER.to_string());
+        let nudge = Arc::new(Notify::new());
+        let (_stop, fake) = start(&state, fake, &nudge);
+        assert!(nudged(&nudge).await);
+        assert_eq!(fake.calls(), 1, "only the market with a leg");
+    }
+
+    /// What zone.json says now, sorted.
+    fn saved(s: &AppState) -> Vec<String> {
+        crate::storage::load_zone_markets(&s.zone_file).unwrap().into_iter().collect()
+    }
+
+    /// The switch is saved, then turned: on and off, each market apart, in
+    /// any case. Setting it as it already is (a stale page) writes nothing.
+    #[tokio::test]
+    async fn the_switch_is_saved_then_turned_and_only_when_it_changes() {
+        let e = crate::engine::test_support::env(vec![leg_on(CID), leg_on(OTHER)]);
+        let mut s = e.state.write().await;
+        assert!(set_zone(&mut s, &upper(CID), true).unwrap());
+        assert_eq!((saved(&s), s.zone_fallback.clone()), (vec![CID.to_string()], HashSet::from([CID.to_string()])));
+        assert!(set_zone(&mut s, OTHER, true).unwrap());
+        assert_eq!(saved(&s), [OTHER, CID]);
+        std::fs::remove_file(&s.zone_file).unwrap();
+        assert!(!set_zone(&mut s, CID, true).unwrap(), "already on");
+        assert!(!s.zone_file.exists(), "nothing written");
+        assert!(set_zone(&mut s, CID, false).unwrap());
+        assert_eq!((saved(&s), s.zone_fallback.clone()), (vec![OTHER.to_string()], HashSet::from([OTHER.to_string()])));
+        std::fs::remove_file(&s.zone_file).unwrap();
+        assert!(!set_zone(&mut s, CID, false).unwrap(), "already off");
+        assert!(!s.zone_file.exists(), "nothing written");
+    }
+
+    /// The file is saved first: a save that fails leaves the switch as it
+    /// was, on or off, and says so.
+    #[tokio::test]
+    async fn a_failed_save_leaves_the_switch_as_it_was() {
+        let e = crate::engine::test_support::env(vec![leg_on(CID), leg_on(OTHER)]);
+        let mut s = e.state.write().await;
+        assert!(set_zone(&mut s, CID, true).unwrap());
+        s.zone_file = e.dir.join("missing").join("zone.json");
+        assert!(set_zone(&mut s, OTHER, true).is_err());
+        assert!(set_zone(&mut s, CID, false).is_err());
+        s.configs.retain(|c| c.condition_id != CID);
+        assert!(prune_zone_if_no_legs(&mut s, CID).is_err());
+        assert_eq!(s.zone_fallback, HashSet::from([CID.to_string()]));
+    }
+
+    /// Only a condition id some leg farms can be turned on: any other entry
+    /// would never be read nor used.
+    #[tokio::test]
+    async fn only_a_farmed_market_can_be_turned_on() {
+        let e = crate::engine::test_support::env(vec![leg_on(CID)]);
+        let mut s = e.state.write().await;
+        for id in [OTHER, "0xabc", "", "0xabc/../x"] {
+            assert!(set_zone(&mut s, id, true).is_err(), "{id:?}");
+        }
+        assert!(set_zone(&mut s, "0xabc", false).is_err());
+        assert!(s.zone_fallback.is_empty());
+        assert!(!s.zone_file.exists(), "nothing written");
+    }
+
+    /// Owner's pick: once a market's last leg is removed its switch is
+    /// forgotten, so adding it again starts off. While a leg is left it stays.
+    #[tokio::test]
+    async fn a_market_whose_last_leg_is_removed_forgets_its_switch() {
+        let mut no = leg_on(CID);
+        no.id = "no".into();
+        let e = crate::engine::test_support::env(vec![leg_on(CID), no, leg_on(OTHER)]);
+        let mut s = e.state.write().await;
+        set_zone(&mut s, CID, true).unwrap();
+        set_zone(&mut s, OTHER, true).unwrap();
+        s.configs.retain(|c| c.id != CID);
+        assert!(!prune_zone_if_no_legs(&mut s, CID).unwrap(), "its No leg is left");
+        assert_eq!(saved(&s), [OTHER, CID]);
+        s.configs.retain(|c| c.id != "no");
+        assert!(prune_zone_if_no_legs(&mut s, &upper(CID)).unwrap());
+        assert_eq!((saved(&s), s.zone_fallback.clone()), (vec![OTHER.to_string()], HashSet::from([OTHER.to_string()])));
+        assert!(!prune_zone_if_no_legs(&mut s, CID).unwrap(), "already forgotten");
+    }
+
+    /// At startup the switches saved for markets some leg farms are on; one
+    /// without a leg is dropped in memory only, the file is not written. No
+    /// file: off everywhere. A file that can't be loaded is an error.
+    #[test]
+    fn startup_turns_on_the_saved_switches_of_farmed_markets_only() {
+        let dir = std::env::temp_dir().join(format!("pf-zone-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("zone.json");
+        let text = format!("[\"{OTHER}\", \"{}\"]\n", upper(CID));
+        std::fs::write(&path, &text).unwrap();
+        let mut leg = leg_on(CID);
+        leg.condition_id = upper(CID);
+        assert_eq!(load_on(&path, &[leg]).unwrap(), HashSet::from([CID.to_string()]));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "not written");
+        assert!(load_on(&dir.join("none.json"), &[leg_on(CID)]).unwrap().is_empty());
+        std::fs::write(&path, "not json").unwrap();
+        let err = format!("{:#}", load_on(&path, &[leg_on(CID)]).unwrap_err());
+        assert!(err.contains(&path.display().to_string()), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Switches no leg farms are only counted in the log, never named: the
+    /// file can be edited by hand, and a pasted secret has an id's shape.
+    #[test]
+    fn switches_without_a_farmed_market_are_counted_not_named() {
+        let dir = std::env::temp_dir().join(format!("pf-zone-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("zone.json");
+        let third = OTHER.replacen("aa", "bb", 1);
+        std::fs::write(&path, format!("[\"{OTHER}\", \"{CID}\", \"{third}\"]")).unwrap();
+        let log = crate::engine::test_support::Captured::default();
+        let on = {
+            let _logger = log.install();
+            load_on(&path, &[leg_on(CID)]).unwrap()
+        };
+        assert_eq!(on, HashSet::from([CID.to_string()]));
+        let logged = log.text();
+        assert!(logged.contains("Reward-zone switches with no farmed market, ignored: 2"), "{logged}");
+        assert!(
+            !logged.contains(&OTHER[2..]) && !logged.contains(&third[2..]) && !logged.contains(&CID[2..]),
+            "{logged}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

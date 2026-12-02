@@ -212,16 +212,27 @@ pub struct AppState {
     /// Markets (lower-cased condition ids) with the reward-zone fallback on:
     /// where the price below the best bid is thin, a leg there quotes at a
     /// protected price in the reward zone instead of waiting
-    /// (`pairing::evaluate_leg`). Both outcomes' legs share it. Empty, so off
-    /// everywhere: nothing outside tests sets it yet.
+    /// (`pairing::evaluate_leg`). Both outcomes' legs share it. Loaded from
+    /// `zone_file` at startup (`zone_data::load_on`: only markets some leg
+    /// farms) and changed only by the dashboard's switch, through
+    /// `zone_data::set_zone` and `zone_data::prune_zone_if_no_legs`, which
+    /// save the file first. Empty, so off everywhere, without a zone file.
     pub zone_fallback: HashSet<String>,
     /// The reward terms of the markets in `zone_fallback`, read every minute
     /// off the quote path (`zone_data::spawn`).
     pub zone_cache: Arc<crate::engine::zone_data::ZoneCache>,
+    /// Where `zone_fallback` is saved: zone.json beside `markets_file`
+    /// (`storage::zone_file`).
+    pub zone_file: PathBuf,
+    /// Wakes the reward-terms task (`zone_data::spawn`) to read the terms of
+    /// every market on at once instead of at its next round. `notify_one`,
+    /// so a wake during a round is kept for the next.
+    pub zone_wake: Arc<tokio::sync::Notify>,
 }
 
 impl AppState {
     pub fn new(markets_file: PathBuf) -> Self {
+        let zone_file = crate::storage::zone_file(&markets_file);
         Self {
             snapshotted: HashSet::new(),
             books: HashMap::new(),
@@ -264,6 +275,8 @@ impl AppState {
             repeg_retry_at: HashMap::new(),
             zone_fallback: HashSet::new(),
             zone_cache: Arc::new(crate::engine::zone_data::ZoneCache::new()),
+            zone_file,
+            zone_wake: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
