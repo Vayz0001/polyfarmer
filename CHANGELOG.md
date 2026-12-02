@@ -9,6 +9,10 @@ anything may change between releases.
 
 ### Added
 
+- **Reward-zone switches are saved in `zone.json`.** Groundwork for the per-market reward-zone switch: the switches are
+  kept in `zone.json` beside `markets.json`. Without the file the zone stays off on every market, as before. A file the
+  bot can't read stops startup with a message naming it, and so does a `MARKETS_FILE` or `ALERTS_FILE` setting that
+  points at that same file. Nothing turns a switch on yet; the dashboard switch comes next.
 - **Farms and Find Markets in the sidebar.** The sidebar's "Markets" is now "Farms", and "Find Markets" has its own entry
   next to it. Market links in Find Markets open in a new tab, so the search results stay where they are.
 - **API ping in the status strip.** Next to the heartbeat, the strip shows how long Polymarket took to answer the bot's
