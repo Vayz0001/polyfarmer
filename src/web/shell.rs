@@ -187,3 +187,22 @@ pub async fn status_strip(State(state): State<WebState>) -> Html<String> {
     let balance = balance_swr(&state).await.map(|b| format!("${b:.2}"));
     render(&StatusStripTemplate { st, balance })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The tone is decided on the exact latency, not the whole milliseconds
+    /// the label shows: 300.9 ms is past the 300 ms limit.
+    #[test]
+    fn the_tone_compares_the_exact_latency() {
+        let shown = |us: u64, limits| latency_display(Some(Duration::from_micros(us)), limits);
+        assert_eq!(shown(99_900, PING_LIMITS), ("99 ms".to_string(), "ok"));
+        assert_eq!(shown(100_000, PING_LIMITS), ("100 ms".to_string(), "warn"));
+        assert_eq!(shown(300_000, PING_LIMITS), ("300 ms".to_string(), "warn"));
+        assert_eq!(shown(300_900, PING_LIMITS), ("300 ms".to_string(), "err"));
+        assert_eq!(shown(1_000_000, FEED_LAG_LIMITS), ("1000 ms".to_string(), "warn"));
+        assert_eq!(shown(1_000_001, FEED_LAG_LIMITS), ("1000 ms".to_string(), "err"));
+        assert_eq!(latency_display(None, PING_LIMITS), ("—".to_string(), "idle"));
+    }
+}

@@ -3682,3 +3682,38 @@ async fn the_status_strip_shows_the_api_ping_and_the_feed_lag() {
     let (_, body, _) = get_authed(&app, &cookie, "/status/strip").await;
     assert!(body.contains(&feed("idle", "—")) && body.contains(&ping("err", "2500 ms")), "feed down: {body}");
 }
+
+/// A failed heartbeat writes nothing (no extra lock on that path), so the
+/// strip itself hides the last ping once its heartbeat is two beats old or
+/// the heartbeat is paused: "—", not a stale figure.
+#[tokio::test]
+async fn the_status_strip_hides_the_ping_of_a_late_or_paused_heartbeat() {
+    use polyfarmer::types::EnginePhase;
+    use std::time::{Duration, Instant};
+    let store = CredentialStore::open(unique_dir()).unwrap();
+    store.set_password("test-password-123").unwrap();
+    let engine = empty_engine();
+    let app = router(WebState::new(Arc::new(store), engine.clone()));
+    let cookie = login(&app, "test-password-123").await;
+    let ping = |tone: &str, label: &str| format!("<span class=\"dot {tone}\"></span><b class=\"num\">{label}</b>");
+    {
+        let mut s = engine.write().await;
+        s.engine_phase = EnginePhase::Running;
+        s.api_ping = Some(Duration::from_millis(48));
+        s.last_heartbeat_ok = Instant::now().checked_sub(Duration::from_secs(9));
+    }
+    let (_, body, _) = get_authed(&app, &cookie, "/status/strip").await;
+    assert!(body.contains(&ping("ok", "48 ms")), "one beat old: {body}");
+
+    engine.write().await.last_heartbeat_ok = Instant::now().checked_sub(Duration::from_secs(11));
+    let (_, body, _) = get_authed(&app, &cookie, "/status/strip").await;
+    assert!(body.contains(&ping("idle", "—")), "two beats old: {body}");
+
+    {
+        let mut s = engine.write().await;
+        s.last_heartbeat_ok = Some(Instant::now());
+        s.heartbeat_paused = true;
+    }
+    let (_, body, _) = get_authed(&app, &cookie, "/status/strip").await;
+    assert!(body.contains(&ping("idle", "—")) && body.contains("Heartbeat <b>Failing</b>"), "paused: {body}");
+}

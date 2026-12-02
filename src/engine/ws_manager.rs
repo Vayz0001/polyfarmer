@@ -1704,17 +1704,57 @@ mod feed_lag_tests {
 
     /// A message stamped at t and received at t + 120 ms is 120 ms old; the
     /// strip shows the median of the recent ones.
-    #[tokio::test]
-    async fn a_message_received_after_its_timestamp_stores_the_lag() {
-        let state = RwLock::new(AppState::new("unused.json".into()));
-        note_feed_lag(&state, &sent_at(SENT_MS), received(120)).await;
-        assert_eq!(state.read().await.feed_lag.median(), Some(Duration::from_millis(120)));
+    #[test]
+    fn a_message_received_after_its_timestamp_stores_the_lag() {
+        let mut lag = FeedLag::default();
+        lag.record(feed_lag(&sent_at(SENT_MS), received(120)).unwrap());
+        assert_eq!(lag.median(), Some(Duration::from_millis(120)));
         let book =
             json!({"event_type": "book", "asset_id": "1", "bids": [], "asks": [], "timestamp": SENT_MS.to_string()});
         for ms in [40, 500] {
-            note_feed_lag(&state, &book, received(ms)).await;
+            lag.record(feed_lag(&book, received(ms)).unwrap());
         }
-        assert_eq!(state.read().await.feed_lag.median(), Some(Duration::from_millis(120)));
+        assert_eq!(lag.median(), Some(Duration::from_millis(120)));
+    }
+
+    fn ms_ago(ms: u64) -> String {
+        (SystemTime::now().duration_since(UNIX_EPOCH).unwrap() - Duration::from_millis(ms)).as_millis().to_string()
+    }
+
+    /// The lag of a book or price_change message is recorded by the book path
+    /// itself, in the write that applies the message to the book: no extra
+    /// lock per message, so measuring can't let anything in between.
+    #[tokio::test]
+    async fn the_book_path_records_the_lag_of_books_and_price_changes() {
+        use crate::engine::test_support::{env, Fake, TOKEN};
+        use rust_decimal_macros::dec;
+        let (e, api, n) = (env(vec![]), Fake::new(dec!(0.01), dec!(0.01)), Arc::new(tokio::sync::Notify::new()));
+        let in_range = |lo: u64| {
+            let m = e.state.try_read().unwrap().feed_lag.median().unwrap();
+            assert!(m >= Duration::from_millis(lo) && m < Duration::from_millis(lo + 1000), "{m:?}");
+        };
+        let book = json!({"event_type": "book", "asset_id": TOKEN, "market": "0xabc", "bids": [{"price": "0.30", "size": "10"}],
+                          "asks": [], "timestamp": ms_ago(5000), "hash": "x"});
+        assert!(handle_book_message(&book.to_string(), &book, &e.state, &api, &e.alerter, &n).await);
+        in_range(5000);
+        let change = |ms: u64| {
+            json!({"event_type": "price_change", "market": "0xabc", "timestamp": ms_ago(ms), "price_changes": [
+                {"asset_id": TOKEN, "price": "0.29", "size": "10", "side": "BUY", "best_bid": "0.30", "best_ask": ""}]})
+        };
+        for msg in [change(2000), change(2000)] {
+            assert!(handle_book_message(&msg.to_string(), &msg, &e.state, &api, &e.alerter, &n).await);
+        }
+        in_range(2000);
+    }
+
+    /// A dropped feed's lags go with its books: the next connection starts
+    /// with "—", not the last one's median.
+    #[test]
+    fn a_disconnect_clears_the_feed_lag() {
+        let mut s = AppState::new("unused.json".into());
+        s.feed_lag.record(Duration::from_millis(80));
+        stop_for_disconnect(&mut s);
+        assert_eq!(s.feed_lag.median(), None);
     }
 
     /// Clock skew: a timestamp ahead of our clock counts as no lag at all.
@@ -1725,9 +1765,8 @@ mod feed_lag_tests {
 
     /// No timestamp, or one that isn't milliseconds as a string of digits,
     /// or the subscribe snapshot array: nothing is recorded.
-    #[tokio::test]
-    async fn a_missing_or_garbled_timestamp_is_ignored() {
-        let state = RwLock::new(AppState::new("unused.json".into()));
+    #[test]
+    fn a_missing_or_garbled_timestamp_is_ignored() {
         let mut msgs = vec![
             json!({"event_type": "price_change", "price_changes": []}),
             json!([{"event_type": "book", "timestamp": SENT_MS.to_string()}]),
@@ -1745,9 +1784,7 @@ mod feed_lag_tests {
         }
         for msg in &msgs {
             assert_eq!(feed_lag(msg, received(100)), None, "{msg}");
-            note_feed_lag(&state, msg, received(100)).await;
         }
-        assert_eq!(state.read().await.feed_lag.median(), None);
     }
 
     /// The ring keeps only the last FEED_LAG_SAMPLES lags, however many arrive.

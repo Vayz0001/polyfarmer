@@ -273,10 +273,12 @@ mod tests {
     }
 
     /// Unchanged: a failed heartbeat only counts; the third in a row cancels
-    /// and pauses; the next answer resumes. Each failure also clears the
-    /// ping (the strip shows "—") and nothing else.
+    /// and pauses; the next answer resumes. A failure takes no lock of its
+    /// own (one would let a placement queued for the lock in before the
+    /// sweep's pause): it leaves the ping as it was, and the strip hides a
+    /// ping whose heartbeat is late or paused.
     #[tokio::test(start_paused = true)]
-    async fn a_failed_heartbeat_clears_the_ping_and_the_loss_handling_is_unchanged() {
+    async fn a_failed_heartbeat_takes_no_lock_and_the_loss_handling_is_unchanged() {
         let e = env(vec![leg("a", dec!(0.01))]);
         let api = Fake::new(dec!(0.01), dec!(0.01));
         let ok_at = std::time::Instant::now();
@@ -288,10 +290,16 @@ mod tests {
         }
         let mut failures = 0;
         for n in 1..=2 {
-            beat(failed(), &*api, &e.state, &e.alerter, &mut failures).await;
+            let held = e.state.read().await;
+            let strike = beat(failed(), &*api, &e.state, &e.alerter, &mut failures);
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), strike).await.is_ok(),
+                "strike {n} waited for the lock"
+            );
+            drop(held);
             assert_eq!(failures, n);
             let s = e.state.read().await;
-            assert_eq!(s.api_ping, None);
+            assert_eq!(s.api_ping, Some(Duration::from_millis(48)));
             assert_eq!(s.last_heartbeat_ok, Some(ok_at));
             assert!(!s.heartbeat_paused);
             assert_eq!(s.order_status.get("a"), Some(&live("o1")));
@@ -302,7 +310,7 @@ mod tests {
         assert_eq!(failures, 0);
         let s = e.state.read().await;
         assert!(s.heartbeat_paused);
-        assert_eq!((s.api_ping, s.order_status.get("a")), (None, Some(&OrderStatus::Idle)));
+        assert_eq!(s.order_status.get("a"), Some(&OrderStatus::Idle));
         drop(s);
         assert_eq!(*api.bulk_cancelled.lock().unwrap(), ["o1".to_string()]);
         assert!(alerts(&e).contains("Heartbeat failed 3 consecutive times"));
@@ -313,5 +321,25 @@ mod tests {
         assert_eq!(s.api_ping, Some(Duration::from_millis(60)));
         drop(s);
         assert!(alerts(&e).contains("Heartbeat recovered"));
+    }
+
+    /// As before the ping: an answered heartbeat is stamped when it is
+    /// answered, not when the state lock comes free after it.
+    #[tokio::test]
+    async fn an_answered_heartbeat_is_stamped_before_waiting_for_the_lock() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        let mut failures = 0;
+        let held = e.state.read().await;
+        let release = async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let at = std::time::Instant::now();
+            drop(held);
+            at
+        };
+        let ((), released_at) =
+            tokio::join!(beat(answered_after(0), &*api, &e.state, &e.alerter, &mut failures), release);
+        let stamped = e.state.read().await.last_heartbeat_ok.unwrap();
+        assert!(stamped < released_at, "stamped after the lock came free");
     }
 }
