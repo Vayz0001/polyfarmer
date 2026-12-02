@@ -2828,9 +2828,63 @@ mod tests {
             "{html}"
         );
         assert!(html.contains(r#"data-copy="" title="Copy Polymarket link""#), "{html}");
-        assert!(html.contains(r#"data-copy-as="web">Copy for Web</button>"#), "{html}");
-        assert!(html.contains(r#"data-copy-as="discord">Copy for Discord</button>"#), "{html}");
+        // When you farm it, the text comes from the refreshed position panel.
+        assert!(html.contains(r##"data-copy-discord-from="#position-panel""##), "{html}");
+        assert!(html.contains(r#"hx-get="/markets/view/position?cid=0xabc&amp;slug=q""#), "{html}");
+        for (as_, label) in [("web", "Copy for Web"), ("discord", "Copy for Discord")] {
+            let item = format!(r#"data-copy-as="{as_}" title="{label}" aria-label="{label}"><svg"#);
+            assert!(html.contains(&item), "{item}: {html}");
+            assert!(!html.contains(&format!(">{label}<")), "icons only: {html}");
+        }
         assert!(!html.contains("<b>&"), "{html}");
+    }
+
+    /// The market page's position panel carries the Discord text for the
+    /// resolved market (its question and link, never the saved leg's label or
+    /// URL) with the legs as they are now, so it follows a pause at once.
+    #[tokio::test]
+    async fn the_position_panel_copies_the_resolved_market_with_its_current_legs() {
+        use crate::creds::CredentialStore;
+        use crate::engine::test_support::{env, leg};
+        let e = env(vec![leg("a", dec!(0.01))]);
+        e.state
+            .write()
+            .await
+            .order_status
+            .insert("a".into(), OrderStatus::Live { order_id: "o".into(), price: dec!(0.3) });
+        let state = WebState::new(Arc::new(CredentialStore::open(e.dir.join("data")).unwrap()), Arc::clone(&e.state));
+        let mr = MarketRef {
+            condition_id: "0xABC".into(),
+            question: "Will it rain?".into(),
+            event_slug: "rain".into(),
+            market_slug: "will-it-rain".into(),
+            ..two_outcome_market()
+        };
+        let panel = |market: Option<MarketRef>| {
+            let state = state.clone();
+            async move { position_view(&state, "0xabc", market.as_ref(), "t".into()).await.render().unwrap() }
+        };
+        let text = |legs: &str| {
+            format!("data-copy-discord=\"Will it rain?\n{legs}\n```https://polymarket.com/event/rain/will-it-rain```\"")
+        };
+        let exp =
+            |html: &str| html.split(" · exp ").nth(1).and_then(|s| s.split('\n').next()).unwrap_or("").to_string();
+
+        let html = panel(Some(mr.clone())).await;
+        let live = format!("Yes 30¢ · $150.00 · depth $500.00 · vol off · exp {}", exp(&html));
+        assert!(html.contains(&text(&live)), "{html}");
+        assert!(!html.contains("leg a") && !html.contains("/event/x"), "{html}");
+
+        e.state.write().await.configs[0].paused = true;
+        e.state.write().await.order_status.insert("a".into(), OrderStatus::Idle);
+        let html = panel(Some(mr.clone())).await;
+        let paused = format!("Yes paused · $150.00 · depth $500.00 · vol off · exp {}", exp(&html));
+        assert!(html.contains(&text(&paused)), "{html}");
+
+        // Another market's page, or none resolved: no text from this panel.
+        let other = MarketRef { condition_id: "0xother".into(), ..mr };
+        assert!(!panel(Some(other)).await.contains("data-copy-discord"));
+        assert!(!panel(None).await.contains("data-copy-discord"));
     }
 
     /// The `<input ...>` tag with this id.

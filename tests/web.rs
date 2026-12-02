@@ -3516,8 +3516,11 @@ async fn a_markets_row_can_copy_for_discord() {
                    Yes paused · $100.00 · depth $500.00 · vol off · exp 6d 23h\n\
                    ```https://polymarket.com/event/test-event/test-market```";
     assert!(table.contains(&format!(r#"aria-label="Copy Polymarket link" data-copy-discord="{discord}""#)), "{table}");
-    assert!(table.contains(r#"data-copy-as="web">Copy for Web</button>"#), "{table}");
-    assert!(table.contains(r#"data-copy-as="discord">Copy for Discord</button>"#), "{table}");
+    for (as_, label) in [("web", "Copy for Web"), ("discord", "Copy for Discord")] {
+        let item = format!(r#"data-copy-as="{as_}" title="{label}" aria-label="{label}"><svg"#);
+        assert!(table.contains(&item), "{item}: {table}");
+        assert!(!table.contains(&format!(">{label}<")), "icons only: {table}");
+    }
 }
 
 /// Settings is where a wallet key is typed: no market box (and no Paste) there.

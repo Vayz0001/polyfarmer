@@ -1327,6 +1327,35 @@ mod tests {
         );
     }
 
+    /// A leg that isn't quoting says so on its Discord line, in the table's
+    /// status words, and its expiry is the table's own text.
+    #[test]
+    fn a_leg_not_quoting_says_so_on_its_discord_line() {
+        let live = OrderStatus::Live { order_id: "o".into(), price: dec!(0.45) };
+        let placing = OrderStatus::Placing { price: dec!(0.45) };
+        let cancelling = OrderStatus::Cancelling { order_id: "o".into(), since: std::time::Instant::now() };
+        let expired =
+            MarketConfig { paused: false, expires_at: Utc::now() - chrono::Duration::hours(1), ..absurd_base() };
+        let quoting = MarketConfig { paused: false, token_label: "Yes".into(), ..absurd_base() };
+        let paused = MarketConfig { token_label: "Yes".into(), ..absurd_base() };
+        let row = |c: &MarketConfig, st: Option<&OrderStatus>| leg_row(c, 0, st, None, None, &HashMap::new());
+        let cases = [
+            (row(&paused, Some(&live)), "Yes pausing · "),
+            (row(&paused, None), "Yes paused · "),
+            (row(&MarketConfig { token_label: "Yes".into(), ..expired }, None), "Yes expired · "),
+            (row(&quoting, Some(&placing)), "Yes placing · "),
+            (row(&quoting, Some(&cancelling)), "Yes cancelling · "),
+            (with_pair_wait(row(&quoting, None), Some(PairWait::NoOtherSide)), "Yes needs both sides · "),
+            (with_pair_wait(row(&quoting, None), Some(PairWait::OtherSide)), "Yes 2¢ below bid · "),
+            (with_low_balance(row(&paused, None), true), "Yes no balance · "),
+        ];
+        for (leg, start) in cases {
+            let line = discord_leg(&leg);
+            assert!(line.starts_with(start), "{line}");
+            assert!(line.ends_with(&format!(" · exp {}", leg.expires)), "{line}");
+        }
+    }
+
     /// A market you don't farm copies as its title and link only.
     #[test]
     fn discord_text_for_a_market_not_farmed_is_title_and_link() {
