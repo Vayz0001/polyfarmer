@@ -377,6 +377,42 @@ mod tests {
     }
 
     #[test]
+    fn holders_exclude_the_mixed_case_burn_wallet_without_reordering() {
+        let body = r#"{"data":[{"holders":[
+            {"pseudonym":"First","amount":30,"outcome_index":1},
+            {"proxy_wallet":"0xa5Ef39C3d3E10D0b270233aF41cAc69796B12966","amount":2180000,"outcome_index":1},
+            {"pseudonym":"Second","amount":10,"outcome_index":1}
+        ]}]}"#;
+        let out = holders_from(serde_json::from_str(body).unwrap());
+        assert_eq!(out[0].outcome_index, 1);
+        let names: Vec<_> = out[0].holders.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(names, ["First", "Second"]);
+    }
+
+    #[test]
+    fn holders_show_the_ten_largest_real_balances_from_eleven_rows() {
+        for with_burn in [false, true] {
+            let rows: Vec<_> = (1..=11)
+                .rev()
+                .map(|amount| {
+                    let wallet = if with_burn && amount == 11 {
+                        "0xa5ef39c3d3e10d0b270233af41cac69796b12966".to_string()
+                    } else {
+                        format!("0x{amount:040x}")
+                    };
+                    serde_json::json!({"proxy_wallet": wallet, "amount": amount, "outcome_index": 1})
+                })
+                .collect();
+            let page = serde_json::from_value(serde_json::json!({"data": [{"holders": rows}]})).unwrap();
+            let out = holders_from(page);
+            let balances: Vec<_> = out[0].holders.iter().map(|h| h.shares).collect();
+            let largest = if with_burn { 10 } else { 11 };
+            let expected: Vec<_> = ((largest - 9)..=largest).rev().map(Decimal::from).collect();
+            assert_eq!(balances, expected, "with burn wallet: {with_burn}");
+        }
+    }
+
+    #[test]
     fn trades_parse_filter_and_sort() {
         let body = format!(
             r#"{{"data":[
