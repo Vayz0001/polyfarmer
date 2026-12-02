@@ -460,16 +460,14 @@ fn other_side(s: &AppState, c: &MarketConfig, now: Instant) -> OtherSide {
 /// With the reward zone in play for `p`'s market, its placement in flight at
 /// `price` counts as up only while it still stands on its own terms: decided
 /// afresh as if Idle, `p` places at `price`, as its claim checked
-/// ([`place_stands`]). As at the claim, without the placement itself among
-/// our orders: the book may not show it yet, and it would hide the other
-/// people's bids at its price. One whose depth or zone went under it is sent
-/// anyway and pulled when it lands. With the zone not in play, today's rule:
-/// it counts.
+/// ([`place_stands`]). One whose depth or zone went under it is sent anyway
+/// and pulled when it lands. With the zone not in play, today's rule: it
+/// counts.
 fn placement_stands(s: &AppState, p: &MarketConfig, price: Decimal, now: Instant) -> bool {
     zone_terms(s, p, now).is_none()
-        || s.books.get(&p.token_id).is_some_and(|b| {
-            evaluate_leg_but(s, p, b, &OrderStatus::Idle, Some(&p.id), now) == QuoteAction::Place { price }
-        })
+        || s.books
+            .get(&p.token_id)
+            .is_some_and(|b| evaluate_leg(s, p, b, &OrderStatus::Idle, now) == QuoteAction::Place { price })
 }
 
 /// Whether a Place decided a moment ago still stands, for the claim that sends
@@ -2911,39 +2909,5 @@ mod tests {
         all(&mut s, t0);
         assert!(s.placed_orders.contains_key("ord-y"), "still kept for the No book's ask");
         assert!(!place_stands(&s, "y", dec!(0.45), t0));
-    }
-
-    /// A placement in flight is judged without itself: decided afresh from a
-    /// book that doesn't show it yet, its own order must not hide the other
-    /// people's bids at its price. Here the only bids of the reward min size
-    /// are at Yes's fallback: both legs are claimed, in either order.
-    #[tokio::test]
-    async fn a_placement_in_flight_is_judged_without_its_own_order() {
-        // Yes: 20 shares at 5¢, 80 at 3¢, 100 at 2¢; No: 200 at 94¢. A 5¢
-        // program with a 100-share min, $3 ahead, $100 orders: Yes's target
-        // 4¢ has $1 ahead, its fallback 2¢ $3.40; No's target 93¢ has $188.
-        let now = Instant::now();
-        for flip in [false, true] {
-            let mut s = AppState::new(PathBuf::from("unused.json"));
-            let at = |id: &str, token: &str| MarketConfig {
-                min_depth_between: dec!(3),
-                order_size: dec!(100),
-                ..leg(id, token, ZCID)
-            };
-            s.configs = vec![at("y", "YES"), at("n", "NO")];
-            let yes = [(dec!(0.05), dec!(1)), (dec!(0.03), dec!(2.4)), (dec!(0.02), dec!(2))];
-            mirrored(&mut s, ["YES", "NO"], &yes, &[(dec!(0.94), dec!(188))]);
-            zone_on(&mut s, ZCID, RewardTerms::Active(ZoneTerms::new(dec!(5), dec!(100)).unwrap())).await;
-            let mut d = all(&mut s, now);
-            let both = (QuoteAction::Place { price: dec!(0.02) }, QuoteAction::Place { price: dec!(0.93) });
-            assert_eq!((action_of(&d, "y"), action_of(&d, "n")), both);
-            if flip {
-                d.reverse();
-            }
-            claim(&mut s, &d, now);
-            for id in ["y", "n"] {
-                assert!(matches!(status_of(&s, id), OrderStatus::Placing { .. }), "flip {flip}: {id}");
-            }
-        }
     }
 }
