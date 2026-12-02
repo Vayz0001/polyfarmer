@@ -680,6 +680,21 @@ mod tests {
     }
 
     #[test]
+    fn share_is_rounded_to_two_decimals() {
+        let share = |pct: Decimal| {
+            let mut e = entry(1, &["0.10"]);
+            e.earning_percentage = pct;
+            build_table(&[e], &[], &HashMap::new()).remove(0).share
+        };
+        assert_eq!(share(dec!(4.129)), "4.13%", "not truncated to 4.12%");
+        assert_eq!(share(dec!(4.125)), "4.13%", "half away from zero");
+        assert_eq!(share(dec!(4.124)), "4.12%");
+        assert_eq!(share(dec!(1.5)), "1.50%");
+        assert_eq!(share(dec!(0)), "0.00%");
+        assert_eq!(share(dec!(100)), "100.00%");
+    }
+
+    #[test]
     fn status_matches_the_markets_page_words() {
         // Same leg states the Markets table shows, summarised per market.
         // Farmed markets Polymarket hasn't listed yet: rows carry the config labels.
