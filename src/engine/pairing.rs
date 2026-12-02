@@ -211,14 +211,9 @@ fn evaluate_leg_but(
     let Some(terms) = zone_terms(s, c, now) else {
         return quoter::evaluate(c, book, status, &own_orders(s, &c.token_id));
     };
+    let own = own_orders_but(s, &c.token_id, placing, |_| true);
     // Our orders on the market's other outcome show in this book as asks.
     let tokens: HashSet<&str> = partners(s, c).map(|p| p.token_id.as_str()).collect();
-    // A released order kept only for the ask it still makes in the other
-    // outcome's book ([`decide`]) is gone from this one: the bids left at its
-    // price are other people's.
-    let mirror_only =
-        |o: &PlacedOrder| gone_from_book(&s.books, o) && tokens.iter().any(|t| mirror_shown(&s.books, t, o));
-    let own = own_orders_but(s, &c.token_id, placing, |o| !mirror_only(o));
     let other_outcome: Vec<_> = tokens.into_iter().flat_map(|t| own_orders(s, t)).collect();
     quoter::evaluate_zoned(c, book, status, &own, Some(ZoneInput { terms, other_outcome: &other_outcome }))
 }
@@ -2907,43 +2902,5 @@ mod tests {
             let kept = |s: &AppState| s.placed_orders.keys().cloned().collect::<HashSet<_>>();
             assert_eq!(kept(&s), kept(&t), "case {case}");
         }
-    }
-
-    /// A released order kept only because the other outcome's book still
-    /// shows its mirrored ask is gone from its own book: it isn't ours there.
-    /// The other people's bids left at its price count, for the depth ahead
-    /// and for the zone. A 5¢ program with a 50-share min; Yes needs $100
-    /// ahead, $50 orders.
-    #[tokio::test]
-    async fn a_released_order_kept_for_its_mirror_is_not_ours_in_its_own_book() {
-        // Our 100-share Yes bid at 50¢ is cancelled. The Yes book keeps 60
-        // other shares at 50¢, has 250 at 46¢ and 100 asked at 51¢; the No
-        // book still shows our bid as 100 shares asked at 50¢. Mid 50.5¢: new
-        // orders from 47¢, where nothing has $100 ahead, and 45¢ earns nothing.
-        // Taken for ours, the 60 shares would hide the best bid: mid 48.5¢,
-        // and 45¢ ($115 ahead) a fallback.
-        let build = async || {
-            let mut s = AppState::new(PathBuf::from("unused.json"));
-            s.configs =
-                vec![MarketConfig { min_depth_between: dec!(100), ..leg("y", "YES", ZCID) }, leg("n", "NO", ZCID)];
-            mirrored(
-                &mut s,
-                ["YES", "NO"],
-                &[(dec!(0.50), dec!(30)), (dec!(0.46), dec!(115))],
-                &[(dec!(0.49), dec!(49))],
-            );
-            *s.books.get_mut("NO").unwrap().asks.entry(dec!(0.50)).or_default() += dec!(100);
-            let o = PlacedOrder { token_id: "YES".into(), price: dec!(0.50), usd: dec!(50), released_at: None };
-            s.placed_orders.insert("ord-y".into(), o);
-            zone_on(&mut s, ZCID, RewardTerms::Active(ZoneTerms::new(dec!(5), dec!(50)).unwrap())).await;
-            s
-        };
-        let t0 = Instant::now();
-        let d = either_order(async || build().await, t0).await;
-        assert_eq!(d["y"], QuoteAction::Hold);
-        let mut s = build().await;
-        all(&mut s, t0);
-        assert!(s.placed_orders.contains_key("ord-y"), "still kept for the No book's ask");
-        assert!(!place_stands(&s, "y", dec!(0.45), t0));
     }
 }
