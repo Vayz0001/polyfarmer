@@ -11,7 +11,7 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use tower_sessions::Session;
 
-use crate::rewards::portfolio;
+use crate::rewards::{market_data, portfolio};
 
 use super::dashboard::{cents, fill_rows, recent_activity, usd, FillRow};
 use super::shell::{render, shell, Shell};
@@ -88,7 +88,7 @@ fn position_row(p: &portfolio::Position, tracked: &[String]) -> PositionRow {
         title: p.title.clone(),
         slug: p.slug.clone(),
         outcome: p.outcome.clone(),
-        size: format!("{:.1}", p.current_size),
+        size: market_data::fmt_shares(p.current_size),
         avg: cents(p.avg_price),
         current: cents(p.current_price),
         value: usd(p.current_value),

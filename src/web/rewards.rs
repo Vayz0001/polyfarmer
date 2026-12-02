@@ -12,7 +12,7 @@ use axum::response::Html;
 use chrono::{DateTime, NaiveDate, Utc};
 use polymarket_client_sdk_v2::clob::types::response::UserRewardsEarningResponse;
 use rust_decimal::prelude::ToPrimitive;
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, RoundingStrategy};
 use rust_decimal_macros::dec;
 use tower_sessions::Session;
 
@@ -538,7 +538,10 @@ fn build_table(
                 label: e.question.clone(),
                 slug: e.market_slug.clone(),
                 status,
-                share: format!("{:.2}%", e.earning_percentage),
+                share: format!(
+                    "{:.2}%",
+                    e.earning_percentage.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero)
+                ),
                 earned_today: money_fine(paid),
                 earned_exact: money_exact(paid),
                 pool_per_day: match super::dashboard::daily_rewards(pool) {
