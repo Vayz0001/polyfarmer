@@ -34,7 +34,6 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
-use tokio::sync::Notify;
 use tokio::time::Instant;
 
 /// How long a leg may stay up without the other side before it is pulled.
@@ -53,14 +52,11 @@ const CLEARLY_INSIDE: (Decimal, Decimal) = (dec!(0.11), dec!(0.89));
 /// second; ten seconds covers a slow feed several times over, and bounds how
 /// long a price level we shared with other people's bids is under-counted.
 /// That holds legs on the token back, and can pull a live one for lost depth
-/// (`CancelReason::DepthDropped`).
+/// (`CancelReason::DepthDropped`). Nothing wakes when it runs out: a leg held
+/// back checks again on the next book update, nudge or 30 s tick. The cap
+/// itself is not new: a feed more than ten seconds behind can still show the
+/// order after it, and a pass then counts it as other people's.
 const RELEASED_ORDER_LIMIT: Duration = Duration::from_secs(10);
-
-/// Notified when [`decide`] first finds an order of ours that no leg holds and
-/// keeps it, so the quote loop (`app::quote_loop`) wakes when it runs out
-/// ([`released_expiry`]) whichever pass found it: its own or the market
-/// feed's. Process-wide, as a process runs one engine.
-pub static RELEASED: Notify = Notify::const_new();
 
 /// Why a leg is held off the book by the two-sided rule (dashboard display).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,22 +114,15 @@ pub fn decide(s: &mut AppState, select: impl Fn(&MarketConfig) -> bool, now: Ins
     // at most, and only while a leg farms its token.
     let held = held_orders(&s.order_status);
     let books = &s.books;
-    let mut newly_kept = false;
     s.placed_orders.retain(|order_id, o| {
         if held.contains(order_id.as_str()) {
             return true;
         }
-        let first = o.released_at.is_none();
         let since = *o.released_at.get_or_insert(now);
-        let keep = tokens.contains(&o.token_id)
+        tokens.contains(&o.token_id)
             && now.saturating_duration_since(since) < RELEASED_ORDER_LIMIT
-            && !gone_from_book(books, o);
-        newly_kept |= first && keep;
-        keep
+            && !gone_from_book(books, o)
     });
-    if newly_kept {
-        RELEASED.notify_waiters();
-    }
 
     let mut out = Vec::new();
     for i in 0..s.configs.len() {
@@ -270,19 +259,6 @@ pub fn own_orders(s: &AppState, token: &str) -> Vec<(Decimal, Decimal)> {
 /// proves nothing either.
 fn gone_from_book(books: &HashMap<String, TokenBook>, o: &PlacedOrder) -> bool {
     books.get(&o.token_id).is_some_and(|book| !book.bids.contains_key(&o.price))
-}
-
-/// When the first order of ours that [`decide`] keeps with no leg holding it
-/// runs out of RELEASED_ORDER_LIMIT. A pass from then on drops it, and any
-/// other past its time, so each such moment needs one wake.
-pub fn released_expiry(s: &AppState) -> Option<Instant> {
-    let held = held_orders(&s.order_status);
-    s.placed_orders
-        .iter()
-        .filter(|(id, _)| !held.contains(id.as_str()))
-        .filter_map(|(_, o)| o.released_at)
-        .min()
-        .map(|since| since + RELEASED_ORDER_LIMIT)
 }
 
 /// The legs farming the other outcome of `c`'s market.
@@ -824,7 +800,8 @@ mod tests {
     /// Our cancelled 100 shares shared 50¢ with other people's 50; the feed
     /// shows the 50 left. Those could be ours as well: until the level goes or
     /// RELEASED_ORDER_LIMIT runs out, the order is still left out (other
-    /// people's $25 is under-counted, so the leg holds), then the leg quotes.
+    /// people's $25 is under-counted, so the leg holds); the first pass after
+    /// that quotes.
     #[test]
     fn a_released_order_on_a_shared_level_stays_ours_until_the_time_limit() {
         let mut s = AppState::new(PathBuf::from("unused.json"));
