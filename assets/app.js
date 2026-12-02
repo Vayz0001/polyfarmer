@@ -1195,7 +1195,7 @@
 
   // ── copy a Polymarket link, or the market for Discord ───────────────────
   // A copy button with a Discord text copies in the format picked last from
-  // its ▾ menu ("web" or "discord") and shows that format's icon. Kept in
+  // its chevron menu ("web" or "discord") and shows that format's icon. Kept in
   // memory too, so picking works when localStorage doesn't.
   var copyAs = pref("pf-copy-as", "web") === "discord" ? "discord" : "web";
   var COPY_TITLES = { web: "Copy Polymarket link", discord: "Copy for Discord" };
@@ -1265,7 +1265,7 @@
       var more = $(".copy-more", m.parentNode); if (more) more.setAttribute("aria-expanded", "false");
     });
   }
-  // Fixed, so a table's scroll box can't clip it; below its ▾, or above when
+  // Fixed, so a table's scroll box can't clip it; below its chevron, or above when
   // there's no room below.
   function placeCopyMenu(menu, more) {
     var r = more.getBoundingClientRect();
@@ -1314,7 +1314,7 @@
     if (e.relatedTarget && !split.contains(e.relatedTarget)) closeCopyMenus();
   });
   // Scrolling the window closes it. An inner box's scroll (a table's, or one
-  // the page makes itself) keeps it open, moved along with its ▾.
+  // the page makes itself) keeps it open, moved along with its chevron.
   addEventListener("scroll", function (e) {
     if (e.target === document) { closeCopyMenus(); return; }
     $$(".copy-menu:not([hidden])").forEach(function (m) { var more = $(".copy-more", m.parentNode); if (more) placeCopyMenu(m, more); });

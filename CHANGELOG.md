@@ -45,6 +45,8 @@ anything may change between releases.
 
 ### Fixed
 
+- **The copy menu arrow looks like an arrow.** The button that opens the Web / Discord copy menu (Farms rows and the
+  market page) showed a tiny triangle that read as a dot; it is now a down chevron like the other icons.
 - **Top holders no longer lists Polymarket's burn address.** In multi-outcome markets, No shares that people convert away
   are sent to a burn address and can never move again, so it showed up as a huge No holder. It is left out now, as on
   Polymarket, and the list still shows 10 real holders per side.

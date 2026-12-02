@@ -3428,6 +3428,19 @@ mod tests {
     }
 
     #[test]
+    fn market_view_copy_menu_uses_a_chevron_icon() {
+        let html = market_view_page("89.9");
+        let (_, button) = html.split_once(r#"class="btn copy-more""#).unwrap();
+        let (_, button) = button.split_once('>').unwrap();
+        let (contents, _) = button.split_once("</button>").unwrap();
+        assert!(
+            contents.contains("<svg") && contents.contains(r##"href="#i-chev-down""##),
+            "expected a down-chevron SVG in the copy menu button, got {contents:?}"
+        );
+        assert!(!contents.contains("&#9662;") && !contents.contains('▾'));
+    }
+
+    #[test]
     fn zone_start_form_explains_the_switch_and_warns_for_both_sides() {
         let mut t = market_view_fixture("89.9");
         let html = t.render().unwrap();
