@@ -1386,4 +1386,53 @@ mod tests {
     fn discord_text_for_a_market_not_farmed_is_link_only() {
         assert_eq!(discord_text(DISCORD_URL, Some("$1.83"), &[]), "```https://polymarket.com/event/e/m```");
     }
+
+    /// The side label is saved text: Discord markdown in it is escaped, so
+    /// the bold around size and side stays intact.
+    #[test]
+    fn a_side_label_with_markdown_keeps_the_discord_bold_intact() {
+        let row = |label: &str| {
+            leg_row(&MarketConfig { token_label: label.into(), ..absurd_base() }, 0, None, None, None, &HashMap::new())
+        };
+        let ts = absurd_base().expires_at.timestamp();
+        let second_line = format!("\nDepth **`off`** · **`±5¢`** · expires <t:{ts}:R>");
+        assert_eq!(
+            discord_leg(&row("North** (home)_x")),
+            format!(r"**`$100.00` North\*\* (home)\_x** _paused_{second_line}")
+        );
+        assert_eq!(
+            discord_leg(&row(r"a*b_c~d|e`f\g>h")),
+            format!(r"**`$100.00` a\*b\_c\~d\|e\`f\\g\>h** _paused_{second_line}")
+        );
+        // Mentions don't ping, and a line break can't split the bold.
+        assert_eq!(
+            discord_leg(&row("@everyone <@123> <@&9>")),
+            format!(r"**`$100.00` \@everyone \<\@123\> \<\@&9\>** _paused_{second_line}")
+        );
+        assert_eq!(discord_leg(&row("North\r\nSouth\n")), format!("**`$100.00` North  South ** _paused_{second_line}"));
+        assert_eq!(discord_leg(&row("Yes")), format!("**`$100.00` Yes** _paused_{second_line}"));
+    }
+
+    /// Under a second left counts as expired, as the table always said.
+    #[test]
+    fn until_counts_whole_seconds_left() {
+        let now = Utc::now();
+        assert_eq!(until_from(now + chrono::Duration::milliseconds(500), now), "expired");
+        assert_eq!(until_from(now, now), "expired");
+        assert_eq!(until_from(now - chrono::Duration::seconds(1), now), "expired");
+        assert_eq!(until_from(now + chrono::Duration::seconds(1), now), "1m");
+    }
+
+    /// The Expired status is the expiry time passing, not the countdown
+    /// text: with under a second left the leg still waits.
+    #[test]
+    fn a_leg_with_under_a_second_left_is_waiting_with_an_expired_countdown() {
+        let c = MarketConfig {
+            paused: false,
+            expires_at: Utc::now() + chrono::Duration::milliseconds(900),
+            ..absurd_base()
+        };
+        let row = leg_row(&c, 0, None, None, None, &HashMap::new());
+        assert_eq!((row.status_label, row.expires.as_str()), ("Waiting", "expired"));
+    }
 }

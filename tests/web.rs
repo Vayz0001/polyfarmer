@@ -3509,19 +3509,22 @@ async fn a_markets_row_can_copy_its_polymarket_link() {
 /// Discord next to it.
 #[tokio::test]
 async fn a_markets_row_can_copy_for_discord() {
+    // The fixture's leg expires 7 days after it is built.
+    let before = (chrono::Utc::now() + chrono::Duration::days(7)).timestamp();
     let (app, pw) = test_app_with_market();
+    let after = (chrono::Utc::now() + chrono::Duration::days(7)).timestamp();
     let cookie = login(&app, &pw).await;
     let (_, table, _) = get_authed(&app, &cookie, "/markets/table").await;
+    let ts = table
+        .split_once("&#60;t:")
+        .and_then(|(_, tail)| tail.split_once(":R&#62;"))
+        .and_then(|(ts, _)| ts.parse::<i64>().ok());
+    assert!(ts.is_some_and(|ts| (before..=after).contains(&ts)), "{ts:?} not in {before}..={after}: {table}");
     let discord = format!(
         "```https://polymarket.com/event/test-event/test-market```\n\
          **`$100.00` Yes** _paused_\n\
          Depth **`$500.00`** · **`vol off`** · expires &#60;t:{}:R&#62;",
-        table
-            .split_once("&#60;t:")
-            .and_then(|(_, tail)| tail.split_once(":R&#62;"))
-            .map(|(ts, _)| ts)
-            .filter(|ts| ts.parse::<i64>().is_ok())
-            .unwrap_or("missing timestamp")
+        ts.unwrap_or_default()
     );
     assert!(table.contains(&format!(r#"aria-label="Copy Polymarket link" data-copy-discord="{discord}""#)), "{table}");
     for (as_, label) in [("web", "Copy for Web"), ("discord", "Copy for Discord")] {
