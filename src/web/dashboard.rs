@@ -85,8 +85,9 @@ pub(super) fn usd(v: Decimal) -> String {
     }
 }
 
-/// USD rounded to cents without compacting large amounts.
-fn money(v: Decimal) -> String {
+/// USD rounded to cents, half away from zero (`{:.2}` on a Decimal
+/// truncates), without compacting large amounts: "$1234.57".
+pub(super) fn money(v: Decimal) -> String {
     format!("${:.2}", v.round_dp_with_strategy(2, rust_decimal::RoundingStrategy::MidpointAwayFromZero))
 }
 

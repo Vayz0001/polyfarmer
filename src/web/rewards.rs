@@ -21,7 +21,7 @@ use crate::rewards::lp_rank::{self, LpRank};
 use crate::rewards::portfolio::{self, DailyPayout};
 use crate::types::{MarketConfig, OrderStatus};
 
-use super::dashboard::slug_of;
+use super::dashboard::{money, slug_of};
 use super::shell::{render, shell, Shell};
 use super::state::WebState;
 
@@ -187,12 +187,6 @@ fn thousands(n: u64) -> String {
         out.push(c);
     }
     out
-}
-
-/// Dollars and cents, rounded half away from zero (`{:.2}` on a Decimal
-/// truncates). Used everywhere on the Rewards page.
-fn money(v: Decimal) -> String {
-    format!("${:.2}", v.round_dp_with_strategy(2, rust_decimal::RoundingStrategy::MidpointAwayFromZero))
 }
 
 /// A reward share already expressed as a percentage, rounded to two decimals.
