@@ -81,8 +81,13 @@ pub(super) fn usd(v: Decimal) -> String {
     if v.abs() >= dec!(1000) {
         market_data::fmt_usd(v)
     } else {
-        format!("${:.2}", v.round_dp_with_strategy(2, rust_decimal::RoundingStrategy::MidpointAwayFromZero))
+        money(v)
     }
+}
+
+/// USD rounded to cents without compacting large amounts.
+fn money(v: Decimal) -> String {
+    format!("${:.2}", v.round_dp_with_strategy(2, rust_decimal::RoundingStrategy::MidpointAwayFromZero))
 }
 
 /// A market's daily liquidity rewards for display: "$1,905", "<$1", or "" when
@@ -185,7 +190,7 @@ pub struct LegRow {
 }
 
 impl LegRow {
-    /// Prefer the live quote detail to the usual status explanation when shown.
+    /// Use the book detail when it doesn't supersede a recorded reason.
     pub(super) fn quote_tooltip(&self) -> &str {
         self.quote_detail.as_deref().unwrap_or(self.status_title)
     }
@@ -292,7 +297,7 @@ pub(super) async fn build_rows(state: &WebState) -> Vec<MarketRow> {
                     let row = leg_row(c, i, order_status.get(&c.id), tops.get(&c.token_id), max_spread, &scoring);
                     let row = with_pair_wait(row, pair_wait.get(&c.id).copied());
                     let mut row = with_low_balance(row, low_balance.contains(&c.id));
-                    row.quote_detail = detail.as_ref().and_then(|d| d.label(c, row.status_label, zone_on));
+                    row.quote_detail = detail.as_ref().and_then(|d| d.label(c, row.status_label));
                     row
                 })
                 .collect();
@@ -454,48 +459,50 @@ impl QuoteDetail {
         }
         let resting = match s.order_status.get(&c.id) {
             Some(OrderStatus::Live { price, .. }) => Some(*price),
-            None | Some(OrderStatus::Idle) => None,
+            None | Some(OrderStatus::Idle) if !s.pair_wait.contains_key(&c.id) => None,
             _ => return None,
         };
         let Some((book, bid)) = s.books.get(&c.token_id).and_then(|b| b.best_bid.map(|bid| (b, bid))) else {
             return resting.is_none().then_some(Self::NoBid);
         };
         let target = snapped_target(c, bid).filter(|p| *p > Decimal::ZERO)?;
-        if resting.is_some_and(|price| price >= target) || (resting.is_none() && c.min_depth_between <= Decimal::ZERO) {
+        let min_depth = c.min_depth_between;
+        if resting.is_some_and(|price| price >= target) || (resting.is_none() && min_depth <= Decimal::ZERO) {
             return None;
         }
-        let depth = if c.min_depth_between > Decimal::ZERO {
-            book.others_depth_between(target, bid, &own_orders(s, &c.token_id))
+        let depth = if min_depth > Decimal::ZERO {
+            let own = own_orders(s, &c.token_id);
+            let depth = book.others_depth_between(target, bid, &own);
+            // A lower bid has at least the target's depth; check it only if the target is short.
+            if depth < min_depth && resting.is_some_and(|p| book.others_depth_between(p, bid, &own) < min_depth) {
+                return None;
+            }
+            depth
         } else {
             Decimal::ZERO
         };
-        (resting.is_some() || depth < c.min_depth_between).then_some(Self::Target { target, depth, resting })
+        (resting.is_some() || depth < min_depth).then_some(Self::Target { target, depth, resting })
     }
 
-    fn label(&self, c: &MarketConfig, status: &str, zone_on: bool) -> Option<String> {
+    fn label(&self, c: &MarketConfig, status: &str) -> Option<String> {
         let cents = |p| market_data::exact_cents(p, c.tick_size);
-        let dollars = market_data::fmt_usd;
         match (self, status) {
             (Self::NoBid, "Waiting") => Some("Waiting for the order book".into()),
-            (Self::Target { target, depth, resting: None }, "Waiting") => {
-                let zone = if zone_on { "; no safe price inside the reward zone either" } else { "" };
-                Some(format!(
-                    "Only {} ahead at {}¢, needs {}{zone}",
-                    dollars(*depth),
-                    cents(*target),
-                    dollars(c.min_depth_between)
-                ))
-            }
+            (Self::Target { target, depth, resting: None }, "Waiting") => Some(format!(
+                "Only {} ahead at {}¢, needs {}",
+                money(*depth),
+                cents(*target),
+                money(c.min_depth_between)
+            )),
             (Self::Target { target, depth, resting: Some(price) }, "Live") => {
                 let (price, target) = (cents(*price), cents(*target));
                 if *depth >= c.min_depth_between {
                     return Some(format!("Resting at {price}¢ — your price is {target}¢"));
                 }
-                let label = if zone_on { "Zone fallback" } else { "Held at" };
                 Some(format!(
-                    "{label} {price}¢ — your price {target}¢ has {} ahead, needs {}",
-                    dollars(*depth),
-                    dollars(c.min_depth_between)
+                    "Resting at {price}¢ — your price {target}¢ has {} ahead, needs {}",
+                    money(*depth),
+                    money(c.min_depth_between)
                 ))
             }
             _ => None,
@@ -931,35 +938,26 @@ mod tests {
         let state = WebState::new(Arc::new(store), Arc::clone(&e.state));
         let session = Session::new(None, Arc::new(state.sessions.clone()), None);
         let live = |price| OrderStatus::Live { order_id: "live".into(), price };
-        let thin = "Only $73 ahead at 15¢, needs $250";
+        let thin = "Only $73.00 ahead at 15¢, needs $250.00";
+        let resting = "Resting at 14¢ — your price 15¢ has $73.00 ahead, needs $250.00";
         let cases = [
             ("thin", Some(dec!(0.16)), dec!(2000), false, OrderStatus::Idle, Some(thin)),
+            ("zone waiting", Some(dec!(0.16)), dec!(2000), true, OrderStatus::Idle, Some(thin)),
+            ("pair waiting", Some(dec!(0.16)), dec!(2000), true, OrderStatus::Idle, None),
+            ("pair missing", Some(dec!(0.16)), dec!(2000), true, OrderStatus::Idle, None),
             (
-                "zone waiting",
+                "fractional",
                 Some(dec!(0.16)),
-                dec!(2000),
-                true,
+                dec!(3103.75),
+                false,
                 OrderStatus::Idle,
-                Some("Only $73 ahead at 15¢, needs $250; no safe price inside the reward zone either"),
+                Some("Only $249.60 ahead at 15¢, needs $250.00"),
             ),
             ("no book", None, dec!(0), false, OrderStatus::Idle, Some("Waiting for the order book")),
             ("no best bid", None, dec!(1), false, OrderStatus::Idle, Some("Waiting for the order book")),
-            (
-                "zone fallback",
-                Some(dec!(0.16)),
-                dec!(2000),
-                true,
-                live(dec!(0.14)),
-                Some("Zone fallback 14¢ — your price 15¢ has $73 ahead, needs $250"),
-            ),
-            (
-                "held",
-                Some(dec!(0.16)),
-                dec!(2000),
-                false,
-                live(dec!(0.14)),
-                Some("Held at 14¢ — your price 15¢ has $73 ahead, needs $250"),
-            ),
+            ("zone on", Some(dec!(0.16)), dec!(2000), true, live(dec!(0.14)), Some(resting)),
+            ("zone off", Some(dec!(0.16)), dec!(2000), false, live(dec!(0.14)), Some(resting)),
+            ("unsafe resting", Some(dec!(0.16)), dec!(2000), true, live(dec!(0.14)), None),
             ("at target", Some(dec!(0.16)), dec!(2000), true, live(dec!(0.15)), None),
             (
                 "below target with enough depth",
@@ -971,15 +969,32 @@ mod tests {
             ),
             ("safe waiting", Some(dec!(0.16)), dec!(4000), true, OrderStatus::Idle, None),
             ("paused", Some(dec!(0.16)), dec!(2000), true, OrderStatus::Idle, None),
+            ("low balance", Some(dec!(0.16)), dec!(2000), true, OrderStatus::Idle, None),
             ("expired", None, dec!(0), false, OrderStatus::Idle, None),
         ];
         let mut mismatches = Vec::new();
         // Keep the current-thread test from yielding to the existing Gamma cache refresh.
         tokio::task::unconstrained(async {
             for (case, best_bid, shares, zone_on, status, expected) in cases {
+                let reason = match case {
+                    "pair waiting" => Some("Waiting for the other side:"),
+                    "pair missing" => Some("Not quoting: below 10¢ or above 90¢"),
+                    "low balance" => Some("Paused: Polymarket said there isn"),
+                    _ => expected,
+                };
                 {
                     let mut s = e.state.write().await;
-                    s.configs[0].paused = case == "paused";
+                    s.configs[0].paused = matches!(case, "paused" | "low balance");
+                    s.low_balance_paused.clear();
+                    if case == "low balance" {
+                        s.low_balance_paused.insert(c.id.clone());
+                    }
+                    s.pair_wait.clear();
+                    match case {
+                        "pair waiting" => s.pair_wait.insert(c.id.clone(), PairWait::OtherSide),
+                        "pair missing" => s.pair_wait.insert(c.id.clone(), PairWait::NoOtherSide),
+                        _ => None,
+                    };
                     s.configs[0].expires_at =
                         if case == "expired" { c.expires_at - chrono::Duration::days(2) } else { c.expires_at };
                     s.order_status.insert(c.id.clone(), status);
@@ -989,7 +1004,13 @@ mod tests {
                     }
                     s.books.clear();
                     if shares > dec!(0) {
-                        let bids = best_bid.into_iter().map(|bid| (bid, shares)).collect();
+                        let mut bids: HashMap<_, _> = best_bid.into_iter().map(|bid| (bid, shares)).collect();
+                        // $73 at the best bid, plus $177 (or $176.85) one tick lower.
+                        match case {
+                            "zone on" | "zone off" => bids.insert(dec!(0.15), dec!(1180)),
+                            "unsafe resting" => bids.insert(dec!(0.15), dec!(1179)),
+                            _ => None,
+                        };
                         s.books.insert(c.token_id.clone(), TokenBook { best_bid, bids, ..TokenBook::default() });
                     }
                     // This confirmed cancel is still visible in the feed at the best bid.
@@ -1001,12 +1022,17 @@ mod tests {
                 for (surface, response) in [("Farms", farms), ("position", position)] {
                     let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
                     let html = std::str::from_utf8(&bytes).unwrap();
-                    let matches = match expected {
-                        Some(text) => html.contains(&format!(">{text}<")),
-                        None => !html.contains("class=\"quote-detail\""),
-                    };
-                    if !matches {
-                        mismatches.push((case, surface, expected));
+                    let actual = html
+                        .split_once("class=\"quote-detail\">")
+                        .and_then(|(_, rest)| rest.split_once('<'))
+                        .map(|(detail, _)| detail);
+                    if let Some(reason) = reason {
+                        if !html.contains(&format!("title=\"{reason}")) {
+                            mismatches.push((case, surface, "tooltip", Some(reason), actual.map(str::to_owned)));
+                        }
+                    }
+                    if actual != expected {
+                        mismatches.push((case, surface, "detail", expected, actual.map(str::to_owned)));
                     }
                 }
             }
