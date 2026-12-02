@@ -3504,8 +3504,8 @@ async fn a_markets_row_can_copy_its_polymarket_link() {
     );
 }
 
-/// Each market row's copy button also carries the row's Discord text (title,
-/// one line per leg, the link in triple backticks), with a menu for Web or
+/// Each market row's copy button also carries the row's Discord text (the link
+/// in triple backticks, then two lines per leg), with a menu for Web or
 /// Discord next to it.
 #[tokio::test]
 async fn a_markets_row_can_copy_for_discord() {

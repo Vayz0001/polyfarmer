@@ -1218,7 +1218,7 @@
     $$("[data-copy-as]", root).forEach(function (i) { i.setAttribute("aria-checked", String(i.getAttribute("data-copy-as") === copyAs)); });
   }
   // Read at click time: the market page takes its Discord text from the
-  // position panel, which refreshes, and its own (title and link) when the
+  // position panel, which refreshes, and its own (the link only) when the
   // panel has none.
   function textFor(btn, as) {
     if (as !== "discord") return btn.getAttribute("data-copy");
