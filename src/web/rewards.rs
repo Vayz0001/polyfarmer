@@ -683,6 +683,15 @@ mod tests {
     }
 
     #[test]
+    fn chart_tooltip_rounds_the_payout() {
+        let day = NaiveDate::from_ymd_opt(2026, 11, 3).unwrap();
+        let svg = rewards_chart_svg(&[(day, dec!(1.239)), (day, dec!(2.125)), (day, dec!(0))]);
+        assert!(svg.contains("<title>Nov 3 · $1.24</title>"), "not truncated to $1.23: {svg}");
+        assert!(svg.contains("<title>Nov 3 · $2.13</title>"), "half away from zero: {svg}");
+        assert!(svg.contains("<title>Nov 3 · $0.00</title>"), "{svg}");
+    }
+
+    #[test]
     fn share_is_rounded_to_two_decimals() {
         let share = |pct: Decimal| {
             let mut e = entry(1, &["0.10"]);

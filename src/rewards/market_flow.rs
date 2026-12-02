@@ -426,6 +426,15 @@ mod tests {
         assert_eq!(fmt_shares(dec!(852_432.39)), "852.4k");
         assert_eq!(fmt_shares(dec!(3_108_608)), "3.11M");
     }
+
+    #[test]
+    fn share_counts_that_round_to_a_million_show_in_millions() {
+        assert_eq!(fmt_shares(dec!(999_949)), "999.9k");
+        assert_eq!(fmt_shares(dec!(999_950)), "1M", "not 1000k");
+        assert_eq!(fmt_shares(dec!(999_994)), "1M", "not 1000k");
+        assert_eq!(fmt_shares(dec!(999_995)), "1M");
+        assert_eq!(fmt_shares(dec!(1_000_000)), "1M");
+    }
 }
 
 /// Against the live API (`cargo test -- --ignored`): a busy market has holders

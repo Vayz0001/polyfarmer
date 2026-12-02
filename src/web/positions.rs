@@ -188,4 +188,19 @@ mod tests {
         assert!(row.tracked);
         assert!(!position_row(&p, &[]).tracked);
     }
+
+    #[test]
+    fn pnl_percent_is_rounded_with_its_sign() {
+        let pct = |v: Decimal| {
+            let mut p = position("10");
+            p.percent_pnl = v;
+            position_row(&p, &[]).pnl_pct
+        };
+        assert_eq!(pct(dec!(-26.39)), "-26.4%", "not truncated to -26.3%");
+        assert_eq!(pct(dec!(26.35)), "+26.4%", "half away from zero");
+        assert_eq!(pct(dec!(-26.35)), "-26.4%");
+        assert_eq!(pct(dec!(26.34)), "+26.3%");
+        assert_eq!(pct(dec!(-26.3)), "-26.3%");
+        assert_eq!(pct(dec!(0)), "+0.0%");
+    }
 }
