@@ -3512,9 +3512,17 @@ async fn a_markets_row_can_copy_for_discord() {
     let (app, pw) = test_app_with_market();
     let cookie = login(&app, &pw).await;
     let (_, table, _) = get_authed(&app, &cookie, "/markets/table").await;
-    let discord = "Will the test pass?\n\
-                   Yes paused · $100.00 · depth $500.00 · vol off · exp 6d 23h\n\
-                   ```https://polymarket.com/event/test-event/test-market```";
+    let discord = format!(
+        "```https://polymarket.com/event/test-event/test-market```\n\
+         **`$100.00` Yes** _paused_\n\
+         Depth **`$500.00`** · **`vol off`** · expires &#60;t:{}:R&#62;",
+        table
+            .split_once("&#60;t:")
+            .and_then(|(_, tail)| tail.split_once(":R&#62;"))
+            .map(|(ts, _)| ts)
+            .filter(|ts| ts.parse::<i64>().is_ok())
+            .unwrap_or("missing timestamp")
+    );
     assert!(table.contains(&format!(r#"aria-label="Copy Polymarket link" data-copy-discord="{discord}""#)), "{table}");
     for (as_, label) in [("web", "Copy for Web"), ("discord", "Copy for Discord")] {
         let item = format!(r#"data-copy-as="{as_}" title="{label}" aria-label="{label}"><svg"#);

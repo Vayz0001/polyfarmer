@@ -2969,14 +2969,14 @@ mod tests {
             let state = state.clone();
             async move { position_view(&state, "0xabc", market.as_ref(), "t".into()).await.render().unwrap() }
         };
-        let text = |legs: &str| {
-            format!("data-copy-discord=\"Will it rain?\n{legs}\n```https://polymarket.com/event/rain/will-it-rain```\"")
-        };
-        let exp =
-            |html: &str| html.split(" · exp ").nth(1).and_then(|s| s.split('\n').next()).unwrap_or("").to_string();
+        let text =
+            |legs: &str| format!("data-copy-discord=\"```https://polymarket.com/event/rain/will-it-rain```\n{legs}\"");
+        let exp = e.state.read().await.configs[0].expires_at.timestamp();
 
         let html = panel(Some(mr.clone())).await;
-        let live = format!("Yes 30¢ · $150.00 · depth $500.00 · vol off · exp {}", exp(&html));
+        let live = format!(
+            "**`$150.00` ~ `500` Yes** @`30¢`\nDepth **`$500.00`** · **`vol off`** · expires &#60;t:{exp}:R&#62;"
+        );
         assert!(html.contains(&text(&live)), "{html}");
         // The panel itself shows the saved label; the copied text never does.
         let copied = html.split("data-copy-discord=\"").nth(1).and_then(|s| s.split('"').next()).unwrap_or("");
@@ -2985,7 +2985,8 @@ mod tests {
         e.state.write().await.configs[0].paused = true;
         e.state.write().await.order_status.insert("a".into(), OrderStatus::Idle);
         let html = panel(Some(mr.clone())).await;
-        let paused = format!("Yes paused · $150.00 · depth $500.00 · vol off · exp {}", exp(&html));
+        let paused =
+            format!("**`$150.00` Yes** _paused_\nDepth **`$500.00`** · **`vol off`** · expires &#60;t:{exp}:R&#62;");
         assert!(html.contains(&text(&paused)), "{html}");
 
         // Another market's page, or none resolved: no text from this panel.
