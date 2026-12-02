@@ -942,4 +942,28 @@ mod tests {
         assert!(err.contains(&path.display().to_string()), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Switches no leg farms are only counted in the log, never named: the
+    /// file can be edited by hand, and a pasted secret has an id's shape.
+    #[test]
+    fn switches_without_a_farmed_market_are_counted_not_named() {
+        let dir = std::env::temp_dir().join(format!("pf-zone-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("zone.json");
+        let third = OTHER.replacen("aa", "bb", 1);
+        std::fs::write(&path, format!("[\"{OTHER}\", \"{CID}\", \"{third}\"]")).unwrap();
+        let log = crate::engine::test_support::Captured::default();
+        let on = {
+            let _logger = log.install();
+            load_on(&path, &[leg_on(CID)]).unwrap()
+        };
+        assert_eq!(on, HashSet::from([CID.to_string()]));
+        let logged = log.text();
+        assert!(logged.contains("Reward-zone switches with no farmed market, ignored: 2"), "{logged}");
+        assert!(
+            !logged.contains(&OTHER[2..]) && !logged.contains(&third[2..]) && !logged.contains(&CID[2..]),
+            "{logged}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

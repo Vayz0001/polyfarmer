@@ -8,9 +8,11 @@ use crate::engine::placer::{Bulk, OrderApi};
 use crate::engine::ws_manager::AppState;
 use crate::engine::{heartbeat, pairing, placer, runner, user_feed, ws_manager, zone_data};
 use crate::storage::load_markets;
-use crate::types::{EnginePhase, OrderStatus, WsCommand};
+use crate::types::{EnginePhase, MarketConfig, OrderStatus, WsCommand};
 
 use eyre::Result;
+use std::collections::HashSet;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch, Notify, RwLock};
@@ -99,7 +101,7 @@ pub async fn run() -> Result<()> {
     info!("Loaded {} market configs", initial_configs.len());
     // Before the dashboard or any task starts: the bot never runs with other
     // reward-zone switches than the owner's, nor saves over a file it can't read.
-    let zone_on = zone_data::load_on(&crate::storage::zone_file(&config.markets_file), &initial_configs)?;
+    let zone_on = load_zone_switches(&config.markets_file, &config.alerts_file, &initial_configs)?;
     info!("Reward zone on for {} markets", zone_on.len());
     let load_alerts = paused_on_load(&initial_configs);
     let state = Arc::new(RwLock::new({
@@ -508,6 +510,11 @@ fn tracked_orders(s: &AppState) -> Vec<String> {
 
 // ── Boot helpers ────────────────────────────────────────────────────────────
 
+fn load_zone_switches(markets_file: &Path, alerts_file: &Path, configs: &[MarketConfig]) -> Result<HashSet<String>> {
+    let _ = alerts_file;
+    zone_data::load_on(&crate::storage::zone_file(markets_file), configs)
+}
+
 /// One Activity alert per leg that `load_markets` paused for an invalid value.
 fn paused_on_load(configs: &[crate::types::MarketConfig]) -> Vec<String> {
     configs.iter().filter_map(|c| c.describe_problem()).map(|d| format!("Paused on load: {d}")).collect()
@@ -788,6 +795,110 @@ async fn evaluate_all_markets<A: OrderApi>(
     // legs, carried out by the same runner the book-update path uses.
     let actions = pairing::decide(&mut *state.write().await, |_| true, tokio::time::Instant::now());
     runner::execute(actions, executor, state, alerter, nudge).await;
+}
+
+#[cfg(test)]
+mod zone_startup_tests {
+    use super::load_zone_switches;
+    use crate::engine::test_support::{leg, Captured};
+    use crate::types::MarketConfig;
+    use rust_decimal_macros::dec;
+    use std::collections::HashSet;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    const CID: &str = "0x4c325469d9b516ef4e6b8f73a81a12607dec075e3c2fd454f91765aaeafc4760";
+
+    /// A fresh folder of its own.
+    fn folder() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pf-zone-start-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// One leg, on market `CID`.
+    fn farmed() -> Vec<MarketConfig> {
+        let mut c = leg("a", dec!(0.01));
+        c.condition_id = CID.to_string();
+        vec![c]
+    }
+
+    /// What startup makes of these files: the markets with the zone on, or its error.
+    fn start(markets: &Path, alerts: &Path) -> Result<HashSet<String>, String> {
+        load_zone_switches(markets, alerts, &farmed()).map_err(|e| format!("{e:#}"))
+    }
+
+    /// The error names the clash and never suggests deleting the file: it holds the legs or the alerts.
+    fn assert_clash(err: &str, zone: &Path, which: &str) {
+        let said = format!("The reward-zone switch file {} is the {which} file", zone.display());
+        assert!(err.contains(&said), "{err}");
+        assert!(!err.to_ascii_lowercase().contains("delete"), "{err}");
+    }
+
+    /// MARKETS_FILE or ALERTS_FILE can name the switches' own file, zone.json
+    /// beside the markets file: startup stops before reading it, says which
+    /// setting clashes, and leaves the file exactly as it was.
+    #[test]
+    fn a_zone_file_that_is_the_markets_or_alerts_file_stops_startup_and_is_left_alone() {
+        let dir = folder();
+        let legs = br#"[{"id": "a", "condition_id": "0xabc"}]"#;
+        let markets = dir.join("zone.json");
+        fs::write(&markets, legs).unwrap();
+        let err = start(&markets, &dir.join("alerts.json")).unwrap_err();
+        assert_clash(&err, &markets, "markets");
+        assert_eq!(fs::read(&markets).unwrap(), legs);
+        let _ = fs::remove_dir_all(&dir);
+
+        let dir = folder();
+        let alert = b"{\"level\": \"info\", \"message\": \"hello\"}\n";
+        let (markets, alerts) = (dir.join("markets.json"), dir.join("zone.json"));
+        fs::write(&markets, legs).unwrap();
+        fs::write(&alerts, alert).unwrap();
+        let err = start(&markets, &alerts).unwrap_err();
+        assert_clash(&err, &alerts, "alerts");
+        assert_eq!((fs::read(&markets).unwrap(), fs::read(&alerts).unwrap()), (legs.to_vec(), alert.to_vec()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Another name for the same file clashes too, whether the alerts file
+    /// exists yet or not (the alerter creates it at its first alert).
+    #[test]
+    fn another_name_for_the_zone_file_clashes_too() {
+        let dir = folder();
+        fs::create_dir(dir.join("sub")).unwrap();
+        let (markets, alerts) = (dir.join("markets.json"), dir.join("sub").join("..").join("zone.json"));
+        let err = start(&markets, &alerts).unwrap_err();
+        assert_clash(&err, &dir.join("zone.json"), "alerts");
+        assert!(!alerts.exists(), "nothing written");
+        fs::write(&alerts, b"alerts\n").unwrap();
+        let err = start(&markets, &alerts).unwrap_err();
+        assert_clash(&err, &dir.join("zone.json"), "alerts");
+        assert_eq!(fs::read(&alerts).unwrap(), b"alerts\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The usual layout loads, and says how many markets have the zone on
+    /// only when some do: without zone.json, startup logs nothing new.
+    #[test]
+    fn the_usual_layout_loads_and_logs_the_markets_on_only_when_there_are_some() {
+        let dir = folder();
+        let (markets, alerts) = (dir.join("markets.json"), dir.join("alerts.json"));
+        fs::write(&markets, b"[]").unwrap();
+        fs::write(&alerts, b"").unwrap();
+        let log = Captured::default();
+        {
+            let _logger = log.install();
+            assert_eq!(start(&markets, &alerts), Ok(HashSet::new()));
+        }
+        assert!(!log.text().contains("Reward zone"), "{}", log.text());
+        fs::write(dir.join("zone.json"), format!("[\"{CID}\"]\n")).unwrap();
+        {
+            let _logger = log.install();
+            assert_eq!(start(&markets, &alerts), Ok(HashSet::from([CID.to_string()])));
+        }
+        assert!(log.text().contains("Reward zone on for 1 markets"), "{}", log.text());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
