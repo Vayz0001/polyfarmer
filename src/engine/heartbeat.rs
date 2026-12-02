@@ -24,41 +24,7 @@ pub fn spawn(
         loop {
             tokio::select! {
                 _ = interval.tick() => {
-                    match executor.send_heartbeat().await {
-                        Ok(_) => {
-                            if failures > 0 {
-                                info!("Heartbeat recovered after {} failures", failures);
-                            }
-                            failures = 0;
-                            state.write().await.last_heartbeat_ok = Some(std::time::Instant::now());
-
-                            let was_paused = {
-                                let s = state.read().await;
-                                s.heartbeat_paused
-                            };
-                            if was_paused {
-                                let mut s = state.write().await;
-                                s.heartbeat_paused = false;
-                                drop(s);
-                                alerter.info("Heartbeat recovered — resuming order placement");
-                            }
-                        }
-                        Err(e) => {
-                            failures += 1;
-                            warn!("Heartbeat failed ({}/{}): {}", failures, MAX_CONSECUTIVE_FAILURES, e);
-
-                            if failures >= MAX_CONSECUTIVE_FAILURES {
-                                error!("Heartbeat failed {} times — cancelling bot orders and pausing placement", failures);
-                                alerter.error(format!(
-                                    "Heartbeat failed {} consecutive times — cancelling orders and pausing",
-                                    failures
-                                ));
-
-                                sweep_after_heartbeat_loss(&*executor, &state, &alerter).await;
-                                failures = 0;
-                            }
-                        }
-                    }
+                    beat(executor.send_heartbeat(), &*executor, &state, &alerter, &mut failures).await;
                 }
                 _ = stop_rx.changed() => {
                     if *stop_rx.borrow() {
@@ -69,6 +35,51 @@ pub fn spawn(
             }
         }
     });
+}
+
+/// One heartbeat: send it and, on the MAX_CONSECUTIVE_FAILURES-th failure
+/// in a row, cancel the bot's orders and pause placement. Generic over the
+/// send and [`OrderApi`] so it runs against the test fake too.
+async fn beat<A: OrderApi>(
+    send: impl std::future::Future<Output = eyre::Result<()>>,
+    api: &A,
+    state: &RwLock<AppState>,
+    alerter: &Alerter,
+    failures: &mut u32,
+) {
+    match send.await {
+        Ok(_) => {
+            if *failures > 0 {
+                info!("Heartbeat recovered after {} failures", failures);
+            }
+            *failures = 0;
+            state.write().await.last_heartbeat_ok = Some(std::time::Instant::now());
+
+            let was_paused = {
+                let s = state.read().await;
+                s.heartbeat_paused
+            };
+            if was_paused {
+                let mut s = state.write().await;
+                s.heartbeat_paused = false;
+                drop(s);
+                alerter.info("Heartbeat recovered — resuming order placement");
+            }
+        }
+        Err(e) => {
+            *failures += 1;
+            warn!("Heartbeat failed ({}/{}): {}", failures, MAX_CONSECUTIVE_FAILURES, e);
+
+            if *failures >= MAX_CONSECUTIVE_FAILURES {
+                error!("Heartbeat failed {} times — cancelling bot orders and pausing placement", failures);
+                alerter
+                    .error(format!("Heartbeat failed {} consecutive times — cancelling orders and pausing", failures));
+
+                sweep_after_heartbeat_loss(api, state, alerter).await;
+                *failures = 0;
+            }
+        }
+    }
 }
 
 /// The heartbeat was lost: stop placing and take down every order the legs
