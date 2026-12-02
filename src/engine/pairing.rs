@@ -2728,6 +2728,44 @@ mod tests {
         assert!(s.placed_orders.is_empty());
     }
 
+    /// N2 after a partial fill: 40 of our No order's 100 shares were filled
+    /// before the cancel of the rest was confirmed. The No book has dropped
+    /// the bid; the Yes book still shows the 60 left as an ask. That ask is
+    /// still ours, though fewer shares than the order had (its USD is never
+    /// reduced on a fill): kept until the Yes book drops it, as in N2.
+    #[tokio::test]
+    async fn a_partly_filled_released_order_stays_out_of_the_other_outcomes_zone_while_its_ask_shows() {
+        // N2's books, with 60 shares asked at 51¢. Counted as someone else's,
+        // the mid would be 50.5¢ and 48¢ ($105 ahead) a fallback.
+        let build = async || {
+            let mut s = AppState::new(PathBuf::from("unused.json"));
+            s.configs =
+                vec![MarketConfig { min_depth_between: dec!(100), ..leg("y", "YES", ZCID) }, leg("n", "NO", ZCID)];
+            mirrored(
+                &mut s,
+                ["YES", "NO"],
+                &[(dec!(0.50), dec!(60)), (dec!(0.49), dec!(45))],
+                &[(dec!(0.46), dec!(460))],
+            );
+            let yes = s.books.get_mut("YES").unwrap();
+            yes.asks.insert(dec!(0.51), dec!(60));
+            yes.best_ask = Some(dec!(0.51));
+            let o = PlacedOrder { token_id: "NO".into(), price: dec!(0.49), usd: dec!(49), released_at: None };
+            s.placed_orders.insert("ord-n".into(), o);
+            zone_on(&mut s, ZCID, RewardTerms::Active(ZoneTerms::new(dec!(4), dec!(0)).unwrap())).await;
+            s
+        };
+        let t0 = Instant::now();
+        let d = either_order(async || build().await, t0).await;
+        assert_eq!(d["y"], QuoteAction::Hold);
+        let mut s = build().await;
+        all(&mut s, t0);
+        assert!(s.placed_orders.contains_key("ord-n"), "kept while the Yes book shows what is left of it");
+        assert!(!place_stands(&s, "y", dec!(0.48), t0));
+        all(&mut s, t0 + RELEASED_ORDER_LIMIT);
+        assert!(s.placed_orders.is_empty(), "time limit");
+    }
+
     async fn live_of(e: &Env, id: &str) -> (String, Decimal) {
         match status_of(&*e.state.read().await, id) {
             OrderStatus::Live { order_id, price } => (order_id, price),
