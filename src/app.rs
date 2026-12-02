@@ -532,8 +532,8 @@ fn load_zone_switches(markets_file: &Path, alerts_file: &Path, configs: &[Market
     for (which, setting, file) in [("markets", "MARKETS_FILE", markets_file), ("alerts", "ALERTS_FILE", alerts_file)] {
         if file == zone_file || resolved(file) == zone_resolved {
             eyre::bail!(
-                "The reward-zone switch file {} is the {which} file ({setting}). Give the {which} file another name: \
-                 the switches are kept in zone.json beside the markets file.",
+                "The reward-zone switch file {} is the {which} file ({setting}). Move or rename the {which} file and \
+                 point {setting} at its new path: the switches are kept in zone.json beside the markets file.",
                 zone_file.display()
             );
         }
