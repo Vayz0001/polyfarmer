@@ -248,10 +248,12 @@ pub fn spawn(state: Arc<RwLock<AppState>>, executor: Arc<Executor>, nudge: Arc<N
 
 /// Each round reads every market on at that moment (one switched off is
 /// forgotten; with none on, nothing is read). A refresh changes no decision
-/// by itself, so after one that changed a market's answer the engine is
-/// nudged to decide again at once. Each refresh is polled to completion (its
-/// reads are time-limited); the stop is seen between them. No lock is held
-/// across an await.
+/// by itself, so after one that changed a market's answer from what the
+/// engine read just before it the engine is nudged to decide again at once:
+/// terms that went stale between two rounds (unknown since) and come back
+/// unchanged are news too. Each refresh is polled to completion (its reads
+/// are time-limited); the stop is seen between them. No lock is held across
+/// an await.
 async fn refresh_loop<S: ZoneSource>(
     state: Arc<RwLock<AppState>>,
     source: Arc<S>,
@@ -261,7 +263,6 @@ async fn refresh_loop<S: ZoneSource>(
     let cache = Arc::clone(&state.read().await.zone_cache);
     let mut ticker = tokio::time::interval(REFRESH_EVERY);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut answers: HashMap<String, ZoneInfo> = HashMap::new();
     loop {
         tokio::select! {
             _ = ticker.tick() => {}
@@ -274,17 +275,10 @@ async fn refresh_loop<S: ZoneSource>(
         }
         let markets: Vec<String> = state.read().await.zone_fallback.iter().cloned().collect();
         let ids: Vec<&str> = markets.iter().map(String::as_str).collect();
+        let answers = |now: Instant| -> Vec<ZoneInfo> { ids.iter().map(|m| cache.get(m, now)).collect() };
+        let before = answers(Instant::now());
         cache.refresh(&*source, &ids).await;
-        let now = Instant::now();
-        let before = std::mem::take(&mut answers);
-        answers = markets
-            .into_iter()
-            .map(|m| {
-                let answer = cache.get(&m, now);
-                (m, answer)
-            })
-            .collect();
-        if answers.iter().any(|(m, a)| before.get(m).copied().unwrap_or(ZoneInfo::Unknown) != *a) {
+        if answers(Instant::now()) != before {
             nudge.notify_one();
         }
     }
@@ -661,6 +655,27 @@ mod tests {
         tokio::time::sleep_until(t0 + REFRESH_EVERY * 3 + Duration::from_secs(1)).await;
         assert!(!nudged(&nudge).await, "a market switched on and still unknown");
         assert_eq!((fake.calls(), cache.get(CID, Instant::now())), (4, ZoneInfo::Unknown), "switched off: forgotten");
+    }
+
+    /// N3: terms that went stale during an outage (the engine has decided
+    /// without the zone since) and then come back unchanged are news to the
+    /// engine: it is nudged, while the failed reads nudge nothing.
+    #[tokio::test(start_paused = true)]
+    async fn terms_that_went_stale_and_come_back_the_same_nudge_the_engine() {
+        let terms = active(dec!(3), dec!(50));
+        let fake = (0..15).fold(Fake::default().then(CID, Step::Reply(terms)), |f, _| f.then(CID, Step::Fail));
+        let (state, nudge, t0) = (engine(&[CID]), Arc::new(Notify::new()), Instant::now());
+        let (_stop, fake) = start(&state, fake.then(CID, Step::Reply(terms)), &nudge);
+        let cache = Arc::clone(&state.read().await.zone_cache);
+        assert!(nudged(&nudge).await, "unknown -> known");
+        // Fifteen failed reads: stale 15 minutes after the good one.
+        tokio::time::sleep_until(t0 + REFRESH_EVERY * 15 + Duration::from_secs(1)).await;
+        assert_eq!((fake.calls(), cache.get(CID, Instant::now())), (16, ZoneInfo::Unknown));
+        assert!(!nudged(&nudge).await, "failed reads change nothing");
+        // The same terms again.
+        tokio::time::sleep_until(t0 + REFRESH_EVERY * 16 + Duration::from_secs(1)).await;
+        assert_eq!((fake.calls(), cache.get(CID, Instant::now())), (17, known(dec!(3), dec!(50))));
+        assert!(nudged(&nudge).await, "unknown -> known again");
     }
 
     /// A refresh in progress when the stop comes is polled to completion,
