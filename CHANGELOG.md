@@ -26,6 +26,10 @@ anything may change between releases.
 
 ### Fixed
 
+- **More dashboard numbers are rounded instead of cut short.** Position sizes show full share counts like the order book
+  ("12.99", "16,013.50"); the Rewards table's share, the positions P&L % and the rewards chart tooltips round instead of
+  dropping digits ("4.13%", "-26.4%", "$1.24"), a small loss keeps its minus sign, and trade and holder share counts just
+  under a million show "1M" instead of "1000k".
 - **A cancel confirmed only on its retry no longer delays the next order by up to 30 seconds.** When a cancel's first
   answer is unclear, the bot retries it on its 30-second timer. When that retry confirmed the order gone, the leg
   waited for the next book update or timer tick before quoting again. It now quotes again at once.

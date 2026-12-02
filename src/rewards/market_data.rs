@@ -593,7 +593,7 @@ pub fn exact_cents(p: Decimal, tick: Decimal) -> String {
 
 /// A share count in full, as Polymarket's book shows it: thousands
 /// separators and 2 decimals, rounded half away from zero ("16,013.50").
-fn fmt_shares(s: Decimal) -> String {
+pub fn fmt_shares(s: Decimal) -> String {
     let mut r = s.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero);
     r.rescale(2);
     let txt = r.abs().to_string();

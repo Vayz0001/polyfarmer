@@ -309,7 +309,8 @@ fn is_invisible(c: char) -> bool {
 /// Share counts: "940", "12.3k", "3.11M" (rounded, not truncated).
 pub fn fmt_shares(s: Decimal) -> String {
     let r = |x: Decimal, dp: u32| x.round_dp_with_strategy(dp, RoundingStrategy::MidpointAwayFromZero);
-    if s >= dec!(999_995) {
+    // 999,950 and up would round to "1000k".
+    if s >= dec!(999_950) {
         format!("{}M", r(s / dec!(1_000_000), 2).normalize())
     } else if s >= dec!(999.95) {
         format!("{}k", r(s / dec!(1_000), 1).normalize())
@@ -425,6 +426,15 @@ mod tests {
         assert_eq!(fmt_shares(dec!(12_349.9)), "12.3k");
         assert_eq!(fmt_shares(dec!(852_432.39)), "852.4k");
         assert_eq!(fmt_shares(dec!(3_108_608)), "3.11M");
+    }
+
+    #[test]
+    fn share_counts_that_round_to_a_million_show_in_millions() {
+        assert_eq!(fmt_shares(dec!(999_949)), "999.9k");
+        assert_eq!(fmt_shares(dec!(999_950)), "1M", "not 1000k");
+        assert_eq!(fmt_shares(dec!(999_994)), "1M", "not 1000k");
+        assert_eq!(fmt_shares(dec!(999_995)), "1M");
+        assert_eq!(fmt_shares(dec!(1_000_000)), "1M");
     }
 }
 

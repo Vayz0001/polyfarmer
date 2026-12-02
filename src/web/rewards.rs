@@ -12,7 +12,7 @@ use axum::response::Html;
 use chrono::{DateTime, NaiveDate, Utc};
 use polymarket_client_sdk_v2::clob::types::response::UserRewardsEarningResponse;
 use rust_decimal::prelude::ToPrimitive;
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, RoundingStrategy};
 use rust_decimal_macros::dec;
 use tower_sessions::Session;
 
@@ -75,10 +75,10 @@ pub(super) fn rewards_chart_svg(series: &[(NaiveDate, Decimal)]) -> String {
             let h = ((f / max) * (H - 6.0)).max(if f > 0.0 { 2.0 } else { 0.0 });
             let x = i as f64 * slot + (slot - bar_w) / 2.0;
             format!(
-                "<rect x=\"{x:.1}\" y=\"{:.1}\" width=\"{bar_w:.1}\" height=\"{h:.1}\" rx=\"1.5\" class=\"bar\"><title>{} · ${:.2}</title></rect>",
+                "<rect x=\"{x:.1}\" y=\"{:.1}\" width=\"{bar_w:.1}\" height=\"{h:.1}\" rx=\"1.5\" class=\"bar\"><title>{} · {}</title></rect>",
                 H - h,
                 d.format("%b %-d"),
-                v
+                money(*v)
             )
         })
         .collect();
@@ -538,7 +538,10 @@ fn build_table(
                 label: e.question.clone(),
                 slug: e.market_slug.clone(),
                 status,
-                share: format!("{:.2}%", e.earning_percentage),
+                share: format!(
+                    "{:.2}%",
+                    e.earning_percentage.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero)
+                ),
                 earned_today: money_fine(paid),
                 earned_exact: money_exact(paid),
                 pool_per_day: match super::dashboard::daily_rewards(pool) {
@@ -677,6 +680,30 @@ mod tests {
         assert_eq!(money_fine(dec!(0.4999)), "$0.50");
         assert_eq!(money_exact(dec!(1.83120)), "$1.8312");
         assert_eq!(money_exact(dec!(0)), "$0");
+    }
+
+    #[test]
+    fn chart_tooltip_rounds_the_payout() {
+        let day = NaiveDate::from_ymd_opt(2026, 11, 3).unwrap();
+        let svg = rewards_chart_svg(&[(day, dec!(1.239)), (day, dec!(2.125)), (day, dec!(0))]);
+        assert!(svg.contains("<title>Nov 3 · $1.24</title>"), "not truncated to $1.23: {svg}");
+        assert!(svg.contains("<title>Nov 3 · $2.13</title>"), "half away from zero: {svg}");
+        assert!(svg.contains("<title>Nov 3 · $0.00</title>"), "{svg}");
+    }
+
+    #[test]
+    fn share_is_rounded_to_two_decimals() {
+        let share = |pct: Decimal| {
+            let mut e = entry(1, &["0.10"]);
+            e.earning_percentage = pct;
+            build_table(&[e], &[], &HashMap::new()).remove(0).share
+        };
+        assert_eq!(share(dec!(4.129)), "4.13%", "not truncated to 4.12%");
+        assert_eq!(share(dec!(4.125)), "4.13%", "half away from zero");
+        assert_eq!(share(dec!(4.124)), "4.12%");
+        assert_eq!(share(dec!(1.5)), "1.50%");
+        assert_eq!(share(dec!(0)), "0.00%");
+        assert_eq!(share(dec!(100)), "100.00%");
     }
 
     #[test]

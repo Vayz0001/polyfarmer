@@ -7,11 +7,11 @@ use std::time::Duration;
 use askama::Template;
 use axum::extract::{Query, State};
 use axum::response::Html;
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, RoundingStrategy};
 use serde::Deserialize;
 use tower_sessions::Session;
 
-use crate::rewards::portfolio;
+use crate::rewards::{market_data, portfolio};
 
 use super::dashboard::{cents, fill_rows, recent_activity, usd, FillRow};
 use super::shell::{render, shell, Shell};
@@ -82,6 +82,31 @@ fn tone(v: Decimal) -> &'static str {
     }
 }
 
+/// "+12.3%" / "-0.0%": 1 decimal, rounded half away from zero. The sign comes
+/// from the unrounded value because rounding a tiny loss to zero drops its sign.
+fn pnl_percent(v: Decimal) -> String {
+    let sign = if v < Decimal::ZERO { "-" } else { "+" };
+    format!("{sign}{:.1}%", v.abs().round_dp_with_strategy(1, RoundingStrategy::MidpointAwayFromZero))
+}
+
+/// One row of the open positions table.
+fn position_row(p: &portfolio::Position, tracked: &[String]) -> PositionRow {
+    PositionRow {
+        title: p.title.clone(),
+        slug: p.slug.clone(),
+        outcome: p.outcome.clone(),
+        size: market_data::fmt_shares(p.current_size),
+        avg: cents(p.avg_price),
+        current: cents(p.current_price),
+        value: usd(p.current_value),
+        pnl: format!("{}{}", if p.unrealized_pnl >= Decimal::ZERO { "+" } else { "−" }, usd(p.unrealized_pnl.abs())),
+        pnl_pct: pnl_percent(p.percent_pnl),
+        pnl_tone: tone(p.unrealized_pnl),
+        tracked: tracked.iter().any(|c| c.eq_ignore_ascii_case(&p.condition_id)),
+        redeemable: p.redeemable,
+    }
+}
+
 /// GET /positions/table?tab=open|trades
 pub async fn table(State(state): State<WebState>, Query(p): Query<TabParams>) -> Html<String> {
     let tracked: Vec<String> = state.engine.read().await.configs.iter().map(|c| c.condition_id.clone()).collect();
@@ -114,27 +139,7 @@ pub async fn table(State(state): State<WebState>, Query(p): Query<TabParams>) ->
         Ok(positions) => {
             let total_value: Decimal = positions.iter().map(|p| p.current_value).sum();
             let total_pnl: Decimal = positions.iter().map(|p| p.unrealized_pnl).sum();
-            let rows: Vec<PositionRow> = positions
-                .iter()
-                .map(|p| PositionRow {
-                    title: p.title.clone(),
-                    slug: p.slug.clone(),
-                    outcome: p.outcome.clone(),
-                    size: format!("{:.1}", p.current_size),
-                    avg: cents(p.avg_price),
-                    current: cents(p.current_price),
-                    value: usd(p.current_value),
-                    pnl: format!(
-                        "{}{}",
-                        if p.unrealized_pnl >= Decimal::ZERO { "+" } else { "−" },
-                        usd(p.unrealized_pnl.abs())
-                    ),
-                    pnl_pct: format!("{:+.1}%", p.percent_pnl),
-                    pnl_tone: tone(p.unrealized_pnl),
-                    tracked: tracked.iter().any(|c| c.eq_ignore_ascii_case(&p.condition_id)),
-                    redeemable: p.redeemable,
-                })
-                .collect();
+            let rows: Vec<PositionRow> = positions.iter().map(|p| position_row(p, &tracked)).collect();
             render(&PositionsTableTemplate {
                 tracked_count: rows.iter().filter(|r| r.tracked).count(),
                 rows,
@@ -152,5 +157,71 @@ pub async fn table(State(state): State<WebState>, Query(p): Query<TabParams>) ->
             tracked_count: 0,
             error: Some(format!("Could not load positions: {e}")),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rust_decimal_macros::dec;
+
+    use super::*;
+
+    fn position(size: &str) -> portfolio::Position {
+        serde_json::from_value(serde_json::json!({ "condition_id": "0xabc", "current_size": size })).unwrap()
+    }
+
+    #[test]
+    fn size_shows_shares_rounded_like_the_book() {
+        let size = |s: &str| position_row(&position(s), &[]).size;
+        assert_eq!(size("12.99"), "12.99", "not truncated to 12.9");
+        assert_eq!(size("12.995"), "13.00", "half away from zero");
+        assert_eq!(size("12.994"), "12.99");
+        assert_eq!(size("16013.5"), "16,013.50");
+        assert_eq!(size("5"), "5.00");
+        assert_eq!(size("0"), "0.00");
+    }
+
+    #[test]
+    fn other_row_fields_are_unchanged() {
+        let mut p = position("10");
+        p.current_value = dec!(4.2);
+        p.unrealized_pnl = dec!(-1.5);
+        p.percent_pnl = dec!(-26.3);
+        let row = position_row(&p, &["0xABC".to_string()]);
+        assert_eq!(
+            (row.value.as_str(), row.pnl.as_str(), row.pnl_pct.as_str(), row.pnl_tone),
+            ("$4.20", "−$1.50", "-26.3%", "neg")
+        );
+        assert!(row.tracked);
+        assert!(!position_row(&p, &[]).tracked);
+    }
+
+    #[test]
+    fn pnl_percent_is_rounded_with_its_sign() {
+        let pct = |v: Decimal| {
+            let mut p = position("10");
+            p.percent_pnl = v;
+            position_row(&p, &[]).pnl_pct
+        };
+        assert_eq!(pct(dec!(-26.39)), "-26.4%", "not truncated to -26.3%");
+        assert_eq!(pct(dec!(26.35)), "+26.4%", "half away from zero");
+        assert_eq!(pct(dec!(-26.35)), "-26.4%");
+        assert_eq!(pct(dec!(26.34)), "+26.3%");
+        assert_eq!(pct(dec!(-26.3)), "-26.3%");
+        assert_eq!(pct(dec!(0)), "+0.0%");
+    }
+
+    #[test]
+    fn a_tiny_loss_keeps_its_minus_sign() {
+        let pct = |v: Decimal| {
+            let mut p = position("10");
+            p.percent_pnl = v;
+            position_row(&p, &[]).pnl_pct
+        };
+        assert_eq!(pct(dec!(-0.04)), "-0.0%", "a loss never shows a plus sign");
+        assert_eq!(pct(dec!(-0.05)), "-0.1%");
+        assert_eq!(pct(dec!(0)), "+0.0%");
+        assert_eq!(pct(dec!(0.04)), "+0.0%");
+        assert_eq!(pct(dec!(-26.39)), "-26.4%");
     }
 }
