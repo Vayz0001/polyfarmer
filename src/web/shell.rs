@@ -225,7 +225,9 @@ mod tests {
             state.caches.balance.put("balance", amount);
             let Html(strip) = status_strip(State(state.clone())).await;
             let Html(overview) = super::super::dashboard::overview_kpis(State(state.clone())).await;
-            let tile = format!("Available balance</div>\n    <div class=\"v\">{expected}</div>");
+            // Line endings differ by checkout (CRLF on Windows): compare with whitespace collapsed.
+            let overview = overview.split_whitespace().collect::<Vec<_>>().join(" ");
+            let tile = format!("Available balance</div> <div class=\"v\">{expected}</div>");
             assert!(overview.contains(&tile), "{amount}: expected {expected} in the Overview: {overview}");
             let balance = format!("Balance <b class=\"num\">{expected}</b>");
             assert!(strip.contains(&balance), "{amount}: expected {expected} in the status strip: {strip}");
