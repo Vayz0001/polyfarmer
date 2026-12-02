@@ -224,4 +224,73 @@ mod tests {
         sweep_after_heartbeat_loss(&*api, &e.state, &e.alerter).await;
         assert_paused_for_fill(&e, "a", OrderStatus::Idle, None).await;
     }
+
+    async fn answered_after(ms: u64) -> eyre::Result<()> {
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+        Ok(())
+    }
+
+    async fn failed() -> eyre::Result<()> {
+        Err(eyre::eyre!("the heartbeat timed out"))
+    }
+
+    /// The strip's API ping is the heartbeat's own round trip, from send to
+    /// answer: one answered after 48 ms shows 48 ms, the next one replaces it.
+    #[tokio::test(start_paused = true)]
+    async fn a_heartbeat_answered_after_n_ms_stores_an_n_ms_ping() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        let mut failures = 0;
+        beat(answered_after(48), &*api, &e.state, &e.alerter, &mut failures).await;
+        let s = e.state.read().await;
+        assert_eq!(s.api_ping, Some(Duration::from_millis(48)));
+        assert!(s.last_heartbeat_ok.is_some());
+        drop(s);
+        beat(answered_after(310), &*api, &e.state, &e.alerter, &mut failures).await;
+        assert_eq!(e.state.read().await.api_ping, Some(Duration::from_millis(310)));
+        assert_eq!(failures, 0);
+    }
+
+    /// Unchanged: a failed heartbeat only counts; the third in a row cancels
+    /// and pauses; the next answer resumes. Each failure also clears the
+    /// ping (the strip shows "—") and nothing else.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_heartbeat_clears_the_ping_and_the_loss_handling_is_unchanged() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        let ok_at = std::time::Instant::now();
+        {
+            let mut s = e.state.write().await;
+            s.order_status.insert("a".into(), live("o1"));
+            s.last_heartbeat_ok = Some(ok_at);
+            s.api_ping = Some(Duration::from_millis(48));
+        }
+        let mut failures = 0;
+        for n in 1..=2 {
+            beat(failed(), &*api, &e.state, &e.alerter, &mut failures).await;
+            assert_eq!(failures, n);
+            let s = e.state.read().await;
+            assert_eq!(s.api_ping, None);
+            assert_eq!(s.last_heartbeat_ok, Some(ok_at));
+            assert!(!s.heartbeat_paused);
+            assert_eq!(s.order_status.get("a"), Some(&live("o1")));
+            drop(s);
+            assert!(api.bulk_cancelled.lock().unwrap().is_empty());
+        }
+        beat(failed(), &*api, &e.state, &e.alerter, &mut failures).await;
+        assert_eq!(failures, 0);
+        let s = e.state.read().await;
+        assert!(s.heartbeat_paused);
+        assert_eq!((s.api_ping, s.order_status.get("a")), (None, Some(&OrderStatus::Idle)));
+        drop(s);
+        assert_eq!(*api.bulk_cancelled.lock().unwrap(), ["o1".to_string()]);
+        assert!(alerts(&e).contains("Heartbeat failed 3 consecutive times"));
+
+        beat(answered_after(60), &*api, &e.state, &e.alerter, &mut failures).await;
+        let s = e.state.read().await;
+        assert!(!s.heartbeat_paused);
+        assert_eq!(s.api_ping, Some(Duration::from_millis(60)));
+        drop(s);
+        assert!(alerts(&e).contains("Heartbeat recovered"));
+    }
 }

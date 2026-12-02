@@ -1621,3 +1621,74 @@ mod book_message_tests {
         the_first_lands_and_is_cancelled(&e, &api, &reply).await;
     }
 }
+
+#[cfg(test)]
+mod feed_lag_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const SENT_MS: u64 = 1_782_753_357_257;
+
+    fn sent_at(ms: u64) -> Value {
+        json!({"event_type": "price_change", "market": "0xabc", "price_changes": [], "timestamp": ms.to_string()})
+    }
+
+    fn received(ms_after: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_millis(SENT_MS + ms_after)
+    }
+
+    /// A message stamped at t and received at t + 120 ms is 120 ms old; the
+    /// strip shows the median of the recent ones.
+    #[tokio::test]
+    async fn a_message_received_after_its_timestamp_stores_the_lag() {
+        let state = RwLock::new(AppState::new("unused.json".into()));
+        note_feed_lag(&state, &sent_at(SENT_MS), received(120)).await;
+        assert_eq!(state.read().await.feed_lag.median(), Some(Duration::from_millis(120)));
+        let book = json!({"event_type": "book", "asset_id": "1", "bids": [], "asks": [], "timestamp": SENT_MS.to_string()});
+        for ms in [40, 500] {
+            note_feed_lag(&state, &book, received(ms)).await;
+        }
+        assert_eq!(state.read().await.feed_lag.median(), Some(Duration::from_millis(120)));
+    }
+
+    /// Clock skew: a timestamp ahead of our clock counts as no lag at all.
+    #[test]
+    fn a_timestamp_in_the_future_is_a_zero_lag() {
+        assert_eq!(feed_lag(&sent_at(SENT_MS + 250), received(0)), Some(Duration::ZERO));
+    }
+
+    /// No timestamp, or one that isn't milliseconds as a string of digits,
+    /// or the subscribe snapshot array: nothing is recorded.
+    #[tokio::test]
+    async fn a_missing_or_garbled_timestamp_is_ignored() {
+        let state = RwLock::new(AppState::new("unused.json".into()));
+        let mut msgs = vec![
+            json!({"event_type": "price_change", "price_changes": []}),
+            json!([{"event_type": "book", "timestamp": SENT_MS.to_string()}]),
+        ];
+        for ts in [json!(""), json!("abc"), json!("-5"), json!("12.5"), json!(null), json!(SENT_MS), json!("99999999999999999999999")] {
+            msgs.push(json!({"event_type": "price_change", "price_changes": [], "timestamp": ts}));
+        }
+        for msg in &msgs {
+            assert_eq!(feed_lag(msg, received(100)), None, "{msg}");
+            note_feed_lag(&state, msg, received(100)).await;
+        }
+        assert_eq!(state.read().await.feed_lag.median(), None);
+    }
+
+    /// The ring keeps only the last FEED_LAG_SAMPLES lags, however many arrive.
+    #[test]
+    fn the_median_covers_only_the_most_recent_lags() {
+        let mut lag = FeedLag::default();
+        assert_eq!(lag.median(), None);
+        for _ in 0..1000 {
+            lag.record(Duration::from_secs(5));
+        }
+        for _ in 0..FEED_LAG_SAMPLES {
+            lag.record(Duration::from_millis(80));
+        }
+        assert_eq!(lag.median(), Some(Duration::from_millis(80)));
+        lag.record(Duration::from_millis(900));
+        assert_eq!(lag.median(), Some(Duration::from_millis(80)));
+    }
+}

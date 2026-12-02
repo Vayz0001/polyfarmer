@@ -3624,3 +3624,59 @@ async fn resolve_by_post_redirects_to_the_destination_and_needs_the_csrf_token()
         assert!(page.contains("Invalid session — reload the page."), "{page}");
     }
 }
+
+/// The status strip shows the API ping (the heartbeat's round trip) and the
+/// feed lag (how old book messages are on arrival) next to the heartbeat,
+/// each with a good / warn / bad dot, and "—" while unknown. The existing
+/// items read as before.
+#[tokio::test]
+async fn the_status_strip_shows_the_api_ping_and_the_feed_lag() {
+    use polyfarmer::types::EnginePhase;
+    use std::time::{Duration, Instant};
+    let store = CredentialStore::open(unique_dir()).unwrap();
+    store.set_password("test-password-123").unwrap();
+    let engine = empty_engine();
+    let app = router(WebState::new(Arc::new(store), engine.clone()));
+    let cookie = login(&app, "test-password-123").await;
+    let ping = |tone: &str, label: &str| format!("<span class=\"dot {tone}\"></span><b class=\"num\">{label}</b>");
+    let feed = |tone: &str, label: &str| format!("<span class=\"dot {tone}\"></span>feed <b class=\"num\">{label}</b>");
+
+    let (status, body, _) = get_authed(&app, &cookie, "/status/strip").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains(&ping("idle", "—")) && body.contains(&feed("idle", "—")), "engine stopped: {body}");
+
+    {
+        let mut s = engine.write().await;
+        s.engine_phase = EnginePhase::Running;
+        s.ws_connected = true;
+        s.last_heartbeat_ok = Some(Instant::now());
+    }
+    let (_, body, _) = get_authed(&app, &cookie, "/status/strip").await;
+    assert!(body.contains(&ping("idle", "—")) && body.contains(&feed("idle", "—")), "nothing measured yet: {body}");
+    assert!(body.contains("Engine <b>Running</b>") && body.contains("Heartbeat <b>OK</b>"), "{body}");
+    assert!(body.contains("title=\"Time for Polymarket to answer the bot's heartbeat (how fast orders and cancels reach it)\""));
+    assert!(body.contains("title=\"How old the order book is when the bot sees it\""));
+
+    for (api_ms, feed_ms, want_ping, want_feed) in [
+        (48, 120, ping("ok", "48 ms"), feed("ok", "120 ms")),
+        (99, 299, ping("ok", "99 ms"), feed("ok", "299 ms")),
+        (100, 300, ping("warn", "100 ms"), feed("warn", "300 ms")),
+        (300, 1000, ping("warn", "300 ms"), feed("warn", "1000 ms")),
+        (301, 1001, ping("err", "301 ms"), feed("err", "1.0 s")),
+        (2500, 4250, ping("err", "2.5 s"), feed("err", "4.2 s")),
+    ] {
+        {
+            let mut s = engine.write().await;
+            s.api_ping = Some(Duration::from_millis(api_ms));
+            s.feed_lag = Default::default();
+            s.feed_lag.record(Duration::from_millis(feed_ms));
+        }
+        let (_, body, _) = get_authed(&app, &cookie, "/status/strip").await;
+        assert!(body.contains(&want_ping) && body.contains(&want_feed), "{api_ms} / {feed_ms}: {body}");
+        assert!(body.contains("Heartbeat <b>OK</b>"), "{body}");
+    }
+
+    engine.write().await.ws_connected = false;
+    let (_, body, _) = get_authed(&app, &cookie, "/status/strip").await;
+    assert!(body.contains(&feed("idle", "—")) && body.contains(&ping("err", "2.5 s")), "feed down: {body}");
+}
