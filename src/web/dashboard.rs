@@ -761,8 +761,8 @@ pub async fn overview_kpis(State(state): State<WebState>) -> Html<String> {
         bids,
         cancelling,
         portfolio_value: value.map(usd),
-        rewards_today: today.map(|t| format!("${t:.2}")),
-        rewards_yesterday: yesterday_payout_swr(&state).map(|y| format!("${y:.2}")),
+        rewards_today: today.map(money),
+        rewards_yesterday: yesterday_payout_swr(&state).map(money),
         markets: st.markets,
         paused_legs: st.paused_legs,
     })
@@ -934,7 +934,7 @@ mod tests {
     }
 
     #[test]
-    fn f3_display_fill_sizes_show_full_share_counts() {
+    fn fill_sizes_show_full_share_counts() {
         for (size, expected) in [
             (dec!(12.99), "12.99"),
             (dec!(16013.5), "16,013.50"),
@@ -950,7 +950,7 @@ mod tests {
     }
 
     #[test]
-    fn f3_display_fill_usdc_rounds_to_cents() {
+    fn fill_amounts_round_to_cents() {
         for (usdc, expected) in [
             (dec!(3.249), "$3.25"),
             (dec!(3.245), "$3.25"),

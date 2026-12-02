@@ -12,6 +12,7 @@ use tower_sessions::Session;
 use crate::types::{EnginePhase, OrderStatus};
 
 use super::auth::csrf_token;
+use super::dashboard::usd;
 use super::state::WebState;
 
 /// Data `base.html` reads from every page template (`shell.*`).
@@ -181,7 +182,7 @@ struct StatusStripTemplate {
 /// GET /status/strip — the shell's live status bar (refreshed on state events).
 pub async fn status_strip(State(state): State<WebState>) -> Html<String> {
     let st = engine_status(&state).await;
-    let balance = balance_swr(&state).await.map(|b| format!("${b:.2}"));
+    let balance = balance_swr(&state).await.map(usd);
     render(&StatusStripTemplate { st, balance })
 }
 
@@ -199,5 +200,35 @@ mod tests {
         assert_eq!(shown(300_000, PING_LIMITS), ("300 ms".to_string(), "warn"));
         assert_eq!(shown(300_900, PING_LIMITS), ("300 ms".to_string(), "err"));
         assert_eq!(latency_display(None, PING_LIMITS), ("—".to_string(), "idle"));
+    }
+
+    #[tokio::test]
+    async fn status_strip_balance_matches_the_overview() {
+        use std::sync::Arc;
+
+        use rust_decimal_macros::dec;
+
+        let env = crate::engine::test_support::env(vec![]);
+        let store = crate::creds::CredentialStore::open(env.dir.join("data")).unwrap();
+        let state = WebState::new(Arc::new(store), Arc::clone(&env.state));
+        let wallet = "0x0000000000000000000000000000000000000000";
+        state.set_wallet_address(Some(wallet.into()));
+        state.caches.value.put(wallet, dec!(0));
+        state.caches.reward_payouts.put(wallet, vec![]);
+        for (amount, expected) in [
+            (dec!(9.996), "$10.00"),
+            (dec!(9.995), "$10.00"),
+            (dec!(0), "$0.00"),
+            (dec!(999.995), "$1000.00"),
+            (dec!(1500), "$1.5k"),
+        ] {
+            state.caches.balance.put("balance", amount);
+            let Html(strip) = status_strip(State(state.clone())).await;
+            let Html(overview) = super::super::dashboard::overview_kpis(State(state.clone())).await;
+            let tile = format!("Available balance</div>\n    <div class=\"v\">{expected}</div>");
+            assert!(overview.contains(&tile), "{amount}: expected {expected} in the Overview: {overview}");
+            let balance = format!("Balance <b class=\"num\">{expected}</b>");
+            assert!(strip.contains(&balance), "{amount}: expected {expected} in the status strip: {strip}");
+        }
     }
 }
