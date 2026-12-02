@@ -15,6 +15,7 @@ use axum::extract::State;
 use axum::http::HeaderValue;
 use axum::response::{Html, IntoResponse, Response};
 use chrono::{DateTime, Utc};
+use polymarket_client_sdk_v2::clob::types::response::UserRewardsEarningResponse;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use tower_sessions::Session;
@@ -26,8 +27,8 @@ use crate::types::{MarketConfig, OrderStatus};
 use super::activity::{recent_views, AlertView};
 use super::auth::csrf_token;
 use super::rewards::{
-    fetch_today_entries, history_series, load_payouts, rewards_chart_svg, sum_last_days, today_key, total_earned,
-    yesterday_amount, yesterday_payout_swr,
+    earned, fetch_today_entries, history_series, load_payouts, rewards_chart_svg, sum_last_days, today_entries_cached,
+    today_key, total_earned, yesterday_amount, yesterday_payout_swr,
 };
 use super::shell::{balance_swr, engine_status, render, shell, EngineStatus, Shell};
 use super::state::WebState;
@@ -192,6 +193,8 @@ pub struct MarketRow {
     pub max_spread: Option<String>,
     pub legs: Vec<LegRow>,
     pub all_paused: bool,
+    /// The "Copy for Discord" text (see [`discord_text`]).
+    pub discord: String,
 }
 
 /// Scoring verdicts for every live order, from a 15s cache — never blocks.
@@ -234,6 +237,10 @@ pub(super) async fn build_rows(state: &WebState) -> Vec<MarketRow> {
         })
         .collect();
     let scoring = scoring_swr(state, live_ids).await;
+    let earned_by_market: HashMap<String, String> = today_entries_cached(state)
+        .await
+        .map(|entries| entries.iter().map(|e| (e.condition_id.to_string().to_lowercase(), earned_label(e))).collect())
+        .unwrap_or_default();
 
     // Group configs by condition_id, preserving first-seen order, so a
     // both-sides farm (2 configs, 1 condition_id) renders as one market.
@@ -264,7 +271,9 @@ pub(super) async fn build_rows(state: &WebState) -> Vec<MarketRow> {
                 })
                 .collect();
             apply_two_sided(&mut legs);
+            let earned_today = earned_by_market.get(&cid.to_lowercase()).map(String::as_str);
             MarketRow {
+                discord: discord_text(&first.label, &first.url, earned_today, &legs),
                 condition_id: cid,
                 label: first.label.clone(),
                 url: first.url.clone(),
@@ -275,6 +284,41 @@ pub(super) async fn build_rows(state: &WebState) -> Vec<MarketRow> {
             }
         })
         .collect()
+}
+
+/// What one market has paid so far today, as the market page shows it: "$1.83".
+pub(super) fn earned_label(e: &UserRewardsEarningResponse) -> String {
+    format!("${:.2}", earned(e))
+}
+
+/// A market as plain text for Discord: its title, today's rewards (when
+/// known), one line per farmed leg, then the link in triple backticks so
+/// Discord shows no preview. A market not farmed is its title and link only.
+pub(super) fn discord_text(title: &str, url: &str, earned_today: Option<&str>, legs: &[LegRow]) -> String {
+    let mut lines = vec![title.to_string()];
+    lines.extend(earned_today.map(|e| format!("Rewards earned today: {e}")));
+    lines.extend(legs.iter().map(discord_leg));
+    lines.push(format!("```{url}```"));
+    lines.join("\n")
+}
+
+/// One leg for [`discord_text`], from the row as the table shows it: "Yes
+/// 45.4¢ · $150.00 · depth $250.00 · vol ±5¢ · exp 5d 23h". A live leg gives
+/// its price, a waiting one where it will bid ("2¢ below bid"), any other its
+/// status ("paused", "pausing", "expired", "needs both sides", ...).
+fn discord_leg(leg: &LegRow) -> String {
+    let state = match (leg.status_label, &leg.price) {
+        ("Live", Some(p)) => format!("{p}¢"),
+        ("Waiting", _) => leg.peg.replace('\u{a0}', " "),
+        (label, _) => label.to_lowercase(),
+    };
+    let depth = if leg.min_depth == "—" { "off" } else { leg.min_depth.as_str() };
+    let vol = match &leg.auto_pause {
+        Some((limit, _)) if limit != "—" => format!("±{limit}"),
+        Some(_) => "—".to_string(),
+        None => "off".to_string(),
+    };
+    format!("{} {state} · {} · depth {depth} · vol {vol} · exp {}", leg.side_label, leg.size, leg.expires)
 }
 
 /// Polymarket scores a market's two sides together: the weaker side's weight,
@@ -1210,5 +1254,108 @@ mod tests {
         )
         .await;
         assert_eq!(card, ("$0.00".to_string(), "0 live bids".to_string()));
+    }
+
+    /// Two legs of one market on `tick`: the first live at `live_price` with
+    /// depth and auto-pause set, the second (`paused`, `status`) with neither.
+    fn discord_legs(tick_size: Decimal, live_price: Decimal, paused: bool, status: OrderStatus) -> Vec<LegRow> {
+        let expires_at = Utc::now() + chrono::Duration::days(6) + chrono::Duration::minutes(30);
+        let yes = MarketConfig {
+            token_label: "Yes".into(),
+            tick_size,
+            min_depth_between: dec!(250),
+            order_size: dec!(150),
+            expires_at,
+            paused: false,
+            max_volatility: Some(dec!(0.05)),
+            ..absurd_base()
+        };
+        let no = MarketConfig {
+            id: "n".into(),
+            token_id: "no".into(),
+            token_label: "No".into(),
+            tick_size,
+            order_size: dec!(150),
+            expires_at,
+            paused,
+            max_volatility: None,
+            ..absurd_base()
+        };
+        let live = OrderStatus::Live { order_id: "o".into(), price: live_price };
+        let top = (Some(live_price + dec!(0.02)), Some(live_price + dec!(0.04)));
+        vec![
+            leg_row(&yes, 0, Some(&live), Some(&top), Some(dec!(4)), &HashMap::new()),
+            leg_row(&no, 1, Some(&status), None, Some(dec!(4)), &HashMap::new()),
+        ]
+    }
+
+    const DISCORD_URL: &str = "https://polymarket.com/event/e/m";
+
+    /// Copy for Discord on a farmed market: the title, today's rewards, one
+    /// line per leg (price, size, depth, volatility, expiry) and the link in
+    /// triple backticks so Discord shows no preview.
+    #[test]
+    fn discord_text_lists_each_leg_on_a_1c_tick() {
+        let legs = discord_legs(dec!(0.01), dec!(0.45), true, OrderStatus::Idle);
+        assert_eq!(
+            discord_text("Will it rain?", DISCORD_URL, Some("$1.83"), &legs),
+            "Will it rain?\n\
+             Rewards earned today: $1.83\n\
+             Yes 45¢ · $150.00 · depth $250.00 · vol ±5¢ · exp 6d 0h\n\
+             No paused · $150.00 · depth off · vol off · exp 6d 0h\n\
+             ```https://polymarket.com/event/e/m```"
+        );
+    }
+
+    /// On a 0.1¢ tick prices keep the tick's decimals; a leg waiting for its
+    /// conditions shows where it will bid; unknown rewards leave the line out.
+    #[test]
+    fn discord_text_lists_each_leg_on_a_tenth_cent_tick() {
+        let legs = discord_legs(dec!(0.001), dec!(0.454), false, OrderStatus::Idle);
+        assert_eq!(
+            discord_text("Will it rain?", DISCORD_URL, None, &legs),
+            "Will it rain?\n\
+             Yes 45.4¢ · $150.00 · depth $250.00 · vol ±5.0¢ · exp 6d 0h\n\
+             No 2.0¢ below bid · $150.00 · depth off · vol off · exp 6d 0h\n\
+             ```https://polymarket.com/event/e/m```"
+        );
+    }
+
+    /// A leg that isn't quoting says so on its Discord line, in the table's
+    /// status words, and its expiry is the table's own text.
+    #[test]
+    fn a_leg_not_quoting_says_so_on_its_discord_line() {
+        let live = OrderStatus::Live { order_id: "o".into(), price: dec!(0.45) };
+        let placing = OrderStatus::Placing { price: dec!(0.45) };
+        let cancelling = OrderStatus::Cancelling { order_id: "o".into(), since: std::time::Instant::now() };
+        let expired =
+            MarketConfig { paused: false, expires_at: Utc::now() - chrono::Duration::hours(1), ..absurd_base() };
+        let quoting = MarketConfig { paused: false, token_label: "Yes".into(), ..absurd_base() };
+        let paused = MarketConfig { token_label: "Yes".into(), ..absurd_base() };
+        let row = |c: &MarketConfig, st: Option<&OrderStatus>| leg_row(c, 0, st, None, None, &HashMap::new());
+        let cases = [
+            (row(&paused, Some(&live)), "Yes pausing · "),
+            (row(&paused, None), "Yes paused · "),
+            (row(&MarketConfig { token_label: "Yes".into(), ..expired }, None), "Yes expired · "),
+            (row(&quoting, Some(&placing)), "Yes placing · "),
+            (row(&quoting, Some(&cancelling)), "Yes cancelling · "),
+            (with_pair_wait(row(&quoting, None), Some(PairWait::NoOtherSide)), "Yes needs both sides · "),
+            (with_pair_wait(row(&quoting, None), Some(PairWait::OtherSide)), "Yes 2¢ below bid · "),
+            (with_low_balance(row(&paused, None), true), "Yes no balance · "),
+        ];
+        for (leg, start) in cases {
+            let line = discord_leg(&leg);
+            assert!(line.starts_with(start), "{line}");
+            assert!(line.ends_with(&format!(" · exp {}", leg.expires)), "{line}");
+        }
+    }
+
+    /// A market you don't farm copies as its title and link only.
+    #[test]
+    fn discord_text_for_a_market_not_farmed_is_title_and_link() {
+        assert_eq!(
+            discord_text("Will it rain?", DISCORD_URL, None, &[]),
+            "Will it rain?\n```https://polymarket.com/event/e/m```"
+        );
     }
 }

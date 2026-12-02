@@ -135,7 +135,19 @@ button.ext { padding: 0; border: 0; background: none; cursor: pointer; }
 .copy.copied { color: var(--bid); }
 .copy[data-note]::after { content: attr(data-note); position: absolute; bottom: calc(100% + 6px); left: 50%; transform: translateX(-50%); padding: 3px 8px; border-radius: 6px; background: var(--panel-2); border: 1px solid var(--line-2); color: var(--fg); font: 550 11.5px var(--sans); white-space: nowrap; pointer-events: none; z-index: 5; }
 .copy-fallback { position: absolute; z-index: 60; width: 320px; padding: 6px; border: 1px solid var(--line-2); border-radius: var(--r-sm); background: var(--panel); box-shadow: 0 8px 24px rgb(0 0 0 / .35); font-size: 12px; color: var(--muted); }
-.copy-fallback input { width: 100%; margin-top: 4px; }
+.copy-fallback textarea { display: block; width: 100%; height: auto; margin-top: 4px; padding: 6px 8px; resize: none; white-space: pre; overflow: auto; font: 12px var(--mono); }
+/* The ▾ next to a copy button: copy for Web or for Discord. */
+.copy-split { display: inline-flex; align-items: center; gap: 2px; }
+.copy-more { color: var(--faint); font-size: 11px; line-height: 1; }
+button.ext.copy-more { padding: 0 2px; }
+.btn.copy-more { width: 20px; padding: 0; }
+.copy-more:hover, .copy-more[aria-expanded="true"] { color: var(--fg); }
+.copy-menu { position: fixed; z-index: 60; display: flex; gap: 2px; padding: 3px; border: 1px solid var(--line-2); border-radius: var(--r-sm); background: var(--panel); box-shadow: 0 8px 24px rgb(0 0 0 / .35); }
+.copy-menu[hidden] { display: none; }
+.copy-menu button { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 6px; background: none; color: var(--muted); cursor: pointer; }
+.copy-menu button:hover { background: var(--hover); color: var(--fg); }
+.copy-menu button:focus-visible { outline: 2px solid var(--accent-line); outline-offset: -2px; color: var(--fg); }
+.copy-menu button[aria-checked="true"] { background: var(--panel-2); color: var(--fg); }
 
 .page { padding: 20px 24px 64px; max-width: 1480px; width: 100%; }
 .page-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; margin-bottom: 16px; }

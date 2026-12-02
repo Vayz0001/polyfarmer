@@ -15,6 +15,11 @@ anything may change between releases.
   last heartbeat, with a green / amber / red dot (under 100 ms / up to 300 ms / over 300 ms). It shows "—" until a
   heartbeat is answered, and again once the last answer is 10 seconds old or the heartbeat is paused. Measuring it adds
   no new call to Polymarket and no extra wait on the bot's state.
+- **Copy for Web or Discord.** A small menu next to each "Copy Polymarket link" button (market page and Markets rows)
+  offers a globe (Web: the link) and the Discord logo (Discord: a farming summary). The Discord text has the market
+  title, rewards earned today, one line per leg (side, price or status, size, depth and volatility filters, expiry) and
+  the link in triple backticks. The last choice becomes the button's default, and on the market page the summary follows
+  the position panel, so a pause or edit shows at once.
 - **Search box in the top strip.** Paste or type a Polymarket link or market slug, a friend's dashboard link (only its
   market is kept, and it opens on your own dashboard), or plain words to search markets. Paste opens a link at once;
   other text waits for Enter. What you type is sent in the request body, so it never lands in the address bar, and a
