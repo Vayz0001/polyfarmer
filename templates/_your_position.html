@@ -11,11 +11,12 @@
     <div class="pos-leg">
       <div class="pos-leg-head">
         <span class="leg-label side-{{ leg.side_class }}">{{ leg.side_label }}</span>
-        <span class="pill {{ leg.status_class }}" title="{{ leg.status_title }}">{{ leg.status_label }}</span>
+        <span class="pill {{ leg.status_class }}" title="{{ leg.quote_tooltip() }}">{{ leg.status_label }}</span>
         {% if row.zone_on %}<span class="tag" title="Reward-zone fallback enabled">zone</span>{% endif %}
         {% match leg.scoring %}{% when Some(true) %}<span class="check" title="Polymarket: scoring">✓</span>{% when Some(false) %}<span class="cross" title="Polymarket: not scoring">✗</span>{% when None %}{% endmatch %}
         <span class="pos-leg-facts">{% if let Some(p) = leg.price %}{{ p }}¢ · {% endif %}{{ leg.size }}</span>
       </div>
+      {% if let Some(detail) = leg.quote_detail %}<small class="quote-detail">{{ detail }}</small>{% endif %}
       <div class="pos-leg-foot">
         <span class="muted">{{ leg.peg }} · <span class="{% if leg.status_class == "expired" %}neg{% endif %}" title="{{ leg.expires_title }}">{% if leg.status_class == "expired" %}expired{% else if leg.expires == "never" %}no expiry{% else %}expires in {{ leg.expires }}{% endif %}</span></span>
         <span class="pos-actions">

@@ -20,7 +20,9 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use tower_sessions::Session;
 
-use crate::engine::pairing::PairWait;
+use crate::engine::orderbook::TokenBook;
+use crate::engine::pairing::{own_orders, PairWait};
+use crate::engine::ws_manager::AppState;
 use crate::rewards::{gamma_resolve, market_data, portfolio};
 use crate::types::{MarketConfig, OrderStatus};
 
@@ -79,8 +81,13 @@ pub(super) fn usd(v: Decimal) -> String {
     if v.abs() >= dec!(1000) {
         market_data::fmt_usd(v)
     } else {
-        format!("${:.2}", v.round_dp_with_strategy(2, rust_decimal::RoundingStrategy::MidpointAwayFromZero))
+        money(v)
     }
+}
+
+/// USD rounded to cents without compacting large amounts.
+fn money(v: Decimal) -> String {
+    format!("${:.2}", v.round_dp_with_strategy(2, rust_decimal::RoundingStrategy::MidpointAwayFromZero))
 }
 
 /// A market's daily liquidity rewards for display: "$1,905", "<$1", or "" when
@@ -147,6 +154,8 @@ pub struct LegRow {
     pub status_class: &'static str,
     /// What the status means (hover text).
     pub status_title: &'static str,
+    /// Why an idle leg is waiting, or how a resting bid differs from its target.
+    pub quote_detail: Option<String>,
     /// Resting price (¢) when live.
     pub price: Option<String>,
     /// Current midpoint (¢) from the engine's live book.
@@ -181,6 +190,11 @@ pub struct LegRow {
 }
 
 impl LegRow {
+    /// Use the book detail when it doesn't supersede a recorded reason.
+    pub(super) fn quote_tooltip(&self) -> &str {
+        self.quote_detail.as_deref().unwrap_or(self.status_title)
+    }
+
     /// The outcome token this leg bids on.
     pub fn token_id(&self) -> &str {
         &self.token_id
@@ -233,7 +247,7 @@ pub(super) async fn build_rows(state: &WebState) -> Vec<MarketRow> {
         let tops: HashMap<String, (Option<Decimal>, Option<Decimal>)> =
             s.books.iter().map(|(t, b)| (t.clone(), (b.best_bid, b.best_ask))).collect();
         (
-            s.configs.clone(),
+            s.configs.iter().map(|c| (c.clone(), QuoteDetail::sample(&s, c))).collect::<Vec<_>>(),
             s.order_status.clone(),
             tops,
             s.pair_wait.clone(),
@@ -258,37 +272,40 @@ pub(super) async fn build_rows(state: &WebState) -> Vec<MarketRow> {
     // Group configs by condition_id, preserving first-seen order, so a
     // both-sides farm (2 configs, 1 condition_id) renders as one market.
     let mut order: Vec<String> = Vec::new();
-    let mut groups: HashMap<String, Vec<&MarketConfig>> = HashMap::new();
-    for c in &configs {
+    let mut groups = HashMap::<_, Vec<_>>::new();
+    for (c, detail) in &configs {
         let entry = groups.entry(c.condition_id.clone()).or_default();
         if entry.is_empty() {
             order.push(c.condition_id.clone());
         }
-        entry.push(c);
+        entry.push((c, detail));
     }
 
     order
         .into_iter()
         .map(|cid| {
             let legs_cfg = groups.remove(&cid).unwrap_or_default();
-            let first = legs_cfg[0];
+            let first = legs_cfg[0].0;
             let slug = slug_of(&first.url);
             let max_spread = gamma_resolve::market_by_slug_swr(&slug).and_then(|m| m.rewards_max_spread);
+            let key = cid.to_ascii_lowercase();
+            let zone_on = zone_on.contains(&key);
             let mut legs: Vec<LegRow> = legs_cfg
                 .iter()
                 .enumerate()
-                .map(|(i, c)| {
+                .map(|(i, (c, detail))| {
                     let row = leg_row(c, i, order_status.get(&c.id), tops.get(&c.token_id), max_spread, &scoring);
                     let row = with_pair_wait(row, pair_wait.get(&c.id).copied());
-                    with_low_balance(row, low_balance.contains(&c.id))
+                    let mut row = with_low_balance(row, low_balance.contains(&c.id));
+                    row.quote_detail = detail.as_ref().and_then(|d| d.label(c, row.status_label));
+                    row
                 })
                 .collect();
             apply_two_sided(&mut legs);
-            let key = cid.to_ascii_lowercase();
             let earned_today = earned_by_market.get(&key).map(String::as_str);
             MarketRow {
                 discord: discord_text(&first.url, earned_today, &legs),
-                zone_on: zone_on.contains(&key),
+                zone_on,
                 condition_id: cid,
                 label: first.label.clone(),
                 url: first.url.clone(),
@@ -430,6 +447,78 @@ fn with_pair_wait(mut row: LegRow, wait: Option<PairWait>) -> LegRow {
     row
 }
 
+enum QuoteDetail {
+    NoBid,
+    Target { target: Decimal, depth: Decimal, resting: Option<Decimal> },
+}
+
+impl QuoteDetail {
+    fn sample(s: &AppState, c: &MarketConfig) -> Option<Self> {
+        if c.paused {
+            return None;
+        }
+        let resting = match s.order_status.get(&c.id) {
+            Some(OrderStatus::Live { price, .. }) => Some(*price),
+            None | Some(OrderStatus::Idle) if !s.pair_wait.contains_key(&c.id) => None,
+            _ => return None,
+        };
+        let Some((book, bid)) = s.books.get(&c.token_id).and_then(|b| b.best_bid.map(|bid| (b, bid))) else {
+            return resting.is_none().then_some(Self::NoBid);
+        };
+        let target = snapped_target(c, bid).filter(|p| *p > Decimal::ZERO)?;
+        let min_depth = c.min_depth_between;
+        if resting.is_some_and(|price| price >= target) || (resting.is_none() && min_depth <= Decimal::ZERO) {
+            return None;
+        }
+        let depth = if min_depth > Decimal::ZERO {
+            let own = own_orders(s, &c.token_id);
+            let depth = book.others_depth_between(target, bid, &own);
+            // A lower bid has at least the target's depth; check it only if the target is short.
+            if depth < min_depth && resting.is_some_and(|p| book.others_depth_between(p, bid, &own) < min_depth) {
+                return None;
+            }
+            depth
+        } else {
+            Decimal::ZERO
+        };
+        (resting.is_some() || depth < min_depth).then_some(Self::Target { target, depth, resting })
+    }
+
+    fn label(&self, c: &MarketConfig, status: &str) -> Option<String> {
+        let cents = |p| market_data::exact_cents(p, c.tick_size);
+        match (self, status) {
+            (Self::NoBid, "Waiting") => Some("Waiting for the order book".into()),
+            (Self::Target { target, depth, resting: None }, "Waiting") => Some(format!(
+                "Only {} ahead at {}¢, needs {}",
+                money(*depth),
+                cents(*target),
+                money(c.min_depth_between)
+            )),
+            (Self::Target { target, depth, resting: Some(price) }, "Live") => {
+                let (price, target) = (cents(*price), cents(*target));
+                if *depth >= c.min_depth_between {
+                    return Some(format!("Resting at {price}¢ — your price is {target}¢"));
+                }
+                Some(format!(
+                    "Resting at {price}¢ — your price {target}¢ has {} ahead, needs {}",
+                    money(*depth),
+                    money(c.min_depth_between)
+                ))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn snapped_target(c: &MarketConfig, best_bid: Decimal) -> Option<Decimal> {
+    let raw = best_bid.checked_sub(c.distance)?;
+    // `snap_to_tick` divides by the tick unchecked; a zero tick it returns as is.
+    if c.tick_size != Decimal::ZERO {
+        raw.checked_div(c.tick_size)?;
+    }
+    Some(TokenBook::snap_to_tick(raw, c.tick_size))
+}
+
 /// Shares behind a leg's USD size, as the engine would compute them
 /// (`Executor::shares_from_usd`: size / price, 2dp). Uses the live order's
 /// price when there is one; otherwise estimates the next bid from the book
@@ -439,15 +528,7 @@ fn with_pair_wait(mut row: LegRow, wait: Option<PairWait>) -> LegRow {
 fn shares_label(c: &MarketConfig, live_price: Option<Decimal>, best_bid: Option<Decimal>) -> Option<String> {
     let (price, estimated) = match (live_price, best_bid) {
         (Some(p), _) => (p, false),
-        (None, Some(bb)) => {
-            let raw = bb.checked_sub(c.distance)?;
-            // `snap_to_tick` divides by the tick unchecked; a zero tick it
-            // returns as is.
-            if c.tick_size != dec!(0) {
-                raw.checked_div(c.tick_size)?;
-            }
-            (crate::engine::orderbook::TokenBook::snap_to_tick(raw, c.tick_size), true)
-        }
+        (None, Some(bb)) => (snapped_target(c, bb)?, true),
         _ => return None,
     };
     if price <= dec!(0) {
@@ -517,6 +598,7 @@ fn leg_row(
         status_label,
         status_class,
         status_title,
+        quote_detail: None,
         price,
         mid: mid.map(leg_cents),
         dmid,
@@ -841,6 +923,123 @@ pub async fn markets_table(State(state): State<WebState>, session: Session) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn quote_details_render_on_farms_and_in_position() {
+        use crate::engine::orderbook::TokenBook;
+        use crate::engine::test_support::{env, leg};
+        use std::sync::Arc;
+
+        let mut c = leg("quote", dec!(0.01));
+        c.distance = dec!(0.007); // 16¢ less 0.7¢ snaps down to 15¢.
+        c.min_depth_between = dec!(250);
+        let e = env(vec![c.clone()]);
+        let store = crate::creds::CredentialStore::open(e.dir.join("data")).unwrap();
+        let state = WebState::new(Arc::new(store), Arc::clone(&e.state));
+        let session = Session::new(None, Arc::new(state.sessions.clone()), None);
+        let live = |price| OrderStatus::Live { order_id: "live".into(), price };
+        let thin = "Only $73.00 ahead at 15¢, needs $250.00";
+        let resting = "Resting at 14¢ — your price 15¢ has $73.00 ahead, needs $250.00";
+        let cases = [
+            ("thin", Some(dec!(0.16)), dec!(2000), false, OrderStatus::Idle, Some(thin)),
+            ("zone waiting", Some(dec!(0.16)), dec!(2000), true, OrderStatus::Idle, Some(thin)),
+            ("pair waiting", Some(dec!(0.16)), dec!(2000), true, OrderStatus::Idle, None),
+            ("pair missing", Some(dec!(0.16)), dec!(2000), true, OrderStatus::Idle, None),
+            (
+                "fractional",
+                Some(dec!(0.16)),
+                dec!(3103.75),
+                false,
+                OrderStatus::Idle,
+                Some("Only $249.60 ahead at 15¢, needs $250.00"),
+            ),
+            ("no book", None, dec!(0), false, OrderStatus::Idle, Some("Waiting for the order book")),
+            ("no best bid", None, dec!(1), false, OrderStatus::Idle, Some("Waiting for the order book")),
+            ("zone on", Some(dec!(0.16)), dec!(2000), true, live(dec!(0.14)), Some(resting)),
+            ("zone off", Some(dec!(0.16)), dec!(2000), false, live(dec!(0.14)), Some(resting)),
+            ("unsafe resting", Some(dec!(0.16)), dec!(2000), true, live(dec!(0.14)), None),
+            ("at target", Some(dec!(0.16)), dec!(2000), true, live(dec!(0.15)), None),
+            (
+                "below target with enough depth",
+                Some(dec!(0.16)),
+                dec!(4000),
+                true,
+                live(dec!(0.14)),
+                Some("Resting at 14¢ — your price is 15¢"),
+            ),
+            ("safe waiting", Some(dec!(0.16)), dec!(4000), true, OrderStatus::Idle, None),
+            ("paused", Some(dec!(0.16)), dec!(2000), true, OrderStatus::Idle, None),
+            ("low balance", Some(dec!(0.16)), dec!(2000), true, OrderStatus::Idle, None),
+            ("expired", None, dec!(0), false, OrderStatus::Idle, None),
+        ];
+        let mut mismatches = Vec::new();
+        // Keep the current-thread test from yielding to the existing Gamma cache refresh.
+        tokio::task::unconstrained(async {
+            for (case, best_bid, shares, zone_on, status, expected) in cases {
+                let reason = match case {
+                    "pair waiting" => Some("Waiting for the other side:"),
+                    "pair missing" => Some("Not quoting: below 10¢ or above 90¢"),
+                    "low balance" => Some("Paused: Polymarket said there isn"),
+                    _ => expected,
+                };
+                {
+                    let mut s = e.state.write().await;
+                    s.configs[0].paused = matches!(case, "paused" | "low balance");
+                    s.low_balance_paused.clear();
+                    if case == "low balance" {
+                        s.low_balance_paused.insert(c.id.clone());
+                    }
+                    s.pair_wait.clear();
+                    match case {
+                        "pair waiting" => s.pair_wait.insert(c.id.clone(), PairWait::OtherSide),
+                        "pair missing" => s.pair_wait.insert(c.id.clone(), PairWait::NoOtherSide),
+                        _ => None,
+                    };
+                    s.configs[0].expires_at =
+                        if case == "expired" { c.expires_at - chrono::Duration::days(2) } else { c.expires_at };
+                    s.order_status.insert(c.id.clone(), status);
+                    s.zone_fallback.clear();
+                    if zone_on {
+                        s.zone_fallback.insert(c.condition_id.clone());
+                    }
+                    s.books.clear();
+                    if shares > dec!(0) {
+                        let mut bids: HashMap<_, _> = best_bid.into_iter().map(|bid| (bid, shares)).collect();
+                        // $73 at the best bid, plus $177 (or $176.85) one tick lower.
+                        match case {
+                            "zone on" | "zone off" => bids.insert(dec!(0.15), dec!(1180)),
+                            "unsafe resting" => bids.insert(dec!(0.15), dec!(1179)),
+                            _ => None,
+                        };
+                        s.books.insert(c.token_id.clone(), TokenBook { best_bid, bids, ..TokenBook::default() });
+                    }
+                    // This confirmed cancel is still visible in the feed at the best bid.
+                    s.placed_orders.insert("cancelled".into(), placed(dec!(0.16), dec!(247)));
+                }
+                let farms = render_markets_table(&state, &session, None).await;
+                let position =
+                    super::super::markets::render_position(&state, &session, &c.condition_id, "", None, None).await;
+                for (surface, response) in [("Farms", farms), ("position", position)] {
+                    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+                    let html = std::str::from_utf8(&bytes).unwrap();
+                    let actual = html
+                        .split_once("class=\"quote-detail\">")
+                        .and_then(|(_, rest)| rest.split_once('<'))
+                        .map(|(detail, _)| detail);
+                    if let Some(reason) = reason {
+                        if !html.contains(&format!("title=\"{reason}")) {
+                            mismatches.push((case, surface, "tooltip", Some(reason), actual.map(str::to_owned)));
+                        }
+                    }
+                    if actual != expected {
+                        mismatches.push((case, surface, "detail", expected, actual.map(str::to_owned)));
+                    }
+                }
+            }
+        })
+        .await;
+        assert!(mismatches.is_empty(), "wrong visible quote details: {mismatches:#?}");
+    }
 
     #[test]
     fn zone_tag_shows_on_every_leg_only_when_the_market_switch_is_on() {
