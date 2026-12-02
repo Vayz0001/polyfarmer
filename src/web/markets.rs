@@ -1091,7 +1091,7 @@ async fn position_view(state: &WebState, cid: &str, market: Option<&MarketRef>, 
         (Some(_), Some(entries)) => entries
             .iter()
             .find(|e| e.condition_id.to_string().eq_ignore_ascii_case(cid))
-            .map(|e| (Some(format!("{:.2}%", e.earning_percentage)), Some(super::dashboard::earned_label(e))))
+            .map(|e| (Some(rewards::share_percent(e.earning_percentage)), Some(super::dashboard::earned_label(e))))
             .unwrap_or((None, None)),
         _ => (None, None),
     };

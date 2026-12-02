@@ -320,7 +320,7 @@ pub(super) async fn build_rows(state: &WebState) -> Vec<MarketRow> {
 
 /// What one market has paid so far today, as the market page shows it: "$1.83".
 pub(super) fn earned_label(e: &UserRewardsEarningResponse) -> String {
-    format!("${:.2}", earned(e))
+    money(earned(e))
 }
 
 /// Markdown for Discord: a link without a preview, two lines per farmed leg,
@@ -795,9 +795,9 @@ pub(super) fn fill_rows(acts: &[portfolio::Activity], tracked: &[String], limit:
                 slug: a.slug.clone(),
                 side: a.side.clone(),
                 outcome: a.outcome.clone(),
-                size: format!("{:.1}", a.size),
+                size: market_data::fmt_shares(a.size),
                 price: cents(a.price),
-                usdc: format!("${:.2}", a.usdc_size),
+                usdc: money(a.usdc_size),
                 tracked: tracked.iter().any(|c| c.eq_ignore_ascii_case(&a.condition_id)),
             }
         })
@@ -923,6 +923,47 @@ pub async fn markets_table(State(state): State<WebState>, session: Session) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fill_html(size: Decimal, usdc_size: Decimal, compact: bool) -> String {
+        let activity = serde_json::from_value(serde_json::json!({
+            "type": "TRADE", "side": "BUY", "outcome": "Yes", "price": "0.25",
+            "size": size, "usdc_size": usdc_size,
+        }))
+        .unwrap();
+        FillsTemplate { rows: fill_rows(&[activity], &[], 1), error: None, compact }.render().unwrap()
+    }
+
+    #[test]
+    fn f3_display_fill_sizes_show_full_share_counts() {
+        for (size, expected) in [
+            (dec!(12.99), "12.99"),
+            (dec!(16013.5), "16,013.50"),
+            (dec!(12.995), "13.00"),
+            (dec!(0), "0.00"),
+            (dec!(-12.995), "-13.00"),
+        ] {
+            let activity = fill_html(size, dec!(1), false);
+            assert!(activity.contains(&format!("<td class=\"num\">{expected}</td>")), "{size}: {activity}");
+            let recent = fill_html(size, dec!(1), true);
+            assert!(recent.contains(&format!(">BUY</span> {expected} Yes")), "{size}: {recent}");
+        }
+    }
+
+    #[test]
+    fn f3_display_fill_usdc_rounds_to_cents() {
+        for (usdc, expected) in [
+            (dec!(3.249), "$3.25"),
+            (dec!(3.245), "$3.25"),
+            (dec!(999.995), "$1000.00"),
+            (dec!(0), "$0.00"),
+            (dec!(-3.245), "$-3.25"),
+        ] {
+            for compact in [false, true] {
+                let html = fill_html(dec!(1), usdc, compact);
+                assert!(html.contains(&format!("<td class=\"num\">{expected}</td>")), "{usdc}: {html}");
+            }
+        }
+    }
 
     #[tokio::test]
     async fn quote_details_render_on_farms_and_in_position() {
