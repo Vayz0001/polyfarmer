@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,6 +43,8 @@ pub struct WebState {
     /// Live engine state — shared with the trading engine. Populated by the
     /// engine when running; readable by the dashboard at all times.
     pub engine: Arc<RwLock<AppState>>,
+    /// Read and bumped under the engine lock with the switch state.
+    pub(super) zone_revision: Arc<AtomicU64>,
     /// Throttles failed logins / setup-code guesses per source (see `limiter`).
     pub limiter: Arc<AttemptLimiter>,
     /// Bounded, self-cleaning session store (see `session_store`).
@@ -185,6 +188,7 @@ impl WebState {
         Self {
             store,
             engine,
+            zone_revision: Arc::new(AtomicU64::new(rand::random())),
             limiter: Arc::new(AttemptLimiter::default()),
             sessions: BoundedSessionStore::default(),
             polygon_rpc_url,

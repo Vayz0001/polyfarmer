@@ -1983,6 +1983,58 @@ async fn zone_market(engine: &Engine) -> String {
     cid
 }
 
+fn zone_revision(html: &str) -> &str {
+    html.split_once(r#"name="zone_revision" value=""#).and_then(|(_, tail)| tail.split('"').next()).unwrap_or("0")
+}
+
+#[tokio::test]
+async fn r2_zone_edit_after_lost_response_does_not_replay_the_flip() {
+    let (app, pw, engine, file) = app_with_leg(polyfarmer::types::OrderStatus::Idle);
+    let cid = zone_market(&engine).await;
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    let edit = "/markets/mar_leg/edit";
+    let (_, a, _) = get_authed(&app, &cookie, edit).await;
+    let flip = format!("zone_shown=false&zone_on=true&zone_revision={}", zone_revision(&a));
+    post_as(&app, &cookie, edit, format!("{}&{flip}", edit_leg(&csrf, "100", "2", "500"))).await;
+    assert!(engine.read().await.zone_fallback.contains(&cid));
+    let (_, b, _) = get_authed(&app, &cookie, edit).await;
+    let off = format!("zone_shown=true&zone_revision={}", zone_revision(&b));
+    post_as(&app, &cookie, edit, format!("{}&{off}", edit_leg(&csrf, "100", "2", "500"))).await;
+    assert!(!engine.read().await.zone_fallback.contains(&cid));
+    let (body, _) = post_as(&app, &cookie, edit, format!("{}&{flip}", edit_leg(&csrf, "100", "2", "501"))).await;
+    assert!(!engine.read().await.zone_fallback.contains(&cid), "A's old flip was replayed");
+    let legs = polyfarmer::storage::load_markets(&file).unwrap();
+    assert_eq!(legs[0].min_depth_between, rust_decimal_macros::dec!(501));
+    assert!(polyfarmer::storage::load_zone_markets(&file.with_file_name("zone.json")).unwrap().is_empty());
+    assert!(body.contains("The reward-zone switch changed in another tab. Reload to change it."));
+}
+
+#[tokio::test]
+async fn r2_zone_edit_validation_keeps_the_pending_choice_and_original_revision() {
+    let (app, pw, engine, _) = app_with_leg(polyfarmer::types::OrderStatus::Idle);
+    let cid = zone_market(&engine).await;
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    let edit = "/markets/mar_leg/edit";
+    let (_, drawer, _) = get_authed(&app, &cookie, edit).await;
+    let rev = zone_revision(&drawer);
+    let form = format!("zone_shown=false&zone_on=true&zone_revision={rev}");
+    let (body, _) = post_as(&app, &cookie, edit, format!("{}&{form}", edit_leg(&csrf, "bad", "2", "500"))).await;
+    assert!(body.contains(r#"name="zone_on" value="true" checked"#), "validation lost the checked box");
+    assert!(body.contains(r#"name="zone_shown" value="false""#));
+    assert_eq!(zone_revision(&body), rev);
+    assert!(!engine.read().await.zone_fallback.contains(&cid));
+}
+
+#[tokio::test]
+async fn r2_zone_position_updates_the_warning_when_both_sides_are_selected() {
+    let (app, pw) = test_app();
+    let cookie = login(&app, &pw).await;
+    for (query, warning) in [("side=0", false), ("side=0&sides=both", true)] {
+        let (_, html, _) = get_authed(&app, &cookie, &format!("/markets/view/position?cid=0xabc&{query}")).await;
+        assert_eq!(html.contains("This switch applies to both sides."), warning);
+    }
+}
+
 #[tokio::test]
 async fn zone_edit_toggles_the_market_but_an_unchanged_stale_form_does_not() {
     let (app, pw, engine, file) = app_with_leg(polyfarmer::types::OrderStatus::Idle);
@@ -1995,8 +2047,15 @@ async fn zone_edit_toggles_the_market_but_an_unchanged_stale_form_does_not() {
         ("zone_shown=false", true, "501"),
         ("zone_shown=true", false, "500"),
     ] {
-        let (_, trigger) =
-            post_as(&app, &cookie, edit, format!("{}&{fields}", edit_leg(&csrf, "100", "2", depth))).await;
+        let (_, before, _) = get_authed(&app, &cookie, edit).await;
+        let revision = zone_revision(&before);
+        let (_, trigger) = post_as(
+            &app,
+            &cookie,
+            edit,
+            format!("{}&{fields}&zone_revision={revision}", edit_leg(&csrf, "100", "2", depth)),
+        )
+        .await;
         assert!(trigger.unwrap_or_default().contains("pf-saved"));
         assert_eq!(engine.read().await.zone_fallback.contains(&cid), on);
         assert_eq!(polyfarmer::storage::load_zone_markets(&zone_file).unwrap().contains(&cid), on);
