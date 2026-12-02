@@ -1977,6 +1977,131 @@ async fn post_as(app: &Router, cookie: &str, uri: &str, body: String) -> (String
     (body_string(res).await, trigger)
 }
 
+async fn zone_market(engine: &Engine) -> String {
+    let cid = format!("0x{}", "ab".repeat(32));
+    engine.write().await.configs[0].condition_id.clone_from(&cid);
+    cid
+}
+
+fn zone_revision(html: &str) -> &str {
+    html.split_once(r#"name="zone_revision" value=""#).and_then(|(_, tail)| tail.split('"').next()).unwrap_or("0")
+}
+
+#[tokio::test]
+async fn r2_zone_edit_after_lost_response_does_not_replay_the_flip() {
+    let (app, pw, engine, file) = app_with_leg(polyfarmer::types::OrderStatus::Idle);
+    let cid = zone_market(&engine).await;
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    let edit = "/markets/mar_leg/edit";
+    let (_, a, _) = get_authed(&app, &cookie, edit).await;
+    let flip = format!("zone_shown=false&zone_on=true&zone_revision={}", zone_revision(&a));
+    post_as(&app, &cookie, edit, format!("{}&{flip}", edit_leg(&csrf, "100", "2", "500"))).await;
+    assert!(engine.read().await.zone_fallback.contains(&cid));
+    let (_, b, _) = get_authed(&app, &cookie, edit).await;
+    let off = format!("zone_shown=true&zone_revision={}", zone_revision(&b));
+    post_as(&app, &cookie, edit, format!("{}&{off}", edit_leg(&csrf, "100", "2", "500"))).await;
+    assert!(!engine.read().await.zone_fallback.contains(&cid));
+    let (body, _) = post_as(&app, &cookie, edit, format!("{}&{flip}", edit_leg(&csrf, "100", "2", "501"))).await;
+    assert!(!engine.read().await.zone_fallback.contains(&cid), "A's old flip was replayed");
+    let legs = polyfarmer::storage::load_markets(&file).unwrap();
+    assert_eq!(legs[0].min_depth_between, rust_decimal_macros::dec!(501));
+    assert!(polyfarmer::storage::load_zone_markets(&file.with_file_name("zone.json")).unwrap().is_empty());
+    assert!(body.contains("The reward-zone switch changed in another tab. Reload to change it."));
+}
+
+#[tokio::test]
+async fn r2_zone_edit_validation_keeps_the_pending_choice_and_original_revision() {
+    let (app, pw, engine, _) = app_with_leg(polyfarmer::types::OrderStatus::Idle);
+    let cid = zone_market(&engine).await;
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    let edit = "/markets/mar_leg/edit";
+    let (_, drawer, _) = get_authed(&app, &cookie, edit).await;
+    let rev = zone_revision(&drawer);
+    let form = format!("zone_shown=false&zone_on=true&zone_revision={rev}");
+    let (body, _) = post_as(&app, &cookie, edit, format!("{}&{form}", edit_leg(&csrf, "bad", "2", "500"))).await;
+    assert!(body.contains(r#"name="zone_on" value="true" checked"#), "validation lost the checked box");
+    assert!(body.contains(r#"name="zone_shown" value="false""#));
+    assert_eq!(zone_revision(&body), rev);
+    assert!(!engine.read().await.zone_fallback.contains(&cid));
+}
+
+#[tokio::test]
+async fn r2_zone_position_updates_the_warning_when_both_sides_are_selected() {
+    let (app, pw) = test_app();
+    let cookie = login(&app, &pw).await;
+    for (query, warning) in [("side=0", false), ("side=0&sides=both", true)] {
+        let (_, html, _) = get_authed(&app, &cookie, &format!("/markets/view/position?cid=0xabc&{query}")).await;
+        assert_eq!(html.contains("This switch applies to both sides."), warning);
+    }
+}
+
+#[tokio::test]
+async fn zone_edit_toggles_the_market_but_an_unchanged_stale_form_does_not() {
+    let (app, pw, engine, file) = app_with_leg(polyfarmer::types::OrderStatus::Idle);
+    let cid = zone_market(&engine).await;
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    let edit = "/markets/mar_leg/edit";
+    let zone_file = file.with_file_name("zone.json");
+    for (fields, on, depth) in [
+        ("zone_shown=false&zone_on=true", true, "500"),
+        ("zone_shown=false", true, "501"),
+        ("zone_shown=true", false, "500"),
+    ] {
+        let (_, before, _) = get_authed(&app, &cookie, edit).await;
+        let revision = zone_revision(&before);
+        let (_, trigger) = post_as(
+            &app,
+            &cookie,
+            edit,
+            format!("{}&{fields}&zone_revision={revision}", edit_leg(&csrf, "100", "2", depth)),
+        )
+        .await;
+        assert!(trigger.unwrap_or_default().contains("pf-saved"));
+        assert_eq!(engine.read().await.zone_fallback.contains(&cid), on);
+        assert_eq!(polyfarmer::storage::load_zone_markets(&zone_file).unwrap().contains(&cid), on);
+        let (_, drawer, _) = get_authed(&app, &cookie, edit).await;
+        assert!(drawer.contains("Reward-zone fallback") && !drawer.contains("This switch applies to both sides."));
+        assert_eq!(drawer.contains(r#"name="zone_on" value="true" checked"#), on);
+        let (_, panel, _) = get_authed(&app, &cookie, &format!("/markets/view/position?cid={cid}")).await;
+        assert_eq!(panel.contains(">zone</span>"), on);
+    }
+}
+
+#[tokio::test]
+async fn zone_remove_keeps_the_switch_until_the_last_side_leaves() {
+    use polyfarmer::engine::zone_data::set_zone;
+    let (app, pw, engine, file) = app_with_leg(polyfarmer::types::OrderStatus::Idle);
+    let cid = zone_market(&engine).await;
+    let zone_file = file.with_file_name("zone.json");
+    {
+        let mut s = engine.write().await;
+        let mut other = s.configs[0].clone();
+        (other.id, other.token_id, other.token_label) = ("other".into(), "321".into(), "No".into());
+        s.configs.push(other);
+        set_zone(&mut s, &cid, true).unwrap();
+    }
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    for (id, on) in [("mar_leg", true), ("other", false)] {
+        let (_, drawer, _) = get_authed(&app, &cookie, &format!("/markets/{id}/edit")).await;
+        assert_eq!(drawer.contains("This switch applies to both sides."), on);
+        let (_, trigger) = post_as(&app, &cookie, &format!("/markets/{id}/remove"), format!("csrf={csrf}")).await;
+        assert!(trigger.is_none(), "{trigger:?}");
+        assert_eq!(engine.read().await.zone_fallback.contains(&cid), on);
+        assert_eq!(polyfarmer::storage::load_zone_markets(&zone_file).unwrap().contains(&cid), on);
+    }
+}
+
+#[tokio::test]
+async fn zone_remove_reports_a_failed_zone_write_even_though_the_leg_is_gone() {
+    let (app, pw, engine, file) = app_with_leg(polyfarmer::types::OrderStatus::Idle);
+    let cid = zone_market(&engine).await;
+    engine.write().await.zone_fallback.insert(cid);
+    std::fs::create_dir(file.with_file_name("zone.json")).unwrap();
+    let (_, trigger) = post_remove(&app, &pw).await;
+    assert!(trigger.unwrap_or_default().contains("zone.json"));
+    assert!(engine.read().await.configs.is_empty());
+}
+
 /// The market page's "You're farming this" panel has the Markets table's
 /// statuses and actions, shows without a running engine, and each action
 /// answers with the panel when sent from it (and the table otherwise).

@@ -30,6 +30,14 @@
     </div>
 
     <div class="field">
+      {% if let Some(shown) = zone_shown %}<input type="hidden" name="zone_shown" value="{{ shown }}" />{% endif %}
+      {% if let Some(revision) = zone_revision %}<input type="hidden" name="zone_revision" value="{{ revision }}" />{% endif %}
+      <label class="label"><input type="checkbox" name="zone_on" value="true"{% if zone_on %} checked{% endif %} /> Reward-zone fallback</label>
+      <p class="help">When the depth ahead at your distance is too thin, rest at a farther tick that still earns rewards, and come back when it's thick again.</p>
+      {% if zone_both %}<p class="help">This switch applies to both sides.</p>{% endif %}
+    </div>
+
+    <div class="field">
       <label class="label" for="e-vol">Auto-pause <span class="hint">¢ either way, optional</span></label>
       <div class="affix"><input class="input mono" id="e-vol" name="max_volatility_cents" type="number" step="any" min="0.1" value="{{ max_volatility_cents }}" placeholder="e.g. 5" /><span class="suf">¢</span></div>
       <p class="help">Measured from the best bid when the leg started, was last resumed, or this value last changed. Blank = off.</p>

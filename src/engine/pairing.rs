@@ -2412,6 +2412,50 @@ mod tests {
         assert!(alerts(&e).contains("the price left the reward zone"));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_zone_flip_while_placing_is_applied_when_the_order_lands() {
+        let a = MarketConfig { min_depth_between: dec!(100), ..leg("a", "YES", ZCID) };
+        let (e, api, nudge) = (env(vec![a]), Fake::new(dec!(0.01), dec!(0.01)), Arc::new(Notify::new()));
+        *api.keeps_book.lock().unwrap() = true;
+        let reply = Arc::new(Notify::new());
+        *api.place_gate.lock().unwrap() = Some(Arc::clone(&reply));
+        let book = |depth| zbook(&[(dec!(0.50), depth), (dec!(0.48), dec!(45))], &[(dec!(0.52), dec!(1000))], &[]);
+        let pass = || async {
+            let decisions = decide(&mut *e.state.write().await, |_| true, Instant::now());
+            runner::execute(decisions, &api, &e.state, &e.alerter, &nudge).await;
+        };
+        e.state.write().await.books.insert("YES".into(), book(dec!(150)));
+        pass().await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.49)]);
+        let cache = {
+            let mut s = e.state.write().await;
+            assert_eq!(status_of(&s, "a"), OrderStatus::Placing { price: dec!(0.49) });
+            s.books.insert("YES".into(), book(dec!(60)));
+            assert!(crate::engine::zone_data::set_zone(&mut s, ZCID, true).unwrap());
+            Arc::clone(&s.zone_cache)
+        };
+        read_terms_of(&cache, &[ZCID], five_cents()).await;
+        nudge.notify_one(); // as on save: the quote pass runs before the reply
+        nudge.notified().await;
+        pass().await;
+        *api.place_gate.lock().unwrap() = None;
+        reply.notify_one();
+        let live = OrderStatus::Live { order_id: "0xorder-2".into(), price: dec!(0.47) };
+        tokio::time::timeout(Duration::from_millis(200), async {
+            loop {
+                nudge.notified().await;
+                if status_of(&*e.state.read().await, "a") == live {
+                    break;
+                }
+                pass().await;
+            }
+        })
+        .await
+        .expect("the landing nudge must lead to the fallback without a timer or book update");
+        assert_flow(&e, &api, &[dec!(0.49), dec!(0.47)], 1, live).await;
+    }
+
     /// W1: our order on the other outcome at q shows in this book as an ask
     /// at 1 - q. It is no evidence of the market's midpoint, so it doesn't
     /// move this side's zone.

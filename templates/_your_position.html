@@ -12,6 +12,7 @@
       <div class="pos-leg-head">
         <span class="leg-label side-{{ leg.side_class }}">{{ leg.side_label }}</span>
         <span class="pill {{ leg.status_class }}" title="{{ leg.status_title }}">{{ leg.status_label }}</span>
+        {% if row.zone_on %}<span class="tag" title="Reward-zone fallback enabled">zone</span>{% endif %}
         {% match leg.scoring %}{% when Some(true) %}<span class="check" title="Polymarket: scoring">✓</span>{% when Some(false) %}<span class="cross" title="Polymarket: not scoring">✗</span>{% when None %}{% endmatch %}
         <span class="pos-leg-facts">{% if let Some(p) = leg.price %}{{ p }}¢ · {% endif %}{{ leg.size }}</span>
       </div>
