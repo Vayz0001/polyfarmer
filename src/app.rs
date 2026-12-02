@@ -711,9 +711,10 @@ async fn settle_placements(state: &RwLock<AppState>, limit: Duration) -> usize {
 
 // ── 30s fallback re-evaluation ────────────────────────────────────────────────
 
-/// The quote task: re-evaluates every market on the 30 s timer and whenever
-/// something nudges it, until `stop` turns true. The stray-order check of
-/// every farmed market runs on the timer only.
+/// The quote task: re-evaluates every market on the 30 s timer, whenever
+/// something nudges it, and when an order of ours no leg holds stops counting
+/// as ours (`pairing::released_expiry`), until `stop` turns true. The
+/// stray-order check of every farmed market runs on the timer only.
 async fn quote_loop<A: OrderApi>(
     state: Arc<RwLock<AppState>>,
     api: Arc<A>,
@@ -723,6 +724,10 @@ async fn quote_loop<A: OrderApi>(
 ) {
     let mut ticker = tokio::time::interval(QUOTE_TIMER_INTERVAL);
     loop {
+        // Made before the state is read, so an order found released after
+        // that read still wakes the loop to work out its wake again.
+        let released = pairing::RELEASED.notified();
+        let expiry = pairing::released_expiry(&*state.read().await);
         tokio::select! {
             _ = ticker.tick() => {
                 check_open_orders(&state, &api, &alerter).await;
@@ -735,10 +740,25 @@ async fn quote_loop<A: OrderApi>(
             _ = nudge.notified() => {
                 evaluate_all_markets(&state, &api, &alerter, &nudge).await;
             }
+            // An order of ours no leg holds stops counting as ours: legs it
+            // held back quote now, not on the next tick. The pass drops it,
+            // and any other past its time, so each expiry wakes this once.
+            () = sleep_until_some(expiry) => {
+                evaluate_all_markets(&state, &api, &alerter, &nudge).await;
+            }
+            () = released => {}
             _ = stop.changed() => {
                 if *stop.borrow() { break; }
             }
         }
+    }
+}
+
+/// Sleeps until `at`, or for ever without one.
+async fn sleep_until_some(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
     }
 }
 

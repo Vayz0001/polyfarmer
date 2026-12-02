@@ -23,7 +23,6 @@
 //! neither acts nor forgets: a price flickering across 90¢ can't keep resetting
 //! it. Pure decision logic: no I/O.
 
-use crate::engine::executor::Executor;
 use crate::engine::orderbook::TokenBook;
 use crate::engine::quoter::{self, CancelReason, DeactivateReason, QuoteAction, ZoneInput};
 use crate::engine::ws_manager::{AppState, PlacedOrder};
@@ -35,6 +34,7 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
+use tokio::sync::Notify;
 use tokio::time::Instant;
 
 /// How long a leg may stay up without the other side before it is pulled.
@@ -48,11 +48,19 @@ const PAIR_STALE: Duration = Duration::from_secs(60);
 /// Midpoints in this range are "well inside": the rule's state is cleared.
 const CLEARLY_INSIDE: (Decimal, Decimal) = (dec!(0.11), dec!(0.89));
 /// How long an order of ours that no leg holds any more (its cancel confirmed)
-/// is still left out of the depth ahead while the feed's book may show it. The
-/// feed normally shows a cancel well within a second; ten seconds covers a slow
-/// feed several times over, and bounds how long a price level we shared with
-/// other people's bids is under-counted (which only ever holds a leg back).
+/// is still left out of the depth ahead while the feed's book may show it (any
+/// bids left at its price). The feed normally shows a cancel well within a
+/// second; ten seconds covers a slow feed several times over, and bounds how
+/// long a price level we shared with other people's bids is under-counted.
+/// That holds legs on the token back, and can pull a live one for lost depth
+/// (`CancelReason::DepthDropped`).
 const RELEASED_ORDER_LIMIT: Duration = Duration::from_secs(10);
+
+/// Notified when [`decide`] first finds an order of ours that no leg holds and
+/// keeps it, so the quote loop (`app::quote_loop`) wakes when it runs out
+/// ([`released_expiry`]) whichever pass found it: its own or the market
+/// feed's. Process-wide, as a process runs one engine.
+pub static RELEASED: Notify = Notify::const_new();
 
 /// Why a leg is held off the book by the two-sided rule (dashboard display).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,19 +114,26 @@ pub fn decide(s: &mut AppState, select: impl Fn(&MarketConfig) -> bool, now: Ins
     s.reconcile_tokens.retain(|t| tokens.contains(t));
     // An order no leg holds any more (cancel confirmed, filled, leg removed),
     // whichever path let go of it, may still show in the feed's book: it is
-    // kept until the book shows it gone, for RELEASED_ORDER_LIMIT at most, and
-    // only while a leg farms its token.
+    // kept until the book has no bids at its price, for RELEASED_ORDER_LIMIT
+    // at most, and only while a leg farms its token.
     let held = held_orders(&s.order_status);
     let books = &s.books;
+    let mut newly_kept = false;
     s.placed_orders.retain(|order_id, o| {
         if held.contains(order_id.as_str()) {
             return true;
         }
+        let first = o.released_at.is_none();
         let since = *o.released_at.get_or_insert(now);
-        tokens.contains(&o.token_id)
+        let keep = tokens.contains(&o.token_id)
             && now.saturating_duration_since(since) < RELEASED_ORDER_LIMIT
-            && !gone_from_book(books, o)
+            && !gone_from_book(books, o);
+        newly_kept |= first && keep;
+        keep
     });
+    if newly_kept {
+        RELEASED.notify_waiters();
+    }
 
     let mut out = Vec::new();
     for i in 0..s.configs.len() {
@@ -249,15 +264,25 @@ pub fn own_orders(s: &AppState, token: &str) -> Vec<(Decimal, Decimal)> {
     held.chain(released).collect()
 }
 
-/// The feed's book shows `o` gone: the level at its price is missing or holds
-/// fewer shares than the order had (counted as the placement counts them). No
-/// book for the token (the feed is down) proves nothing.
+/// The feed's book shows `o` gone: no bids at its price. Bids still there,
+/// however few, prove nothing: they may be what a fill left of it (its USD is
+/// never reduced) or other people's. No book for the token (the feed is down)
+/// proves nothing either.
 fn gone_from_book(books: &HashMap<String, TokenBook>, o: &PlacedOrder) -> bool {
-    let Some(book) = books.get(&o.token_id) else { return false };
-    // Only a positive price is ever placed: a size that can't be worked out
-    // belongs to no order that could be in the book.
-    let Ok(shares) = Executor::shares_from_usd(o.usd, o.price) else { return true };
-    book.bids.get(&o.price).is_none_or(|level| *level < shares)
+    books.get(&o.token_id).is_some_and(|book| !book.bids.contains_key(&o.price))
+}
+
+/// When the first order of ours that [`decide`] keeps with no leg holding it
+/// runs out of RELEASED_ORDER_LIMIT. A pass from then on drops it, and any
+/// other past its time, so each such moment needs one wake.
+pub fn released_expiry(s: &AppState) -> Option<Instant> {
+    let held = held_orders(&s.order_status);
+    s.placed_orders
+        .iter()
+        .filter(|(id, _)| !held.contains(id.as_str()))
+        .filter_map(|(_, o)| o.released_at)
+        .min()
+        .map(|since| since + RELEASED_ORDER_LIMIT)
 }
 
 /// The legs farming the other outcome of `c`'s market.
@@ -2326,7 +2351,7 @@ mod tests {
     /// Rules 2 and 3 end to end with the switch on and a 5¢ program known:
     /// decide, the runner and the fake exchange, through the runner's nudge.
     /// The leg is 1¢ below the best bid, needs $100 ahead, $50 orders.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn with_the_switch_on_a_thin_target_falls_back_and_comes_back_at_once() {
         let a = MarketConfig { min_depth_between: dec!(100), ..leg("a", "YES", ZCID) };
         let (e, api, nudge) = (env(vec![a]), Fake::new(dec!(0.01), dec!(0.01)), Arc::new(Notify::new()));
@@ -2355,11 +2380,15 @@ mod tests {
         // $150 ahead of 49¢ again: straight back up.
         book_update(&e, &api, &nudge, &bids(dec!(150), dec!(30)), dec!(0.52)).await;
         assert_flow(&e, &api, &[p49, p47, p49], 2, live_at(3, p49)).await;
-        // Thin again: back down to 47¢.
+        // Thin again: back down to 47¢. From here each step comes once our
+        // last cancelled 49¢ order, at a level other people share, no longer
+        // counts as ours (RELEASED_ORDER_LIMIT).
+        tokio::time::advance(RELEASED_ORDER_LIMIT).await;
         book_update(&e, &api, &nudge, &bids(dec!(60), dec!(30)), dec!(0.52)).await;
         assert_flow(&e, &api, &[p49, p47, p49, p47], 3, live_at(4, p47)).await;
         // The ask moves to 54¢ (mid 52¢): 47¢ earns nothing, new orders from
         // 48¢, which now has $105 ahead. The order moves up to it.
+        tokio::time::advance(RELEASED_ORDER_LIMIT).await;
         book_update(&e, &api, &nudge, &bids(dec!(60), dec!(45)), dec!(0.54)).await;
         assert_flow(&e, &api, &[p49, p47, p49, p47, p48], 4, live_at(5, p48)).await;
         // The ask moves to 56¢ (mid 53¢): 48¢ earns nothing and new orders
