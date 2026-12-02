@@ -1,5 +1,5 @@
 use crate::types::{Alert, MarketConfig};
-use eyre::Result;
+use eyre::{eyre, Result};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -88,14 +88,40 @@ pub fn zone_file(markets_file: &Path) -> PathBuf {
     markets_file.with_file_name("zone.json")
 }
 
+/// Load the markets with the reward-zone fallback on: zone.json, a JSON
+/// list of condition ids, returned trimmed, lower-cased and each once. No
+/// file: none, off everywhere. A file that can't be read, isn't such a list
+/// or holds anything but condition ids is an error naming the file: the
+/// start stops rather than run with other switches than the owner's or
+/// save over them. What's wrong is named by its place, not echoed: the file
+/// may have been edited by hand.
 pub fn load_zone_markets(path: &Path) -> Result<BTreeSet<String>> {
-    let _ = path;
-    Ok(BTreeSet::new())
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(e) => return Err(eyre!("can't read {}: {e}", path.display())),
+    };
+    let ids: Vec<String> = serde_json::from_str(&raw).map_err(|e| {
+        eyre!("{} is not a list of condition ids (line {}, column {})", path.display(), e.line(), e.column())
+    })?;
+    ids.iter()
+        .enumerate()
+        .map(|(i, id)| {
+            let id = id.trim().to_ascii_lowercase();
+            if crate::engine::zone_data::is_condition_id(&id) {
+                Ok(id)
+            } else {
+                Err(eyre!("{}: entry {} is not a condition id", path.display(), i + 1))
+            }
+        })
+        .collect()
 }
 
+/// Save the markets with the reward-zone fallback on to zone.json, sorted,
+/// atomically and owner-only, as markets.json.
 pub fn save_zone_markets(path: &Path, markets: &BTreeSet<String>) -> Result<()> {
-    let _ = (path, markets);
-    Ok(())
+    let data = serde_json::to_string_pretty(markets)? + "\n";
+    crate::fsutil::write_private_atomic(path, data.as_bytes())
 }
 
 // ── alerts.json ───────────────────────────────────────────────────────────────

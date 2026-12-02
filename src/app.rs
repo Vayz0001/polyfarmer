@@ -97,9 +97,14 @@ pub async fn run() -> Result<()> {
     // markets/orders even before the wallet is configured (engine idle until then).
     let initial_configs = load_markets(&config.markets_file)?;
     info!("Loaded {} market configs", initial_configs.len());
+    // Before the dashboard or any task starts: the bot never runs with other
+    // reward-zone switches than the owner's, nor saves over a file it can't read.
+    let zone_on = zone_data::load_on(&crate::storage::zone_file(&config.markets_file), &initial_configs)?;
+    info!("Reward zone on for {} markets", zone_on.len());
     let load_alerts = paused_on_load(&initial_configs);
     let state = Arc::new(RwLock::new({
         let mut s = AppState::new(config.markets_file.clone());
+        s.zone_fallback = zone_on;
         for cfg in &initial_configs {
             s.order_status.insert(cfg.id.clone(), OrderStatus::Idle);
         }
@@ -275,7 +280,7 @@ pub async fn run() -> Result<()> {
     user_feed::spawn(Arc::clone(&state), Arc::clone(&executor), Arc::clone(&alerter), auth, stop_rx.clone());
 
     // Reward terms of the markets with the reward-zone fallback on, off the
-    // quote path. None are on yet: it reads nothing.
+    // quote path. With the switch off everywhere it reads nothing.
     zone_data::spawn(Arc::clone(&state), Arc::clone(&executor), Arc::clone(&quote_nudge), stop_rx.clone());
 
     heartbeat::spawn(Arc::clone(&executor), Arc::clone(&alerter), Arc::clone(&state), stop_rx.clone());

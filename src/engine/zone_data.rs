@@ -5,17 +5,20 @@
 //! with every market that has the reward-zone fallback on, never the quote
 //! loop; the quote loop only reads [`ZoneCache::get`], which takes one short
 //! lock and never waits on the network. No lock is held across an await.
+//!
+//! The per-market switch itself is saved in zone.json ([`load_on`] at
+//! startup, [`set_zone`] and [`prune_zone_if_no_legs`] after).
 
 use crate::engine::executor::Executor;
 use crate::engine::ws_manager::AppState;
 use crate::engine::zone::ZoneTerms;
 use crate::sync_ext::LockExt as _;
 use crate::types::MarketConfig;
-use eyre::{bail, eyre, Result};
+use eyre::{bail, eyre, Result, WrapErr as _};
 use polymarket_client_sdk_v2::clob::types::response::Rewards;
 use rust_decimal::Decimal;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -238,33 +241,94 @@ impl ZoneCache {
     }
 }
 
+/// Whether a leg in `configs` farms market `key` (lower-cased).
+fn has_leg(configs: &[MarketConfig], key: &str) -> bool {
+    configs.iter().any(|c| c.condition_id.eq_ignore_ascii_case(key))
+}
+
+/// The markets with the reward-zone fallback on at startup: those
+/// `zone_file` lists ([`crate::storage::load_zone_markets`]) that a leg in
+/// `configs` farms. One without a leg (its last leg removed while saving
+/// the switch failed, or a hand edit) stays off and is dropped here only:
+/// the next switch change saves the file without it. A file that can't be
+/// loaded is an error, for the start to stop on.
 pub fn load_on(zone_file: &Path, configs: &[MarketConfig]) -> Result<HashSet<String>> {
-    let _ = (zone_file, configs);
-    Ok(HashSet::new())
+    let saved = crate::storage::load_zone_markets(zone_file).wrap_err(
+        "The reward-zone switches can't be loaded. Fix the file, or delete it to start with the reward zone off on \
+         every market",
+    )?;
+    let (on, without_leg): (HashSet<String>, HashSet<String>) = saved.into_iter().partition(|id| has_leg(configs, id));
+    for id in &without_leg {
+        info!("The reward zone of market {id} is on in zone.json, but no leg farms it: it stays off");
+    }
+    Ok(on)
 }
 
+/// Turns the reward-zone fallback of market `condition_id` (any case) on or
+/// off, under the caller's write lock on the engine's state (`s`): no other
+/// change lands between reading the switches and saving them. Saves
+/// zone.json first and turns the switch only once it is saved, so after an
+/// error it is as it was. Returns whether it changed: a switch already as
+/// asked (a stale page) writes nothing.
+///
+/// Only a market a leg farms can be turned on (add its legs first): a
+/// switch without one would never be read nor used. An id that is not a
+/// condition id is an error.
+///
+/// After a change the caller makes the engine react, once it has released
+/// the lock: `AppState::zone_wake.notify_one()` so the terms of a market
+/// turned on are read at once, and the quote loop's nudge so every leg
+/// decides again with the switch as it is now.
 pub fn set_zone(s: &mut AppState, condition_id: &str, on: bool) -> Result<bool> {
-    let _ = (s, condition_id, on);
-    Ok(false)
+    let id = key(condition_id).into_owned();
+    if !is_condition_id(&id) {
+        bail!("the market's id is not a condition id");
+    }
+    if s.zone_fallback.contains(&id) == on {
+        return Ok(false);
+    }
+    if on && !has_leg(&s.configs, &id) {
+        bail!("no leg farms market {id}");
+    }
+    let mut next: BTreeSet<String> = s.zone_fallback.iter().cloned().collect();
+    if on {
+        next.insert(id);
+    } else {
+        next.remove(&id);
+    }
+    crate::storage::save_zone_markets(&s.zone_file, &next)?;
+    s.zone_fallback = next.into_iter().collect();
+    Ok(true)
 }
 
+/// After the caller removed legs, under the same write lock: forgets market
+/// `condition_id`'s switch once no leg farms it, so adding the market again
+/// starts with it off. Saved first, as [`set_zone`]: after an error the
+/// switch stays, in memory and in the file, where no leg uses it and no
+/// refresh reads it. Returns whether it was forgotten. Nothing to wake or
+/// nudge: the next refresh forgets its terms.
 pub fn prune_zone_if_no_legs(s: &mut AppState, condition_id: &str) -> Result<bool> {
-    let _ = (s, condition_id);
-    Ok(false)
+    let id = key(condition_id);
+    if !s.zone_fallback.contains(id.as_ref()) || has_leg(&s.configs, &id) {
+        return Ok(false);
+    }
+    set_zone(s, &id, false)
 }
 
 /// How often the reward terms are read.
 pub const REFRESH_EVERY: Duration = Duration::from_secs(60);
 
 /// Read the reward terms of the markets with the reward-zone fallback on
-/// (`AppState::zone_fallback`) into `AppState::zone_cache` every
-/// [`REFRESH_EVERY`], on a task of its own until `stop`.
+/// (`AppState::zone_fallback`) that a leg farms into `AppState::zone_cache`
+/// every [`REFRESH_EVERY`], and at once on `AppState::zone_wake`, on a task
+/// of its own until `stop`.
 pub fn spawn(state: Arc<RwLock<AppState>>, executor: Arc<Executor>, nudge: Arc<Notify>, stop: watch::Receiver<bool>) {
     tokio::spawn(refresh_loop(state, executor, nudge, stop));
 }
 
-/// Each round reads every market on at that moment (one switched off is
-/// forgotten; with none on, nothing is read). A refresh changes no decision
+/// Each round reads every market on at that moment that a leg farms (one
+/// switched off or left without a leg is forgotten; with none, nothing is
+/// read). A wake runs the same full round at once. A refresh changes no decision
 /// by itself, so after one that changed a market's answer from what the
 /// engine read just before it the engine is nudged to decide again at once:
 /// terms that went stale between two rounds (unknown since) and come back
@@ -277,12 +341,16 @@ async fn refresh_loop<S: ZoneSource>(
     nudge: Arc<Notify>,
     mut stop: watch::Receiver<bool>,
 ) {
-    let cache = Arc::clone(&state.read().await.zone_cache);
+    let (cache, wake) = {
+        let s = state.read().await;
+        (Arc::clone(&s.zone_cache), Arc::clone(&s.zone_wake))
+    };
     let mut ticker = tokio::time::interval(REFRESH_EVERY);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             _ = ticker.tick() => {}
+            () = wake.notified() => {}
             changed = stop.changed() => {
                 if changed.is_err() || *stop.borrow() {
                     return;
@@ -290,7 +358,10 @@ async fn refresh_loop<S: ZoneSource>(
                 continue;
             }
         }
-        let markets: Vec<String> = state.read().await.zone_fallback.iter().cloned().collect();
+        let markets: Vec<String> = {
+            let s = state.read().await;
+            s.zone_fallback.iter().filter(|id| has_leg(&s.configs, id)).cloned().collect()
+        };
         let ids: Vec<&str> = markets.iter().map(String::as_str).collect();
         let answers = |now: Instant| -> Vec<ZoneInfo> { ids.iter().map(|m| cache.get(m, now)).collect() };
         let before = answers(Instant::now());
