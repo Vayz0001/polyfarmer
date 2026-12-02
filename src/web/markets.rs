@@ -829,7 +829,7 @@ async fn trades_fragment(p: &FlowParams, market: Result<MarketRef, String>) -> H
         Some("1") => ("1", Some(TradeOutcome::Second)),
         _ => ("all", None),
     };
-    let cursor = p.cursor.as_deref().filter(|c| market_flow::valid_trade_cursor(c));
+    let cursor = p.cursor.as_deref().filter(|c| c.len() <= input::MAX_CURSOR_LEN && market_flow::valid_trade_cursor(c));
     let mut tpl = TradesTemplate {
         slug: &p.slug,
         filter: market_flow::filter_label(min),
@@ -850,18 +850,20 @@ async fn trades_fragment(p: &FlowParams, market: Result<MarketRef, String>) -> H
     };
     tpl.outcomes = &mr.outcomes;
     let cid = &mr.condition_id;
-    let key = format!("{cid}:{min}:{}:{outcome}:{}:{}", tpl.side, tpl.biggest, cursor.unwrap_or(""));
+    let key = format!("{cid}:{min}:{}:{outcome}:{}", tpl.side, cursor.unwrap_or(""));
     let data = TRADES
         .get_or_fetch(&key, || async {
-            tokio::time::timeout(NETWORK_TIMEOUT, market_flow::recent_trades(cid, min, side, outcome_filter, cursor))
-                .await
-                .map_err(|_| eyre::eyre!("timed out"))?
-                .map(Arc::new)
+            let fetch = market_flow::recent_trades(cid, min, side, outcome_filter, cursor, input::MAX_CURSOR_LEN);
+            tokio::time::timeout(NETWORK_TIMEOUT, fetch).await.map_err(|_| eyre::eyre!("timed out"))?.map(Arc::new)
         })
         .await;
-    let Ok(data) = data else {
-        tpl.error = Some("Couldn't load trades from Polymarket.");
-        return render(&tpl);
+    let data = match data {
+        Ok(data) => data,
+        Err(e) => {
+            tracing::debug!("trades unavailable: {e:#}");
+            tpl.error = Some("Couldn't load trades from Polymarket. Try again in a moment.");
+            return render(&tpl);
+        }
     };
     let rows = trade_rows(&mr, &data.rows);
     render(&TradesTemplate { rows: &rows, cursor: data.next_cursor.as_deref(), ..tpl })
@@ -2807,7 +2809,7 @@ mod tests {
         let filters = "min=1000&side=SELL&outcome=1&sort=biggest";
         for (cursor, next_cursor, shares) in [("", Some("page-2="), dec!(1080)), ("page-2=", None, dec!(1090))] {
             TRADES.put(
-                &format!("{cid}:1000:SELL:1:true:{cursor}"),
+                &format!("{cid}:1000:SELL:1:{cursor}"),
                 Arc::new(market_flow::TradesPage {
                     rows: vec![market_flow::Trade {
                         wallet: String::new(),
@@ -2837,10 +2839,8 @@ mod tests {
         let retry = trades_fragment(&more, Err("offline".into())).await.0;
         assert!(retry.contains(">Retry</button>") && !retry.contains("<table"), "{retry}");
 
-        TRADES.put(
-            &format!("{cid}:100:all:all:false:"),
-            Arc::new(market_flow::TradesPage { rows: vec![], next_cursor: None }),
-        );
+        TRADES
+            .put(&format!("{cid}:100:all:all:"), Arc::new(market_flow::TradesPage { rows: vec![], next_cursor: None }));
         let html = trades_fragment(&query("min=7&side=no&outcome=no&sort=no&cursor=x%26y"), Ok(mr)).await.0;
         for (name, value) in [("min", "100"), ("side", "all"), ("outcome", "all"), ("sort", "newest")] {
             assert!(html.contains(&format!(r#"name="{name}" value="{value}" checked"#)), "{html}");
@@ -2895,9 +2895,9 @@ mod tests {
     async fn trades_web_activates_selected_filters_and_loads_the_next_page() {
         use market_flow::Side::{Buy, Sell};
         let mr = trades_fixture_market("trades-filter-fixture");
-        seed_trades_fixture(&mr, "1000:BUY:0:true:", (Buy, 0, "Opening Buy"), Some("second-page="));
-        seed_trades_fixture(&mr, "1000:BUY:0:true:second-page=", (Buy, 0, "Later Buy"), None);
-        seed_trades_fixture(&mr, "100:SELL:1:false:", (Sell, 1, "Opening Sell"), None);
+        seed_trades_fixture(&mr, "1000:BUY:0:", (Buy, 0, "Opening Buy"), Some("second-page="));
+        seed_trades_fixture(&mr, "1000:BUY:0:second-page=", (Buy, 0, "Later Buy"), None);
+        seed_trades_fixture(&mr, "100:SELL:1:", (Sell, 1, "Opening Sell"), None);
 
         let filters = "min=1000&side=BUY&outcome=0&sort=biggest";
         let html = trades_fixture_html(&mr, filters).await;
@@ -2922,9 +2922,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn trades_review_load_more_carries_applied_filters() {
+        let mr = trades_fixture_market("trades-applied-fixture");
+        seed_trades_fixture(&mr, "1000:BUY:0:", (market_flow::Side::Buy, 0, "Opening Buy"), Some("after-buy="));
+        let html = trades_fixture_html(&mr, "min=1000&side=BUY&outcome=0&sort=biggest").await;
+        assert!(html.contains(">Opening Buy</span>"), "{html}");
+        let button = html.split_once(r#"id="trades-more-button""#).unwrap().1.split_once("</button>").unwrap().0;
+        let (values, _) = button
+            .split_once("hx-vals='")
+            .and_then(|(_, tail)| tail.split_once('\''))
+            .unwrap_or_else(|| panic!("Load more depends on the live form for its filters: {button}"));
+        let values: serde_json::Value = serde_json::from_str(values).unwrap();
+        assert_eq!(values, serde_json::json!({"min": 1000, "side": "BUY", "outcome": "0"}));
+    }
+
+    #[tokio::test]
+    async fn trades_review_sort_uses_the_same_fetched_page() {
+        let mr = trades_fixture_market("trades-sort-fixture");
+        seed_trades_fixture(&mr, "100:all:all:", (market_flow::Side::Buy, 0, "Cached Row"), None);
+        let newest = trades_fixture_html(&mr, "sort=newest").await;
+        assert!(newest.contains(">Cached Row</span>"), "{newest}");
+        let biggest = trades_fixture_html(&mr, "sort=biggest").await;
+        assert!(biggest.contains(">Cached Row</span>"), "sort missed the already-fetched page");
+        assert_checked_trade_choices(
+            &biggest,
+            &[("min", "100"), ("side", "all"), ("outcome", "all"), ("sort", "biggest")],
+        );
+    }
+
+    #[tokio::test]
+    async fn trades_review_first_page_error_asks_user_to_try_again() {
+        let mr = trades_fixture_market("invalid-condition-fixture");
+        let html = trades_fixture_html(&mr, "min=1000").await;
+        assert!(
+            html.contains("load trades from Polymarket. Try again in a moment."),
+            "first-page failure omitted the retry guidance: {html}"
+        );
+    }
+
+    #[tokio::test]
     async fn trades_web_defaults_invalid_filters_and_drops_bad_cursors() {
         let mr = trades_fixture_market("trades-default-fixture");
-        seed_trades_fixture(&mr, "100:all:all:false:", (market_flow::Side::Buy, 0, "Default Row"), None);
+        seed_trades_fixture(&mr, "100:all:all:", (market_flow::Side::Buy, 0, "Default Row"), None);
         for cursor in ["bad%26cursor".into(), "x".repeat(input::MAX_CURSOR_LEN + 1)] {
             let html = trades_fixture_html(&mr, &format!("min=7&side=bad&outcome=2&sort=bad&cursor={cursor}")).await;
             assert!(html.contains(">Default Row</span>"), "{html}");
@@ -2940,7 +2979,7 @@ mod tests {
     async fn trades_web_failed_append_retries_the_same_cursor_without_replacing_rows() {
         let mr = trades_fixture_market("trades-retry-fixture");
         let trade = (market_flow::Side::Sell, 1, "Retained Row");
-        seed_trades_fixture(&mr, "100:SELL:1:false:", trade, Some("retry-page_2"));
+        seed_trades_fixture(&mr, "100:SELL:1:", trade, Some("retry-page_2"));
         let html = trades_fixture_html(&mr, "side=SELL&outcome=1").await;
         assert!(html.contains(">Retained Row</span>"), "{html}");
 
@@ -2952,7 +2991,7 @@ mod tests {
         assert!(failure.contains(r##"hx-target="#trades-more" hx-swap="outerHTML""##), "{failure}");
         assert!(!failure.contains("Retained Row") && !failure.contains("<table"), "{failure}");
 
-        seed_trades_fixture(&mr, "100:SELL:1:false:retry-page_2", (trade.0, trade.1, "Recovered Row"), None);
+        seed_trades_fixture(&mr, "100:SELL:1:retry-page_2", (trade.0, trade.1, "Recovered Row"), None);
         let retry = trades_fixture_html(&mr, query).await;
         assert!(retry.contains(">Recovered Row</span>") && !retry.contains("Retry"), "{retry}");
     }

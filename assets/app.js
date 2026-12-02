@@ -918,7 +918,17 @@
     if (id === "mv-trades" || (id === "trades-more" && e.target === e.target.parentElement.lastElementChild)) sortTrades();
   });
   document.addEventListener("htmx:afterRequest", function (e) {
-    if (e.detail.elt.id === "trades-more-button" && (e.detail.failed || !e.detail.xhr.status)) e.detail.elt.textContent = "Retry";
+    var d = e.detail, elt = d.elt;
+    if (!d.failed && d.xhr.status) return;
+    if (elt.id === "trades-more-button") elt.textContent = "Retry";
+    if (elt.id === "trade-filters") {
+      // The old rows are still displayed; leave the local sort untouched.
+      $$(".trade-filter", elt).forEach(function (input) { input.checked = input.defaultChecked; });
+    }
+    if (elt.id === "mv-trades") {
+      $("#trades-first-loading", elt).hidden = true;
+      $("#trades-first-error", elt).hidden = false;
+    }
   });
 
   // ── price chart hover readout ─────────────────────────────────────────────

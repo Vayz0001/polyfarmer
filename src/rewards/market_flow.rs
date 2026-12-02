@@ -243,11 +243,10 @@ fn holders_from(page: Page<RawTokenHolders>) -> Vec<OutcomeHolders> {
     out
 }
 
-/// An opaque Data API cursor, excluding key-shaped values.
+/// An opaque Data API cursor's syntax, excluding key-shaped values.
 pub(crate) fn valid_trade_cursor(c: &str) -> bool {
     let hex = c.strip_prefix("0x").or_else(|| c.strip_prefix("0X")).unwrap_or(c);
     !c.is_empty()
-        && c.len() <= 512
         && c.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'=' | b'-'))
         && !(hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
@@ -259,8 +258,12 @@ pub(crate) async fn recent_trades(
     side: Option<Side>,
     outcome: Option<TradeOutcome>,
     cursor: Option<&str>,
+    max_cursor_len: usize,
 ) -> Result<TradesPage> {
-    trade_pages(condition_id, min_usd, side, outcome, cursor, async |query| get_json("trades", query).await).await
+    trade_pages(condition_id, min_usd, side, outcome, cursor, max_cursor_len, async |query| {
+        get_json("trades", query).await
+    })
+    .await
 }
 
 async fn trade_pages(
@@ -269,6 +272,7 @@ async fn trade_pages(
     side: Option<Side>,
     outcome: Option<TradeOutcome>,
     cursor: Option<&str>,
+    max_cursor_len: usize,
     mut fetch: impl AsyncFnMut(&[(&str, String)]) -> Result<Page<RawTrade, TradePagination>>,
 ) -> Result<TradesPage> {
     if !valid_condition_id(condition_id) {
@@ -285,7 +289,8 @@ async fn trade_pages(
     }
     let filters = query.len();
     let mut rows = Vec::new();
-    let mut next_cursor = cursor.filter(|c| valid_trade_cursor(c)).map(str::to_owned);
+    let valid_cursor = |c: &str| c.len() <= max_cursor_len && valid_trade_cursor(c);
+    let mut next_cursor = cursor.filter(|c| valid_cursor(c)).map(str::to_owned);
     for _ in 0..3 {
         let remaining = TRADES_SHOWN as usize - rows.len();
         query.truncate(filters);
@@ -302,7 +307,7 @@ async fn trade_pages(
             .take()
             .filter(|p| p.has_more)
             .and_then(|p| p.next_cursor)
-            .filter(|c| valid_trade_cursor(c) && Some(c) != next_cursor.as_ref());
+            .filter(|c| valid_cursor(c) && Some(c) != next_cursor.as_ref());
         let mut matched = trades_from(page, min_usd);
         matched.retain(|t| side.is_none_or(|s| t.side == s) && outcome.is_none_or(|o| t.outcome_index == o as usize));
         // The API can return ten rows even when asked for fewer. Leave the
@@ -428,12 +433,13 @@ mod tests {
     use super::*;
 
     const ME: &str = "0x25ff40795e25bb5f2a8dcc26f134ea81e224e0cf";
+    const FIXTURE_CURSOR_LIMIT: usize = 96;
 
     #[tokio::test]
     async fn trades_paging_fills_from_matching_outcomes_without_skipping() {
         let mut calls = Vec::new();
         let result = trade_pages(&format!("0x{}", "ab".repeat(32)), 100, Some(Side::Buy), Some(TradeOutcome::Second),
-            Some("wrong&limit=2"), async |query| {
+            Some("wrong&limit=2"), FIXTURE_CURSOR_LIMIT, async |query| {
                 let param = |name| query.iter().find(|(k, _)| *k == name).map(|(_, v)| v.as_str());
                 assert_eq!(param("side"), Some("BUY"));
                 let (timestamp, outcome_index, cursor) = [(4, 0, "page-2"), (3, 1, "page-3"), (1, 1, "page-4")][calls.len()];
@@ -471,10 +477,12 @@ mod tests {
             .unwrap())
         };
         let outcome = Some(TradeOutcome::Second);
-        let first = trade_pages(&cid, 100, None, outcome, None, fetch).await.unwrap();
+        let first = trade_pages(&cid, 100, None, outcome, None, FIXTURE_CURSOR_LIMIT, fetch).await.unwrap();
         assert_eq!(first.rows.iter().map(|t| t.timestamp).collect::<Vec<_>>(), [20, 19, 18, 17, 16, 15, 14]);
         assert_eq!(first.next_cursor.as_deref(), Some("page-2"));
-        let next = trade_pages(&cid, 100, None, outcome, first.next_cursor.as_deref(), fetch).await.unwrap();
+        let next = trade_pages(&cid, 100, None, outcome, first.next_cursor.as_deref(), FIXTURE_CURSOR_LIMIT, fetch)
+            .await
+            .unwrap();
         assert_eq!(next.rows.iter().map(|t| t.timestamp).collect::<Vec<_>>(), [10, 9, 8, 7, 6, 5]);
         assert!(next.next_cursor.is_none());
     }
@@ -482,11 +490,14 @@ mod tests {
     #[tokio::test]
     async fn trades_paging_stops_on_terminal_or_invalid_cursor() {
         let cid = format!("0x{}", "ab".repeat(32));
-        for (more, cursor) in [(false, "page-2"), (true, "x&y"), (true, ""), (true, &"x".repeat(513))] {
+        let oversized = "x".repeat(FIXTURE_CURSOR_LIMIT + 1);
+        for (more, cursor) in [(false, "page-2"), (true, "x&y"), (true, ""), (true, &oversized)] {
             let body = format!(r#"{{"pagination":{{"has_more":{more},"next_cursor":"{cursor}"}}}}"#);
-            let page = trade_pages(&cid, 100, None, None, None, async |_| Ok(serde_json::from_str(&body).unwrap()))
-                .await
-                .unwrap();
+            let page = trade_pages(&cid, 100, None, None, None, FIXTURE_CURSOR_LIMIT, async |_| {
+                Ok(serde_json::from_str(&body).unwrap())
+            })
+            .await
+            .unwrap();
             assert!(page.next_cursor.is_none());
         }
         assert!(valid_trade_cursor(&format!("{}-_=", "a".repeat(509))));
@@ -651,7 +662,7 @@ mod live {
         let holders = super::top_holders(cid).await.unwrap();
         assert_eq!(holders.len(), 2, "{holders:?}");
         assert!(holders.iter().all(|o| !o.holders.is_empty() && o.holders.len() <= 10));
-        let trades = super::recent_trades(cid, 100, None, None, None).await.unwrap().rows;
+        let trades = super::recent_trades(cid, 100, None, None, None, 1024).await.unwrap().rows;
         assert!(!trades.is_empty() && trades.len() <= 10);
         assert!(trades.iter().all(|t| t.usd() >= rust_decimal::Decimal::from(100)));
     }

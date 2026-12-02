@@ -46,7 +46,9 @@
     {% if let Some(c) = cursor %}
     <tr id="trades-more"><td colspan="7">
       {% if error.is_some() %}<span class="muted" role="status">Couldn't load more trades. </span>{% endif %}
+      {# hx-vals overrides the live filters. The form still supplies the market and local sort. #}
       <button type="button" id="trades-more-button" class="btn sm" hx-get="/markets/view/trades?cursor={{ c|urlencode }}"
+              hx-vals='{"min":{{ min }},"side":"{{ side }}","outcome":"{{ outcome }}"}'
               hx-include="#trade-filters" hx-target="#trades-more" hx-swap="outerHTML" hx-sync="#trades-panel:drop"
               hx-disabled-elt="this">{% if error.is_some() %}Retry{% else %}Load more{% endif %}</button>
     </td></tr>

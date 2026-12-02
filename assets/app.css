@@ -564,7 +564,7 @@ details.adv summary:hover { color: var(--fg); }
 html[data-collapsed~="trades"] #trades-panel > :not(.panel-head),
 html[data-collapsed~="holders"] #holders-panel > :not(.panel-head),
 html[data-collapsed~="trades"] #trades-panel .panel-head > :not(h2),
-html[data-collapsed~="holders"] #holders-panel .panel-head > :not(h2),
+html[data-collapsed~="holders"] #holders-panel .panel-head > :not(h2) { display: none; }
 html[data-collapsed~="trades"] #trades-panel .panel-head,
 html[data-collapsed~="holders"] #holders-panel .panel-head { border-bottom: 0; }
 html[data-collapsed~="trades"] .collapse-btn[data-key="trades"] svg,
