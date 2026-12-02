@@ -20,9 +20,9 @@
   <div class="btn-row">
     <a class="btn" href="{{ url }}" target="_blank" rel="noopener noreferrer"><svg class="i sm"><use href="#i-ext"/></svg>Polymarket</a>
     <span class="copy-split">
-      <button type="button" class="btn square copy" data-copy="{{ url }}" title="Copy Polymarket link" aria-label="Copy Polymarket link" data-copy-discord="{{ copy_discord }}"><svg class="i sm"><use href="#i-copy"/></svg></button>
+      <button type="button" class="btn square copy" data-copy="{{ url }}" title="Copy Polymarket link" aria-label="Copy Polymarket link" data-copy-discord="{{ copy_discord }}" data-copy-discord-from="#position-panel"><svg class="i sm"><use href="#i-globe"/></svg></button>
       <button type="button" class="btn copy-more" title="Copy for Web or Discord" aria-label="Copy for Web or Discord" aria-haspopup="menu" aria-expanded="false">&#9662;</button>
-      <span class="copy-menu" role="menu" hidden><button type="button" role="menuitemradio" aria-checked="false" data-copy-as="web">Copy for Web</button><button type="button" role="menuitemradio" aria-checked="false" data-copy-as="discord">Copy for Discord</button></span>
+      <span class="copy-menu" role="menu" aria-label="Copy as" hidden><button type="button" role="menuitemradio" aria-checked="false" data-copy-as="web" title="Copy for Web" aria-label="Copy for Web"><svg class="i"><use href="#i-globe"/></svg></button><button type="button" role="menuitemradio" aria-checked="false" data-copy-as="discord" title="Copy for Discord" aria-label="Copy for Discord"><svg class="i"><use href="#i-discord"/></svg></button></span>
     </span>
   </div>
 </header>
@@ -86,7 +86,7 @@
   </div>
 
   <div class="stack-lg">
-    <div id="your-position" tabindex="-1" hx-get="/markets/view/position?cid={{ condition_id }}" hx-trigger="load, every 5s, pf:state from:body" hx-swap="innerHTML"></div>
+    <div id="your-position" tabindex="-1" hx-get="/markets/view/position?cid={{ condition_id }}&amp;slug={{ slug }}" hx-trigger="load, every 5s, pf:state from:body" hx-swap="innerHTML"></div>
 
     <section class="panel">
       <div class="panel-head"><h2>New farming order</h2>{% if !has_rewards %}<span class="pill warn">no rewards</span>{% endif %}</div>

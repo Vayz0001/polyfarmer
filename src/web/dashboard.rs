@@ -169,8 +169,6 @@ pub struct LegRow {
     pub expires_title: String,
     /// Auto-pause limit ("5¢") and a tooltip naming the prices that trip it.
     pub auto_pause: Option<(String, String)>,
-    /// This leg's line in the market's "Copy for Discord" text.
-    discord: String,
     token_id: String,
     mid_value: Option<Decimal>,
     /// This order's own weight, before the two-sided rule (live legs only).
@@ -299,31 +297,28 @@ pub(super) fn earned_label(e: &UserRewardsEarningResponse) -> String {
 pub(super) fn discord_text(title: &str, url: &str, earned_today: Option<&str>, legs: &[LegRow]) -> String {
     let mut lines = vec![title.to_string()];
     lines.extend(earned_today.map(|e| format!("Rewards earned today: {e}")));
-    lines.extend(legs.iter().map(|l| l.discord.clone()));
+    lines.extend(legs.iter().map(discord_leg));
     lines.push(format!("```{url}```"));
     lines.join("\n")
 }
 
-/// One leg for [`discord_text`]: "Yes 45.4¢ · $150.00 · depth $250.00 · vol ±5¢
-/// · exp 5d 23h". Without a live order the price is "paused", or where the
-/// leg will bid ("2¢ below bid").
-fn discord_leg(c: &MarketConfig, live_price: Option<Decimal>) -> String {
-    let price = match live_price {
-        Some(p) => format!("{}¢", market_data::exact_cents(p, c.tick_size)),
-        None if c.paused => "paused".to_string(),
-        None => checked_cents(c.distance, c.tick_size).map_or_else(|| "—".to_string(), |d| format!("{d}¢ below bid")),
+/// One leg for [`discord_text`], from the row as the table shows it: "Yes
+/// 45.4¢ · $150.00 · depth $250.00 · vol ±5¢ · exp 5d 23h". A live leg gives
+/// its price, a waiting one where it will bid ("2¢ below bid"), any other its
+/// status ("paused", "pausing", "expired", "needs both sides", ...).
+fn discord_leg(leg: &LegRow) -> String {
+    let state = match (leg.status_label, &leg.price) {
+        ("Live", Some(p)) => format!("{p}¢"),
+        ("Waiting", _) => leg.peg.replace('\u{a0}', " "),
+        (label, _) => label.to_lowercase(),
     };
-    let depth = if c.min_depth_between > dec!(0) { usd(c.min_depth_between) } else { "off".to_string() };
-    let vol = c.max_volatility.map_or_else(
-        || "off".to_string(),
-        |v| checked_cents(v, c.tick_size).map_or_else(|| "—".to_string(), |l| format!("±{l}¢")),
-    );
-    format!(
-        "{} {price} · {} · depth {depth} · vol {vol} · exp {}",
-        c.token_label,
-        usd(c.order_size),
-        until(c.expires_at)
-    )
+    let depth = if leg.min_depth == "—" { "off" } else { leg.min_depth.as_str() };
+    let vol = match &leg.auto_pause {
+        Some((limit, _)) if limit != "—" => format!("±{limit}"),
+        Some(_) => "—".to_string(),
+        None => "off".to_string(),
+    };
+    format!("{} {state} · {} · depth {depth} · vol {vol} · exp {}", leg.side_label, leg.size, leg.expires)
 }
 
 /// Polymarket scores a market's two sides together: the weaker side's weight,
@@ -491,7 +486,6 @@ fn leg_row(
             let limit = checked_cents(v, c.tick_size).map_or_else(|| "—".to_string(), |l| format!("{l}¢"));
             (limit, auto_pause_title(v, c.benchmark_bid, c.tick_size))
         }),
-        discord: discord_leg(c, live.as_ref().map(|(_, p)| *p)),
         token_id: c.token_id.clone(),
         mid_value: mid,
         raw_weight,

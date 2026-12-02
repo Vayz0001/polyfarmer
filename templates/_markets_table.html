@@ -30,9 +30,9 @@
           <a class="name" id="mkt-{{ row.condition_id }}-name" href="/markets/view?slug={{ row.slug }}" title="{{ row.label }}">{{ row.label }}</a>
           <a class="ext" id="mkt-{{ row.condition_id }}-ext" href="{{ row.url }}" target="_blank" rel="noopener noreferrer" title="Open on Polymarket"><svg class="i sm"><use href="#i-ext"/></svg></a>
           <span class="copy-split">
-            <button type="button" class="ext copy" id="mkt-{{ row.condition_id }}-copy" data-copy="{{ row.url }}" title="Copy Polymarket link" aria-label="Copy Polymarket link" data-copy-discord="{{ row.discord }}"><svg class="i sm"><use href="#i-copy"/></svg></button>
+            <button type="button" class="ext copy" id="mkt-{{ row.condition_id }}-copy" data-copy="{{ row.url }}" title="Copy Polymarket link" aria-label="Copy Polymarket link" data-copy-discord="{{ row.discord }}"><svg class="i sm"><use href="#i-globe"/></svg></button>
             <button type="button" class="ext copy-more" id="mkt-{{ row.condition_id }}-copy-more" title="Copy for Web or Discord" aria-label="Copy for Web or Discord" aria-haspopup="menu" aria-expanded="false">&#9662;</button>
-            <span class="copy-menu" role="menu" hidden><button type="button" role="menuitemradio" aria-checked="false" data-copy-as="web">Copy for Web</button><button type="button" role="menuitemradio" aria-checked="false" data-copy-as="discord">Copy for Discord</button></span>
+            <span class="copy-menu" role="menu" aria-label="Copy as" hidden><button type="button" role="menuitemradio" aria-checked="false" data-copy-as="web" title="Copy for Web" aria-label="Copy for Web"><svg class="i"><use href="#i-globe"/></svg></button><button type="button" role="menuitemradio" aria-checked="false" data-copy-as="discord" title="Copy for Discord" aria-label="Copy for Discord"><svg class="i"><use href="#i-discord"/></svg></button></span>
           </span>
         </div>
         <div class="mkt-sub">
