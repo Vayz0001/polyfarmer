@@ -7,7 +7,7 @@ use std::time::Duration;
 use askama::Template;
 use axum::extract::{Query, State};
 use axum::response::Html;
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, RoundingStrategy};
 use serde::Deserialize;
 use tower_sessions::Session;
 
@@ -93,7 +93,7 @@ fn position_row(p: &portfolio::Position, tracked: &[String]) -> PositionRow {
         current: cents(p.current_price),
         value: usd(p.current_value),
         pnl: format!("{}{}", if p.unrealized_pnl >= Decimal::ZERO { "+" } else { "−" }, usd(p.unrealized_pnl.abs())),
-        pnl_pct: format!("{:+.1}%", p.percent_pnl),
+        pnl_pct: format!("{:+.1}%", p.percent_pnl.round_dp_with_strategy(1, RoundingStrategy::MidpointAwayFromZero)),
         pnl_tone: tone(p.unrealized_pnl),
         tracked: tracked.iter().any(|c| c.eq_ignore_ascii_case(&p.condition_id)),
         redeemable: p.redeemable,

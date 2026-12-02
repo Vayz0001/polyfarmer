@@ -75,10 +75,10 @@ pub(super) fn rewards_chart_svg(series: &[(NaiveDate, Decimal)]) -> String {
             let h = ((f / max) * (H - 6.0)).max(if f > 0.0 { 2.0 } else { 0.0 });
             let x = i as f64 * slot + (slot - bar_w) / 2.0;
             format!(
-                "<rect x=\"{x:.1}\" y=\"{:.1}\" width=\"{bar_w:.1}\" height=\"{h:.1}\" rx=\"1.5\" class=\"bar\"><title>{} · ${:.2}</title></rect>",
+                "<rect x=\"{x:.1}\" y=\"{:.1}\" width=\"{bar_w:.1}\" height=\"{h:.1}\" rx=\"1.5\" class=\"bar\"><title>{} · {}</title></rect>",
                 H - h,
                 d.format("%b %-d"),
-                v
+                money(*v)
             )
         })
         .collect();

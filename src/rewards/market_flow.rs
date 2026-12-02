@@ -309,7 +309,8 @@ fn is_invisible(c: char) -> bool {
 /// Share counts: "940", "12.3k", "3.11M" (rounded, not truncated).
 pub fn fmt_shares(s: Decimal) -> String {
     let r = |x: Decimal, dp: u32| x.round_dp_with_strategy(dp, RoundingStrategy::MidpointAwayFromZero);
-    if s >= dec!(999_995) {
+    // 999,950 and up would round to "1000k".
+    if s >= dec!(999_950) {
         format!("{}M", r(s / dec!(1_000_000), 2).normalize())
     } else if s >= dec!(999.95) {
         format!("{}k", r(s / dec!(1_000), 1).normalize())
