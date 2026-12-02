@@ -106,7 +106,11 @@ pub(super) fn daily_rewards(v: Decimal) -> String {
 /// Time until `t`: "6d 4h", "3h 12m", "45m", "expired", or "never" for the
 /// far-future sentinel used by "Never" expiry.
 pub(super) fn until(t: DateTime<Utc>) -> String {
-    let secs = (t - Utc::now()).num_seconds();
+    until_from(t, Utc::now())
+}
+
+fn until_from(t: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let secs = (t - now).num_seconds();
     if secs <= 0 {
         return "expired".to_string();
     }
@@ -169,6 +173,7 @@ pub struct LegRow {
     pub expires_title: String,
     /// Auto-pause limit ("5¢") and a tooltip naming the prices that trip it.
     pub auto_pause: Option<(String, String)>,
+    expires_at: DateTime<Utc>,
     token_id: String,
     mid_value: Option<Decimal>,
     /// This order's own weight, before the two-sided rule (live legs only).
@@ -273,7 +278,7 @@ pub(super) async fn build_rows(state: &WebState) -> Vec<MarketRow> {
             apply_two_sided(&mut legs);
             let earned_today = earned_by_market.get(&cid.to_lowercase()).map(String::as_str);
             MarketRow {
-                discord: discord_text(&first.label, &first.url, earned_today, &legs),
+                discord: discord_text(&first.url, earned_today, &legs),
                 condition_id: cid,
                 label: first.label.clone(),
                 url: first.url.clone(),
@@ -291,34 +296,68 @@ pub(super) fn earned_label(e: &UserRewardsEarningResponse) -> String {
     format!("${:.2}", earned(e))
 }
 
-/// A market as plain text for Discord: its title, today's rewards (when
-/// known), one line per farmed leg, then the link in triple backticks so
-/// Discord shows no preview. A market not farmed is its title and link only.
-pub(super) fn discord_text(title: &str, url: &str, earned_today: Option<&str>, legs: &[LegRow]) -> String {
-    let mut lines = vec![title.to_string()];
-    lines.extend(earned_today.map(|e| format!("Rewards earned today: {e}")));
-    lines.extend(legs.iter().map(discord_leg));
-    lines.push(format!("```{url}```"));
-    lines.join("\n")
+/// Markdown for Discord: a link without a preview, two lines per farmed leg,
+/// then today's rewards when known. An unfarmed market copies only the link.
+pub(super) fn discord_text(url: &str, earned_today: Option<&str>, legs: &[LegRow]) -> String {
+    let mut text = format!("```{url}```");
+    for (i, leg) in legs.iter().enumerate() {
+        text.push_str(if i == 0 { "\n" } else { "\n\n" });
+        text.push_str(&discord_leg(leg));
+    }
+    if let (false, Some(earned)) = (legs.is_empty(), earned_today) {
+        text.push_str("\nRewards: **`");
+        text.push_str(earned);
+        text.push_str("`**");
+    }
+    text
 }
 
-/// One leg for [`discord_text`], from the row as the table shows it: "Yes
-/// 45.4¢ · $150.00 · depth $250.00 · vol ±5¢ · exp 5d 23h". A live leg gives
-/// its price, a waiting one where it will bid ("2¢ below bid"), any other its
-/// status ("paused", "pausing", "expired", "needs both sides", ...).
+/// Copy the table's price or status, shares and risk settings without
+/// recalculating any of them from the market config or book.
 fn discord_leg(leg: &LegRow) -> String {
+    let shares = leg
+        .shares
+        .as_deref()
+        .map_or_else(String::new, |s| format!(" ~ `{}`", s.trim_start_matches('~').trim_end_matches(" shares")));
     let state = match (leg.status_label, &leg.price) {
-        ("Live", Some(p)) => format!("{p}¢"),
-        ("Waiting", _) => leg.peg.replace('\u{a0}', " "),
-        (label, _) => label.to_lowercase(),
+        ("Live", Some(p)) => format!("@`{p}¢`"),
+        ("Waiting", _) => format!("_{}_", leg.peg.replace('\u{a0}', " ")),
+        (label, _) => format!("_{}_", label.to_lowercase()),
     };
     let depth = if leg.min_depth == "—" { "off" } else { leg.min_depth.as_str() };
-    let vol = match &leg.auto_pause {
-        Some((limit, _)) if limit != "—" => format!("±{limit}"),
-        Some(_) => "—".to_string(),
-        None => "off".to_string(),
+    let (sign, vol) = match &leg.auto_pause {
+        Some((limit, _)) if limit != "—" => ("±", limit.as_str()),
+        Some(_) => ("", "—"),
+        None => ("", "vol off"),
     };
-    format!("{} {state} · {} · depth {depth} · vol {vol} · exp {}", leg.side_label, leg.size, leg.expires)
+    let expiry = match leg.expires.as_str() {
+        "never" => "no expiry".to_string(),
+        "expired" => format!("expired <t:{}:R>", leg.expires_at.timestamp()),
+        _ => format!("expires <t:{}:R>", leg.expires_at.timestamp()),
+    };
+    format!(
+        "**`{}`{shares} {}** {state}\nDepth **`{depth}`** · **`{sign}{vol}`** · {expiry}",
+        leg.size,
+        discord_escape(&leg.side_label)
+    )
+}
+
+/// Saved text as literal Discord text: markdown and mention characters get a
+/// backslash (so it can't break the bold around it or ping anyone), and line
+/// breaks become spaces (so it stays on its line).
+fn discord_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\r' | '\n' => out.push(' '),
+            '\\' | '*' | '_' | '~' | '|' | '`' | '>' | '<' | '@' => {
+                out.push('\\');
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// Polymarket scores a market's two sides together: the weaker side's weight,
@@ -420,7 +459,9 @@ fn leg_row(
         Some((Some(b), Some(a))) => Some((*b + *a) / dec!(2)),
         _ => None,
     };
-    let expired = c.expires_at <= Utc::now();
+    let now = Utc::now();
+    let expired = c.expires_at <= now;
+    let expires = until_from(c.expires_at, now);
     let (status_label, status_class, live) = if c.paused {
         match status {
             // Paused, but an order is still (or may soon be) on the book until
@@ -480,12 +521,13 @@ fn leg_row(
         size: usd(c.order_size),
         shares: shares_label(c, live.as_ref().map(|(_, p)| *p), top.and_then(|(b, _)| *b)),
         min_depth: if c.min_depth_between > dec!(0) { usd(c.min_depth_between) } else { "—".to_string() },
-        expires: until(c.expires_at),
+        expires,
         expires_title: c.expires_at.format("%b %-d, %Y %H:%M UTC").to_string(),
         auto_pause: c.max_volatility.map(|v| {
             let limit = checked_cents(v, c.tick_size).map_or_else(|| "—".to_string(), |l| format!("{l}¢"));
             (limit, auto_pause_title(v, c.benchmark_bid, c.tick_size))
         }),
+        expires_at: c.expires_at,
         token_id: c.token_id.clone(),
         mid_value: mid,
         raw_weight,
@@ -1256,10 +1298,9 @@ mod tests {
         assert_eq!(card, ("$0.00".to_string(), "0 live bids".to_string()));
     }
 
-    /// Two legs of one market on `tick`: the first live at `live_price` with
-    /// depth and auto-pause set, the second (`paused`, `status`) with neither.
-    fn discord_legs(tick_size: Decimal, live_price: Decimal, paused: bool, status: OrderStatus) -> Vec<LegRow> {
-        let expires_at = Utc::now() + chrono::Duration::days(6) + chrono::Duration::minutes(30);
+    /// Two legs: one live with depth and auto-pause, one paused or waiting
+    /// with both protections off.
+    fn discord_legs(tick_size: Decimal, live_price: Decimal, paused: bool, expires_at: DateTime<Utc>) -> Vec<LegRow> {
         let yes = MarketConfig {
             token_label: "Yes".into(),
             tick_size,
@@ -1283,27 +1324,31 @@ mod tests {
         };
         let live = OrderStatus::Live { order_id: "o".into(), price: live_price };
         let top = (Some(live_price + dec!(0.02)), Some(live_price + dec!(0.04)));
+        let no_top = (!paused).then_some((Some(dec!(0.52)), Some(dec!(0.54))));
         vec![
             leg_row(&yes, 0, Some(&live), Some(&top), Some(dec!(4)), &HashMap::new()),
-            leg_row(&no, 1, Some(&status), None, Some(dec!(4)), &HashMap::new()),
+            leg_row(&no, 1, None, no_top.as_ref(), Some(dec!(4)), &HashMap::new()),
         ]
     }
 
     const DISCORD_URL: &str = "https://polymarket.com/event/e/m";
 
-    /// Copy for Discord on a farmed market: the title, today's rewards, one
-    /// line per leg (price, size, depth, volatility, expiry) and the link in
-    /// triple backticks so Discord shows no preview.
+    /// The link comes first, then both legs in table order, then rewards.
     #[test]
     fn discord_text_lists_each_leg_on_a_1c_tick() {
-        let legs = discord_legs(dec!(0.01), dec!(0.45), true, OrderStatus::Idle);
+        let expires_at = Utc::now() + chrono::Duration::days(6);
+        let legs = discord_legs(dec!(0.01), dec!(0.45), true, expires_at);
+        let ts = expires_at.timestamp();
         assert_eq!(
-            discord_text("Will it rain?", DISCORD_URL, Some("$1.83"), &legs),
-            "Will it rain?\n\
-             Rewards earned today: $1.83\n\
-             Yes 45¢ · $150.00 · depth $250.00 · vol ±5¢ · exp 6d 0h\n\
-             No paused · $150.00 · depth off · vol off · exp 6d 0h\n\
-             ```https://polymarket.com/event/e/m```"
+            discord_text(DISCORD_URL, Some("$1.83"), &legs),
+            format!(
+                "```https://polymarket.com/event/e/m```\n\
+                 **`$150.00` ~ `333` Yes** @`45¢`\n\
+                 Depth **`$250.00`** · **`±5¢`** · expires <t:{ts}:R>\n\n\
+                 **`$150.00` No** _paused_\n\
+                 Depth **`off`** · **`vol off`** · expires <t:{ts}:R>\n\
+                 Rewards: **`$1.83`**"
+            )
         );
     }
 
@@ -1311,51 +1356,109 @@ mod tests {
     /// conditions shows where it will bid; unknown rewards leave the line out.
     #[test]
     fn discord_text_lists_each_leg_on_a_tenth_cent_tick() {
-        let legs = discord_legs(dec!(0.001), dec!(0.454), false, OrderStatus::Idle);
+        let expires_at = Utc::now() + chrono::Duration::days(36500);
+        let legs = discord_legs(dec!(0.001), dec!(0.454), false, expires_at);
         assert_eq!(
-            discord_text("Will it rain?", DISCORD_URL, None, &legs),
-            "Will it rain?\n\
-             Yes 45.4¢ · $150.00 · depth $250.00 · vol ±5.0¢ · exp 6d 0h\n\
-             No 2.0¢ below bid · $150.00 · depth off · vol off · exp 6d 0h\n\
-             ```https://polymarket.com/event/e/m```"
+            discord_text(DISCORD_URL, None, &legs),
+            "```https://polymarket.com/event/e/m```\n\
+             **`$150.00` ~ `330` Yes** @`45.4¢`\n\
+             Depth **`$250.00`** · **`±5.0¢`** · no expiry\n\n\
+             **`$150.00` ~ `300` No** _2.0¢ below bid_\n\
+             Depth **`off`** · **`vol off`** · no expiry"
         );
     }
 
-    /// A leg that isn't quoting says so on its Discord line, in the table's
-    /// status words, and its expiry is the table's own text.
+    /// Non-live legs use the table's status or peg instead of a price.
     #[test]
     fn a_leg_not_quoting_says_so_on_its_discord_line() {
         let live = OrderStatus::Live { order_id: "o".into(), price: dec!(0.45) };
         let placing = OrderStatus::Placing { price: dec!(0.45) };
         let cancelling = OrderStatus::Cancelling { order_id: "o".into(), since: std::time::Instant::now() };
-        let expired =
-            MarketConfig { paused: false, expires_at: Utc::now() - chrono::Duration::hours(1), ..absurd_base() };
+        let expired = MarketConfig {
+            paused: false,
+            token_label: "Yes".into(),
+            expires_at: DateTime::UNIX_EPOCH,
+            ..absurd_base()
+        };
         let quoting = MarketConfig { paused: false, token_label: "Yes".into(), ..absurd_base() };
-        let paused = MarketConfig { token_label: "Yes".into(), ..absurd_base() };
+        let paused = MarketConfig { paused: true, ..quoting.clone() };
         let row = |c: &MarketConfig, st: Option<&OrderStatus>| leg_row(c, 0, st, None, None, &HashMap::new());
         let cases = [
-            (row(&paused, Some(&live)), "Yes pausing · "),
-            (row(&paused, None), "Yes paused · "),
-            (row(&MarketConfig { token_label: "Yes".into(), ..expired }, None), "Yes expired · "),
-            (row(&quoting, Some(&placing)), "Yes placing · "),
-            (row(&quoting, Some(&cancelling)), "Yes cancelling · "),
-            (with_pair_wait(row(&quoting, None), Some(PairWait::NoOtherSide)), "Yes needs both sides · "),
-            (with_pair_wait(row(&quoting, None), Some(PairWait::OtherSide)), "Yes 2¢ below bid · "),
-            (with_low_balance(row(&paused, None), true), "Yes no balance · "),
+            (row(&paused, Some(&live)), "pausing"),
+            (row(&paused, None), "paused"),
+            (row(&quoting, Some(&placing)), "placing"),
+            (row(&quoting, Some(&cancelling)), "cancelling"),
+            (with_pair_wait(row(&quoting, None), Some(PairWait::NoOtherSide)), "needs both sides"),
+            (with_pair_wait(row(&quoting, None), Some(PairWait::OtherSide)), "2¢ below bid"),
+            (with_low_balance(row(&paused, None), true), "no balance"),
         ];
-        for (leg, start) in cases {
-            let line = discord_leg(&leg);
-            assert!(line.starts_with(start), "{line}");
-            assert!(line.ends_with(&format!(" · exp {}", leg.expires)), "{line}");
+        let ts = quoting.expires_at.timestamp();
+        for (leg, status) in cases {
+            assert_eq!(
+                discord_leg(&leg),
+                format!("**`$100.00` Yes** _{status}_\nDepth **`off`** · **`±5¢`** · expires <t:{ts}:R>")
+            );
         }
+        assert_eq!(
+            discord_leg(&row(&expired, None)),
+            "**`$100.00` Yes** _expired_\nDepth **`off`** · **`±5¢`** · expired <t:0:R>"
+        );
     }
 
-    /// A market you don't farm copies as its title and link only.
+    /// A market you don't farm copies only its link, even if it has past earnings.
     #[test]
-    fn discord_text_for_a_market_not_farmed_is_title_and_link() {
+    fn discord_text_for_a_market_not_farmed_is_link_only() {
+        assert_eq!(discord_text(DISCORD_URL, Some("$1.83"), &[]), "```https://polymarket.com/event/e/m```");
+    }
+
+    /// The side label is saved text: Discord markdown in it is escaped, so
+    /// the bold around size and side stays intact.
+    #[test]
+    fn a_side_label_with_markdown_keeps_the_discord_bold_intact() {
+        // One config for every row, so each row's expiry is the `ts` below.
+        let base = absurd_base();
+        let row = |label: &str| {
+            leg_row(&MarketConfig { token_label: label.into(), ..base.clone() }, 0, None, None, None, &HashMap::new())
+        };
+        let ts = base.expires_at.timestamp();
+        let second_line = format!("\nDepth **`off`** · **`±5¢`** · expires <t:{ts}:R>");
         assert_eq!(
-            discord_text("Will it rain?", DISCORD_URL, None, &[]),
-            "Will it rain?\n```https://polymarket.com/event/e/m```"
+            discord_leg(&row("North** (home)_x")),
+            format!(r"**`$100.00` North\*\* (home)\_x** _paused_{second_line}")
         );
+        assert_eq!(
+            discord_leg(&row(r"a*b_c~d|e`f\g>h")),
+            format!(r"**`$100.00` a\*b\_c\~d\|e\`f\\g\>h** _paused_{second_line}")
+        );
+        // Mentions don't ping, and a line break can't split the bold.
+        assert_eq!(
+            discord_leg(&row("@everyone <@123> <@&9>")),
+            format!(r"**`$100.00` \@everyone \<\@123\> \<\@&9\>** _paused_{second_line}")
+        );
+        assert_eq!(discord_leg(&row("North\r\nSouth\n")), format!("**`$100.00` North  South ** _paused_{second_line}"));
+        assert_eq!(discord_leg(&row("Yes")), format!("**`$100.00` Yes** _paused_{second_line}"));
+    }
+
+    /// Under a second left counts as expired, as the table always said.
+    #[test]
+    fn until_counts_whole_seconds_left() {
+        let now = Utc::now();
+        assert_eq!(until_from(now + chrono::Duration::milliseconds(500), now), "expired");
+        assert_eq!(until_from(now, now), "expired");
+        assert_eq!(until_from(now - chrono::Duration::seconds(1), now), "expired");
+        assert_eq!(until_from(now + chrono::Duration::seconds(1), now), "1m");
+    }
+
+    /// The Expired status is the expiry time passing, not the countdown
+    /// text: with under a second left the leg still waits.
+    #[test]
+    fn a_leg_with_under_a_second_left_is_waiting_with_an_expired_countdown() {
+        let c = MarketConfig {
+            paused: false,
+            expires_at: Utc::now() + chrono::Duration::milliseconds(900),
+            ..absurd_base()
+        };
+        let row = leg_row(&c, 0, None, None, None, &HashMap::new());
+        assert_eq!((row.status_label, row.expires.as_str()), ("Waiting", "expired"));
     }
 }

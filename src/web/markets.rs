@@ -433,7 +433,7 @@ struct MarketViewTemplate {
     trade_filters: Vec<GroupOpt>,
     default_trade_filter: u32,
     /// The header copy button's "Copy for Discord" text when the position
-    /// panel has none: the market's title and link.
+    /// panel has none: the link only.
     copy_discord: String,
 }
 
@@ -509,9 +509,9 @@ pub async fn market_view(State(state): State<WebState>, session: Session, Query(
     let now = Utc::now();
     let farming = state.engine.read().await.configs.iter().any(|c| c.condition_id == mr.condition_id);
     let url = poly_event_url(&mr.event_slug, &mr.market_slug);
-    // Title and link only; while you farm it, the position panel's text (kept
+    // The link only; while you farm it, the position panel's text (kept
     // current by its refresh) is copied instead.
-    let copy_discord = super::dashboard::discord_text(&mr.question, &url, None, &[]);
+    let copy_discord = super::dashboard::discord_text(&url, None, &[]);
     let tpl = MarketViewTemplate {
         shell: shell(&session, "markets").await,
         csrf_token: csrf_token(&session).await,
@@ -945,9 +945,9 @@ struct YourPositionTemplate {
     /// The actions' form values ({"csrf", "slug", "view"}) as JSON, built with
     /// a JSON encoder so a stored condition id can never break out of it.
     vals: String,
-    /// The header's "Copy for Discord" text: the resolved market's question
-    /// and link with these legs as they are now. `None` without a resolved
-    /// market (the header then copies its title and link).
+    /// The header's "Copy for Discord" text: the resolved market's link
+    /// with these legs as they are now. `None` without a resolved
+    /// market (the header then copies the link only).
     discord: Option<String>,
     /// `None`: you don't farm this market (nothing is shown).
     row: Option<super::dashboard::MarketRow>,
@@ -1010,7 +1010,7 @@ async fn position_view(state: &WebState, cid: &str, market: Option<&MarketRef>, 
     };
     let discord = market.zip(row.as_ref()).map(|(m, r)| {
         let url = poly_event_url(&m.event_slug, &m.market_slug);
-        super::dashboard::discord_text(&m.question, &url, earnings_today.as_deref(), &r.legs)
+        super::dashboard::discord_text(&url, earnings_today.as_deref(), &r.legs)
     });
     let view = row.as_ref().map(|r| r.condition_id.as_str()).unwrap_or_default();
     let slug = market.map(|m| m.market_slug.as_str()).unwrap_or_default();
@@ -2945,7 +2945,7 @@ mod tests {
     }
 
     /// The market page's position panel carries the Discord text for the
-    /// resolved market (its question and link, never the saved leg's label or
+    /// resolved market (its link, never the saved leg's label or
     /// URL) with the legs as they are now, so it follows a pause at once.
     #[tokio::test]
     async fn the_position_panel_copies_the_resolved_market_with_its_current_legs() {
@@ -2969,14 +2969,14 @@ mod tests {
             let state = state.clone();
             async move { position_view(&state, "0xabc", market.as_ref(), "t".into()).await.render().unwrap() }
         };
-        let text = |legs: &str| {
-            format!("data-copy-discord=\"Will it rain?\n{legs}\n```https://polymarket.com/event/rain/will-it-rain```\"")
-        };
-        let exp =
-            |html: &str| html.split(" · exp ").nth(1).and_then(|s| s.split('\n').next()).unwrap_or("").to_string();
+        let text =
+            |legs: &str| format!("data-copy-discord=\"```https://polymarket.com/event/rain/will-it-rain```\n{legs}\"");
+        let exp = e.state.read().await.configs[0].expires_at.timestamp();
 
         let html = panel(Some(mr.clone())).await;
-        let live = format!("Yes 30¢ · $150.00 · depth $500.00 · vol off · exp {}", exp(&html));
+        let live = format!(
+            "**`$150.00` ~ `500` Yes** @`30¢`\nDepth **`$500.00`** · **`vol off`** · expires &#60;t:{exp}:R&#62;"
+        );
         assert!(html.contains(&text(&live)), "{html}");
         // The panel itself shows the saved label; the copied text never does.
         let copied = html.split("data-copy-discord=\"").nth(1).and_then(|s| s.split('"').next()).unwrap_or("");
@@ -2985,7 +2985,8 @@ mod tests {
         e.state.write().await.configs[0].paused = true;
         e.state.write().await.order_status.insert("a".into(), OrderStatus::Idle);
         let html = panel(Some(mr.clone())).await;
-        let paused = format!("Yes paused · $150.00 · depth $500.00 · vol off · exp {}", exp(&html));
+        let paused =
+            format!("**`$150.00` Yes** _paused_\nDepth **`$500.00`** · **`vol off`** · expires &#60;t:{exp}:R&#62;");
         assert!(html.contains(&text(&paused)), "{html}");
 
         // Another market's page, or none resolved: no text from this panel.
