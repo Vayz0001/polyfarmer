@@ -28,6 +28,9 @@ anything may change between releases.
 
 ### Fixed
 
+- **Top holders no longer lists Polymarket's burn address.** In multi-outcome markets, No shares that people convert away
+  are sent to a burn address and can never move again, so it showed up as a huge No holder. It is left out now, as on
+  Polymarket, and the list still shows 10 real holders per side.
 - **More dashboard numbers are rounded instead of cut short.** Position sizes show full share counts like the order book
   ("12.99", "16,013.50"); the Rewards table's share, the positions P&L % and the rewards chart tooltips round instead of
   dropping digits ("4.13%", "-26.4%", "$1.24"), a small loss keeps its minus sign, and trade and holder share counts just
