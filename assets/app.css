@@ -136,12 +136,12 @@ button.ext { padding: 0; border: 0; background: none; cursor: pointer; }
 .copy[data-note]::after { content: attr(data-note); position: absolute; bottom: calc(100% + 6px); left: 50%; transform: translateX(-50%); padding: 3px 8px; border-radius: 6px; background: var(--panel-2); border: 1px solid var(--line-2); color: var(--fg); font: 550 11.5px var(--sans); white-space: nowrap; pointer-events: none; z-index: 5; }
 .copy-fallback { position: absolute; z-index: 60; width: 320px; padding: 6px; border: 1px solid var(--line-2); border-radius: var(--r-sm); background: var(--panel); box-shadow: 0 8px 24px rgb(0 0 0 / .35); font-size: 12px; color: var(--muted); }
 .copy-fallback textarea { display: block; width: 100%; height: auto; margin-top: 4px; padding: 6px 8px; resize: none; white-space: pre; overflow: auto; font: 12px var(--mono); }
-/* The ▾ next to a copy button: copy for Web or for Discord. */
+/* Split copy button with a dropdown for Web and Discord formats. */
 .copy-split { display: inline-flex; align-items: center; gap: 2px; }
-.copy-more { color: var(--faint); font-size: 11px; line-height: 1; }
-button.ext.copy-more { padding: 0 2px; }
+.copy-split .copy-more { color: var(--faint); }
+button.ext.copy-more { width: 10px; height: 13px; align-items: center; justify-content: center; }
 .btn.copy-more { width: 20px; padding: 0; }
-.copy-more:hover, .copy-more[aria-expanded="true"] { color: var(--fg); }
+.copy-split .copy-more:is(:hover, [aria-expanded="true"]) { color: var(--fg); }
 .copy-menu { position: fixed; z-index: 60; display: flex; gap: 2px; padding: 3px; border: 1px solid var(--line-2); border-radius: var(--r-sm); background: var(--panel); box-shadow: 0 8px 24px rgb(0 0 0 / .35); }
 .copy-menu[hidden] { display: none; }
 .copy-menu button { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 6px; background: none; color: var(--muted); cursor: pointer; }
