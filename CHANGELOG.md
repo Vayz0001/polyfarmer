@@ -9,6 +9,12 @@ anything may change between releases.
 
 ### Fixed
 
+- **What a fill leaves of a cancelled order no longer counts as other people's depth.** After a partial fill the bot
+  cancels the rest of the order, but for a moment the market feed can still show those leftover shares at the order's
+  price. The bot could count them as someone else's bid and place on that outcome one tick below them, with nothing
+  really in front of it. A cancelled order now counts as yours until its price level leaves the book, for 10 seconds at
+  most. While other people bid at the same price, the bot may wait up to those 10 seconds (on a quiet book, until its
+  next check) before placing on that outcome.
 - **Prices show the way Polymarket shows them, never cut short.** Prices were cut to one decimal, so on markets that
   move in 0.01¢ steps different book levels all read the same (4.55¢, 4.56¢ and 4.59¢ all showed "4.5¢"), and 1¢
   markets showed a useless ".0". Prices now use the market's own steps ("61¢", "45.4¢", "4.55¢"), rounded, and a
