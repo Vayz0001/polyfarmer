@@ -9,6 +9,8 @@ anything may change between releases.
 
 ### Added
 
+- **Farms and Find Markets in the sidebar.** The sidebar's "Markets" is now "Farms", and "Find Markets" has its own entry
+  next to it. Market links in Find Markets open in a new tab, so the search results stay where they are.
 - **API ping in the status strip.** Next to the heartbeat, the strip shows how long Polymarket took to answer the bot's
   last heartbeat, with a green / amber / red dot (under 100 ms / up to 300 ms / over 300 ms). It shows "—" until a
   heartbeat is answered, and again once the last answer is 10 seconds old or the heartbeat is paused. Measuring it adds
