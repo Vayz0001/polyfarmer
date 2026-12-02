@@ -67,52 +67,6 @@ pub struct PlacedOrder {
     pub released_at: Option<tokio::time::Instant>,
 }
 
-/// How many recent book messages the feed lag's median covers: enough to
-/// smooth one late message, few enough to follow a real slowdown in seconds.
-const FEED_LAG_SAMPLES: usize = 16;
-
-/// The lags of the last [`FEED_LAG_SAMPLES`] book messages, in a fixed ring:
-/// recording never allocates and the size never grows.
-#[derive(Debug, Clone, Default)]
-pub struct FeedLag {
-    samples: [Duration; FEED_LAG_SAMPLES],
-    len: usize,
-    next: usize,
-}
-
-impl FeedLag {
-    pub fn record(&mut self, lag: Duration) {
-        if let Some(slot) = self.samples.get_mut(self.next) {
-            *slot = lag;
-        }
-        self.next = (self.next + 1) % FEED_LAG_SAMPLES;
-        self.len = (self.len + 1).min(FEED_LAG_SAMPLES);
-    }
-
-    /// The median of the recorded lags (the upper one of an even count);
-    /// `None` before the first.
-    pub fn median(&self) -> Option<Duration> {
-        let mut sorted = self.samples;
-        let recorded = sorted.get_mut(..self.len)?;
-        recorded.sort_unstable();
-        recorded.get(self.len / 2).copied()
-    }
-}
-
-/// How old a book or price_change message was when it arrived: `received`
-/// minus its `timestamp` (Polymarket's send time, milliseconds since the
-/// epoch as a string of digits), clamped at zero for clock skew. `None` for a
-/// message without one, or with one that doesn't parse; the subscribe
-/// snapshot array carries no top-level timestamp, so it is left out too.
-fn feed_lag(value: &Value, received: std::time::SystemTime) -> Option<Duration> {
-    let digits = value.get("timestamp")?.as_str()?;
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let sent = std::time::UNIX_EPOCH.checked_add(Duration::from_millis(digits.parse().ok()?))?;
-    Some(received.duration_since(sent).unwrap_or(Duration::ZERO))
-}
-
 /// Shared application state — all tasks hold an Arc clone of this.
 pub struct AppState {
     /// Tokens that have received their initial book snapshot.
@@ -208,8 +162,6 @@ pub struct AppState {
     /// one is answered. A failure leaves it as it was (display only: the
     /// status strip hides it once `last_heartbeat_ok` is late).
     pub api_ping: Option<Duration>,
-    /// How old recent book messages were on arrival (display only, status strip).
-    pub feed_lag: FeedLag,
     /// Two-sided rule (`engine::pairing`): since when a live leg has been
     /// without a live order on the other outcome.
     pub pair_alone_since: HashMap<String, crate::engine::pairing::AloneClock>,
@@ -295,7 +247,6 @@ impl AppState {
             last_ws_msg: None,
             last_heartbeat_ok: None,
             api_ping: None,
-            feed_lag: FeedLag::default(),
             pair_alone_since: HashMap::new(),
             pair_pulls: HashMap::new(),
             pair_retry_at: HashMap::new(),
@@ -594,14 +545,12 @@ pub(crate) async fn apply_command<S: Sink<Message> + Unpin>(
 
 /// The feed dropped: block placement first, then collect the orders to cancel
 /// — in one step, so nothing can be placed between the two. The books are
-/// stale from here on and are rebuilt from snapshots on reconnect, and the
-/// feed lag (display) restarts with them. Cancelling ones are included: a
-/// cancel may not have completed before the disconnect, and re-cancelling is
-/// idempotent.
+/// stale from here on and are rebuilt from snapshots on reconnect. Cancelling
+/// ones are included: a cancel may not have completed before the disconnect,
+/// and re-cancelling is idempotent.
 fn stop_for_disconnect(s: &mut AppState) -> Vec<String> {
     s.feed_down = true;
     s.books.clear();
-    s.feed_lag = FeedLag::default();
     s.snapshotted.clear();
     s.order_status
         .values()
@@ -817,9 +766,6 @@ async fn handle_book_message<A: OrderApi>(
     alerter: &Arc<Alerter>,
     nudge: &Arc<tokio::sync::Notify>,
 ) -> bool {
-    // For the status strip; recorded in the write that applies the message,
-    // so measuring adds no lock of its own.
-    let lag = feed_lag(value, std::time::SystemTime::now());
     // Full book snapshots: an array on subscribe, single `book` objects later
     // (after trades). Both replace the token's book, and are acted on like a
     // price change: a trade can sweep the bids ahead of us with no price_change.
@@ -828,9 +774,6 @@ async fn handle_book_message<A: OrderApi>(
         let affected_tokens: HashSet<String> = snapshots.iter().map(|snap| snap.asset_id.clone()).collect();
         {
             let mut s = state.write().await;
-            if let Some(lag) = lag {
-                s.feed_lag.record(lag);
-            }
             for snap in snapshots {
                 let asset_id = snap.asset_id.clone();
                 let book = s.books.entry(asset_id.clone()).or_default();
@@ -870,9 +813,6 @@ async fn handle_book_message<A: OrderApi>(
     // arrives (apply_snapshot calls clear()), leaving the book in an inconsistent state.
     {
         let mut s = state.write().await;
-        if let Some(lag) = lag {
-            s.feed_lag.record(lag);
-        }
         for change in &event.price_changes {
             if !s.snapshotted.contains(&change.asset_id) {
                 continue; // snapshot hasn't arrived yet — will get authoritative state soon
@@ -1684,122 +1624,5 @@ mod book_message_tests {
         assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.28)], "a second BUY went out beside the first");
         assert_eq!(alerts(&e).matches("leg a").count(), 1, "one alert, the auto-pause's");
         the_first_lands_and_is_cancelled(&e, &api, &reply).await;
-    }
-}
-
-#[cfg(test)]
-mod feed_lag_tests {
-    use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    const SENT_MS: u64 = 1_782_753_357_257;
-
-    fn sent_at(ms: u64) -> Value {
-        json!({"event_type": "price_change", "market": "0xabc", "price_changes": [], "timestamp": ms.to_string()})
-    }
-
-    fn received(ms_after: u64) -> SystemTime {
-        UNIX_EPOCH + Duration::from_millis(SENT_MS + ms_after)
-    }
-
-    /// A message stamped at t and received at t + 120 ms is 120 ms old; the
-    /// strip shows the median of the recent ones.
-    #[test]
-    fn a_message_received_after_its_timestamp_stores_the_lag() {
-        let mut lag = FeedLag::default();
-        lag.record(feed_lag(&sent_at(SENT_MS), received(120)).unwrap());
-        assert_eq!(lag.median(), Some(Duration::from_millis(120)));
-        let book =
-            json!({"event_type": "book", "asset_id": "1", "bids": [], "asks": [], "timestamp": SENT_MS.to_string()});
-        for ms in [40, 500] {
-            lag.record(feed_lag(&book, received(ms)).unwrap());
-        }
-        assert_eq!(lag.median(), Some(Duration::from_millis(120)));
-    }
-
-    fn ms_ago(ms: u64) -> String {
-        (SystemTime::now().duration_since(UNIX_EPOCH).unwrap() - Duration::from_millis(ms)).as_millis().to_string()
-    }
-
-    /// The lag of a book or price_change message is recorded by the book path
-    /// itself, in the write that applies the message to the book: no extra
-    /// lock per message, so measuring can't let anything in between.
-    #[tokio::test]
-    async fn the_book_path_records_the_lag_of_books_and_price_changes() {
-        use crate::engine::test_support::{env, Fake, TOKEN};
-        use rust_decimal_macros::dec;
-        let (e, api, n) = (env(vec![]), Fake::new(dec!(0.01), dec!(0.01)), Arc::new(tokio::sync::Notify::new()));
-        let in_range = |lo: u64| {
-            let m = e.state.try_read().unwrap().feed_lag.median().unwrap();
-            assert!(m >= Duration::from_millis(lo) && m < Duration::from_millis(lo + 1000), "{m:?}");
-        };
-        let book = json!({"event_type": "book", "asset_id": TOKEN, "market": "0xabc", "bids": [{"price": "0.30", "size": "10"}],
-                          "asks": [], "timestamp": ms_ago(5000), "hash": "x"});
-        assert!(handle_book_message(&book.to_string(), &book, &e.state, &api, &e.alerter, &n).await);
-        in_range(5000);
-        let change = |ms: u64| {
-            json!({"event_type": "price_change", "market": "0xabc", "timestamp": ms_ago(ms), "price_changes": [
-                {"asset_id": TOKEN, "price": "0.29", "size": "10", "side": "BUY", "best_bid": "0.30", "best_ask": ""}]})
-        };
-        for msg in [change(2000), change(2000)] {
-            assert!(handle_book_message(&msg.to_string(), &msg, &e.state, &api, &e.alerter, &n).await);
-        }
-        in_range(2000);
-    }
-
-    /// A dropped feed's lags go with its books: the next connection starts
-    /// with "—", not the last one's median.
-    #[test]
-    fn a_disconnect_clears_the_feed_lag() {
-        let mut s = AppState::new("unused.json".into());
-        s.feed_lag.record(Duration::from_millis(80));
-        stop_for_disconnect(&mut s);
-        assert_eq!(s.feed_lag.median(), None);
-    }
-
-    /// Clock skew: a timestamp ahead of our clock counts as no lag at all.
-    #[test]
-    fn a_timestamp_in_the_future_is_a_zero_lag() {
-        assert_eq!(feed_lag(&sent_at(SENT_MS + 250), received(0)), Some(Duration::ZERO));
-    }
-
-    /// No timestamp, or one that isn't milliseconds as a string of digits,
-    /// or the subscribe snapshot array: nothing is recorded.
-    #[test]
-    fn a_missing_or_garbled_timestamp_is_ignored() {
-        let mut msgs = vec![
-            json!({"event_type": "price_change", "price_changes": []}),
-            json!([{"event_type": "book", "timestamp": SENT_MS.to_string()}]),
-        ];
-        for ts in [
-            json!(""),
-            json!("abc"),
-            json!("-5"),
-            json!("12.5"),
-            json!(null),
-            json!(SENT_MS),
-            json!("99999999999999999999999"),
-        ] {
-            msgs.push(json!({"event_type": "price_change", "price_changes": [], "timestamp": ts}));
-        }
-        for msg in &msgs {
-            assert_eq!(feed_lag(msg, received(100)), None, "{msg}");
-        }
-    }
-
-    /// The ring keeps only the last FEED_LAG_SAMPLES lags, however many arrive.
-    #[test]
-    fn the_median_covers_only_the_most_recent_lags() {
-        let mut lag = FeedLag::default();
-        assert_eq!(lag.median(), None);
-        for _ in 0..1000 {
-            lag.record(Duration::from_secs(5));
-        }
-        for _ in 0..FEED_LAG_SAMPLES {
-            lag.record(Duration::from_millis(80));
-        }
-        assert_eq!(lag.median(), Some(Duration::from_millis(80)));
-        lag.record(Duration::from_millis(900));
-        assert_eq!(lag.median(), Some(Duration::from_millis(80)));
     }
 }

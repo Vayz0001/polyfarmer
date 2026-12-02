@@ -56,9 +56,6 @@ pub struct EngineStatus {
     /// The last heartbeat's round trip ("48 ms"), or "—".
     pub ping_label: String,
     pub ping_tone: &'static str,
-    /// Median age of recent book messages on arrival ("120 ms"), or "—".
-    pub feed_lag_label: String,
-    pub feed_lag_tone: &'static str,
     pub live_orders: usize,
     pub markets: usize,
     pub paused_legs: usize,
@@ -73,8 +70,6 @@ const HEARTBEAT_LATE_AFTER: Duration = Duration::from_secs(15);
 const PING_STALE_AFTER: Duration = Duration::from_secs(10);
 /// API ping: good below the first, bad above the second.
 const PING_LIMITS: (Duration, Duration) = (Duration::from_millis(100), Duration::from_millis(300));
-/// Feed lag: good below the first, bad above the second.
-const FEED_LAG_LIMITS: (Duration, Duration) = (Duration::from_millis(300), Duration::from_millis(1000));
 
 /// A measured latency as the strip shows it, with its dot tone: "—" when
 /// unknown; whole milliseconds below ten seconds, whole seconds from there.
@@ -130,8 +125,6 @@ pub async fn engine_status(state: &WebState) -> EngineStatus {
     let ping_current =
         running && !s.heartbeat_paused && s.last_heartbeat_ok.is_some_and(|t| t.elapsed() < PING_STALE_AFTER);
     let (ping_label, ping_tone) = latency_display(s.api_ping.filter(|_| ping_current), PING_LIMITS);
-    let (feed_lag_label, feed_lag_tone) =
-        latency_display(s.feed_lag.median().filter(|_| running && s.ws_connected), FEED_LAG_LIMITS);
     let live_orders = s.order_status.values().filter(|st| matches!(st, OrderStatus::Live { .. })).count();
     let markets = {
         let mut cids: Vec<&str> = s.configs.iter().map(|c| c.condition_id.as_str()).collect();
@@ -150,8 +143,6 @@ pub async fn engine_status(state: &WebState) -> EngineStatus {
         hb_tone,
         ping_label,
         ping_tone,
-        feed_lag_label,
-        feed_lag_tone,
         live_orders,
         markets,
         paused_legs,
@@ -207,8 +198,6 @@ mod tests {
         assert_eq!(shown(100_000, PING_LIMITS), ("100 ms".to_string(), "warn"));
         assert_eq!(shown(300_000, PING_LIMITS), ("300 ms".to_string(), "warn"));
         assert_eq!(shown(300_900, PING_LIMITS), ("300 ms".to_string(), "err"));
-        assert_eq!(shown(1_000_000, FEED_LAG_LIMITS), ("1000 ms".to_string(), "warn"));
-        assert_eq!(shown(1_000_001, FEED_LAG_LIMITS), ("1000 ms".to_string(), "err"));
         assert_eq!(latency_display(None, PING_LIMITS), ("—".to_string(), "idle"));
     }
 }
