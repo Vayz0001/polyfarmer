@@ -1055,12 +1055,12 @@
   // src/web/markets.rs closely enough for a hint.
   var SLUG_RE = /^[A-Za-z0-9_-]{1,200}$/;
   var SECRET_NOTE = "That looks like a key or secret, so it wasn’t pasted.";
-  // Same shapes as looks_secret on the server: never shown, pasted or sent.
+  // A wallet key, as looks_secret on the server sees it (also with control
+  // characters removed, so a tab- or newline-split key counts): never shown,
+  // pasted or sent.
   function looksSecret(t) {
-    if (/[0-9a-fA-F]{64}/.test(t) || t.indexOf("PRIVATE KEY") >= 0) return true;
-    var w = t.split(/\s+/).filter(Boolean);
-    if ((w.length === 12 || w.length === 24) && w.every(function (x) { return /^[a-z]+$/.test(x); })) return true;
-    return w.some(function (x) { return x.length >= 40 && x.indexOf("-") < 0 && !/^(https?:\/\/|(www\.)?polymarket\.com([\/?#:]|$))/i.test(x); });
+    var isKey = function (s) { return /[0-9a-fA-F]{64}/.test(s) || s.indexOf("PRIVATE KEY") >= 0; };
+    return isKey(t) || isKey(t.replace(/[\u0000-\u001f\u007f-\u009f]/g, ""));
   }
   function isHyphenSlug(t) { return SLUG_RE.test(t) && t.indexOf("-") >= 0; }
   // An http(s) URL, or a scheme-less polymarket.com one; else null.

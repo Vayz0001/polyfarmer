@@ -44,7 +44,8 @@
         </div>
         {#- Settings is where a wallet key is typed: no one-click Paste there. #}
         {% if shell.active != "settings" %}
-        <form class="qbar" id="pf-search" action="/markets/resolve" method="get" role="search">
+        <form class="qbar" id="pf-search" action="/markets/resolve" method="post" role="search">
+          <input type="hidden" name="csrf" value="{{ shell.csrf }}" />
           <svg class="i sm"><use href="#i-search"/></svg>
           <input type="text" name="url" id="pf-search-q" placeholder="Paste a link, slug or search markets" aria-label="Open a market link or search markets" autocomplete="off" spellcheck="false" required />
           <kbd aria-hidden="true">/</kbd>

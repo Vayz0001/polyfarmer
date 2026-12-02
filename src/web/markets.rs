@@ -171,20 +171,15 @@ fn is_polymarket_host(text: &str) -> bool {
     })
 }
 
-/// Whether text looks like a wallet key, token or seed phrase: a run of 64 hex
-/// digits (a private key, with or without `0x`), a PEM private key, a 12- or
-/// 24-word lowercase seed phrase, or a no-space token of 40+ characters with no
-/// hyphen (slugs have hyphens; links are exempt).
+/// Whether text holds a wallet key: a run of 64+ hex digits (with or without
+/// `0x`) or a PEM private key. Checked as given and with control characters
+/// removed, so a key split by a tab or newline is still caught.
 fn looks_secret(raw: &str) -> bool {
-    let hex_run = raw.split(|c: char| !c.is_ascii_hexdigit()).any(|run| run.len() >= 64);
-    let words: Vec<&str> = raw.split_whitespace().collect();
-    let seed = matches!(words.len(), 12 | 24) && words.iter().all(|w| w.bytes().all(|b| b.is_ascii_lowercase()));
-    let long_token = words.iter().any(|w| {
-        let lower = w.to_ascii_lowercase();
-        let link = lower.starts_with("http://") || lower.starts_with("https://") || is_polymarket_host(w);
-        w.chars().count() >= 40 && !w.contains('-') && !link
-    });
-    hex_run || seed || long_token || raw.contains("PRIVATE KEY")
+    let is_key = |text: &str| {
+        text.split(|c: char| !c.is_ascii_hexdigit()).any(|run| run.len() >= 64) || text.contains("PRIVATE KEY")
+    };
+    let cleaned: String = raw.chars().filter(|&c| !c.is_control()).collect();
+    is_key(raw) || is_key(&cleaned)
 }
 
 /// The market slug of a dashboard link (`http(s)://<any host>/markets/view?slug=…`),
@@ -1708,7 +1703,22 @@ fn to_browse_row(m: markets_browse::RewardsMultiMarket, tracked: &[String]) -> B
 pub struct ResolveUrlParams {
     #[serde(default)]
     pub url: String,
+    /// A fixed notice to show instead of resolving; see [`KEY_REFUSED_PAGE`].
+    pub notice: Option<String>,
 }
+
+/// The market boxes' form (POST, so typed text never travels in a URL).
+#[derive(Deserialize)]
+pub struct ResolveForm {
+    #[serde(default)]
+    pub csrf: String,
+    #[serde(default)]
+    pub url: String,
+}
+
+/// Where a refused key is sent: a clean URL that names the notice by a code,
+/// never the text, so the key stays out of the address bar and history.
+const KEY_REFUSED_PAGE: &str = "/markets/resolve?notice=key";
 
 pub struct PickerCandidate {
     pub market_slug: String,
@@ -1729,16 +1739,38 @@ struct MarketPickerTemplate {
     rewarded: usize,
 }
 
-/// GET /markets/resolve?url= — paste-a-URL entry point. A market URL (or an
-/// event with one tradeable market) goes straight to the view; an event with
-/// several candidates shows a picker instead of guessing. A dashboard market
-/// link (a friend's too) opens that slug here; plain words search the markets.
+/// GET /markets/resolve?url= — the paste-a-URL entry point kept for old links
+/// and bookmarks; the market boxes POST to [`resolve_post`]. `?notice=key` is
+/// the clean page a refused key lands on.
 pub async fn resolve_url(session: Session, Query(p): Query<ResolveUrlParams>) -> Response {
-    let url = match read_pasted(&p.url) {
+    if p.notice.as_deref() == Some("key") && p.url.is_empty() {
+        return view_error(&session, SECRET_REFUSED).await;
+    }
+    resolve_text(&session, &p.url).await
+}
+
+/// POST /markets/resolve — what a market box sends. Answers with a 303 to the
+/// clean destination (or the picker / error view), never echoing the text.
+pub async fn resolve_post(session: Session, Form(form): Form<ResolveForm>) -> Response {
+    if !verify_csrf(&session, &form.csrf).await {
+        return view_error(&session, "Invalid session — reload the page.").await;
+    }
+    resolve_text(&session, &form.url).await
+}
+
+/// Open what a market box holds. A market URL (or an event with one tradeable
+/// market) goes straight to the view; an event with several candidates shows a
+/// picker instead of guessing. A dashboard market link (a friend's too) opens
+/// that slug here; plain words search the markets; a key goes to a clean page.
+async fn resolve_text(session: &Session, text: &str) -> Response {
+    if looks_secret(text) {
+        return Redirect::to(KEY_REFUSED_PAGE).into_response();
+    }
+    let url = match read_pasted(text) {
         Ok(Pasted::PolymarketUrl(u)) => u,
         Ok(Pasted::DashboardSlug(slug)) => return Redirect::to(&format!("/markets/view?slug={slug}")).into_response(),
         Ok(Pasted::Search(words)) => return Redirect::to(&browse_search_path(&words)).into_response(),
-        Err(msg) => return view_error(&session, &msg).await,
+        Err(msg) => return view_error(session, &msg).await,
     };
     match tokio::time::timeout(NETWORK_TIMEOUT, gamma_resolve::resolve_url(&url)).await {
         Ok(Ok(gamma_resolve::Resolved::Single(mr))) => {
@@ -1759,11 +1791,11 @@ pub async fn resolve_url(session: Session, Query(p): Query<ResolveUrlParams>) ->
                 })
                 .collect();
             let rewarded = candidates.iter().filter(|c| c.has_rewards).count();
-            render(&MarketPickerTemplate { shell: shell(&session, "markets").await, candidates, rewarded })
+            render(&MarketPickerTemplate { shell: shell(session, "markets").await, candidates, rewarded })
                 .into_response()
         }
-        Ok(Err(e)) => view_error(&session, &format!("Could not resolve this URL: {e}")).await,
-        Err(_) => view_error(&session, "Request to Polymarket timed out — try again.").await,
+        Ok(Err(e)) => view_error(session, &format!("Could not resolve this URL: {e}")).await,
+        Err(_) => view_error(session, "Request to Polymarket timed out — try again.").await,
     }
 }
 
