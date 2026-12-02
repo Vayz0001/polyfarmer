@@ -10,12 +10,14 @@ use crate::engine::executor::Executor;
 use crate::engine::ws_manager::AppState;
 use crate::engine::zone::ZoneTerms;
 use crate::sync_ext::LockExt as _;
+use crate::types::MarketConfig;
 use eyre::{bail, eyre, Result};
 use polymarket_client_sdk_v2::clob::types::response::Rewards;
 use rust_decimal::Decimal;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{watch, Notify, RwLock, Semaphore};
@@ -128,7 +130,7 @@ fn key(condition_id: &str) -> Cow<'_, str> {
 }
 
 /// `0x` and 64 hex digits, as [`key`] gives it: the shape of a condition id.
-fn is_condition_id(key: &str) -> bool {
+pub(crate) fn is_condition_id(key: &str) -> bool {
     key.strip_prefix("0x").is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
@@ -234,6 +236,21 @@ impl ZoneCache {
         }
         entry.answer = Some(Answer { terms, fetched_at: started, request: claim.request });
     }
+}
+
+pub fn load_on(zone_file: &Path, configs: &[MarketConfig]) -> Result<HashSet<String>> {
+    let _ = (zone_file, configs);
+    Ok(HashSet::new())
+}
+
+pub fn set_zone(s: &mut AppState, condition_id: &str, on: bool) -> Result<bool> {
+    let _ = (s, condition_id, on);
+    Ok(false)
+}
+
+pub fn prune_zone_if_no_legs(s: &mut AppState, condition_id: &str) -> Result<bool> {
+    let _ = (s, condition_id);
+    Ok(false)
 }
 
 /// How often the reward terms are read.
@@ -602,10 +619,26 @@ mod tests {
         assert_eq!(logged.matches(&format!("Reading the reward terms of {CID} works again")).count(), 1, "{logged}");
     }
 
-    /// The engine's state with the reward-zone fallback on for `markets`.
+    const OTHER: &str = "0x00000000000000000000000000000000000000000000000000000000000000aa";
+
+    /// A leg on market `cid`, with `cid` as its id too.
+    fn leg_on(cid: &str) -> MarketConfig {
+        let mut c = crate::engine::test_support::leg(cid, dec!(0.01));
+        c.condition_id = cid.to_string();
+        c
+    }
+
+    /// `cid` with its hex digits in upper case.
+    fn upper(cid: &str) -> String {
+        cid.to_ascii_uppercase().replacen("0X", "0x", 1)
+    }
+
+    /// The engine's state with a leg on each of `markets` and the
+    /// reward-zone fallback on for them.
     fn engine(markets: &[&str]) -> Arc<RwLock<AppState>> {
         let mut s = AppState::new(std::path::PathBuf::from("unused.json"));
         s.zone_fallback = markets.iter().map(|m| m.to_ascii_lowercase()).collect();
+        s.configs = markets.iter().map(|m| leg_on(m)).collect();
         Arc::new(RwLock::new(s))
     }
 
@@ -651,7 +684,11 @@ mod tests {
         assert_eq!(fake.calls(), 2);
         tokio::time::sleep_until(t0 + REFRESH_EVERY * 2 + Duration::from_secs(1)).await;
         assert!(nudged(&nudge).await, "known -> no program");
-        state.write().await.zone_fallback = HashSet::from([other.to_string()]);
+        {
+            let mut s = state.write().await;
+            s.zone_fallback = HashSet::from([other.to_string()]);
+            s.configs.push(leg_on(other));
+        }
         tokio::time::sleep_until(t0 + REFRESH_EVERY * 3 + Duration::from_secs(1)).await;
         assert!(!nudged(&nudge).await, "a market switched on and still unknown");
         assert_eq!((fake.calls(), cache.get(CID, Instant::now())), (4, ZoneInfo::Unknown), "switched off: forgotten");
@@ -693,5 +730,145 @@ mod tests {
         assert_eq!(state.read().await.zone_cache.get(CID, Instant::now()), known(dec!(3), dec!(50)));
         tokio::time::sleep(REFRESH_EVERY * 2).await;
         assert_eq!(fake.calls(), 1);
+    }
+
+    /// A switch just turned on wakes the task: the terms of every market on
+    /// are read at once, not at the next round. The stop still ends it.
+    #[tokio::test(start_paused = true)]
+    async fn a_wake_reads_the_terms_at_once_and_the_stop_still_ends_the_task() {
+        let fake = Fake::default()
+            .then(CID, Step::Reply(active(dec!(3), dec!(50))))
+            .then(CID, Step::Reply(active(dec!(3), dec!(50))))
+            .then(OTHER, Step::Reply(active(dec!(2), dec!(20))));
+        let (state, nudge, t0) = (engine(&[CID]), Arc::new(Notify::new()), Instant::now());
+        let (stop, stop_rx) = watch::channel(false);
+        let fake = Arc::new(fake);
+        let task = tokio::spawn(refresh_loop(Arc::clone(&state), Arc::clone(&fake), Arc::clone(&nudge), stop_rx));
+        assert!(nudged(&nudge).await, "the first round");
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let wake = {
+            let mut s = state.write().await;
+            s.configs.push(leg_on(OTHER));
+            s.zone_fallback.insert(OTHER.to_string());
+            Arc::clone(&s.zone_wake)
+        };
+        wake.notify_one();
+        assert!(nudged(&nudge).await, "read at once");
+        assert!(t0.elapsed() < REFRESH_EVERY, "{:?}", t0.elapsed());
+        let cache = Arc::clone(&state.read().await.zone_cache);
+        assert_eq!(cache.get(OTHER, Instant::now()), known(dec!(2), dec!(20)));
+        assert_eq!((fake.calls(), cache.get(CID, Instant::now())), (3, known(dec!(3), dec!(50))), "all on, read again");
+        stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), task).await.unwrap().unwrap();
+        wake.notify_one();
+        tokio::time::sleep(REFRESH_EVERY * 2).await;
+        assert_eq!(fake.calls(), 3, "nothing read after the stop");
+    }
+
+    /// W11: a market on that no leg farms (its last leg removed while the
+    /// switch's save failed) is not read.
+    #[tokio::test(start_paused = true)]
+    async fn a_market_on_without_a_leg_is_not_read() {
+        let fake = Fake::default().then(CID, Step::Reply(active(dec!(3), dec!(50)))).then(OTHER, Step::Fail);
+        let state = engine(&[CID]);
+        state.write().await.zone_fallback.insert(OTHER.to_string());
+        let nudge = Arc::new(Notify::new());
+        let (_stop, fake) = start(&state, fake, &nudge);
+        assert!(nudged(&nudge).await);
+        assert_eq!(fake.calls(), 1, "only the market with a leg");
+    }
+
+    /// What zone.json says now, sorted.
+    fn saved(s: &AppState) -> Vec<String> {
+        crate::storage::load_zone_markets(&s.zone_file).unwrap().into_iter().collect()
+    }
+
+    /// The switch is saved, then turned: on and off, each market apart, in
+    /// any case. Setting it as it already is (a stale page) writes nothing.
+    #[tokio::test]
+    async fn the_switch_is_saved_then_turned_and_only_when_it_changes() {
+        let e = crate::engine::test_support::env(vec![leg_on(CID), leg_on(OTHER)]);
+        let mut s = e.state.write().await;
+        assert!(set_zone(&mut s, &upper(CID), true).unwrap());
+        assert_eq!((saved(&s), s.zone_fallback.clone()), (vec![CID.to_string()], HashSet::from([CID.to_string()])));
+        assert!(set_zone(&mut s, OTHER, true).unwrap());
+        assert_eq!(saved(&s), [OTHER, CID]);
+        std::fs::remove_file(&s.zone_file).unwrap();
+        assert!(!set_zone(&mut s, CID, true).unwrap(), "already on");
+        assert!(!s.zone_file.exists(), "nothing written");
+        assert!(set_zone(&mut s, CID, false).unwrap());
+        assert_eq!((saved(&s), s.zone_fallback.clone()), (vec![OTHER.to_string()], HashSet::from([OTHER.to_string()])));
+        std::fs::remove_file(&s.zone_file).unwrap();
+        assert!(!set_zone(&mut s, CID, false).unwrap(), "already off");
+        assert!(!s.zone_file.exists(), "nothing written");
+    }
+
+    /// The file is saved first: a save that fails leaves the switch as it
+    /// was, on or off, and says so.
+    #[tokio::test]
+    async fn a_failed_save_leaves_the_switch_as_it_was() {
+        let e = crate::engine::test_support::env(vec![leg_on(CID), leg_on(OTHER)]);
+        let mut s = e.state.write().await;
+        assert!(set_zone(&mut s, CID, true).unwrap());
+        s.zone_file = e.dir.join("missing").join("zone.json");
+        assert!(set_zone(&mut s, OTHER, true).is_err());
+        assert!(set_zone(&mut s, CID, false).is_err());
+        s.configs.retain(|c| c.condition_id != CID);
+        assert!(prune_zone_if_no_legs(&mut s, CID).is_err());
+        assert_eq!(s.zone_fallback, HashSet::from([CID.to_string()]));
+    }
+
+    /// Only a condition id some leg farms can be turned on: any other entry
+    /// would never be read nor used.
+    #[tokio::test]
+    async fn only_a_farmed_market_can_be_turned_on() {
+        let e = crate::engine::test_support::env(vec![leg_on(CID)]);
+        let mut s = e.state.write().await;
+        for id in [OTHER, "0xabc", "", "0xabc/../x"] {
+            assert!(set_zone(&mut s, id, true).is_err(), "{id:?}");
+        }
+        assert!(set_zone(&mut s, "0xabc", false).is_err());
+        assert!(s.zone_fallback.is_empty());
+        assert!(!s.zone_file.exists(), "nothing written");
+    }
+
+    /// Owner's pick: once a market's last leg is removed its switch is
+    /// forgotten, so adding it again starts off. While a leg is left it stays.
+    #[tokio::test]
+    async fn a_market_whose_last_leg_is_removed_forgets_its_switch() {
+        let mut no = leg_on(CID);
+        no.id = "no".into();
+        let e = crate::engine::test_support::env(vec![leg_on(CID), no, leg_on(OTHER)]);
+        let mut s = e.state.write().await;
+        set_zone(&mut s, CID, true).unwrap();
+        set_zone(&mut s, OTHER, true).unwrap();
+        s.configs.retain(|c| c.id != CID);
+        assert!(!prune_zone_if_no_legs(&mut s, CID).unwrap(), "its No leg is left");
+        assert_eq!(saved(&s), [OTHER, CID]);
+        s.configs.retain(|c| c.id != "no");
+        assert!(prune_zone_if_no_legs(&mut s, &upper(CID)).unwrap());
+        assert_eq!((saved(&s), s.zone_fallback.clone()), (vec![OTHER.to_string()], HashSet::from([OTHER.to_string()])));
+        assert!(!prune_zone_if_no_legs(&mut s, CID).unwrap(), "already forgotten");
+    }
+
+    /// At startup the switches saved for markets some leg farms are on; one
+    /// without a leg is dropped in memory only, the file is not written. No
+    /// file: off everywhere. A file that can't be loaded is an error.
+    #[test]
+    fn startup_turns_on_the_saved_switches_of_farmed_markets_only() {
+        let dir = std::env::temp_dir().join(format!("pf-zone-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("zone.json");
+        let text = format!("[\"{OTHER}\", \"{}\"]\n", upper(CID));
+        std::fs::write(&path, &text).unwrap();
+        let mut leg = leg_on(CID);
+        leg.condition_id = upper(CID);
+        assert_eq!(load_on(&path, &[leg]).unwrap(), HashSet::from([CID.to_string()]));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "not written");
+        assert!(load_on(&dir.join("none.json"), &[leg_on(CID)]).unwrap().is_empty());
+        std::fs::write(&path, "not json").unwrap();
+        let err = format!("{:#}", load_on(&path, &[leg_on(CID)]).unwrap_err());
+        assert!(err.contains(&path.display().to_string()), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
