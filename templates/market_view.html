@@ -50,12 +50,9 @@
 
     <section class="panel collapsible" id="trades-panel" data-key="trades">
       <div class="panel-head">
-        <h2><button type="button" class="btn ghost icon sm collapse-btn" id="trades-collapse" data-action="collapse" data-key="trades" aria-controls="mv-trades" aria-expanded="true" title="Minimize trades" aria-label="Minimize trades"><svg class="i sm"><use href="#i-chev"/></svg></button>Trades <span class="faint" id="trades-sub">last 10, either side</span></h2>
-        <div class="seg sm" id="trade-filters" role="group" aria-label="Minimum trade size">
-          {% for f in trade_filters %}<button type="button" id="trades-min-{{ f.value }}" class="{% if f.selected %}selected{% endif %}" aria-pressed="{{ f.selected }}" data-action="tab" hx-get="/markets/view/trades?slug={{ slug }}&amp;min={{ f.value }}" hx-target="#mv-trades" hx-swap="innerHTML" hx-indicator="#mv-trades" title="Fetch the last 10 trades of {{ f.label }}">{{ f.label }}</button>{% endfor %}
-        </div>
+        <h2><button type="button" class="btn ghost icon sm collapse-btn" id="trades-collapse" data-action="collapse" data-key="trades" aria-controls="mv-trades" aria-expanded="true" title="Minimize trades" aria-label="Minimize trades"><svg class="i sm"><use href="#i-chev"/></svg></button>Trades</h2>
       </div>
-      <div id="mv-trades" aria-live="polite" hx-get="/markets/view/trades?slug={{ slug }}&amp;min={{ default_trade_filter }}" hx-trigger="load, pf-load" hx-swap="innerHTML">
+      <div id="mv-trades" aria-live="polite" hx-get="/markets/view/trades?slug={{ slug|urlencode }}" hx-trigger="load, pf-load" hx-swap="innerHTML">
         <div class="panel-body"><div class="skel" style="width:100%;height:120px"></div></div>
       </div>
     </section>

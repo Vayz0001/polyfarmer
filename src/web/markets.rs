@@ -429,9 +429,6 @@ struct MarketViewTemplate {
     /// ("0" if none) — feed the instant client-side score calc.
     reward_min_shares: String,
     reward_max_spread_cents: String,
-    /// Trade-size filter buttons and the one the panel loads with.
-    trade_filters: Vec<GroupOpt>,
-    default_trade_filter: u32,
     /// The header copy button's "Copy for Discord" text when the position
     /// panel has none: the link only.
     copy_discord: String,
@@ -560,15 +557,6 @@ pub async fn market_view(State(state): State<WebState>, session: Session, Query(
             .rewards_max_spread
             .map(|s| s.normalize().to_string())
             .unwrap_or_else(|| "0".to_string()),
-        trade_filters: market_flow::TRADE_FILTERS
-            .iter()
-            .map(|&v| GroupOpt {
-                value: v.to_string(),
-                label: market_flow::filter_label(v),
-                selected: v == market_flow::DEFAULT_TRADE_FILTER,
-            })
-            .collect(),
-        default_trade_filter: market_flow::DEFAULT_TRADE_FILTER,
         copy_discord,
     };
     render(&tpl).into_response()
@@ -654,14 +642,18 @@ pub async fn view_chart(Query(p): Query<ChartParams>) -> Html<String> {
 /// enough to absorb double clicks.
 static HOLDERS: LazyLock<Arc<TtlCache<Arc<Vec<market_flow::OutcomeHolders>>>>> =
     LazyLock::new(|| Arc::new(TtlCache::new(Duration::from_secs(30))));
-static TRADES: LazyLock<Arc<TtlCache<Arc<Vec<market_flow::Trade>>>>> =
-    LazyLock::new(|| Arc::new(TtlCache::new(Duration::from_secs(5))));
+static TRADES: LazyLock<TtlCache<Arc<market_flow::TradesPage>>> =
+    LazyLock::new(|| TtlCache::new(Duration::from_secs(5)));
 
 #[derive(Deserialize)]
 pub struct FlowParams {
     pub slug: String,
-    /// Trade-size filter in dollars (one of `market_flow::TRADE_FILTERS`).
-    pub min: Option<u32>,
+    min: Option<u32>,
+    side: Option<String>,
+    outcome: Option<String>,
+    #[serde(default)]
+    sort: TradeSort,
+    cursor: Option<String>,
 }
 
 pub struct HolderRow {
@@ -687,6 +679,8 @@ struct HoldersTemplate {
 }
 
 pub struct TradeRow {
+    pub timestamp: i64,
+    pub usd_key: String,
     pub ts_iso: String,
     pub time: String,
     pub buy: bool,
@@ -698,12 +692,26 @@ pub struct TradeRow {
     pub wallet: String,
 }
 
-#[derive(Template)]
+#[derive(Default, Template)]
 #[template(path = "_market_trades.html")]
-struct TradesTemplate {
-    error: Option<String>,
+struct TradesTemplate<'a> {
+    error: Option<&'a str>,
     filter: String,
-    rows: Vec<TradeRow>,
+    rows: &'a [TradeRow],
+    slug: &'a str,
+    min: u32,
+    side: &'a str,
+    outcome: &'a str,
+    outcomes: &'a [String],
+    biggest: bool,
+    cursor: Option<&'a str>,
+    append: bool,
+}
+
+impl TradesTemplate<'_> {
+    fn sizes(&self) -> impl Iterator<Item = (u32, String)> {
+        market_flow::TRADE_FILTERS.into_iter().map(|min| (min, market_flow::filter_label(min)))
+    }
 }
 
 /// The midpoint of each outcome: outcome 0 from its book, outcome 1 mirrors it.
@@ -773,14 +781,20 @@ fn trade_rows(mr: &MarketRef, trades: &[market_flow::Trade]) -> Vec<TradeRow> {
         .iter()
         .map(|t| {
             let at = chrono::DateTime::from_timestamp(t.timestamp, 0).unwrap_or_default();
+            let usd = t.usd().normalize();
+            let value = usd.to_string();
+            let (whole, fraction) = value.split_once('.').unwrap_or((&value, ""));
             TradeRow {
+                timestamp: at.timestamp(),
+                // Fixed-width digits preserve Decimal order in the browser.
+                usd_key: format!("{whole:0>29}{fraction:0<28}"),
                 ts_iso: at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
                 time: at.format("%b %-d, %H:%M UTC").to_string(),
                 buy: t.side == market_flow::Side::Buy,
                 outcome: mr.outcomes.get(t.outcome_index).cloned().unwrap_or_default(),
                 shares: market_flow::fmt_shares(t.shares),
                 price: market_data::exact_cents(t.price, mr.tick_size),
-                usd: super::dashboard::usd(t.usd()),
+                usd: super::dashboard::usd(usd),
                 name: t.name.clone(),
                 wallet: t.wallet.clone(),
             }
@@ -788,33 +802,69 @@ fn trade_rows(mr: &MarketRef, trades: &[market_flow::Trade]) -> Vec<TradeRow> {
         .collect()
 }
 
-/// GET /markets/view/trades?slug=&min= — the latest trades of at least `min`
-/// dollars, either side. Only fetched when the panel loads or a filter is clicked.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum TradeSort {
+    Biggest,
+    #[default]
+    #[serde(other)]
+    Newest,
+}
+
+/// GET /markets/view/trades — a filtered first page or rows to append.
 pub async fn view_trades(Query(p): Query<FlowParams>) -> Html<String> {
+    trades_fragment(&p, load_market(&p.slug).await).await
+}
+
+async fn trades_fragment(p: &FlowParams, market: Result<MarketRef, String>) -> Html<String> {
+    use market_flow::{Side, TradeOutcome};
     let min = market_flow::trade_filter(p.min);
-    let filter = market_flow::filter_label(min);
-    let fail =
-        |e: &str| render(&TradesTemplate { error: Some(e.to_string()), filter: filter.clone(), rows: Vec::new() });
-    let mr = match load_market(&p.slug).await {
-        Ok(m) => m,
-        Err(e) => return fail(&e),
+    let side = match p.side.as_deref() {
+        Some("BUY") => Some(Side::Buy),
+        Some("SELL") => Some(Side::Sell),
+        _ => None,
     };
-    let cid = mr.condition_id.clone();
+    let (outcome, outcome_filter) = match p.outcome.as_deref() {
+        Some("0") => ("0", Some(TradeOutcome::First)),
+        Some("1") => ("1", Some(TradeOutcome::Second)),
+        _ => ("all", None),
+    };
+    let cursor = p.cursor.as_deref().filter(|c| market_flow::valid_trade_cursor(c));
+    let mut tpl = TradesTemplate {
+        slug: &p.slug,
+        filter: market_flow::filter_label(min),
+        min,
+        side: side.map_or("all", Side::as_str),
+        outcome,
+        biggest: matches!(p.sort, TradeSort::Biggest),
+        cursor,
+        append: cursor.is_some(),
+        ..Default::default()
+    };
+    let mr = match market {
+        Ok(mr) => mr,
+        Err(e) => {
+            tpl.error = Some(&e);
+            return render(&tpl);
+        }
+    };
+    tpl.outcomes = &mr.outcomes;
+    let cid = &mr.condition_id;
+    let key = format!("{cid}:{min}:{}:{outcome}:{}:{}", tpl.side, tpl.biggest, cursor.unwrap_or(""));
     let data = TRADES
-        .get_or_fetch(&format!("{cid}:{min}"), || async {
-            tokio::time::timeout(NETWORK_TIMEOUT, market_flow::recent_trades(&cid, min))
+        .get_or_fetch(&key, || async {
+            tokio::time::timeout(NETWORK_TIMEOUT, market_flow::recent_trades(cid, min, side, outcome_filter, cursor))
                 .await
                 .map_err(|_| eyre::eyre!("timed out"))?
                 .map(Arc::new)
         })
         .await;
-    match data {
-        Ok(d) => render(&TradesTemplate { error: None, filter: filter.clone(), rows: trade_rows(&mr, &d) }),
-        Err(e) => {
-            tracing::debug!("trades unavailable: {e:#}");
-            fail("Couldn't load trades from Polymarket. Try again in a moment.")
-        }
-    }
+    let Ok(data) = data else {
+        tpl.error = Some("Couldn't load trades from Polymarket.");
+        return render(&tpl);
+    };
+    let rows = trade_rows(&mr, &data.rows);
+    render(&TradesTemplate { rows: &rows, cursor: data.next_cursor.as_deref(), ..tpl })
 }
 
 // ── Order book: REST fragment (fallback) + live SSE stream ──────────────────
@@ -2746,6 +2796,168 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn trades_paging_fragment_keeps_filters_and_next_cursor() {
+        let mut mr = two_outcome_market();
+        mr.condition_id = format!("0x{}", "df".repeat(32));
+        mr.outcomes = vec!["Team A".into(), "Team B".into()];
+        let cid = &mr.condition_id;
+        let query = |params: &str| {
+            Query::<FlowParams>::try_from_uri(&format!("/?slug=fixture&{params}").parse().unwrap()).unwrap().0
+        };
+        let filters = "min=1000&side=SELL&outcome=1&sort=biggest";
+        for (cursor, next_cursor, shares) in [("", Some("page-2="), dec!(1080)), ("page-2=", None, dec!(1090))] {
+            TRADES.put(
+                &format!("{cid}:1000:SELL:1:true:{cursor}"),
+                Arc::new(market_flow::TradesPage {
+                    rows: vec![market_flow::Trade {
+                        wallet: String::new(),
+                        name: "Trader".into(),
+                        side: market_flow::Side::Sell,
+                        outcome_index: 1,
+                        shares,
+                        price: Decimal::ONE,
+                        timestamp: if cursor.is_empty() { 2 } else { 1 },
+                    }],
+                    next_cursor: next_cursor.map(str::to_owned),
+                }),
+            );
+        }
+        let html = trades_fragment(&query(filters), Ok(mr.clone())).await.0;
+        assert!(html.contains(">Load more</button>"), "{html}");
+        assert!(html.contains("cursor=page-2%3D") && html.contains("hx-include="), "{html}");
+        for (name, value) in [("min", "1000"), ("side", "SELL"), ("outcome", "1"), ("sort", "biggest")] {
+            assert!(html.contains(&format!(r#"name="{name}" value="{value}" checked"#)), "{html}");
+        }
+        assert!(html.contains("Team A") && html.contains("Team B"), "{html}");
+        let more = query(&format!("{filters}&cursor=page-2%3D"));
+        let appended = trades_fragment(&more, Ok(mr.clone())).await.0;
+        assert!(!appended.contains("Load more") && !appended.contains("<table"), "{appended}");
+        let value_key = |html: &str| html.split(r#"data-usd=""#).nth(1).unwrap().split('"').next().unwrap().to_string();
+        assert!(value_key(&appended) > value_key(&html), "older, larger trade sorts ahead of the first page");
+        let retry = trades_fragment(&more, Err("offline".into())).await.0;
+        assert!(retry.contains(">Retry</button>") && !retry.contains("<table"), "{retry}");
+
+        TRADES.put(
+            &format!("{cid}:100:all:all:false:"),
+            Arc::new(market_flow::TradesPage { rows: vec![], next_cursor: None }),
+        );
+        let html = trades_fragment(&query("min=7&side=no&outcome=no&sort=no&cursor=x%26y"), Ok(mr)).await.0;
+        for (name, value) in [("min", "100"), ("side", "all"), ("outcome", "all"), ("sort", "newest")] {
+            assert!(html.contains(&format!(r#"name="{name}" value="{value}" checked"#)), "{html}");
+        }
+    }
+
+    fn trades_fixture_market(slug: &str) -> MarketRef {
+        // A cache miss with this condition ID fails validation before any network call.
+        MarketRef { condition_id: slug.into(), market_slug: slug.into(), ..two_outcome_market() }
+    }
+
+    fn seed_trades_fixture(
+        mr: &MarketRef,
+        key: &str,
+        trade: (market_flow::Side, usize, &str),
+        next_cursor: Option<&str>,
+    ) {
+        let (side, outcome_index, name) = trade;
+        TRADES.put(
+            &format!("{}:{key}", mr.condition_id),
+            Arc::new(market_flow::TradesPage {
+                rows: vec![market_flow::Trade {
+                    wallet: String::new(),
+                    name: name.into(),
+                    side,
+                    outcome_index,
+                    shares: dec!(2400),
+                    price: dec!(0.5),
+                    timestamp: 1,
+                }],
+                next_cursor: next_cursor.map(str::to_owned),
+            }),
+        );
+    }
+
+    async fn trades_fixture_html(mr: &MarketRef, query: &str) -> String {
+        let uri = format!("/markets/view/trades?slug={}&{query}", mr.market_slug).parse().unwrap();
+        let Query(params) = Query::<FlowParams>::try_from_uri(&uri).unwrap();
+        trades_fragment(&params, Ok(mr.clone())).await.0
+    }
+
+    fn assert_checked_trade_choices(html: &str, expected: &[(&str, &str)]) {
+        let checked: Vec<_> =
+            html.split('<').filter(|tag| tag.starts_with("input ") && tag.ends_with(" checked>")).collect();
+        assert_eq!(checked.len(), expected.len(), "{html}");
+        for (name, value) in expected {
+            assert!(checked.iter().any(|tag| tag.contains(&format!(r#"name="{name}" value="{value}""#))), "{html}");
+        }
+    }
+
+    #[tokio::test]
+    async fn trades_web_activates_selected_filters_and_loads_the_next_page() {
+        use market_flow::Side::{Buy, Sell};
+        let mr = trades_fixture_market("trades-filter-fixture");
+        seed_trades_fixture(&mr, "1000:BUY:0:true:", (Buy, 0, "Opening Buy"), Some("second-page="));
+        seed_trades_fixture(&mr, "1000:BUY:0:true:second-page=", (Buy, 0, "Later Buy"), None);
+        seed_trades_fixture(&mr, "100:SELL:1:false:", (Sell, 1, "Opening Sell"), None);
+
+        let filters = "min=1000&side=BUY&outcome=0&sort=biggest";
+        let html = trades_fixture_html(&mr, filters).await;
+        assert_checked_trade_choices(&html, &[("min", "1000"), ("side", "BUY"), ("outcome", "0"), ("sort", "biggest")]);
+        assert!(html.contains(">Opening Buy</span>"), "{html}");
+        let button = html.split_once(r#"id="trades-more-button""#).unwrap().1.split_once("</button>").unwrap().0;
+        assert!(button.contains(r#"hx-get="/markets/view/trades?cursor=second-page%3D""#), "{button}");
+        assert!(button.contains(r##"hx-include="#trade-filters""##), "{button}");
+        assert!(button.contains(r##"hx-target="#trades-more" hx-swap="outerHTML""##), "{button}");
+        assert!(html.contains(r#"name="slug" value="trades-filter-fixture""#), "{html}");
+
+        let appended = trades_fixture_html(&mr, &format!("{filters}&cursor=second-page%3D")).await;
+        assert!(appended.trim_start().starts_with("<tr ") && appended.contains(">Later Buy</span>"), "{appended}");
+        assert!(!appended.contains("Load more"), "{appended}");
+
+        let terminal = trades_fixture_html(&mr, "side=SELL&outcome=1&sort=newest").await;
+        assert_checked_trade_choices(
+            &terminal,
+            &[("min", "100"), ("side", "SELL"), ("outcome", "1"), ("sort", "newest")],
+        );
+        assert!(terminal.contains(">Opening Sell</span>") && !terminal.contains("Load more"), "{terminal}");
+    }
+
+    #[tokio::test]
+    async fn trades_web_defaults_invalid_filters_and_drops_bad_cursors() {
+        let mr = trades_fixture_market("trades-default-fixture");
+        seed_trades_fixture(&mr, "100:all:all:false:", (market_flow::Side::Buy, 0, "Default Row"), None);
+        for cursor in ["bad%26cursor".into(), "x".repeat(input::MAX_CURSOR_LEN + 1)] {
+            let html = trades_fixture_html(&mr, &format!("min=7&side=bad&outcome=2&sort=bad&cursor={cursor}")).await;
+            assert!(html.contains(">Default Row</span>"), "{html}");
+            assert_checked_trade_choices(
+                &html,
+                &[("min", "100"), ("side", "all"), ("outcome", "all"), ("sort", "newest")],
+            );
+            assert!(!html.contains(&cursor), "{html}");
+        }
+    }
+
+    #[tokio::test]
+    async fn trades_web_failed_append_retries_the_same_cursor_without_replacing_rows() {
+        let mr = trades_fixture_market("trades-retry-fixture");
+        let trade = (market_flow::Side::Sell, 1, "Retained Row");
+        seed_trades_fixture(&mr, "100:SELL:1:false:", trade, Some("retry-page_2"));
+        let html = trades_fixture_html(&mr, "side=SELL&outcome=1").await;
+        assert!(html.contains(">Retained Row</span>"), "{html}");
+
+        let query = "side=SELL&outcome=1&cursor=retry-page_2";
+        let failure = trades_fixture_html(&mr, query).await;
+        assert!(failure.trim_start().starts_with(r#"<tr id="trades-more">"#), "{failure}");
+        assert!(failure.contains(">Retry</button>") && failure.contains("Couldn't load more trades"), "{failure}");
+        assert!(failure.contains("cursor=retry-page_2"), "{failure}");
+        assert!(failure.contains(r##"hx-target="#trades-more" hx-swap="outerHTML""##), "{failure}");
+        assert!(!failure.contains("Retained Row") && !failure.contains("<table"), "{failure}");
+
+        seed_trades_fixture(&mr, "100:SELL:1:false:retry-page_2", (trade.0, trade.1, "Recovered Row"), None);
+        let retry = trades_fixture_html(&mr, query).await;
+        assert!(retry.contains(">Recovered Row</span>") && !retry.contains("Retry"), "{retry}");
+    }
+
+    #[tokio::test]
     async fn browse_market_links_open_in_new_tabs_without_changing_pagination() {
         use axum::{
             body::Body,
@@ -2915,8 +3127,6 @@ mod tests {
             price_max_cents: "99.9".into(),
             reward_min_shares: "50".into(),
             reward_max_spread_cents: "3".into(),
-            trade_filters: vec![],
-            default_trade_filter: market_flow::DEFAULT_TRADE_FILTER,
             copy_discord: "Q <b>&\"?\n```https://polymarket.com/event/e/m```".into(),
         }
         .render()
@@ -3288,9 +3498,9 @@ mod tests {
         let rows = trade_rows(&mr, &trades);
         assert_eq!((rows[0].outcome.as_str(), rows[0].price.as_str(), rows[0].usd.as_str()), ("No", "96.374", "$6.9k"));
         assert!(!rows[0].buy && rows[0].ts_iso.starts_with("2026-11-"));
-        let html = TradesTemplate { error: None, filter: "$1k+".into(), rows }.render().unwrap();
+        let html = TradesTemplate { filter: "$1k+".into(), rows: &rows, ..Default::default() }.render().unwrap();
         assert!(!html.contains("<script>") && html.contains("SELL"), "{html}");
-        let empty = TradesTemplate { error: None, filter: "$100k+".into(), rows: vec![] }.render().unwrap();
+        let empty = TradesTemplate { filter: "$100k+".into(), ..Default::default() }.render().unwrap();
         assert!(empty.contains("No $100k+ trades"), "{empty}");
     }
 

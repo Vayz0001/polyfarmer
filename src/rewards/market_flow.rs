@@ -66,6 +66,26 @@ pub enum Side {
     Sell,
 }
 
+impl Side {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Buy => "BUY",
+            Self::Sell => "SELL",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum TradeOutcome {
+    First,
+    Second,
+}
+
+pub(crate) struct TradesPage {
+    pub rows: Vec<Trade>,
+    pub next_cursor: Option<String>,
+}
+
 /// One trade (taker side), newest first.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Trade {
@@ -90,9 +110,16 @@ impl Trade {
 // ── Wire format (only the fields we use) ─────────────────────────────────────
 
 #[derive(Deserialize)]
-struct Page<T> {
+struct Page<T, P = serde::de::IgnoredAny> {
     #[serde(default = "Vec::new")]
     data: Vec<T>,
+    pagination: Option<P>,
+}
+
+#[derive(Deserialize)]
+struct TradePagination {
+    has_more: bool,
+    next_cursor: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -216,25 +243,83 @@ fn holders_from(page: Page<RawTokenHolders>) -> Vec<OutcomeHolders> {
     out
 }
 
-/// The latest trades in `condition_id` worth at least `min_usd`, newest first.
-pub async fn recent_trades(condition_id: &str, min_usd: u32) -> Result<Vec<Trade>> {
+/// An opaque Data API cursor, excluding key-shaped values.
+pub(crate) fn valid_trade_cursor(c: &str) -> bool {
+    let hex = c.strip_prefix("0x").or_else(|| c.strip_prefix("0X")).unwrap_or(c);
+    !c.is_empty()
+        && c.len() <= 512
+        && c.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'=' | b'-'))
+        && !(hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Up to ten newest matching trades, scanning at most three upstream pages.
+pub(crate) async fn recent_trades(
+    condition_id: &str,
+    min_usd: u32,
+    side: Option<Side>,
+    outcome: Option<TradeOutcome>,
+    cursor: Option<&str>,
+) -> Result<TradesPage> {
+    trade_pages(condition_id, min_usd, side, outcome, cursor, async |query| get_json("trades", query).await).await
+}
+
+async fn trade_pages(
+    condition_id: &str,
+    min_usd: u32,
+    side: Option<Side>,
+    outcome: Option<TradeOutcome>,
+    cursor: Option<&str>,
+    mut fetch: impl AsyncFnMut(&[(&str, String)]) -> Result<Page<RawTrade, TradePagination>>,
+) -> Result<TradesPage> {
     if !valid_condition_id(condition_id) {
         return Err(eyre!("not a market id"));
     }
-    let page: Page<RawTrade> = get_json(
-        "trades",
-        &[
-            ("condition", condition_id.to_string()),
-            ("filter_type", "CASH".to_string()),
-            ("filter_amount", trade_filter(Some(min_usd)).to_string()),
-            ("limit", TRADES_SHOWN.to_string()),
-        ],
-    )
-    .await?;
-    Ok(trades_from(page, trade_filter(Some(min_usd))))
+    let min_usd = trade_filter(Some(min_usd));
+    let mut query = vec![
+        ("condition", condition_id.to_string()),
+        ("filter_type", "CASH".to_string()),
+        ("filter_amount", min_usd.to_string()),
+    ];
+    if let Some(side) = side {
+        query.push(("side", side.as_str().to_string()));
+    }
+    let filters = query.len();
+    let mut rows = Vec::new();
+    let mut next_cursor = cursor.filter(|c| valid_trade_cursor(c)).map(str::to_owned);
+    for _ in 0..3 {
+        let remaining = TRADES_SHOWN as usize - rows.len();
+        query.truncate(filters);
+        query.push(("limit", remaining.to_string()));
+        if let Some(c) = &next_cursor {
+            query.push(("cursor", c.clone()));
+        }
+        let mut page = fetch(&query).await?;
+        if page.data.len() > TRADES_SHOWN as usize {
+            return Err(eyre!("Polymarket exceeded the trade page limit"));
+        }
+        let following_cursor = page
+            .pagination
+            .take()
+            .filter(|p| p.has_more)
+            .and_then(|p| p.next_cursor)
+            .filter(|c| valid_trade_cursor(c) && Some(c) != next_cursor.as_ref());
+        let mut matched = trades_from(page, min_usd);
+        matched.retain(|t| side.is_none_or(|s| t.side == s) && outcome.is_none_or(|o| t.outcome_index == o as usize));
+        // The API can return ten rows even when asked for fewer. Leave the
+        // cursor at this page if consuming it would skip any matching trades.
+        if matched.len() > remaining {
+            break;
+        }
+        rows.append(&mut matched);
+        next_cursor = following_cursor;
+        if next_cursor.is_none() || rows.len() == TRADES_SHOWN as usize {
+            break;
+        }
+    }
+    Ok(TradesPage { rows, next_cursor })
 }
 
-fn trades_from(page: Page<RawTrade>, min_usd: u32) -> Vec<Trade> {
+fn trades_from(page: Page<RawTrade, TradePagination>, min_usd: u32) -> Vec<Trade> {
     let mut trades: Vec<Trade> = page
         .data
         .into_iter()
@@ -262,7 +347,6 @@ fn trades_from(page: Page<RawTrade>, min_usd: u32) -> Vec<Trade> {
         .filter(|t| t.usd() >= Decimal::from(min_usd))
         .collect();
     trades.sort_by_key(|t| std::cmp::Reverse(t.timestamp));
-    trades.truncate(TRADES_SHOWN as usize);
     trades
 }
 
@@ -344,6 +428,70 @@ mod tests {
     use super::*;
 
     const ME: &str = "0x25ff40795e25bb5f2a8dcc26f134ea81e224e0cf";
+
+    #[tokio::test]
+    async fn trades_paging_fills_from_matching_outcomes_without_skipping() {
+        let mut calls = Vec::new();
+        let result = trade_pages(&format!("0x{}", "ab".repeat(32)), 100, Some(Side::Buy), Some(TradeOutcome::Second),
+            Some("wrong&limit=2"), async |query| {
+                let param = |name| query.iter().find(|(k, _)| *k == name).map(|(_, v)| v.as_str());
+                assert_eq!(param("side"), Some("BUY"));
+                let (timestamp, outcome_index, cursor) = [(4, 0, "page-2"), (3, 1, "page-3"), (1, 1, "page-4")][calls.len()];
+                calls.push((param("cursor").unwrap_or("").to_string(), param("limit").unwrap().to_string()));
+                Ok(serde_json::from_value(serde_json::json!({
+                    "data": [{"side": "BUY", "outcome_index": outcome_index, "size": 400, "price": 0.5, "timestamp": timestamp}],
+                    "pagination": {"has_more": true, "next_cursor": cursor}
+                })).unwrap())
+            }).await.unwrap();
+        assert_eq!(calls, [("".into(), "10".into()), ("page-2".into(), "10".into()), ("page-3".into(), "9".into())]);
+        assert_eq!(result.next_cursor.as_deref(), Some("page-4"));
+        let rows = result.rows;
+        assert_eq!(rows.iter().map(|t| t.timestamp).collect::<Vec<_>>(), [3, 1]);
+    }
+
+    #[tokio::test]
+    async fn trades_paging_defers_a_full_upstream_page_that_wont_fit() {
+        let cid = format!("0x{}", "ab".repeat(32));
+        let fetch = async |query: &[(&str, String)]| {
+            let later = query.iter().any(|(key, value)| *key == "cursor" && value == "page-2");
+            let (newest, matching) = if later { (10, 6) } else { (20, 7) };
+            // Polymarket returns ten rows even when asked for fewer.
+            let data: Vec<_> = (0..10)
+                .map(|i| {
+                    serde_json::json!({
+                        "side": "BUY", "outcome_index": u8::from(i < matching),
+                        "size": 400, "price": 0.5, "timestamp": newest - i
+                    })
+                })
+                .collect();
+            Ok(serde_json::from_value(serde_json::json!({
+                "data": data,
+                "pagination": {"has_more": !later, "next_cursor": (!later).then_some("page-2")}
+            }))
+            .unwrap())
+        };
+        let outcome = Some(TradeOutcome::Second);
+        let first = trade_pages(&cid, 100, None, outcome, None, fetch).await.unwrap();
+        assert_eq!(first.rows.iter().map(|t| t.timestamp).collect::<Vec<_>>(), [20, 19, 18, 17, 16, 15, 14]);
+        assert_eq!(first.next_cursor.as_deref(), Some("page-2"));
+        let next = trade_pages(&cid, 100, None, outcome, first.next_cursor.as_deref(), fetch).await.unwrap();
+        assert_eq!(next.rows.iter().map(|t| t.timestamp).collect::<Vec<_>>(), [10, 9, 8, 7, 6, 5]);
+        assert!(next.next_cursor.is_none());
+    }
+
+    #[tokio::test]
+    async fn trades_paging_stops_on_terminal_or_invalid_cursor() {
+        let cid = format!("0x{}", "ab".repeat(32));
+        for (more, cursor) in [(false, "page-2"), (true, "x&y"), (true, ""), (true, &"x".repeat(513))] {
+            let body = format!(r#"{{"pagination":{{"has_more":{more},"next_cursor":"{cursor}"}}}}"#);
+            let page = trade_pages(&cid, 100, None, None, None, async |_| Ok(serde_json::from_str(&body).unwrap()))
+                .await
+                .unwrap();
+            assert!(page.next_cursor.is_none());
+        }
+        assert!(valid_trade_cursor(&format!("{}-_=", "a".repeat(509))));
+        assert!(!valid_trade_cursor(&"a".repeat(64)));
+    }
 
     #[test]
     fn holders_parse_both_outcomes_from_one_reply() {
@@ -503,7 +651,7 @@ mod live {
         let holders = super::top_holders(cid).await.unwrap();
         assert_eq!(holders.len(), 2, "{holders:?}");
         assert!(holders.iter().all(|o| !o.holders.is_empty() && o.holders.len() <= 10));
-        let trades = super::recent_trades(cid, 100).await.unwrap();
+        let trades = super::recent_trades(cid, 100, None, None, None).await.unwrap().rows;
         assert!(!trades.is_empty() && trades.len() <= 10);
         assert!(trades.iter().all(|t| t.usd() >= rust_decimal::Decimal::from(100)));
     }

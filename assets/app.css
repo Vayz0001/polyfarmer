@@ -532,7 +532,14 @@ details.adv summary:hover { color: var(--fg); }
 }
 
 /* Market page: trades and top holders (below the order book) */
-#trades-panel h2 .faint, #holders-panel h2 .faint { font-weight: 450; font-size: 12px; margin-left: 6px; }
+#trade-filters { display: flex; flex-wrap: wrap; gap: 8px; padding: 8px 14px; }
+.trade-options input { position: absolute; opacity: 0; }
+.trade-options label > span { display: block; padding: 3px 8px; border-radius: 4px; color: var(--muted); font-size: 11px; cursor: pointer; }
+.trade-options label:hover > span, .trade-options input:checked + span { color: var(--fg); }
+.trade-options input:checked + span { background: var(--panel-2); box-shadow: 0 0 0 1px var(--line-2); }
+.trade-options input:focus-visible + span { outline: 2px solid var(--accent); }
+#trades-more td { text-align: center; }
+#trades-body:has(tr[data-usd]) .trades-empty { display: none; }
 .holders-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .holders-col { min-width: 0; }
 .holders-col + .holders-col { border-left: 1px solid var(--line); }
@@ -558,7 +565,6 @@ html[data-collapsed~="trades"] #trades-panel > :not(.panel-head),
 html[data-collapsed~="holders"] #holders-panel > :not(.panel-head),
 html[data-collapsed~="trades"] #trades-panel .panel-head > :not(h2),
 html[data-collapsed~="holders"] #holders-panel .panel-head > :not(h2),
-html[data-collapsed~="trades"] #trades-sub { display: none; }
 html[data-collapsed~="trades"] #trades-panel .panel-head,
 html[data-collapsed~="holders"] #holders-panel .panel-head { border-bottom: 0; }
 html[data-collapsed~="trades"] .collapse-btn[data-key="trades"] svg,

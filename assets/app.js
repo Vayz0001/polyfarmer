@@ -898,6 +898,29 @@
     if (panel && isCollapsed(panel.dataset.key)) { e.preventDefault(); e.target.setAttribute("data-pending", ""); }
   });
 
+  // Keep the loaded rows when changing sort or replacing the Load more row.
+  function sortTrades() {
+    var body = $("#trades-body"), sort = $('#trade-filters input[name="sort"]:checked');
+    if (!body || !sort) return;
+    var rows = $$("tr[data-usd]", body);
+    rows.sort(function (a, b) {
+      return (sort.value === "biggest" && b.dataset.usd.localeCompare(a.dataset.usd)) ||
+        Number(b.dataset.timestamp) - Number(a.dataset.timestamp);
+    });
+    var more = $("#trades-more", body);
+    rows.forEach(function (row) { body.insertBefore(row, more); });
+  }
+  document.addEventListener("change", function (e) {
+    if (e.target.matches('#trade-filters input[name="sort"]')) sortTrades();
+  });
+  document.addEventListener("htmx:afterSwap", function (e) {
+    var id = e.detail.target.id;
+    if (id === "mv-trades" || (id === "trades-more" && e.target === e.target.parentElement.lastElementChild)) sortTrades();
+  });
+  document.addEventListener("htmx:afterRequest", function (e) {
+    if (e.detail.elt.id === "trades-more-button" && (e.detail.failed || !e.detail.xhr.status)) e.detail.elt.textContent = "Retry";
+  });
+
   // ── price chart hover readout ─────────────────────────────────────────────
   // The server embeds each plotted point ("unix,cents") on the SVG; pointer or
   // arrow keys pick the nearest one and show a line, a dot and its price/time.
