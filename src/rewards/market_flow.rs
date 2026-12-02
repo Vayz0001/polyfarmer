@@ -19,10 +19,12 @@ use serde::Deserialize;
 
 const DATA_API: &str = "https://data-api.polymarket.com/v2";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
-/// A page of 10–20 rows is a few KB; anything far bigger is not what we asked for.
+/// A page of a few dozen rows is a few KB; anything far bigger is not what we asked for.
 const MAX_BODY_BYTES: usize = 1 << 20;
 /// Longest display name we show, in characters.
 const NAME_MAX_CHARS: usize = 24;
+/// The NegRiskAdapter sends converted-away No shares here; it is a burn address, not a holder.
+const NO_TOKEN_BURN_ADDRESS: &str = "0xa5ef39c3d3e10d0b270233af41cac69796b12966";
 
 /// Holders shown per outcome.
 pub const HOLDERS_PER_OUTCOME: u32 = 10;
@@ -174,9 +176,12 @@ pub async fn top_holders(condition_id: &str) -> Result<Vec<OutcomeHolders>> {
     if !valid_condition_id(condition_id) {
         return Err(eyre!("not a market id"));
     }
-    let page: Page<RawTokenHolders> =
-        get_json("holders", &[("condition", condition_id.to_string()), ("limit", HOLDERS_PER_OUTCOME.to_string())])
-            .await?;
+    // Leave room for the burn wallet without reducing the displayed count.
+    let page: Page<RawTokenHolders> = get_json(
+        "holders",
+        &[("condition", condition_id.to_string()), ("limit", (HOLDERS_PER_OUTCOME + 1).to_string())],
+    )
+    .await?;
     Ok(holders_from(page))
 }
 
@@ -191,10 +196,16 @@ fn holders_from(page: Page<RawTokenHolders>) -> Vec<OutcomeHolders> {
             .holders
             .into_iter()
             .filter(|h| h.outcome_index as usize == index && h.amount > Decimal::ZERO)
-            .map(|h| Holder {
-                name: display_name(&h.name, &h.pseudonym, h.display_username_public, &h.proxy_wallet),
-                wallet: clean_wallet(&h.proxy_wallet),
-                shares: h.amount,
+            .filter_map(|h| {
+                let wallet = clean_wallet(&h.proxy_wallet);
+                if wallet == NO_TOKEN_BURN_ADDRESS {
+                    return None;
+                }
+                Some(Holder {
+                    name: display_name(&h.name, &h.pseudonym, h.display_username_public, &h.proxy_wallet),
+                    wallet,
+                    shares: h.amount,
+                })
             })
             .collect();
         holders.sort_by_key(|h| std::cmp::Reverse(h.shares));
@@ -374,6 +385,42 @@ mod tests {
         assert_eq!(out[0].holders.len(), 1, "zero balance and the other outcome's row dropped");
         assert_eq!(out[0].holders[0].wallet, "", "bad address is never linked");
         assert_eq!(out[0].holders[0].name, "anonymous");
+    }
+
+    #[test]
+    fn holders_exclude_the_mixed_case_burn_wallet_without_reordering() {
+        let body = r#"{"data":[{"holders":[
+            {"pseudonym":"First","amount":30,"outcome_index":1},
+            {"proxy_wallet":"0xa5Ef39C3d3E10D0b270233aF41cAc69796B12966","amount":2180000,"outcome_index":1},
+            {"pseudonym":"Second","amount":10,"outcome_index":1}
+        ]}]}"#;
+        let out = holders_from(serde_json::from_str(body).unwrap());
+        assert_eq!(out[0].outcome_index, 1);
+        let names: Vec<_> = out[0].holders.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(names, ["First", "Second"]);
+    }
+
+    #[test]
+    fn holders_show_the_ten_largest_real_balances_from_eleven_rows() {
+        for with_burn in [false, true] {
+            let rows: Vec<_> = (1..=11)
+                .rev()
+                .map(|amount| {
+                    let wallet = if with_burn && amount == 11 {
+                        "0xa5ef39c3d3e10d0b270233af41cac69796b12966".to_string()
+                    } else {
+                        format!("0x{amount:040x}")
+                    };
+                    serde_json::json!({"proxy_wallet": wallet, "amount": amount, "outcome_index": 1})
+                })
+                .collect();
+            let page = serde_json::from_value(serde_json::json!({"data": [{"holders": rows}]})).unwrap();
+            let out = holders_from(page);
+            let balances: Vec<_> = out[0].holders.iter().map(|h| h.shares).collect();
+            let largest = if with_burn { 10 } else { 11 };
+            let expected: Vec<_> = ((largest - 9)..=largest).rev().map(Decimal::from).collect();
+            assert_eq!(balances, expected, "with burn wallet: {with_burn}");
+        }
     }
 
     #[test]
