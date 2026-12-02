@@ -9,6 +9,10 @@ anything may change between releases.
 
 ### Added
 
+- **Reward-zone fallback switch on the dashboard.** Start farming and Edit have a "Reward-zone fallback" box, one per
+  market and off by default. When the depth ahead at your distance is too thin, the order may rest at a farther tick
+  that still earns rewards, and comes back when depth recovers. Both sides of a market share the switch; it survives
+  restarts and resets when the market's last leg is removed. Farms and the market page tag those legs "zone".
 - **More from the market page's trades box.** "Load more" adds the next 10 trades. Next to the size filter, Buy / Sell
   and the market's outcomes (for example Yes / No) filter the list, and Newest / Biggest sorts it. Biggest sorts the
   trades already loaded, since Polymarket lists trades newest first only. A page that fails to load keeps the rows
@@ -16,7 +20,7 @@ anything may change between releases.
 - **Reward-zone switches are saved in `zone.json`.** Groundwork for the per-market reward-zone switch: the switches are
   kept in `zone.json` beside `markets.json`. Without the file the zone stays off on every market, as before. A file the
   bot can't read stops startup with a message naming it, and so does a `MARKETS_FILE` or `ALERTS_FILE` setting that
-  points at that same file. Nothing turns a switch on yet; the dashboard switch comes next.
+  points at that same file. Turn it on per market with the "Reward-zone fallback" box in Start farming or Edit.
 - **Farms and Find Markets in the sidebar.** The sidebar's "Markets" is now "Farms", and "Find Markets" has its own entry
   next to it. Market links in Find Markets open in a new tab, so the search results stay where they are.
 - **API ping in the status strip.** Next to the heartbeat, the strip shows how long Polymarket took to answer the bot's
