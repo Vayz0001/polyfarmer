@@ -3,7 +3,23 @@
   {% if let Some(e) = error %}
   <div class="feed-empty">{{ e }}</div>
   {% else %}
-  {{ chart_svg|safe }}
+  {% if chart.is_empty() %}
+  <div class="payout-empty" role="img" aria-label="Daily reward payouts, last 30 days: none yet">No payouts in the last 30 days — each day is paid after midnight UTC</div>
+  {% else %}
+  <div class="payout-chart" role="img" aria-label="Daily reward payouts, last 30 days">
+    {% for day in chart %}
+    <div class="payout-day" title="{{ day.date }} · {{ day.amount }}">
+      <div class="payout-plot">
+        {% if day.scale > 0.0 %}
+        <span class="payout-amount pos">{{ day.amount }}</span>
+        <span class="payout-bar" style="--payout-scale:{{ day.scale }}"></span>
+        {% endif %}
+      </div>
+      <span class="payout-date muted">{{ day.date }}</span>
+    </div>
+    {% endfor %}
+  </div>
+  {% endif %}
   <details class="adv" style="margin-top:12px">
     <summary><svg class="i sm"><use href="#i-chev"/></svg>Show as table ({{ rows.len() }} day{% if rows.len() != 1 %}s{% endif %})</summary>
     <div class="tbl-scroll">

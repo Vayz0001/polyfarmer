@@ -303,6 +303,14 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
 .kpi .s { color: var(--muted); font-size: 11.5px; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 /* Links in KPI sub-lines are underlined, not told apart by colour alone. */
 .kpi .s a { text-decoration: underline; text-underline-offset: 2px; text-decoration-thickness: 1px; }
+#rewards-kpis .kpis { grid-template-columns: repeat(4, minmax(0, 1fr)) minmax(min-content, 1fr); }
+/* Keep the untagged label height even when the rank badge is present. */
+#rewards-kpis .kpi .k { height: 1.5em; white-space: nowrap; }
+#rewards-kpis .kpi .tag { flex: none; }
+/* The rank label and badge can widen the tile; the elidable note cannot. */
+.kpi .rank-sub { display: flex; gap: 4px; contain: inline-size; }
+.rank-sub span { overflow: hidden; text-overflow: ellipsis; }
+.rank-sub a { flex: none; }
 
 /* skeletons */
 .skel { display: inline-block; height: 12px; border-radius: 3px; background: linear-gradient(90deg, var(--panel-2), var(--hover), var(--panel-2)); background-size: 200% 100%; animation: pf-shimmer 1.2s linear infinite; }
@@ -313,7 +321,7 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
    the fragments load (the charts have a fixed height). */
 :is(#kpis, #rewards-kpis) .kpis:has(.skel) .kpi { min-height: 95px; }
 .ov-rewards:has(> .skel-rows) { min-height: 228px; }
-.rw-history:has(> .skel-rows) { min-height: 234px; }
+.rw-history:has(> .skel-rows) { min-height: 261px; }
 @keyframes pf-shimmer { to { background-position: -200% 0; } }
 @keyframes pf-spin { to { transform: rotate(360deg); } }
 
@@ -321,6 +329,18 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
 .bars-svg { width: 100%; height: 120px; display: block; }
 .bars-svg .bar { fill: var(--accent); opacity: .85; }
 .bars-svg .bar:hover { opacity: 1; fill: var(--accent-2); }
+.payout-chart { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); }
+.payout-day { container: payout-day / inline-size; }
+.payout-plot { height: 130px; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; }
+.payout-bar { flex: none; width: 68%; height: max(2px, calc(114px * var(--payout-scale))); border-radius: 2px 2px 0 0; background: var(--accent); opacity: .85; }
+.payout-day:hover .payout-bar { opacity: 1; background: var(--accent-2); }
+.payout-amount, .payout-date { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.payout-amount { font: 600 10px/16px var(--mono); }
+.payout-date { display: block; margin-top: 4px; font-size: 10px; text-align: center; }
+@container payout-day (width < 40px) {
+  .payout-amount, .payout-date { display: none; }
+}
+.payout-empty { min-height: 120px; display: grid; place-items: center; text-align: center; color: var(--faint); font-size: 12px; }
 .chart-svg { width: 100%; height: 170px; display: block; }
 .chart-line { stroke: var(--accent); stroke-width: 1.75; stroke-linejoin: round; stroke-linecap: round; }
 .chart-guide { stroke: var(--line-2); stroke-width: 1; stroke-dasharray: 2 4; }

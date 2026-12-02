@@ -399,11 +399,33 @@ pub struct PayoutRow {
     pub amount_exact: String,
 }
 
-#[derive(Template)]
+struct PayoutDay {
+    date: String,
+    amount: String,
+    scale: f64,
+}
+
+fn payout_chart_days(series: &[(NaiveDate, Decimal)]) -> Vec<PayoutDay> {
+    let Some(first) = series.iter().position(|(_, v)| *v > Decimal::ZERO) else {
+        return Vec::new();
+    };
+    let series = &series[first..];
+    let max = series.iter().map(|(_, v)| v.to_f64().unwrap_or_default()).fold(0.0001_f64, f64::max);
+    series
+        .iter()
+        .map(|(d, v)| PayoutDay {
+            date: d.format("%b %-d").to_string(),
+            amount: money(*v),
+            scale: (v.to_f64().unwrap_or_default() / max).max(0.0),
+        })
+        .collect()
+}
+
+#[derive(Default, Template)]
 #[template(path = "_rewards_history.html")]
 struct HistoryTemplate {
     error: Option<String>,
-    chart_svg: String,
+    chart: Vec<PayoutDay>,
     total_30d: String,
     rows: Vec<PayoutRow>,
 }
@@ -412,19 +434,12 @@ struct HistoryTemplate {
 pub async fn history(State(state): State<WebState>) -> Html<String> {
     let days = match load_payouts(&state).await {
         Ok(d) => d,
-        Err(e) => {
-            return render(&HistoryTemplate {
-                error: Some(e),
-                chart_svg: String::new(),
-                total_30d: String::new(),
-                rows: Vec::new(),
-            })
-        }
+        Err(e) => return render(&HistoryTemplate { error: Some(e), ..HistoryTemplate::default() }),
     };
     let series = history_series(&days, 30);
     render(&HistoryTemplate {
         error: None,
-        chart_svg: rewards_chart_svg(&series),
+        chart: payout_chart_days(&series),
         total_30d: money(sum_last_days(&series, 30)),
         rows: days
             .iter()
@@ -689,6 +704,55 @@ mod tests {
         assert!(svg.contains("<title>Nov 3 · $1.24</title>"), "not truncated to $1.23: {svg}");
         assert!(svg.contains("<title>Nov 3 · $2.13</title>"), "half away from zero: {svg}");
         assert!(svg.contains("<title>Nov 3 · $0.00</title>"), "{svg}");
+    }
+
+    fn payout_history_markup(series: &[(NaiveDate, Decimal)]) -> String {
+        HistoryTemplate {
+            chart: payout_chart_days(series),
+            total_30d: money(sum_last_days(series, 30)),
+            ..HistoryTemplate::default()
+        }
+        .render()
+        .unwrap()
+    }
+
+    #[test]
+    fn payout_history_shows_rounded_amounts_and_dates() {
+        let day = NaiveDate::from_ymd_opt(2026, 11, 29).unwrap();
+        let html = payout_history_markup(&[(day, dec!(68.405)), (day.succ_opt().unwrap(), dec!(1.239))]);
+        assert!(html.contains(">$68.41</"), "amount above the Nov 29 bar is missing or not rounded");
+        assert!(html.contains(">$1.24</"), "amount above the Nov 30 bar is missing or not rounded");
+        assert!(html.contains(">Nov 29</") && html.contains(">Nov 30</"), "missing day labels");
+        assert!(html.contains("title=\"Nov 29 · $68.41\""), "missing hover details");
+    }
+
+    #[test]
+    fn payout_history_trims_only_leading_zero_days() {
+        let nov = |d| NaiveDate::from_ymd_opt(2026, 11, d).unwrap();
+        let zero = Decimal::ZERO;
+        let series = [(nov(26), zero), (nov(27), dec!(2)), (nov(28), zero), (nov(29), dec!(3)), (nov(30), zero)];
+        let html = payout_history_markup(&series);
+        assert!(!html.contains("Nov 26"), "leading zero day still occupies a slot");
+        for day in ["Nov 28", "Nov 30"] {
+            assert!(html.contains(&format!(">{day}</")), "missing zero-day date {day}");
+            assert!(html.contains(&format!("title=\"{day} · $0.00\"")), "missing zero-day tooltip {day}");
+        }
+        assert!(!html.contains(">$0.00</"), "zero days should not have a visible amount");
+    }
+
+    #[test]
+    fn payout_history_keeps_the_empty_state_and_escapes_errors() {
+        let day = NaiveDate::from_ymd_opt(2026, 11, 29).unwrap();
+        for series in [&[][..], &[(day, dec!(0))][..]] {
+            let html = payout_history_markup(series);
+            assert!(html.contains("No payouts in the last 30 days — each day is paid after midnight UTC"));
+            assert!(!html.contains("Nov 29"), "an empty history should have no date labels or bars");
+        }
+
+        let message = r#"<em title="upstream">Unavailable & retrying</em>"#;
+        let html = HistoryTemplate { error: Some(message.into()), ..HistoryTemplate::default() }.render().unwrap();
+        assert!(html.contains("Unavailable"));
+        assert!(!html.contains("<em") && !html.contains("Unavailable & retrying"), "error rendered as raw HTML");
     }
 
     #[test]
