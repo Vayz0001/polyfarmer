@@ -767,9 +767,15 @@ async fn evaluate_all_markets<A: OrderApi>(
     let stuck = placer::claim_stuck_cancels(&mut *state.write().await);
     for (config_id, order_id) in stuck {
         warn!("Cancel of order {} unconfirmed for over 30s — retrying", order_id);
-        let (exec, st, al) = (Arc::clone(executor), Arc::clone(state), Arc::clone(alerter));
+        let (exec, st, al, nudge) = (Arc::clone(executor), Arc::clone(state), Arc::clone(alerter), Arc::clone(nudge));
         tokio::spawn(async move {
-            placer::confirm_stuck_cancel(&*exec, &st, &al, &config_id, &order_id).await;
+            // A freed leg quotes again at once, as after a first cancel that
+            // confirms (runner::cancel). Why it was cancelled isn't kept, so
+            // every freed leg nudges: the nudge only runs this decision pass
+            // early, and it holds a paused, expired or one-sided leg.
+            if placer::retry_stuck_cancel(&*exec, &st, &al, &config_id, &order_id).await == placer::StuckCancel::Freed {
+                nudge.notify_one();
+            }
         });
     }
 
@@ -997,8 +1003,13 @@ mod tests {
 
 #[cfg(test)]
 mod quote_loop_tests {
+    use crate::engine::orderbook::TokenBook;
+    use crate::engine::pairing::Decision;
     use crate::engine::placer::{Bulk, Fate, OrderApi};
-    use crate::engine::test_support::{env, leg, Fake, TOKEN};
+    use crate::engine::quoter::{CancelReason, QuoteAction};
+    use crate::engine::runner;
+    use crate::engine::test_support::{env, leg, Env, Fake, TOKEN};
+    use crate::types::OrderStatus;
     use eyre::Result;
     use rust_decimal::Decimal;
     use rust_decimal_macros::dec;
@@ -1128,6 +1139,112 @@ mod quote_loop_tests {
 
         stop_tx.send(true).unwrap();
         tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
+    }
+
+    /// Whether `nudge` was notified (a stored permit) within 50 ms.
+    async fn nudged(nudge: &Notify) -> bool {
+        tokio::time::timeout(Duration::from_millis(50), nudge.notified()).await.is_ok()
+    }
+
+    /// Restart leg "a"'s cancel clock a minute back, so the next timer pass
+    /// retries it (placer::CANCEL_RETRY_AFTER).
+    async fn stuck_a_minute(e: &Env) {
+        let mut s = e.state.write().await;
+        let Some(OrderStatus::Cancelling { since, .. }) = s.order_status.get_mut("a") else {
+            panic!("a is not cancelling: {:?}", s.order_status.get("a"));
+        };
+        *since = std::time::Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+    }
+
+    /// Leg "a" (2¢ under a 30¢ best bid with $600 ahead, $400 needed: it
+    /// quotes 28¢) has its order 0xold pulled for lost depth, and that first
+    /// cancel errors: no nudge, the leg is held Cancelling, stuck for a minute.
+    /// `retry` is Polymarket's answer to the timer's retry (`None`: gone).
+    async fn a_cancel_left_unconfirmed(retry: Option<std::result::Result<bool, String>>) -> (Env, Arc<Fake>) {
+        let mut a = leg("a", dec!(0.01));
+        (a.distance, a.min_depth_between) = (dec!(0.02), dec!(400));
+        let e = env(vec![a]);
+        let mut book = TokenBook { best_bid: Some(dec!(0.30)), best_ask: Some(dec!(0.31)), ..Default::default() };
+        book.bids.insert(dec!(0.30), dec!(2000));
+        let mut s = e.state.write().await;
+        s.books.insert(TOKEN.into(), book);
+        s.order_status.insert("a".into(), OrderStatus::Live { order_id: "0xold".into(), price: dec!(0.28) });
+        drop(s);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        api.verify.lock().unwrap().push_back(Err("Internal: error sending request".into()));
+        api.verify.lock().unwrap().extend(retry);
+        let pull = Decision {
+            config_id: "a".into(),
+            action: QuoteAction::Cancel { order_id: "0xold".into(), reason: CancelReason::DepthDropped },
+            token_id: TOKEN.into(),
+            tick_size: dec!(0.01),
+        };
+        let nudge = Arc::new(Notify::new());
+        runner::execute(vec![pull], &api, &e.state, &e.alerter, &nudge).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!nudged(&nudge).await, "an unconfirmed cancel frees nothing, so nudges nothing");
+        stuck_a_minute(&e).await;
+        (e, api)
+    }
+
+    /// The timer's retry confirms the order gone and frees the leg: the engine
+    /// is nudged, as after a first cancel that confirms, so the leg quotes
+    /// again at once. Before, it sat with no order until the next book update
+    /// or the next 30 s tick.
+    #[tokio::test(start_paused = true)]
+    async fn a_cancel_confirmed_on_its_retry_quotes_again_at_once() {
+        let (e, api) = a_cancel_left_unconfirmed(None).await;
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let task = tokio::spawn(super::quote_loop(
+            Arc::clone(&e.state),
+            Arc::clone(&api),
+            Arc::clone(&e.alerter),
+            Arc::new(Notify::new()),
+            stop_rx,
+        ));
+        tokio::time::sleep(Duration::from_secs(1)).await; // the first tick retries the cancel
+        assert_eq!(*api.cancelled.lock().unwrap(), vec!["0xold".to_string(); 2], "pulled, then retried");
+        assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.28)], "quoted again within a second");
+
+        stop_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
+    }
+
+    /// Unchanged: a retry that finds the order filled pauses the leg; no
+    /// nudge and nothing placed.
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_that_finds_the_order_filled_pauses_the_leg_without_a_nudge() {
+        let (e, api) = a_cancel_left_unconfirmed(None).await;
+        api.fill("0xold");
+        let nudge = Arc::new(Notify::new());
+        super::evaluate_all_markets(&e.state, &api, &e.alerter, &nudge).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!nudged(&nudge).await, "no nudge");
+        assert!(e.state.read().await.configs[0].paused, "paused for the fill");
+        assert!(api.placed.lock().unwrap().is_empty(), "nothing placed");
+    }
+
+    /// Unchanged: a retry that finds the order still open keeps the leg
+    /// Cancelling, with no nudge and nothing placed; the next retry that
+    /// confirms it gone frees the leg and nudges.
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_that_finds_the_order_open_holds_the_leg_without_a_nudge() {
+        let (e, api) = a_cancel_left_unconfirmed(Some(Ok(false))).await;
+        let nudge = Arc::new(Notify::new());
+        super::evaluate_all_markets(&e.state, &api, &e.alerter, &nudge).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!nudged(&nudge).await, "no nudge");
+        let held = matches!(e.state.read().await.order_status.get("a"),
+            Some(OrderStatus::Cancelling { order_id, .. }) if order_id == "0xold");
+        assert!(held, "still cancelling 0xold");
+        assert!(api.placed.lock().unwrap().is_empty(), "nothing placed");
+
+        stuck_a_minute(&e).await;
+        super::evaluate_all_markets(&e.state, &api, &e.alerter, &nudge).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(api.cancelled.lock().unwrap().len(), 3, "retried again");
+        assert!(nudged(&nudge).await, "freed on the later retry, and nudged");
+        assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
     }
 }
 

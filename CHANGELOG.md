@@ -9,6 +9,10 @@ anything may change between releases.
 
 ### Added
 
+- **API ping in the status strip.** Next to the heartbeat, the strip shows how long Polymarket took to answer the bot's
+  last heartbeat, with a green / amber / red dot (under 100 ms / up to 300 ms / over 300 ms). It shows "—" until a
+  heartbeat is answered, and again once the last answer is 10 seconds old or the heartbeat is paused. Measuring it adds
+  no new call to Polymarket and no extra wait on the bot's state.
 - **Copy for Web or Discord.** A small menu next to each "Copy Polymarket link" button (market page and Markets rows)
   offers a globe (Web: the link) and the Discord logo (Discord: a farming summary). The Discord text has the market
   title, rewards earned today, one line per leg (side, price or status, size, depth and volatility filters, expiry) and
@@ -22,6 +26,15 @@ anything may change between releases.
 
 ### Fixed
 
+- **A cancel confirmed only on its retry no longer delays the next order by up to 30 seconds.** When a cancel's first
+  answer is unclear, the bot retries it on its 30-second timer. When that retry confirmed the order gone, the leg
+  waited for the next book update or timer tick before quoting again. It now quotes again at once.
+- **What a fill leaves of a cancelled order no longer counts as other people's depth.** After a partial fill the bot
+  cancels the rest of the order, but for a moment the market feed can still show those leftover shares at the order's
+  price. The bot could count them as someone else's bid and place on that outcome one tick below them, with nothing
+  really in front of it. A cancelled order now counts as yours until its price level leaves the book, for 10 seconds at
+  most. While other people bid at the same price, the bot may wait up to those 10 seconds (on a quiet book, until its
+  next check) before placing on that outcome.
 - **Prices show the way Polymarket shows them, never cut short.** Prices were cut to one decimal, so on markets that
   move in 0.01¢ steps different book levels all read the same (4.55¢, 4.56¢ and 4.59¢ all showed "4.5¢"), and 1¢
   markets showed a useless ".0". Prices now use the market's own steps ("61¢", "45.4¢", "4.55¢"), rounded, and a

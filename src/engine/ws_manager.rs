@@ -158,6 +158,10 @@ pub struct AppState {
     pub last_ws_msg: Option<std::time::Instant>,
     /// When the last successful heartbeat completed (display only).
     pub last_heartbeat_ok: Option<std::time::Instant>,
+    /// The last answered heartbeat's round trip, send to answer; `None` until
+    /// one is answered. A failure leaves it as it was (display only: the
+    /// status strip hides it once `last_heartbeat_ok` is late).
+    pub api_ping: Option<Duration>,
     /// Two-sided rule (`engine::pairing`): since when a live leg has been
     /// without a live order on the other outcome.
     pub pair_alone_since: HashMap<String, crate::engine::pairing::AloneClock>,
@@ -242,6 +246,7 @@ impl AppState {
             ws_connected: false,
             last_ws_msg: None,
             last_heartbeat_ok: None,
+            api_ping: None,
             pair_alone_since: HashMap::new(),
             pair_pulls: HashMap::new(),
             pair_retry_at: HashMap::new(),
