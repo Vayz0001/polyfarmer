@@ -17,6 +17,9 @@ anything may change between releases.
 
 ### Fixed
 
+- **A cancel confirmed only on its retry no longer delays the next order by up to 30 seconds.** When a cancel's first
+  answer is unclear, the bot retries it on its 30-second timer. When that retry confirmed the order gone, the leg
+  waited for the next book update or timer tick before quoting again. It now quotes again at once.
 - **What a fill leaves of a cancelled order no longer counts as other people's depth.** After a partial fill the bot
   cancels the rest of the order, but for a moment the market feed can still show those leftover shares at the order's
   price. The bot could count them as someone else's bid and place on that outcome one tick below them, with nothing
