@@ -9,6 +9,10 @@ anything may change between releases.
 
 ### Added
 
+- **More from the market page's trades box.** "Load more" adds the next 10 trades. Next to the size filter, Buy / Sell
+  and the market's outcomes (for example Yes / No) filter the list, and Newest / Biggest sorts it. Biggest sorts the
+  trades already loaded, since Polymarket lists trades newest first only. A page that fails to load keeps the rows
+  already shown and offers a retry.
 - **Reward-zone switches are saved in `zone.json`.** Groundwork for the per-market reward-zone switch: the switches are
   kept in `zone.json` beside `markets.json`. Without the file the zone stays off on every market, as before. A file the
   bot can't read stops startup with a message naming it, and so does a `MARKETS_FILE` or `ALERTS_FILE` setting that
