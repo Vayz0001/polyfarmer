@@ -23,7 +23,6 @@
 //! neither acts nor forgets: a price flickering across 90¢ can't keep resetting
 //! it. Pure decision logic: no I/O.
 
-use crate::engine::executor::Executor;
 use crate::engine::orderbook::TokenBook;
 use crate::engine::quoter::{self, CancelReason, DeactivateReason, QuoteAction, ZoneInput};
 use crate::engine::ws_manager::{AppState, PlacedOrder};
@@ -306,12 +305,11 @@ fn gone_from_book(books: &HashMap<String, TokenBook>, o: &PlacedOrder) -> bool {
 }
 
 /// The other outcome's book, `token`, still shows `o` as the ask it makes
-/// there: at 1 - its price, at least as many shares as the order had. No book
-/// shows nothing: no zone is worked out from it.
+/// there: asks at 1 - its price, however few (as in [`gone_from_book`]: what
+/// a fill left of it, or other people's). No book shows nothing: no zone is
+/// worked out from it.
 fn mirror_shown(books: &HashMap<String, TokenBook>, token: &str, o: &PlacedOrder) -> bool {
-    let Some(book) = books.get(token) else { return false };
-    let Ok(shares) = Executor::shares_from_usd(o.usd, o.price) else { return false };
-    book.asks.get(&(Decimal::ONE - o.price)).is_some_and(|level| *level >= shares)
+    books.get(token).is_some_and(|book| book.asks.contains_key(&(Decimal::ONE - o.price)))
 }
 
 /// The legs farming the other outcome of `c`'s market.
