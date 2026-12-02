@@ -203,4 +203,18 @@ mod tests {
         assert_eq!(pct(dec!(-26.3)), "-26.3%");
         assert_eq!(pct(dec!(0)), "+0.0%");
     }
+
+    #[test]
+    fn a_tiny_loss_keeps_its_minus_sign() {
+        let pct = |v: Decimal| {
+            let mut p = position("10");
+            p.percent_pnl = v;
+            position_row(&p, &[]).pnl_pct
+        };
+        assert_eq!(pct(dec!(-0.04)), "-0.0%", "a loss never shows a plus sign");
+        assert_eq!(pct(dec!(-0.05)), "-0.1%");
+        assert_eq!(pct(dec!(0)), "+0.0%");
+        assert_eq!(pct(dec!(0.04)), "+0.0%");
+        assert_eq!(pct(dec!(-26.39)), "-26.4%");
+    }
 }
