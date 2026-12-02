@@ -6,13 +6,18 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 
 use chrono::Utc;
 use eyre::Result;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use tokio::sync::RwLock;
+use tracing::level_filters::LevelFilter;
+use tracing::subscriber::Interest;
+use tracing::Metadata;
+use tracing_subscriber::layer::{Context, SubscriberExt as _};
+use tracing_subscriber::{Layer, Registry};
 
 use crate::engine::alerts::Alerter;
 use crate::engine::placer::{aligned, Bulk, Fate, OrderApi};
@@ -401,6 +406,23 @@ pub(crate) async fn read_terms_of(cache: &ZoneCache, cids: &[&str], terms: Rewar
     cache.refresh(&Program(terms), cids).await;
 }
 
+struct SilentFallback;
+
+impl Layer<Registry> for SilentFallback {
+    fn register_callsite(&self, _: &'static Metadata<'static>) -> Interest {
+        // An unscoped thread must not cache `never` for a scoped subscriber.
+        Interest::sometimes()
+    }
+
+    fn enabled(&self, _: &Metadata<'_>, _: Context<'_, Registry>) -> bool {
+        false
+    }
+
+    fn max_level_hint(&self) -> Option<LevelFilter> {
+        Some(LevelFilter::OFF)
+    }
+}
+
 /// Collects what a logger writes.
 #[derive(Clone, Default)]
 pub(crate) struct Captured(pub(crate) Arc<Mutex<Vec<u8>>>);
@@ -418,6 +440,11 @@ impl std::io::Write for Captured {
 impl Captured {
     /// A logger writing here, until the guard is dropped (this thread only).
     pub(crate) fn install(&self) -> tracing::subscriber::DefaultGuard {
+        static FALLBACK: Once = Once::new();
+        FALLBACK.call_once(|| {
+            tracing::subscriber::set_global_default(tracing_subscriber::registry().with(SilentFallback)).unwrap();
+        });
+
         let writer = self.clone();
         tracing::subscriber::set_default(
             tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish(),
@@ -453,8 +480,28 @@ mod tests {
     use rust_decimal_macros::dec;
     use tokio::sync::Notify;
 
-    use super::{Fake, TOKEN};
+    use super::{Captured, Fake, TOKEN};
     use crate::engine::placer::{Fate, OrderApi};
+
+    #[test]
+    fn captures_a_callsite_first_used_on_another_thread() {
+        fn say(message: &str) {
+            tracing::info!("{message}");
+            tracing::debug!("debug should be filtered");
+        }
+
+        let log = Captured::default();
+        {
+            let _logger = log.install();
+            std::thread::spawn(|| say("outside capture")).join().unwrap();
+            say("inside capture");
+        }
+        say("after capture");
+
+        let logged = log.text();
+        assert_eq!(logged.lines().count(), 1, "{logged}");
+        assert!(logged.contains("inside capture"), "{logged}");
+    }
 
     fn ids(v: &[&str]) -> Vec<String> {
         v.iter().map(|&s| s.to_string()).collect()
