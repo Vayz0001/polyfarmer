@@ -3648,7 +3648,7 @@ async fn a_markets_row_can_copy_for_discord() {
     let discord = format!(
         "```https://polymarket.com/event/test-event/test-market```\n\
          **`$100.00` Yes** _paused_\n\
-         Depth **`$500.00`** · **`vol off`** · expires &#60;t:{}:R&#62;",
+         &#62; Depth **`$500.00`** · **`vol off`** · expires &#60;t:{}:R&#62;",
         ts.unwrap_or_default()
     );
     assert!(table.contains(&format!(r#"aria-label="Copy Polymarket link" data-copy-discord="{discord}""#)), "{table}");
