@@ -94,6 +94,17 @@ pub(super) fn money(v: Decimal) -> String {
     format!("${:.2}", v.round_dp_with_strategy(2, rust_decimal::RoundingStrategy::MidpointAwayFromZero))
 }
 
+/// USD to the cent with thousands separators, rounded half away from zero and
+/// never compacted: "$4,512.37". For the wallet balance, where "$4.5k" would
+/// hide what is actually spendable.
+pub(super) fn usd_exact(v: Decimal) -> String {
+    let amount = market_data::fmt_shares(v);
+    match amount.strip_prefix('-') {
+        Some(abs) => format!("-${abs}"),
+        None => format!("${amount}"),
+    }
+}
+
 /// A market's daily liquidity rewards for display: "$1,905", "<$1", or "" when
 /// there are none. Whole dollars, rounded half away from zero.
 pub(super) fn daily_rewards(v: Decimal) -> String {
@@ -840,7 +851,7 @@ pub async fn overview_kpis(State(state): State<WebState>) -> Html<String> {
 
     render(&KpisTemplate {
         running: executor.is_some(),
-        balance: balance.map(usd),
+        balance: balance.map(usd_exact),
         in_orders: usd(in_orders),
         bids,
         cancelling,
@@ -1544,6 +1555,18 @@ mod tests {
         assert_eq!(daily_rewards(dec!(1904.6)), "$1,905");
         assert_eq!(daily_rewards(dec!(60000)), "$60,000");
         assert_eq!(daily_rewards(dec!(1234567)), "$1,234,567");
+    }
+
+    #[test]
+    fn usd_exact_is_to_the_cent_with_separators() {
+        assert_eq!(usd_exact(dec!(4512.37)), "$4,512.37");
+        assert_eq!(usd_exact(dec!(2.675)), "$2.68", "half away from zero, not truncated");
+        assert_eq!(usd_exact(dec!(999.995)), "$1,000.00");
+        assert_eq!(usd_exact(dec!(1234567.891)), "$1,234,567.89");
+        assert_eq!(usd_exact(dec!(0)), "$0.00");
+        assert_eq!(usd_exact(dec!(0.004)), "$0.00");
+        assert_eq!(usd_exact(dec!(-1234.5)), "-$1,234.50");
+        assert_eq!(usd_exact(dec!(-0.004)), "$0.00", "no negative zero");
     }
 
     #[test]
