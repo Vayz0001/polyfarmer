@@ -45,6 +45,11 @@ anything may change between releases.
   wallet key is never pasted or sent. Settings has no search box. Market pages and Markets rows get a "Copy
   Polymarket link" button, and the Alerts bell is now an icon.
 
+### Changed
+
+- **Exact balance.** The top bar's Balance and Overview's "Available balance" show the amount to the cent with
+  thousands separators, and cents only when there are some: "$1,000", "$1,325.35", not "$1.3k".
+
 ### Fixed
 
 - **The dashboard stays steady while it refreshes.**
@@ -59,6 +64,13 @@ anything may change between releases.
 - **Farms and Overview tables hold still.** Columns have fixed widths, so a status pill or a score changing no longer
   shifts the row, and Farms fits a 1280px screen without scrolling sideways. On Farms the reason a leg is waiting moved
   from a line under the status into the status pill's tooltip; the market page card still shows it.
+- **Farms rows stay two lines tall again.** The fixed-width Farms table left the Distance column too narrow, so a
+  leg with its ± and zone tags grew to four lines, and the market name stopped at a set width next to an empty gap. The
+  name now fills its column, and Status, Side, Size, Distance and Depth ahead fit their longest values (a "Cancelling"
+  pill, a team name, ~250000 shares, ±12.345¢ with zone) within two lines. A long outcome name is cut with "…" and
+  shown in full on hover. Overview "Your book" gets the same Status and Side fixes.
+- **The top bar shows the balance at 1280px.** On a 1280px screen the status strip cut off Balance (and sometimes
+  Markets). The search box now gives way first, so every status item stays in view, even while the feed reconnects.
 - **Buttons win over a refresh.** Pause, Resume, Remove and "pause both" cancel a table refresh that is still on its
   way, refreshes wait until the action's answer is in, and two quick actions no longer cancel each other.
 - **Dependency check passes again.** `pin-project-lite` (pulled in by axum, tokio and alloy) yanked every release up to
