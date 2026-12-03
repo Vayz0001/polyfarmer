@@ -47,6 +47,13 @@ anything may change between releases.
 
 ### Fixed
 
+- **The dashboard stays steady while it refreshes.**
+  - A click on a bid in the live order book is no longer lost when the book updates mid-click: updates wait until the
+    mouse or finger is released, and rows change in place.
+  - Help tooltips stay open while you read them.
+  - A refresh that brings nothing new leaves the panel alone, so hover and selection survive.
+  - Switching Yes/No dims the old book and chart until the new outcome's data arrives.
+  - Hidden tabs stop polling and catch up once when you come back.
 - **Dependency check passes again.** `pin-project-lite` (pulled in by axum, tokio and alloy) yanked every release up to
   0.2.18 for a macro bug that accepted code breaking the pin drop guarantee. The lockfile moves to the fixed 0.2.19.
   It is younger than the 7-day minimum, so this is a one-off exception the owner approved after a source review.
