@@ -439,6 +439,28 @@ body:has(#pf-drawer.open) .toasts { right: 436px; }
 .modal-card p { color: var(--fg-2); line-height: 1.5; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
 
+/* Share card: the preview scales down with the viewport (16:9 kept). */
+.share-dlg { width: min(960px, calc(100vw - 24px)); max-width: none; max-height: calc(100vh - 24px); margin: auto; padding: 0; border: 0; border-radius: 10px; background: var(--panel); color: var(--fg); box-shadow: var(--pop); }
+.share-dlg::backdrop { background: rgba(4, 6, 9, .6); backdrop-filter: blur(2px); }
+.share-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 8px 8px 16px; border-bottom: 1px solid var(--line); }
+.share-head h2 { font-size: 13px; font-weight: 600; }
+.share-stage { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 10px; padding: 14px 10px; }
+.share-img { display: block; width: 100%; height: auto; aspect-ratio: 16 / 9; border-radius: 6px; background: var(--panel-2); }
+.share-foot { display: flex; align-items: center; gap: 14px; padding: 0 16px 14px; }
+.share-dots { display: flex; }
+.share-dot { display: grid; place-items: center; width: 20px; height: 20px; padding: 0; border: 0; background: none; cursor: pointer; }
+.share-dot::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--line-2); }
+.share-dot[aria-current="true"]::before { background: var(--accent); }
+.share-dot:focus-visible { outline: 2px solid var(--accent-line); outline-offset: -2px; border-radius: 50%; }
+.share-note { flex: 1; min-width: 0; color: var(--muted); font-size: 12px; }
+.share-note.ok { color: var(--bid); }
+.share-note.err { color: var(--ask); }
+@media (max-width: 640px) {
+  .share-stage { gap: 4px; padding: 10px 4px; }
+  .share-foot { flex-wrap: wrap; gap: 8px; padding: 0 10px 10px; }
+  .share-note { order: 3; flex-basis: 100%; }
+}
+
 .drawer-scrim { position: fixed; inset: 0; z-index: 1050; background: rgba(4, 6, 9, .5); }
 /* Closed: off-screen AND hidden once the slide-out ends (its shadow used to
    show along the right edge, and its fields stayed reachable with Tab). */

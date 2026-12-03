@@ -1242,6 +1242,88 @@
     }, true);
   }
 
+  // ── rewards share card ──────────────────────────────────────────────────
+  // One dialog for every Share button (found by the click router, as htmx may
+  // re-render them). The server draws each style as a self-contained SVG;
+  // Copy image draws that SVG at 2x on a canvas and copies it as a PNG. It
+  // always opens on the first style: nothing is remembered.
+  var SHARE_STYLES = ["poster", "harvest", "report"];
+  var SHARE_NAMES = ["Poster", "Harvest", "Report"];
+  var SHARE_FAILED = "Couldn't copy here. Right-click the preview to copy or save it.";
+  var share = { at: 0, stamp: 0, noteTimer: 0, opener: null };
+  function shareUrl() { return "/rewards/share/" + SHARE_STYLES[share.at] + ".svg?t=" + share.stamp; }
+  function shareNote(text, tone) {
+    var note = $("#pf-share-note");
+    clearTimeout(share.noteTimer);
+    note.textContent = text; note.className = "share-note" + (tone ? " " + tone : "");
+    if (tone === "ok") share.noteTimer = setTimeout(function () { shareNote(""); }, 2000);
+  }
+  function shareShow() {
+    var img = $("#pf-share-img");
+    img.style.visibility = "";   // the page hides images that failed once
+    img.alt = "Rewards card, " + SHARE_NAMES[share.at] + " style";
+    img.src = shareUrl();
+    $$("#pf-share .share-dot").forEach(function (d, i) { d.setAttribute("aria-current", String(i === share.at)); });
+    shareNote("");
+  }
+  function shareStep(by) { share.at = (share.at + by + SHARE_STYLES.length) % SHARE_STYLES.length; shareShow(); }
+  function shareOpen(opener) {
+    var d = $("#pf-share"); if (!d || d.open) return;
+    share.at = 0; share.stamp = Date.now();   // fresh numbers on every open
+    share.opener = opener;
+    shareShow();
+    d.showModal();
+    $("#pf-share-copy").focus();
+  }
+  // The card as a 2400x1350 PNG. Same origin, so the canvas isn't tainted.
+  function shareImage(url) {
+    return new Promise(function (resolve, reject) {
+      var img = new Image();
+      img.onload = function () {
+        var c = document.createElement("canvas");
+        c.width = 2400; c.height = 1350;
+        c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+        c.toBlob(function (b) { if (b) resolve(b); else reject(new Error("no image")); }, "image/png");
+      };
+      img.onerror = function () { reject(new Error("the card didn't load")); };
+      img.src = url;
+    });
+  }
+  function shareCopy() {
+    var btn = $("#pf-share-copy");
+    if (!navigator.clipboard || !navigator.clipboard.write || typeof ClipboardItem === "undefined") { shareNote(SHARE_FAILED, "err"); return; }
+    btn.disabled = true;
+    var done = function () { btn.disabled = false; btn.focus(); };
+    try {
+      // The PNG goes in as a promise, inside the click: Safari refuses a
+      // clipboard write that starts after the click has been handled.
+      navigator.clipboard.write([new ClipboardItem({ "image/png": shareImage(shareUrl()) })]).then(function () {
+        shareNote("Copied", "ok"); done();
+      }, function () { shareNote(SHARE_FAILED, "err"); done(); });
+    } catch (err) { shareNote(SHARE_FAILED, "err"); done(); }
+  }
+  function initShare() {
+    var d = $("#pf-share"); if (!d) return;
+    $("#pf-share-img").addEventListener("error", function () { shareNote("Couldn't load the card. Try again in a moment.", "err"); });
+    $("#pf-share-copy").addEventListener("click", shareCopy);
+    d.addEventListener("click", function (e) {
+      if (e.target === d) { d.close(); return; }   // the backdrop
+      var t = e.target.closest("[data-share-step], [data-share-style], [data-share-close]"); if (!t) return;
+      if (t.hasAttribute("data-share-close")) d.close();
+      else if (t.hasAttribute("data-share-step")) shareStep(parseInt(t.getAttribute("data-share-step"), 10));
+      else { share.at = parseInt(t.getAttribute("data-share-style"), 10); shareShow(); }
+    });
+    d.addEventListener("keydown", function (e) {
+      if (e.key === "ArrowLeft" || e.key === "ArrowRight") { e.preventDefault(); shareStep(e.key === "ArrowLeft" ? -1 : 1); }
+    });
+    d.addEventListener("close", function () {
+      clearTimeout(share.noteTimer);
+      $("#pf-share-img").removeAttribute("src");
+      // Back to the Share button that opened it, if a refresh hasn't replaced it.
+      if (share.opener && share.opener.isConnected) share.opener.focus();
+      share.opener = null;
+    });
+  }
 
   // ── click router (data-action) ──────────────────────────────────────────
   document.addEventListener("click", function (e) {
@@ -1252,6 +1334,7 @@
       case "pref-theme": setTheme(el.dataset.value); break;
       case "pref-toasts": setPref("pf-toasts", el.dataset.value); syncPrefSegs(); break;
       case "drawer-close": drawerClose(); break;
+      case "share": shareOpen(el); break;
       case "reveal": {
         var k = $("#private_key"), show = k.type === "password";
         k.type = show ? "text" : "password"; el.setAttribute("aria-pressed", show); el.setAttribute("aria-label", show ? "Hide private key" : "Show private key");
@@ -1471,8 +1554,8 @@
     });
     document.addEventListener("keydown", function (e) {
       if (e.key !== "/" || e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return;
-      var modal = $("#pf-modal");
-      if ((modal && !modal.hidden) || drawerIsOpen()) return;
+      var modal = $("#pf-modal"), shareDlg = $("#pf-share");
+      if ((modal && !modal.hidden) || drawerIsOpen() || (shareDlg && shareDlg.open)) return;
       var t = e.target;
       if (t.closest && t.closest("input, textarea, select, [contenteditable]:not([contenteditable=false])")) return;
       e.preventDefault();
@@ -1619,6 +1702,7 @@
     initTips();
     initModal();
     initDrawer();
+    initShare();
     initWindow();
     mvInit();
     initStreams();

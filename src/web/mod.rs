@@ -20,6 +20,7 @@ mod router;
 pub mod security;
 pub mod session_store;
 mod setup;
+mod share_card;
 mod shell;
 mod state;
 

@@ -1,0 +1,1153 @@
+//! Rewards share card: what the bot earned as an image to paste into Discord
+//! or X, like an exchange's PnL card, in three styles.
+//!
+//! Each style is a self-contained SVG drawn here: the font is inlined as a data
+//! URL and nothing else is referenced, and there is no `foreignObject` (it
+//! taints a canvas in some browsers). The browser shows it in an `<img>` and
+//! draws the same URL onto a canvas to copy it as a PNG (`assets/app.js`).
+//! Text is fitted here, from the length of what it says, so a long amount
+//! shrinks instead of being clipped.
+
+use std::fmt;
+use std::sync::LazyLock;
+
+use askama::Template;
+use axum::extract::{Path, State};
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
+use chrono::{DateTime, NaiveDate, Utc};
+use rust_decimal::prelude::ToPrimitive;
+use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
+
+use crate::rewards::lp_rank::LpRank;
+use crate::rewards::market_data::fmt_shares;
+use crate::rewards::portfolio::DailyPayout;
+
+use super::dashboard::{resting_bids, usd_exact, RestingBids};
+use super::rewards::{
+    cached_rank, history_series, load_payouts, share_percent, sum_last_days, thousands, today_entries_cached,
+    total_earned, yesterday_amount,
+};
+use super::shell::render_failed;
+use super::state::WebState;
+
+/// Geist, the dashboard's own font, as base64 for the cards' `@font-face`.
+static FONT: LazyLock<String> = LazyLock::new(|| base64(include_bytes!("../../assets/fonts/Geist.woff2")));
+
+/// The app's logo mark: the shapes inside `assets/favicon.svg`, drawn on a
+/// 64x64 grid.
+static LOGO: LazyLock<&'static str> = LazyLock::new(|| {
+    let favicon = include_str!("../../assets/favicon.svg");
+    favicon.split_once('>').and_then(|(_, body)| body.rsplit_once("</svg>")).map_or("", |(shapes, _)| shapes.trim())
+});
+
+/// What the card is unsure of shows as this, never as $0.00.
+const UNKNOWN: &str = "—";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Style {
+    Poster,
+    Harvest,
+    Report,
+}
+
+impl Style {
+    fn from_file(file: &str) -> Option<Style> {
+        match file {
+            "poster.svg" => Some(Style::Poster),
+            "harvest.svg" => Some(Style::Harvest),
+            "report.svg" => Some(Style::Report),
+            _ => None,
+        }
+    }
+}
+
+/// GET /rewards/share/{style}.svg: the card in that style.
+pub async fn card(State(state): State<WebState>, Path(file): Path<String>) -> Response {
+    let Some(style) = Style::from_file(&file) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let card = Card::new(&card_data(&state).await);
+    match render_svg(style, &card) {
+        Ok(svg) => {
+            ([(header::CONTENT_TYPE, "image/svg+xml"), (header::CACHE_CONTROL, "no-store")], svg).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, render_failed(&e)).into_response(),
+    }
+}
+
+// ── Data ─────────────────────────────────────────────────────────────────────
+
+/// Paid rewards, counted as the Rewards page counts them.
+struct Paid {
+    yesterday: Decimal,
+    last_7: Decimal,
+    last_30: Decimal,
+    /// The last 30 UTC days, oldest first, ending yesterday.
+    days: Vec<(NaiveDate, Decimal)>,
+}
+
+impl Paid {
+    fn from_payouts(payouts: &[DailyPayout]) -> Self {
+        let days = history_series(payouts, 30);
+        Paid {
+            yesterday: yesterday_amount(payouts),
+            last_7: sum_last_days(&days, 7),
+            last_30: sum_last_days(&days, 30),
+            days,
+        }
+    }
+}
+
+/// Everything a card shows. `None` means unknown, never zero.
+struct CardData {
+    /// Today so far, as the Overview's "Rewards today".
+    today: Option<Decimal>,
+    paid: Option<Paid>,
+    rank: Option<LpRank>,
+    resting: RestingBids,
+    now: DateTime<Utc>,
+}
+
+/// Only cached numbers or the cached payouts: the slow calls refresh in the
+/// background, as on the Overview.
+async fn card_data(state: &WebState) -> CardData {
+    let (today, payouts) = tokio::join!(today_entries_cached(state), load_payouts(state));
+    let resting = resting_bids(&*state.engine.read().await);
+    CardData {
+        today: today.map(|entries| total_earned(&entries)),
+        paid: payouts.ok().map(|p| Paid::from_payouts(&p)),
+        rank: state.wallet_address().and_then(|user| cached_rank(state, &user)),
+        resting,
+        now: Utc::now(),
+    }
+}
+
+// ── What every style shows ───────────────────────────────────────────────────
+
+struct RankLine {
+    /// "1,284", without the "#".
+    number: String,
+    tier: Option<String>,
+    /// "of 171,709 LPs".
+    of: String,
+}
+
+/// A card's words and numbers, formatted once for all three styles.
+struct Card {
+    /// Today's amount without its "$" ("1,284.90"), or [`UNKNOWN`].
+    hero: String,
+    hero_known: bool,
+    yesterday: String,
+    last_7: String,
+    last_30: String,
+    /// One bar a day, oldest first, today last, each 0 to 1 of the highest.
+    /// Empty when the payouts are unknown.
+    bars: Vec<f64>,
+    /// The highest of `bars` in dollars (for chart guides).
+    bar_max: f64,
+    /// The first bar's day: "Nov 3".
+    first_day: String,
+    /// `None` when not ranked, or the rank isn't known.
+    rank: Option<RankLine>,
+    capital: String,
+    /// "24 bids".
+    bids: String,
+    /// "14 markets".
+    markets: String,
+    /// The 7-day average a day on the capital resting: "0.23%".
+    daily_yield: Option<String>,
+    /// "Dec 3, 2026".
+    date: String,
+    /// "08:20 UTC".
+    time: String,
+}
+
+/// Dollars with thousands separators and cents: "$1,284.90".
+fn dollars(v: Decimal) -> String {
+    format!("${}", fmt_shares(v))
+}
+
+fn count(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+impl Card {
+    fn new(d: &CardData) -> Self {
+        let paid_or_unknown = |f: fn(&Paid) -> Decimal| d.paid.as_ref().map_or(UNKNOWN.to_string(), |p| dollars(f(p)));
+        let (bars, bar_max) = match &d.paid {
+            Some(p) => {
+                let today = d.today.unwrap_or_default();
+                let days: Vec<f64> =
+                    p.days.iter().map(|(_, v)| *v).chain([today]).map(|v| v.to_f64().unwrap_or(0.0).max(0.0)).collect();
+                let max = days.iter().copied().fold(0.0, f64::max);
+                (days.iter().map(|v| if max > 0.0 { v / max } else { 0.0 }).collect(), max)
+            }
+            None => (Vec::new(), 0.0),
+        };
+        let first_day = d.paid.as_ref().and_then(|p| p.days.first()).map(|(day, _)| day.format("%b %-d").to_string());
+        let rank = match d.rank.as_ref() {
+            Some(r @ (LpRank::Ranked { rank, total } | LpRank::Outdated { rank, total })) => {
+                Some(RankLine { number: thousands(*rank), tier: r.tier(), of: format!("of {} LPs", thousands(*total)) })
+            }
+            Some(LpRank::NotRanked { .. } | LpRank::Unavailable) | None => None,
+        };
+        let capital = d.resting.usd;
+        let daily_yield = match &d.paid {
+            Some(p) if capital > Decimal::ZERO => {
+                (p.last_7 / dec!(7)).checked_div(capital).and_then(|y| y.checked_mul(dec!(100))).map(share_percent)
+            }
+            _ => None,
+        };
+        Card {
+            hero: d.today.map_or(UNKNOWN.to_string(), fmt_shares),
+            hero_known: d.today.is_some(),
+            yesterday: paid_or_unknown(|p| p.yesterday),
+            last_7: paid_or_unknown(|p| p.last_7),
+            last_30: paid_or_unknown(|p| p.last_30),
+            bars,
+            bar_max,
+            first_day: first_day.unwrap_or_default(),
+            rank,
+            capital: usd_exact(capital),
+            bids: count(d.resting.bids, "bid", "bids"),
+            markets: count(d.resting.markets, "market", "markets"),
+            daily_yield,
+            date: d.now.format("%b %-d, %Y").to_string(),
+            time: d.now.format("%H:%M UTC").to_string(),
+        }
+    }
+
+    /// The hero's font size: at most `max`, smaller for a long amount, as the
+    /// designs size it from its characters ("$" included). An unknown amount
+    /// is a dash, kept small so it doesn't read as a redaction bar.
+    fn hero_size(&self, max: f64, width: f64) -> f64 {
+        if self.hero_known {
+            fit(max, width, (self.hero.chars().count() + 1) as f64)
+        } else {
+            max * 0.45
+        }
+    }
+
+    fn stamp(&self) -> String {
+        format!("{}, {}", self.date, self.time)
+    }
+}
+
+// ── Drawing helpers ──────────────────────────────────────────────────────────
+
+/// A length in the SVG, written with at most one decimal. Never NaN or
+/// infinite in the output: those are written as 0.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Px(f64);
+
+impl fmt::Display for Px {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let v = if self.0.is_finite() { (self.0 * 10.0).round() / 10.0 } else { 0.0 };
+        write!(f, "{}", if v == 0.0 { 0.0 } else { v })
+    }
+}
+
+/// The font size that fits `chars` characters into a line, as the designs
+/// size their hero amount and rank: `min(max, width / chars)`.
+fn fit(max: f64, width: f64, chars: f64) -> f64 {
+    max.min(width / chars.max(1.0))
+}
+
+/// Roughly how wide `text` is in Geist at `size` px and `weight`, with
+/// tabular figures; generous for letters, so what is laid out by it fits.
+fn text_width(text: &str, size: f64, weight: f64) -> f64 {
+    // Advance widths in em measured from Geist at 400 and 800 (figures are
+    // tabular, as the cards set "tnum").
+    let heavy = ((weight - 400.0) / 400.0).clamp(0.0, 1.0);
+    text.chars()
+        .map(|c| {
+            let (regular, bold) = match c {
+                '0'..='9' => (0.60, 0.65),
+                ',' | '.' => (0.20, 0.25),
+                ' ' => (0.25, 0.22),
+                '$' => (0.63, 0.68),
+                '%' => (0.80, 0.83),
+                '#' => (0.48, 0.63),
+                '—' => (0.91, 0.91),
+                'A'..='Z' => (0.66, 0.70),
+                _ => (0.53, 0.59),
+            };
+            regular + (bold - regular) * heavy
+        })
+        .sum::<f64>()
+        * size
+}
+
+struct Bar {
+    x: Px,
+    y: Px,
+    w: Px,
+    h: Px,
+    today: bool,
+}
+
+/// Bars side by side from `left` to `right`, standing on `bottom`, the highest
+/// `height` tall; every bar at least `stub` tall, so a day without rewards
+/// still marks its place.
+fn lay_bars(fracs: &[f64], left: f64, right: f64, gap: f64, bottom: f64, height: f64, stub: f64) -> Vec<Bar> {
+    let n = fracs.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let w = (right - left - gap * (n - 1) as f64) / n as f64;
+    fracs
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let h = (f * height).max(stub);
+            Bar { x: Px(left + i as f64 * (w + gap)), y: Px(bottom - h), w: Px(w), h: Px(h), today: i + 1 == n }
+        })
+        .collect()
+}
+
+/// A run of text in one weight.
+struct Seg {
+    text: String,
+    bold: bool,
+}
+
+/// `words` (text, bold) wrapped into lines no wider than `width`.
+fn wrap(words: &[(String, bool)], size: f64, width: f64) -> Vec<Vec<Seg>> {
+    let weight = |bold: bool| if bold { 600.0 } else { 400.0 };
+    let space = text_width(" ", size, 400.0);
+    let mut lines: Vec<Vec<Seg>> = vec![Vec::new()];
+    let mut used: Option<f64> = None;
+    for (word, bold) in words {
+        let w = text_width(word, size, weight(*bold));
+        let text = match used {
+            Some(u) if u + space + w <= width => {
+                used = Some(u + space + w);
+                format!(" {word}")
+            }
+            Some(_) => {
+                lines.push(Vec::new());
+                used = Some(w);
+                word.clone()
+            }
+            None => {
+                used = Some(w);
+                word.clone()
+            }
+        };
+        let Some(line) = lines.last_mut() else { continue };
+        match line.last_mut() {
+            Some(seg) if seg.bold == *bold => seg.text.push_str(&text),
+            // The space between runs goes with the regular one, so a bold run
+            // is only its words.
+            Some(seg) => match text.strip_prefix(' ') {
+                Some(word) if *bold => {
+                    seg.text.push(' ');
+                    line.push(Seg { text: word.to_string(), bold: true });
+                }
+                _ => line.push(Seg { text, bold: *bold }),
+            },
+            None => line.push(Seg { text, bold: *bold }),
+        }
+    }
+    lines.retain(|l| !l.is_empty());
+    lines
+}
+
+fn words(text: &str, bold: bool) -> impl Iterator<Item = (String, bool)> + '_ {
+    text.split_whitespace().map(move |w| (w.to_string(), bold))
+}
+
+/// Starts of `widths` spread from `left` to `right` with equal gaps, the
+/// first at `left` and the last ending at `right` (CSS `space-between`).
+fn space_between(widths: &[f64], left: f64, right: f64) -> Vec<f64> {
+    let gaps = widths.len().saturating_sub(1).max(1) as f64;
+    let gap = (right - left - widths.iter().sum::<f64>()) / gaps;
+    let mut x = left;
+    widths
+        .iter()
+        .map(|w| {
+            let at = x;
+            x += w + gap;
+            at
+        })
+        .collect()
+}
+
+// ── Poster: a green field with the amount, and a dark ledger ────────────────
+
+struct PosterRow {
+    label: &'static str,
+    value: String,
+    y: Px,
+    rule: Px,
+}
+
+#[derive(Template)]
+#[template(path = "share_poster.svg")]
+struct PosterSvg<'a> {
+    c: &'a Card,
+    font: &'a str,
+    logo: &'a str,
+    hero_size: Px,
+    hero_x: Px,
+    hero_y: Px,
+    cur_size: Px,
+    cur_rise: Px,
+    cur_gap: Px,
+    hero_ls: Px,
+    rank_size: Px,
+    rank_y: Px,
+    tier_y: Px,
+    bars: Vec<Bar>,
+    rows_top: Px,
+    rows: Vec<PosterRow>,
+    foot: Vec<(Px, Vec<Seg>)>,
+}
+
+fn poster(c: &Card) -> PosterSvg<'_> {
+    let size = c.hero_size(232.0, 1360.0);
+    let rank_size = c.rank.as_ref().map_or(96.0, |r| fit(96.0, 560.0, r.number.chars().count() as f64));
+    let rank_y = 160.0 + 0.75 * rank_size;
+
+    let mut foot_words: Vec<(String, bool)> = vec![(c.capital.clone(), true)];
+    foot_words.extend(words("resting in", false));
+    foot_words.extend(words(&c.bids, false));
+    foot_words.extend(words("across", false));
+    foot_words.extend(words(&c.markets, false));
+    if let Some(y) = &c.daily_yield {
+        if let Some((last, _)) = foot_words.last_mut() {
+            last.push(',');
+        }
+        foot_words.extend(words("earning", false));
+        foot_words.push((y.clone(), true));
+        foot_words.extend(words("a day (7-day average)", false));
+    }
+    const LINE: f64 = 23.2;
+    let lines = wrap(&foot_words, 16.0, 340.0);
+    let first = 633.0 - (lines.len().saturating_sub(1)) as f64 * LINE;
+    let foot = lines.into_iter().enumerate().map(|(i, l)| (Px(first + i as f64 * LINE), l)).collect();
+    let rows_top = first - 34.0 - 180.0;
+    let rows = [("Yesterday", &c.yesterday), ("Last 7 days", &c.last_7), ("Last 30 days", &c.last_30)]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (label, value))| PosterRow {
+            label,
+            value: value.clone(),
+            y: Px(rows_top + 40.0 + 60.0 * i as f64),
+            rule: Px(rows_top + 60.0 * (i + 1) as f64 - 0.5),
+        })
+        .collect();
+
+    PosterSvg {
+        c,
+        font: &FONT,
+        logo: &LOGO,
+        hero_size: Px(size),
+        hero_x: Px(52.0 - 0.04 * size),
+        hero_y: Px(362.0 - (232.0 - size) * 0.72),
+        cur_size: Px(size * 0.5),
+        cur_rise: Px(size * 0.37),
+        cur_gap: Px(size * 0.5 * 0.04),
+        hero_ls: Px(-0.055 * size),
+        rank_size: Px(rank_size),
+        rank_y: Px(rank_y),
+        tier_y: Px(rank_y + 52.0),
+        bars: lay_bars(&c.bars, 52.0, 716.0, 6.0, 675.0, 150.0, 2.0),
+        rows_top: Px(rows_top - 1.0),
+        rows,
+        foot,
+    }
+}
+
+// ── Harvest: one stalk a day growing out of the soil ────────────────────────
+
+struct Leaf {
+    d: String,
+    fill: &'static str,
+    opacity: Px,
+    x: Px,
+    y: Px,
+    angle: Px,
+}
+
+struct Stalk {
+    d: String,
+    stroke: &'static str,
+    width: Px,
+    opacity: Px,
+    leaves: Vec<Leaf>,
+}
+
+struct Guide {
+    y: Px,
+    label: String,
+}
+
+struct Stat {
+    label: &'static str,
+    value: String,
+    /// Small text after the value ("24 bids, 14 markets").
+    note: Option<String>,
+    x: Px,
+}
+
+#[derive(Template)]
+#[template(path = "share_harvest.svg")]
+struct HarvestSvg<'a> {
+    c: &'a Card,
+    font: &'a str,
+    logo: &'a str,
+    stamp: String,
+    hero_size: Px,
+    hero_y: Px,
+    cur_size: Px,
+    cur_rise: Px,
+    hero_ls: Px,
+    rank_y: Px,
+    furrows: Vec<Px>,
+    guides: Vec<Guide>,
+    stalks: Vec<Stalk>,
+    /// The tip of today's stalk, and where its "Today" label sits.
+    today: Option<(Px, Px, Px)>,
+    stats: Vec<Stat>,
+    stat_size: Px,
+    note_size: Px,
+}
+
+/// The same pseudo-random sway on every render (Park-Miller, as the design).
+struct Sway(u64);
+
+impl Sway {
+    fn next(&mut self) -> f64 {
+        self.0 = self.0 * 16807 % 2_147_483_647;
+        self.0 as f64 / 2_147_483_647.0
+    }
+}
+
+/// A pointed leaf like the logo's, its base at the origin, `len` long.
+fn leaf_path(len: f64) -> String {
+    let w = len * 0.42;
+    format!(
+        "M0 0C{} {} {} {} {} 0C{} {} {} {} 0 0Z",
+        Px(len * 0.15),
+        Px(-w),
+        Px(len * 0.7),
+        Px(-w * 1.05),
+        Px(len),
+        Px(len * 0.7),
+        Px(w * 0.55),
+        Px(len * 0.2),
+        Px(w * 0.5)
+    )
+}
+
+/// A round step for chart guides: 1, 2, 2.5 or 5 times a power of ten, about
+/// `max / 2.6`, so two or three guides fall under the highest day.
+fn guide_step(max: f64) -> Option<f64> {
+    if max <= 0.0 || !max.is_finite() {
+        return None;
+    }
+    let raw = max / 2.6;
+    let mag = 10f64.powf(raw.log10().floor());
+    [1.0, 2.0, 2.5, 5.0, 10.0].into_iter().map(|m| m * mag).find(|s| *s >= raw)
+}
+
+fn guide_label(v: f64) -> String {
+    if v >= 1.0 && v.fract() == 0.0 {
+        format!("${}", thousands(v as u64))
+    } else {
+        format!("${v:.2}")
+    }
+}
+
+fn harvest(c: &Card) -> HarvestSvg<'_> {
+    const GROUND: f64 = 536.0;
+    const X0: f64 = 626.0;
+    const X1: f64 = 1120.0;
+    const TOP: f64 = 150.0;
+    const TALLEST: f64 = GROUND - TOP - 24.0;
+    let size = c.hero_size(172.0, 1032.0);
+
+    let mut sway = Sway(7);
+    let n = c.bars.len();
+    let step = if n > 1 { (X1 - X0) / (n - 1) as f64 } else { 0.0 };
+    let mut today = None;
+    let stalks = c
+        .bars
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let is_today = i + 1 == n;
+            let x = X0 + i as f64 * step;
+            // A day without rewards is a seedling, not nothing.
+            let h = (f * TALLEST).max(8.0);
+            let t = if n > 1 { i as f64 / (n - 1) as f64 } else { 1.0 };
+            let op = if is_today { 1.0 } else { 0.28 + 0.55 * t };
+            let col = if is_today { "#2ebd73" } else { "#2a9d62" };
+            let tx = x + (sway.next() - 0.5) * 6.0;
+            let ty = GROUND - h;
+            let mut leaves = Vec::new();
+            let count = ((h / 46.0).floor() as usize).max(1);
+            for k in 1..=count {
+                let f = k as f64 / (count + 1) as f64;
+                let len = if is_today { 17.0 } else { 12.0 } * (0.75 + 0.5 * (1.0 - f));
+                let angle = if (k + i) % 2 == 1 { -35.0 - sway.next() * 15.0 } else { -145.0 + sway.next() * 15.0 };
+                leaves.push(Leaf {
+                    d: leaf_path(len),
+                    fill: col,
+                    opacity: Px(op * 0.9),
+                    x: Px(x + (tx - x) * f * f),
+                    y: Px(GROUND - h * f),
+                    angle: Px(angle),
+                });
+            }
+            leaves.push(Leaf {
+                d: leaf_path(if is_today { 26.0 } else { 14.0 }),
+                fill: if is_today { "#3fd987" } else { col },
+                opacity: Px(op),
+                x: Px(tx),
+                y: Px(ty),
+                angle: Px(-60.0 + (sway.next() - 0.5) * 30.0),
+            });
+            if is_today {
+                today = Some((Px(tx), Px(ty), Px(ty - 30.0)));
+            }
+            Stalk {
+                d: format!("M{} {}Q{} {} {} {}", Px(x), Px(GROUND), Px(x), Px(GROUND - h * 0.6), Px(tx), Px(ty)),
+                stroke: col,
+                width: Px(if is_today { 3.2 } else { 2.2 }),
+                opacity: Px(op),
+                leaves,
+            }
+        })
+        .collect();
+
+    let guides = match guide_step(c.bar_max) {
+        Some(step) if n > 0 => (1..=3)
+            .map(|k| step * k as f64)
+            .filter(|v| *v <= c.bar_max)
+            .map(|v| Guide { y: Px(GROUND - v / c.bar_max * TALLEST), label: guide_label(v) })
+            .collect(),
+        _ => Vec::new(),
+    };
+
+    // Capital, then yield when known; each column as wide as its label or
+    // value, spread across the card. Values shrink if they would collide.
+    let note = format!("{}, {}", c.bids, c.markets);
+    let mut stats = vec![
+        Stat { label: "Yesterday", value: c.yesterday.clone(), note: None, x: Px(0.0) },
+        Stat { label: "Last 7 days", value: c.last_7.clone(), note: None, x: Px(0.0) },
+        Stat { label: "Last 30 days", value: c.last_30.clone(), note: None, x: Px(0.0) },
+        Stat { label: "Capital resting", value: c.capital.clone(), note: Some(note), x: Px(0.0) },
+    ];
+    if let Some(y) = &c.daily_yield {
+        stats.push(Stat { label: "Daily yield, 7d avg", value: y.clone(), note: None, x: Px(0.0) });
+    }
+    let widths = |stats: &[Stat], value_size: f64| -> Vec<f64> {
+        stats
+            .iter()
+            .map(|s| {
+                let note = s.note.as_ref().map_or(0.0, |n| 8.0 + text_width(n, value_size * 0.63, 450.0));
+                text_width(s.label, 17.0, 400.0).max(text_width(&s.value, value_size, 600.0) + note)
+            })
+            .collect()
+    };
+    const MIN_GAP: f64 = 28.0;
+    let room = 1088.0 - MIN_GAP * (stats.len() - 1) as f64;
+    let mut stat_size = 30.0;
+    while stat_size > 18.0 && widths(&stats, stat_size).iter().sum::<f64>() > room {
+        stat_size -= 1.0;
+    }
+    let starts = space_between(&widths(&stats, stat_size), 56.0, 1144.0);
+    for (s, x) in stats.iter_mut().zip(starts) {
+        s.x = Px(x);
+    }
+
+    HarvestSvg {
+        c,
+        font: &FONT,
+        logo: &LOGO,
+        stamp: c.stamp(),
+        hero_size: Px(size),
+        hero_y: Px(177.0 + 0.84 * size),
+        cur_size: Px(size * 0.55),
+        cur_rise: Px(size * 0.55 * 0.62),
+        hero_ls: Px(-0.05 * size),
+        rank_y: Px(177.0 + 0.95 * size + 22.0 + 47.0),
+        furrows: (0..7).map(|i| Px(GROUND + 10.0 + f64::from(i * i) * 3.2 + f64::from(i) * 6.0)).collect(),
+        guides,
+        stalks,
+        today,
+        stats,
+        stat_size: Px(stat_size),
+        note_size: Px(stat_size * 0.63),
+    }
+}
+
+// ── Report: a printed statement on paper ─────────────────────────────────────
+
+struct ReportRow {
+    label: &'static str,
+    value: String,
+    y: Px,
+    rule: Px,
+    /// The dotted leader between label and value, when there is room.
+    leader: Option<(Px, Px)>,
+}
+
+#[derive(Template)]
+#[template(path = "share_report.svg")]
+struct ReportSvg<'a> {
+    c: &'a Card,
+    font: &'a str,
+    logo: &'a str,
+    hero_size: Px,
+    hero_x: Px,
+    hero_y: Px,
+    cur_size: Px,
+    cur_rise: Px,
+    cur_gap: Px,
+    hero_ls: Px,
+    rank_size: Px,
+    rank_y: Px,
+    hash_size: Px,
+    hash_rise: Px,
+    tier_box: Px,
+    bars: Vec<Bar>,
+    rows: Vec<ReportRow>,
+}
+
+fn report(c: &Card) -> ReportSvg<'_> {
+    let size = c.hero_size(232.0, 1400.0);
+    let rank_size = c.rank.as_ref().map_or(84.0, |r| fit(84.0, 460.0, r.number.chars().count() as f64));
+    let tier_box = c.rank.as_ref().and_then(|r| r.tier.as_ref()).map_or(0.0, |t| text_width(t, 24.0, 700.0) + 20.0);
+    let rows = [("Yesterday", &c.yesterday), ("Last 7 days", &c.last_7), ("Last 30 days", &c.last_30)]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (label, value))| {
+            let top = 410.0 + 57.0 * i as f64;
+            let y = top + 38.0;
+            let from = 804.0 + text_width(label, 20.0, 400.0) + 10.0;
+            let to = 1144.0 - text_width(value, 26.0, 600.0) - 10.0;
+            ReportRow {
+                label,
+                value: value.clone(),
+                y: Px(y),
+                rule: Px(top + 57.0 - 0.5),
+                leader: (to > from).then_some((Px(from), Px(to))),
+            }
+        })
+        .collect();
+    ReportSvg {
+        c,
+        font: &FONT,
+        logo: &LOGO,
+        hero_size: Px(size),
+        hero_x: Px(56.0 - 0.05 * size),
+        hero_y: Px(347.0 - (232.0 - size) * 0.72),
+        cur_size: Px(size * 0.42),
+        cur_rise: Px(size * 0.42 * 0.95),
+        cur_gap: Px(size * 0.42 * 0.08),
+        hero_ls: Px(-0.045 * size),
+        rank_size: Px(rank_size),
+        rank_y: Px(164.0 + 0.79 * rank_size),
+        hash_size: Px(rank_size * 0.55),
+        hash_rise: Px(rank_size * 0.55 * 0.55),
+        tier_box: Px(tier_box),
+        bars: lay_bars(&c.bars, 56.0, 740.0, 12.0, 553.0, 112.0, 2.0),
+        rows,
+    }
+}
+
+fn render_svg(style: Style, card: &Card) -> askama::Result<String> {
+    match style {
+        Style::Poster => poster(card).render(),
+        Style::Harvest => harvest(card).render(),
+        Style::Report => report(card).render(),
+    }
+}
+
+/// Standard base64 with padding, for the font's data URL.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let byte = |i: usize| u32::from(chunk.get(i).copied().unwrap_or(0));
+        let n = (byte(0) << 16) | (byte(1) << 8) | byte(2);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(char::from(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::types::OrderStatus;
+
+    const STYLES: [Style; 3] = [Style::Poster, Style::Harvest, Style::Report];
+
+    fn at_0820() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-12-03T08:20:00Z").unwrap().with_timezone(&Utc)
+    }
+
+    fn resting(usd: Decimal, bids: usize, markets: usize) -> RestingBids {
+        RestingBids { usd, bids, cancelling: 0, markets }
+    }
+
+    /// Paid days ending Dec 2, 2026, oldest first.
+    fn paid(days: &[Decimal]) -> Paid {
+        let last = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        let days: Vec<(NaiveDate, Decimal)> = days
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (last - chrono::Duration::days((days.len() - 1 - i) as i64), *v))
+            .collect();
+        Paid {
+            yesterday: days.last().map(|(_, v)| *v).unwrap_or_default(),
+            last_7: sum_last_days(&days, 7),
+            last_30: sum_last_days(&days, 30),
+            days,
+        }
+    }
+
+    fn sample() -> CardData {
+        let mut days = vec![dec!(4); 29];
+        days.push(dec!(10.92));
+        CardData {
+            today: Some(dec!(12.48)),
+            paid: Some(paid(&days)),
+            rank: Some(LpRank::Ranked { rank: 1_284, total: 171_709 }),
+            resting: resting(dec!(4512), 24, 14),
+            now: at_0820(),
+        }
+    }
+
+    fn svgs(d: &CardData) -> Vec<String> {
+        let card = Card::new(d);
+        STYLES.iter().map(|s| render_svg(*s, &card).unwrap()).collect()
+    }
+
+    fn state() -> (crate::engine::test_support::Env, WebState) {
+        let env = crate::engine::test_support::env(vec![]);
+        let store = crate::creds::CredentialStore::open(env.dir.join("data")).unwrap();
+        let state = WebState::new(Arc::new(store), Arc::clone(&env.state));
+        (env, state)
+    }
+
+    async fn get(state: &WebState, file: &str) -> (StatusCode, Option<String>, Option<String>, String) {
+        let res = card(State(state.clone()), Path(file.to_string())).await;
+        let header = |name| res.headers().get(name).map(|v| v.to_str().unwrap().to_string());
+        let (ct, cc) = (header(header::CONTENT_TYPE), header(header::CACHE_CONTROL));
+        let status = res.status();
+        let body = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        (status, ct, cc, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn each_style_is_an_uncached_svg_and_any_other_name_is_not_found() {
+        let (_env, state) = state();
+        for style in ["poster", "harvest", "report"] {
+            let (status, ct, cc, body) = get(&state, &format!("{style}.svg")).await;
+            assert_eq!(status, StatusCode::OK, "{style}");
+            assert_eq!(ct.as_deref(), Some("image/svg+xml"), "{style}");
+            assert_eq!(cc.as_deref(), Some("no-store"), "{style}");
+            assert!(body.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1200\" height=\"675\""));
+        }
+        for file in ["nope.svg", "poster", "poster.png", "Poster.svg", "poster.svg.svg", "..%2Fposter.svg"] {
+            let (status, _, _, body) = get(&state, file).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{file}");
+            assert!(body.is_empty(), "{file}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_card_needs_a_login() {
+        let (_env, state) = state();
+        state.store.set_password("test-password-123").unwrap();
+        let app = super::super::router(state);
+        let req = Request::builder().uri("/rewards/share/poster.svg").body(Body::empty()).unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert!(res.status().is_redirection(), "got {}", res.status());
+        assert_eq!(res.headers().get(header::LOCATION).unwrap(), "/login");
+    }
+
+    #[test]
+    fn cards_reference_nothing_outside_themselves() {
+        let empty = CardData { today: None, paid: None, rank: None, resting: resting(dec!(0), 0, 0), now: at_0820() };
+        for svg in svgs(&sample()).into_iter().chain(svgs(&empty)) {
+            assert!(!svg.contains("foreignObject"));
+            assert!(!svg.contains("href"), "no links, <use> or <image> references");
+            let body = svg.replacen("xmlns=\"http://www.w3.org/2000/svg\"", "", 1);
+            assert!(!body.contains("http"), "no URL other than the SVG namespace");
+            let urls: Vec<&str> = body.match_indices("url(").map(|(i, _)| &body[i..i + 9]).collect();
+            assert!(urls.iter().all(|u| u.starts_with("url(data:") || u.starts_with("url(#")), "{urls:?}");
+            assert!(body.contains("url(data:font/woff2;base64,d09GMg"), "the font is inlined (a woff2 file)");
+        }
+    }
+
+    #[test]
+    fn amounts_show_with_separators_and_cents() {
+        let mut days = vec![dec!(0); 30];
+        days[29] = dec!(1234.5);
+        let d = CardData { today: Some(dec!(1284.9)), paid: Some(paid(&days)), ..sample() };
+        for svg in svgs(&d) {
+            assert!(svg.contains(">1,284.90</tspan>"), "hero: {svg}");
+            assert!(svg.matches(">$1,234.50<").count() >= 3, "yesterday, last 7 and last 30 days");
+            assert!(svg.contains(">$4,512<"), "capital in whole dollars");
+            assert!(svg.contains("Dec 3, 2026") && svg.contains("08:20 UTC"));
+        }
+        assert_eq!(dollars(dec!(12345.675)), "$12,345.68", "half away from zero");
+        assert_eq!(dollars(dec!(0.37)), "$0.37");
+    }
+
+    #[test]
+    fn the_hero_and_rank_shrink_to_fit_long_values() {
+        let amounts = [dec!(0.37), dec!(12.48), dec!(1284.90), dec!(12345.67)];
+        let cards: Vec<Card> = amounts.iter().map(|a| Card::new(&CardData { today: Some(*a), ..sample() })).collect();
+        // The amount's width with its letter-spacing (em), plus its smaller "$".
+        let hero = |c: &Card, size: f64, weight: f64, cur: f64, spacing: f64| {
+            let tracking = spacing * size * c.hero.chars().count() as f64;
+            text_width(&c.hero, size, weight) + tracking + text_width("$", size * cur, weight)
+        };
+        let sizes: Vec<(f64, f64, f64)> =
+            cards.iter().map(|c| (poster(c).hero_size.0, harvest(c).hero_size.0, report(c).hero_size.0)).collect();
+        for pair in sizes.windows(2) {
+            let ((p0, h0, r0), (p1, h1, r1)) = (pair[0], pair[1]);
+            assert!(p1 <= p0 && h1 <= h0 && r1 <= r0, "{sizes:?}");
+        }
+        assert!(sizes[3].0 < sizes[1].0 && sizes[3].1 < sizes[1].1 && sizes[3].2 < sizes[1].2, "{sizes:?}");
+        for (c, (p, h, r)) in cards.iter().zip(&sizes) {
+            // From where each starts to the green field's edge, the chart, the column rule.
+            assert!(hero(c, *p, 800.0, 0.5, -0.055) <= 708.0, "poster's field: {} at {p}px", c.hero);
+            assert!(hero(c, *h, 650.0, 0.55, -0.05) <= 556.0, "harvest's column: {} at {h}px", c.hero);
+            assert!(hero(c, *r, 200.0, 0.42, -0.045) <= 720.0, "report's column: {} at {r}px", c.hero);
+        }
+        // The rank's width with its letter-spacing (em), plus its smaller "#".
+        let rank_width = |number: &str, size: f64, weight: f64, hash: f64, spacing: f64| {
+            let tracking = spacing * size * number.chars().count() as f64;
+            text_width(number, size, weight) + tracking + text_width("#", size * hash, weight)
+        };
+        for rank in [1_284, 171_709, 1_234_567] {
+            let c = Card::new(&CardData { rank: Some(LpRank::Ranked { rank, total: 9_999_999 }), ..sample() });
+            let number = thousands(rank);
+            let p = poster(&c).rank_size.0;
+            assert!(rank_width(&number, p, 800.0, 0.6, -0.05) <= 340.0, "{number} at {p}px");
+            let r = report(&c).rank_size.0;
+            assert!(rank_width(&number, r, 300.0, 0.55, -0.045) <= 340.0, "{number} at {r}px");
+        }
+    }
+
+    #[test]
+    fn an_all_zero_history_draws_flat_bars_and_no_nan() {
+        let d = CardData {
+            today: Some(dec!(0)),
+            paid: Some(paid(&[dec!(0); 30])),
+            rank: None,
+            resting: resting(dec!(0), 0, 0),
+            now: at_0820(),
+        };
+        let card = Card::new(&d);
+        assert_eq!(card.bars, vec![0.0; 31], "30 days and today");
+        assert_eq!(poster(&card).bars.len(), 31);
+        assert_eq!(report(&card).bars.len(), 31);
+        assert_eq!(harvest(&card).stalks.len(), 31);
+        assert!(harvest(&card).guides.is_empty(), "no guide for a zero chart");
+        for svg in svgs(&d) {
+            // After the inlined font, whose base64 may spell anything.
+            let (_, drawing) = svg.split_once("</style>").unwrap();
+            for bad in ["NaN", "inf"] {
+                assert!(!drawing.contains(bad), "{bad} in {drawing}");
+            }
+            assert!(svg.contains(">0.00</tspan>"), "today is a known zero");
+        }
+    }
+
+    #[test]
+    fn unknown_payouts_show_dashes_and_no_chart() {
+        let d = CardData { paid: None, ..sample() };
+        let card = Card::new(&d);
+        assert_eq!((card.yesterday.as_str(), card.last_7.as_str(), card.last_30.as_str()), (UNKNOWN, UNKNOWN, UNKNOWN));
+        assert!(card.bars.is_empty() && card.daily_yield.is_none());
+        assert!(poster(&card).bars.is_empty() && report(&card).bars.is_empty() && harvest(&card).stalks.is_empty());
+        for svg in svgs(&d) {
+            assert!(!svg.contains("$0.00"), "{svg}");
+            assert!(svg.contains(">—<"), "{svg}");
+            assert!(svg.contains(">12.48</tspan>"), "today is still known");
+        }
+        for svg in svgs(&CardData { today: None, ..sample() }) {
+            assert!(!svg.contains(">$</tspan>"), "an unknown amount has no dollar sign");
+            assert!(svg.contains(">—</text>"));
+        }
+    }
+
+    #[tokio::test]
+    async fn payouts_that_fail_to_load_read_as_unknown_not_zero() {
+        // No wallet: the payouts can't load (and nothing touches the network).
+        let (_env, state) = state();
+        for style in ["poster", "harvest", "report"] {
+            let (status, _, _, svg) = get(&state, &format!("{style}.svg")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(!svg.contains("$0.00"), "{style}: {svg}");
+            assert!(svg.contains(">—<"), "{style}");
+            assert!(svg.contains(">Not ranked yet<"), "{style}: no wallet, no rank");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_card_shows_cached_payouts_and_rank() {
+        let (_env, state) = state();
+        let wallet = "0x00000000000000000000000000000000000000de";
+        state.set_wallet_address(Some(wallet.into()));
+        let today = Utc::now().date_naive();
+        // Payouts land the day after they were earned; cover both sides of midnight UTC.
+        let payouts = [today, today.succ_opt().unwrap()]
+            .into_iter()
+            .map(|day| {
+                serde_json::from_value(serde_json::json!({
+                    "timestamp": day.and_hms_opt(0, 0, 10).unwrap().and_utc().timestamp(),
+                    "type": "REWARD",
+                    "usdc_size": "10.92",
+                }))
+                .unwrap()
+            })
+            .collect();
+        state.caches.reward_payouts.put(wallet, payouts);
+        state.caches.lp_rank.put(wallet, LpRank::Ranked { rank: 1_284, total: 171_709 });
+        let (_, _, _, svg) = get(&state, "report.svg").await;
+        assert!(svg.contains(">$10.92<"), "{svg}");
+        assert!(svg.contains(">1,284</tspan>") && svg.contains(">Top 1%<") && svg.contains(">of 171,709 LPs<"));
+        assert!(svg.contains(">—</text>"), "today is unknown: no engine and nothing cached");
+    }
+
+    #[test]
+    fn rank_shows_number_tier_and_field_or_not_ranked_yet() {
+        for rank in [LpRank::Ranked { rank: 1_284, total: 171_709 }, LpRank::Outdated { rank: 1_284, total: 171_709 }] {
+            for svg in svgs(&CardData { rank: Some(rank.clone()), ..sample() }) {
+                assert!(svg.contains(">1,284</tspan>"), "{rank:?}");
+                assert!(svg.contains(">Top 1%<"), "{rank:?}");
+                assert!(svg.contains("of 171,709 LPs<"), "{rank:?}");
+                assert!(!svg.contains("Not ranked yet"));
+            }
+        }
+        for rank in [Some(LpRank::NotRanked { total: 171_709 }), Some(LpRank::Unavailable), None] {
+            for svg in svgs(&CardData { rank: rank.clone(), ..sample() }) {
+                assert!(svg.contains(">Not ranked yet<"), "{rank:?}");
+                assert!(!svg.contains("Top ") && !svg.contains("LPs"), "{rank:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn capital_sums_live_and_cancelling_bids_across_distinct_markets() {
+        use crate::engine::test_support::leg;
+        let mut legs = vec![leg("a", dec!(0.01)), leg("b", dec!(0.01)), leg("c", dec!(0.01)), leg("d", dec!(0.01))];
+        for (l, cid) in legs.iter_mut().zip(["0xABC", "0xabc", "0xdef", "0x123"]) {
+            l.condition_id = cid.into();
+        }
+        let env = crate::engine::test_support::env(legs);
+        {
+            let mut s = env.state.write().await;
+            s.order_status.insert("a".into(), OrderStatus::Live { order_id: "o1".into(), price: dec!(0.49) });
+            s.order_status.insert("b".into(), OrderStatus::Live { order_id: "o2".into(), price: dec!(0.49) });
+            let since = std::time::Instant::now();
+            s.order_status.insert("c".into(), OrderStatus::Cancelling { order_id: "o3".into(), since });
+            s.order_status.insert("d".into(), OrderStatus::Placing { price: dec!(0.49) });
+        }
+        let r = resting_bids(&*env.state.read().await);
+        assert_eq!((r.usd, r.bids, r.cancelling, r.markets), (dec!(450), 3, 1, 2), "0xABC and 0xabc are one market");
+
+        let render = |style, usd, bids, markets| {
+            render_svg(style, &Card::new(&CardData { resting: resting(usd, bids, markets), ..sample() })).unwrap()
+        };
+        let line = |usd, bids, markets| {
+            let svg = render(Style::Report, usd, bids, markets);
+            let (_, after) = svg.split_once(" resting in ").unwrap();
+            after.split_once('<').unwrap().0.to_string()
+        };
+        assert_eq!(line(dec!(450), 3, 2), "3 bids across 2 markets");
+        assert_eq!(line(dec!(150), 1, 1), "1 bid across 1 market");
+        assert_eq!(line(dec!(0), 0, 0), "0 bids across 0 markets");
+        let poster = render(Style::Poster, dec!(150), 1, 1);
+        assert!(poster.contains(">$150</tspan><tspan> resting in 1 bid across 1 market,"), "{poster}");
+        let harvest = render(Style::Harvest, dec!(150), 1, 1);
+        assert!(harvest.contains(">1 bid, 1 market<"), "{harvest}");
+    }
+
+    #[test]
+    fn daily_yield_shows_only_with_capital_and_known_payouts() {
+        let mut days = vec![dec!(0); 30];
+        days[29] = dec!(41.44);
+        let d = CardData { paid: Some(paid(&days)), resting: resting(dec!(400), 3, 2), ..sample() };
+        // (41.44 / 7) / 400 = 1.48% a day.
+        assert_eq!(Card::new(&d).daily_yield.as_deref(), Some("1.48%"));
+        for svg in svgs(&d) {
+            let (_, drawing) = svg.split_once("</style>").unwrap();
+            assert!(drawing.contains(">1.48%<"), "{drawing}");
+        }
+        for d in [CardData { resting: resting(dec!(0), 0, 0), ..sample() }, CardData { paid: None, ..sample() }] {
+            assert_eq!(Card::new(&d).daily_yield, None);
+            for svg in svgs(&d) {
+                assert!(!svg.contains("a day (7-day") && !svg.contains("a day on capital"), "{svg}");
+                assert!(!svg.contains("Daily yield") && !svg.contains("earning"), "{svg}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_value_is_escaped() {
+        let mut card = Card::new(&sample());
+        card.date = "<b>Dec & 3</b>".into();
+        card.capital = "<script>".into();
+        for style in STYLES {
+            let svg = render_svg(style, &card).unwrap();
+            let (_, drawing) = svg.split_once("</style>").unwrap();
+            assert!(!drawing.contains("<b>") && !drawing.contains("<script>"), "{style:?} {drawing}");
+            assert!(drawing.contains("&#60;b&#62;Dec &#38; 3&#60;/b&#62;"), "{style:?} {drawing}");
+            assert!(drawing.contains("&#60;script&#62;"), "{style:?} {drawing}");
+        }
+    }
+
+    #[test]
+    fn the_logo_is_the_favicons_mark() {
+        assert!(LOGO.starts_with("<rect") && LOGO.contains("#2ebd73") && LOGO.contains("#4a6cf7"), "{}", *LOGO);
+        assert!(!LOGO.contains("<svg") && !LOGO.contains("</svg>"));
+    }
+
+    #[test]
+    fn base64_matches_the_standard_alphabet_with_padding() {
+        let cases =
+            [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg=="), ("\u{ff}", "w78=")];
+        for (raw, want) in cases {
+            assert_eq!(base64(raw.as_bytes()), want, "{raw:?}");
+        }
+        assert_eq!(base64(&[0xfb, 0xff, 0xbf]), "+/+/");
+    }
+
+    #[test]
+    fn long_text_wraps_or_spreads_within_its_column() {
+        let card = Card::new(&CardData { resting: resting(dec!(1234567), 1234, 567), ..sample() });
+        let p = poster(&card);
+        assert!(p.foot.len() >= 3, "a long footer takes more lines");
+        for (_, line) in &p.foot {
+            let width: f64 = line.iter().map(|s| text_width(&s.text, 16.0, if s.bold { 600.0 } else { 400.0 })).sum();
+            assert!(width <= 345.0, "{width}");
+        }
+        let h = harvest(&card);
+        assert!(h.stats.windows(2).all(|w| w[0].x.0 < w[1].x.0), "columns in order");
+        assert!(h.stats.last().is_some_and(|s| s.x.0 < 1144.0));
+    }
+}

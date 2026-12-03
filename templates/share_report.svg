@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="675" viewBox="0 0 1200 675" role="img" aria-label="Polyfarmer rewards card">
+<style>@font-face{font-family:Geist;src:url(data:font/woff2;base64,{{ font|safe }}) format("woff2");font-weight:100 900}text{font-family:Geist,sans-serif;font-feature-settings:"tnum" 1}</style>
+<rect width="1200" height="675" fill="#eef1f6"/>
+<svg x="56" y="40" width="38" height="38" viewBox="0 0 64 64">{{ logo|safe }}</svg>
+<text x="106" y="68" font-size="26" font-weight="700" letter-spacing="-0.52" fill="#0e1530">Polyfarmer</text>
+<text x="1144" y="66" text-anchor="end" font-size="18" font-weight="450" fill="#55607a">Liquidity rewards report, <tspan font-weight="600" fill="#0e1530">{{ c.date }}</tspan>, {{ c.time }}</text>
+<rect x="56" y="94" width="1088" height="4" fill="#0e1530"/>
+<rect x="779" y="98" width="1" height="494" fill="#c3cad8"/>
+<text x="56" y="143" font-size="20" font-weight="450" fill="#55607a">Earned today so far</text>
+{% if c.hero_known -%}
+<text x="{{ hero_x }}" y="{{ hero_y }}" font-size="{{ hero_size }}" font-weight="200" fill="#0e1530"><tspan font-size="{{ cur_size }}" font-weight="300" dy="-{{ cur_rise }}">$</tspan><tspan dx="{{ cur_gap }}" dy="{{ cur_rise }}" letter-spacing="{{ hero_ls }}">{{ c.hero }}</tspan></text>
+{%- else -%}
+<text x="{{ hero_x }}" y="{{ hero_y }}" font-size="{{ hero_size }}" font-weight="200" fill="#0e1530">{{ c.hero }}</text>
+{%- endif %}
+{% if !bars.is_empty() -%}
+{% for b in bars -%}
+<rect x="{{ b.x }}" y="{{ b.y }}" width="{{ b.w }}" height="{{ b.h }}" fill="{% if b.today %}#2ebd73{% else %}#0e1530{% endif %}"/>
+{% endfor -%}
+<rect x="56" y="553" width="684" height="2" fill="#0e1530"/>
+<text x="56" y="578" font-size="15" fill="#55607a">{{ c.first_day }}</text>
+<text x="398" y="578" text-anchor="middle" font-size="15" fill="#55607a">Daily rewards, last 30 days</text>
+<text x="740" y="578" text-anchor="end" font-size="15" font-weight="600" fill="#178a50">Today</text>
+{%- endif %}
+<text x="804" y="143" font-size="20" font-weight="450" fill="#55607a">Rank on PolyRewards</text>
+{% if let Some(r) = c.rank -%}
+<text x="804" y="{{ rank_y }}" font-size="{{ rank_size }}" font-weight="300" fill="#0e1530"><tspan font-size="{{ hash_size }}" fill="#55607a" dy="-{{ hash_rise }}">#</tspan><tspan dx="{{ Px(hash_size.0 * 0.06) }}" dy="{{ hash_rise }}" letter-spacing="{{ Px(rank_size.0 * -0.045) }}">{{ r.number }}</tspan></text>
+{% if let Some(t) = r.tier -%}
+<rect x="804" y="{{ Px(rank_y.0 + 24.0) }}" width="{{ tier_box }}" height="38" fill="#0e1530"/>
+<text x="814" y="{{ Px(rank_y.0 + 52.0) }}" font-size="24" font-weight="700" letter-spacing="-0.24" fill="#ffffff">{{ t }}</text>
+<text x="{{ Px(804.0 + tier_box.0 + 12.0) }}" y="{{ Px(rank_y.0 + 51.0) }}" font-size="18" fill="#55607a">{{ r.of }}</text>
+{%- else -%}
+<text x="804" y="{{ Px(rank_y.0 + 51.0) }}" font-size="18" fill="#55607a">{{ r.of }}</text>
+{%- endif %}
+{%- else -%}
+<text x="804" y="214" font-size="40" font-weight="300" letter-spacing="-1.2" fill="#0e1530">Not ranked yet</text>
+{%- endif %}
+<rect x="804" y="409.5" width="340" height="1" fill="#c3cad8"/>
+{% for r in rows -%}
+<text x="804" y="{{ r.y }}" font-size="20" font-weight="450" fill="#55607a">{{ r.label }}</text>
+{% if let Some((from, to)) = r.leader -%}
+<line x1="{{ from }}" x2="{{ to }}" y1="{{ Px(r.y.0 - 5.0) }}" y2="{{ Px(r.y.0 - 5.0) }}" stroke="#c3cad8" stroke-width="2" stroke-dasharray="2 3"/>
+{%- endif %}
+<text x="1144" y="{{ r.y }}" text-anchor="end" font-size="26" font-weight="600" letter-spacing="-0.52" fill="#0e1530">{{ r.value }}</text>
+<rect x="804" y="{{ r.rule }}" width="340" height="1" fill="#c3cad8"/>
+{% endfor -%}
+<rect x="56" y="604" width="1088" height="1" fill="#0e1530"/>
+<text x="56" y="634" font-size="17" fill="#55607a"><tspan font-weight="600" fill="#0e1530">{{ c.capital }}</tspan> resting in {{ c.bids }} across {{ c.markets }}</text>
+{% if let Some(y) = c.daily_yield -%}
+<text x="1144" y="634" text-anchor="end" font-size="17" fill="#55607a"><tspan font-weight="600" fill="#0e1530">{{ y }}</tspan> a day on capital, 7-day average</text>
+{%- endif %}
+</svg>

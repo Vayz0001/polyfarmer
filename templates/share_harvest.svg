@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="675" viewBox="0 0 1200 675" role="img" aria-label="Polyfarmer rewards card">
+<style>@font-face{font-family:Geist;src:url(data:font/woff2;base64,{{ font|safe }}) format("woff2");font-weight:100 900}text{font-family:Geist,sans-serif;font-feature-settings:"tnum" 1}</style>
+<defs>
+<linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#0a0c10"/><stop offset="0.7" stop-color="#0b1011"/><stop offset="1" stop-color="#0c1412"/></linearGradient>
+<linearGradient id="soil" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#13201a"/><stop offset="1" stop-color="#0b0f0e"/></linearGradient>
+</defs>
+<rect width="1200" height="675" fill="url(#sky)"/>
+<rect y="536" width="1200" height="139" fill="url(#soil)"/>
+{% for y in furrows -%}
+<rect y="{{ y }}" width="1200" height="1" fill="#1a2a22"/>
+{% endfor -%}
+<rect y="535.25" width="1200" height="1.5" fill="#2a3d33"/>
+{% for g in guides -%}
+<line x1="612" x2="1134" y1="{{ g.y }}" y2="{{ g.y }}" stroke="#1a2028" stroke-width="1" stroke-dasharray="2 6"/>
+<text x="1142" y="{{ Px(g.y.0 + 5.0) }}" font-size="15" fill="#4d5664">{{ g.label }}</text>
+{% endfor -%}
+{% for s in stalks -%}
+<path d="{{ s.d }}" fill="none" stroke="{{ s.stroke }}" stroke-width="{{ s.width }}" stroke-linecap="round" opacity="{{ s.opacity }}"/>
+{% for l in s.leaves -%}
+<path d="{{ l.d }}" fill="{{ l.fill }}" opacity="{{ l.opacity }}" transform="translate({{ l.x }} {{ l.y }}) rotate({{ l.angle }})"/>
+{% endfor -%}
+{% endfor -%}
+{% if let Some((x, y, label_y)) = today -%}
+<circle cx="{{ x }}" cy="{{ y }}" r="5" fill="#e6e9ee"/>
+<text x="622" y="156" font-size="16" fill="#5d6775">Last 30 days, one stalk a day</text>
+<text x="1136" y="{{ label_y }}" text-anchor="middle" font-size="16" font-weight="600" fill="#2ebd73">Today</text>
+{%- endif %}
+<svg x="56" y="44" width="44" height="44" viewBox="0 0 64 64">{{ logo|safe }}</svg>
+<text x="114" y="76" font-size="28" font-weight="600" letter-spacing="-0.28" fill="#e6e9ee">Polyfarmer</text>
+<text x="1144" y="73" text-anchor="end" font-size="20" fill="#8791a0">{{ stamp }}</text>
+<text x="56" y="164" font-size="24" font-weight="450" fill="#8791a0">Rewards earned today</text>
+{% if c.hero_known -%}
+<text x="50" y="{{ hero_y }}" font-size="{{ hero_size }}" font-weight="650" fill="#e6e9ee"><tspan font-size="{{ cur_size }}" font-weight="550" fill="#8791a0" dy="-{{ cur_rise }}">$</tspan><tspan dx="-2" dy="{{ cur_rise }}" letter-spacing="{{ hero_ls }}">{{ c.hero }}</tspan></text>
+{%- else -%}
+<text x="50" y="{{ hero_y }}" font-size="{{ hero_size }}" font-weight="650" fill="#e6e9ee">{{ c.hero }}</text>
+{%- endif %}
+{% if let Some(r) = c.rank -%}
+<text x="56" y="{{ rank_y }}" font-size="23" fill="#aab2bf">{% if let Some(t) = r.tier %}<tspan font-size="46" font-weight="650" letter-spacing="-0.92" fill="#f0b04a">{{ t }}</tspan><tspan dx="16">#</tspan>{% else %}<tspan>#</tspan>{% endif %}<tspan font-weight="600" fill="#e6e9ee">{{ r.number }}</tspan><tspan> {{ r.of }}</tspan></text>
+{%- else -%}
+<text x="56" y="{{ rank_y }}" font-size="34" font-weight="600" letter-spacing="-0.68" fill="#8791a0">Not ranked yet</text>
+{%- endif %}
+{% for s in stats -%}
+<text x="{{ s.x }}" y="580" font-size="17" fill="#7d8794">{{ s.label }}</text>
+<text x="{{ s.x }}" y="616" font-size="{{ stat_size }}" font-weight="600" letter-spacing="-0.3" fill="#e6e9ee">{{ s.value }}{% if let Some(n) = s.note %}<tspan dx="8" font-size="{{ note_size }}" font-weight="450" letter-spacing="0" fill="#8791a0">{{ n }}</tspan>{% endif %}</text>
+{% endfor -%}
+</svg>
