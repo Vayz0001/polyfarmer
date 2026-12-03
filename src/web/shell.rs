@@ -216,11 +216,11 @@ mod tests {
         state.caches.value.put(wallet, dec!(0));
         state.caches.reward_payouts.put(wallet, vec![]);
         for (amount, expected) in [
-            (dec!(9.996), "$10.00"),
-            (dec!(9.995), "$10.00"),
-            (dec!(0), "$0.00"),
-            (dec!(999.995), "$1000.00"),
-            (dec!(1500), "$1.5k"),
+            (dec!(9.996), "$10"),
+            (dec!(9.995), "$10"),
+            (dec!(0), "$0"),
+            (dec!(999.995), "$1,000"),
+            (dec!(1500), "$1,500"),
         ] {
             state.caches.balance.put("balance", amount);
             let Html(strip) = status_strip(State(state.clone())).await;
@@ -234,8 +234,8 @@ mod tests {
         }
     }
 
-    /// The wallet balance is shown to the cent with thousands separators,
-    /// never compacted ("$4.5k" hides $12.37).
+    /// The wallet balance is shown exactly with thousands separators, never
+    /// compacted ("$4.5k" hides $12.37); cents only when there are some.
     #[tokio::test]
     async fn balance_is_exact_to_the_cent() {
         use std::sync::Arc;
@@ -255,9 +255,13 @@ mod tests {
             (dec!(4512.364), "$4,512.36"),
             (dec!(12345.67), "$12,345.67"),
             (dec!(1234567.891), "$1,234,567.89"),
-            (dec!(999.995), "$1,000.00"),
+            (dec!(999.995), "$1,000"),
             (dec!(999.99), "$999.99"),
-            (dec!(0.004), "$0.00"),
+            (dec!(1000), "$1,000"),
+            (dec!(1230), "$1,230"),
+            (dec!(1325.348), "$1,325.35"),
+            (dec!(1000.5), "$1,000.50"),
+            (dec!(0.004), "$0"),
         ] {
             state.caches.balance.put("balance", amount);
             let Html(strip) = status_strip(State(state.clone())).await;

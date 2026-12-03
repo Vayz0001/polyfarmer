@@ -94,11 +94,13 @@ pub(super) fn money(v: Decimal) -> String {
     format!("${:.2}", v.round_dp_with_strategy(2, rust_decimal::RoundingStrategy::MidpointAwayFromZero))
 }
 
-/// USD to the cent with thousands separators, rounded half away from zero and
-/// never compacted: "$4,512.37". For the wallet balance, where "$4.5k" would
-/// hide what is actually spendable.
+/// USD with thousands separators, rounded half away from zero to the cent and
+/// never compacted, with cents only when there are some: "$4,512.37",
+/// "$1,000". For the wallet balance, where "$4.5k" would hide what is
+/// actually spendable.
 pub(super) fn usd_exact(v: Decimal) -> String {
-    let amount = market_data::fmt_shares(v);
+    let cents = market_data::fmt_shares(v);
+    let amount = cents.strip_suffix(".00").unwrap_or(&cents);
     match amount.strip_prefix('-') {
         Some(abs) => format!("-${abs}"),
         None => format!("${amount}"),
@@ -1558,15 +1560,19 @@ mod tests {
     }
 
     #[test]
-    fn usd_exact_is_to_the_cent_with_separators() {
+    fn usd_exact_has_separators_and_cents_only_when_there_are_some() {
         assert_eq!(usd_exact(dec!(4512.37)), "$4,512.37");
         assert_eq!(usd_exact(dec!(2.675)), "$2.68", "half away from zero, not truncated");
-        assert_eq!(usd_exact(dec!(999.995)), "$1,000.00");
+        assert_eq!(usd_exact(dec!(1000)), "$1,000");
+        assert_eq!(usd_exact(dec!(1230)), "$1,230");
+        assert_eq!(usd_exact(dec!(1325.348)), "$1,325.35");
+        assert_eq!(usd_exact(dec!(1000.5)), "$1,000.50");
+        assert_eq!(usd_exact(dec!(999.995)), "$1,000");
         assert_eq!(usd_exact(dec!(1234567.891)), "$1,234,567.89");
-        assert_eq!(usd_exact(dec!(0)), "$0.00");
-        assert_eq!(usd_exact(dec!(0.004)), "$0.00");
+        assert_eq!(usd_exact(dec!(0)), "$0");
+        assert_eq!(usd_exact(dec!(0.004)), "$0");
         assert_eq!(usd_exact(dec!(-1234.5)), "-$1,234.50");
-        assert_eq!(usd_exact(dec!(-0.004)), "$0.00", "no negative zero");
+        assert_eq!(usd_exact(dec!(-0.004)), "$0", "no negative zero");
     }
 
     #[test]
