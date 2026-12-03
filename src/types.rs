@@ -228,22 +228,52 @@ pub enum AlertLevel {
     Error,
 }
 
+/// What an alert is about, so it can be filtered (Activity, notifications)
+/// without reading its text. Lines written before alerts had a kind read as
+/// `Other`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertKind {
+    /// One of our orders filled (or a fill told was taken back).
+    Fill,
+    /// An order was placed or replaced.
+    OrderPlaced,
+    /// An order's cancel was confirmed.
+    OrderCancelled,
+    /// A leg was paused, by hand, by its auto-pause limit or by the engine.
+    Paused,
+    /// A leg reached its expiry.
+    Expired,
+    /// Polymarket refused an order, or an order's cancel can't be confirmed.
+    Rejected,
+    /// The market feed, the heartbeat or the network.
+    Connection,
+    /// Bot start and stop, and problems that concern the whole engine.
+    Engine,
+    /// The hourly summary.
+    Summary,
+    #[default]
+    Other,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Alert {
     pub ts: DateTime<Utc>,
     pub level: AlertLevel,
     pub message: String,
+    #[serde(default)]
+    pub kind: AlertKind,
+    /// Condition id (lowercase) of the one market the alert is about; `None`
+    /// when it concerns no single market.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market: Option<String>,
 }
 
 impl Alert {
-    pub fn info(msg: impl Into<String>) -> Self {
-        Self { ts: Utc::now(), level: AlertLevel::Info, message: msg.into() }
-    }
-    pub fn warn(msg: impl Into<String>) -> Self {
-        Self { ts: Utc::now(), level: AlertLevel::Warn, message: msg.into() }
-    }
-    pub fn error(msg: impl Into<String>) -> Self {
-        Self { ts: Utc::now(), level: AlertLevel::Error, message: msg.into() }
+    /// An alert stamped now. `market` is the condition id of the one market it
+    /// concerns, if any, in any case: it is stored lowercased.
+    pub fn new(level: AlertLevel, kind: AlertKind, market: Option<&str>, msg: impl Into<String>) -> Self {
+        Self { ts: Utc::now(), level, message: msg.into(), kind, market: market.map(str::to_lowercase) }
     }
 }
 
@@ -288,4 +318,39 @@ pub struct WsPriceChangeEvent {
 pub enum WsCommand {
     Subscribe(Vec<String>),
     Unsubscribe(Vec<String>),
+}
+
+#[cfg(test)]
+mod alert_tests {
+    use super::*;
+
+    /// A line written before alerts had a kind or a market still reads, as
+    /// `Other` about no market.
+    #[test]
+    fn an_old_alert_line_reads_as_other_about_no_market() {
+        let line = r#"{"ts":"2026-11-30T10:00:00Z","level":"warn","message":"WS disconnected"}"#;
+        let a: Alert = serde_json::from_str(line).unwrap();
+        assert_eq!((a.kind, a.market), (AlertKind::Other, None));
+        assert_eq!(a.message, "WS disconnected");
+    }
+
+    #[test]
+    fn kind_and_market_survive_a_round_trip() {
+        let a = Alert::new(AlertLevel::Info, AlertKind::OrderPlaced, Some("0xABCdef"), "Order placed · X");
+        let line = serde_json::to_string(&a).unwrap();
+        assert!(line.contains(r#""kind":"order_placed""#), "{line}");
+        assert!(line.contains(r#""market":"0xabcdef""#), "lowercased: {line}");
+        let back: Alert = serde_json::from_str(&line).unwrap();
+        assert_eq!((back.kind, back.market.as_deref()), (AlertKind::OrderPlaced, Some("0xabcdef")));
+        assert_eq!(back.message, "Order placed · X");
+    }
+
+    /// No market: the field is left out of the line, not written as null.
+    #[test]
+    fn an_alert_about_no_market_writes_no_market_field() {
+        let line = serde_json::to_string(&Alert::new(AlertLevel::Warn, AlertKind::Connection, None, "WS")).unwrap();
+        assert!(!line.contains("market"), "{line}");
+        let back: Alert = serde_json::from_str(&line).unwrap();
+        assert_eq!((back.kind, back.market), (AlertKind::Connection, None));
+    }
 }

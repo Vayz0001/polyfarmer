@@ -7,7 +7,7 @@ use axum::response::Html;
 use tower_sessions::Session;
 
 use crate::storage::read_recent_alerts;
-use crate::types::{Alert, AlertLevel};
+use crate::types::{Alert, AlertKind, AlertLevel};
 
 use super::shell::{render, shell, Shell};
 use super::state::WebState;
@@ -53,6 +53,18 @@ pub(super) fn category_for(msg: &str) -> &'static str {
     }
 }
 
+/// The category of `alert`: from its kind, or, for a line written before
+/// alerts had one (`Other`), from its text ([`category_for`]).
+pub(super) fn category(alert: &Alert) -> &'static str {
+    match alert.kind {
+        AlertKind::Fill | AlertKind::OrderPlaced | AlertKind::OrderCancelled | AlertKind::Rejected => "order",
+        AlertKind::Paused | AlertKind::Expired => "market",
+        AlertKind::Connection => "connection",
+        AlertKind::Engine | AlertKind::Summary => "engine",
+        AlertKind::Other => category_for(&alert.message),
+    }
+}
+
 /// Semantic colour tone, separate from severity level so events that are all
 /// `Info` still read differently: a pause/cancel (caution/amber) vs a
 /// placement/resume (positive/green). Errors are always red.
@@ -82,9 +94,11 @@ pub(super) fn alert_payload(alert: &Alert) -> serde_json::Value {
     serde_json::json!({
         "level": level_str(&alert.level),
         "tone": tone_for(&alert.level, &alert.message),
-        "category": category_for(&alert.message),
+        "category": category(alert),
         "message": alert.message,
         "ts": alert.ts.to_rfc3339(),
+        "kind": alert.kind,
+        "market": alert.market,
     })
 }
 
@@ -125,7 +139,7 @@ pub(super) fn alert_view(a: Alert) -> AlertView {
         ts_iso: a.ts.to_rfc3339(),
         level: level_str(&a.level),
         tone: tone_for(&a.level, &a.message),
-        category: category_for(&a.message),
+        category: category(&a),
         title,
         body,
     }
@@ -202,5 +216,44 @@ mod tests {
     fn pause_and_expiry_read_as_caution() {
         assert_eq!(tone_for(&AlertLevel::Info, "Paused · X\nOrder cancelled"), "caution");
         assert_eq!(tone_for(&AlertLevel::Info, "Order placed · X\nBUY"), "pos");
+    }
+
+    /// The kind decides the category, whatever the text says; a line with no
+    /// kind (`Other`, as every line written before kinds) is read by its text.
+    #[test]
+    fn the_kind_decides_the_category_and_old_lines_fall_back_to_the_text() {
+        let alert = |kind, msg: &str| Alert::new(AlertLevel::Info, kind, None, msg);
+        let cases = [
+            (AlertKind::Fill, "Trade failed · X", "order"),
+            (AlertKind::OrderPlaced, "Order placed · X", "order"),
+            (AlertKind::OrderCancelled, "Cancel confirmed · X", "order"),
+            (AlertKind::Rejected, "Can't confirm a cancel · X", "order"),
+            (AlertKind::Paused, "Paused on load: X", "market"),
+            (AlertKind::Expired, "Expired · X", "market"),
+            (AlertKind::Connection, "Can't place · X", "connection"),
+            (AlertKind::Engine, "Bot shutting down — cancelling open orders", "engine"),
+            (AlertKind::Summary, "Hourly summary: 3 active markets", "engine"),
+            (AlertKind::Other, "WS connected", "connection"),
+            (AlertKind::Other, "Order placed · X", "order"),
+        ];
+        for (kind, msg, expected) in cases {
+            assert_eq!(category(&alert(kind, msg)), expected, "{kind:?}: {msg}");
+        }
+        let old: Alert =
+            serde_json::from_str(r#"{"ts":"2026-11-30T10:00:00Z","level":"info","message":"Bot started"}"#).unwrap();
+        assert_eq!(category(&old), "engine");
+    }
+
+    /// The live payload carries the kind and market beside its existing fields.
+    #[test]
+    fn the_live_payload_carries_kind_and_market() {
+        let a = Alert::new(AlertLevel::Warn, AlertKind::Paused, Some("0xAB"), "Auto-paused · X\nBest bid moved");
+        let p = alert_payload(&a);
+        assert_eq!(p["kind"], "paused");
+        assert_eq!(p["market"], "0xab");
+        assert_eq!((p["level"].as_str(), p["category"].as_str()), (Some("warn"), Some("market")));
+        assert_eq!(p["message"], "Auto-paused · X\nBest bid moved");
+        let none = alert_payload(&Alert::new(AlertLevel::Info, AlertKind::Engine, None, "Bot started"));
+        assert!(none["market"].is_null());
     }
 }

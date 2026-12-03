@@ -8,7 +8,7 @@ use crate::engine::placer::{Bulk, OrderApi};
 use crate::engine::ws_manager::AppState;
 use crate::engine::{heartbeat, pairing, placer, runner, user_feed, ws_manager, zone_data};
 use crate::storage::load_markets;
-use crate::types::{EnginePhase, MarketConfig, OrderStatus, WsCommand};
+use crate::types::{AlertKind, EnginePhase, MarketConfig, OrderStatus, WsCommand};
 
 use eyre::Result;
 use std::collections::HashSet;
@@ -102,7 +102,11 @@ pub async fn run() -> Result<()> {
     // Before the dashboard or any task starts: the bot never runs with other
     // reward-zone switches than the owner's, nor saves over a file it can't read.
     let zone_on = load_zone_switches(&config.markets_file, &config.alerts_file, &initial_configs)?;
-    let load_alerts = paused_on_load(&initial_configs);
+    // One leg at a time, to pair each alert with its leg's market.
+    let load_alerts: Vec<(String, String)> = initial_configs
+        .iter()
+        .flat_map(|c| paused_on_load(std::slice::from_ref(c)).into_iter().map(|msg| (c.condition_id.clone(), msg)))
+        .collect();
     let state = Arc::new(RwLock::new({
         let mut s = AppState::new(config.markets_file.clone());
         s.zone_fallback = zone_on;
@@ -117,8 +121,8 @@ pub async fn run() -> Result<()> {
     // endpoint subscribes. Buffered so a briefly-slow client doesn't block.
     let (alert_tx, _) = tokio::sync::broadcast::channel::<crate::types::Alert>(256);
     let alerter = Arc::new(Alerter::new(&config.alerts_file, alert_tx.clone()));
-    for message in load_alerts {
-        alerter.warn(message);
+    for (market, message) in load_alerts {
+        alerter.warn(AlertKind::Paused, Some(&market), message);
     }
 
     // Lets the dashboard poke the quote loop to re-evaluate immediately (e.g.
@@ -203,7 +207,11 @@ pub async fn run() -> Result<()> {
             Err(_) => {
                 error!("Stored proxy wallet is not a valid address — re-enter it in the dashboard");
                 if !failure_alerted {
-                    alerter.error("Stored wallet address is invalid — re-enter it in the dashboard.");
+                    alerter.error(
+                        AlertKind::Engine,
+                        None,
+                        "Stored wallet address is invalid — re-enter it in the dashboard.",
+                    );
                     failure_alerted = true;
                 }
                 set_phase(&state, EnginePhase::Error).await;
@@ -227,7 +235,11 @@ pub async fn run() -> Result<()> {
                     let hint = start_failure_hint(&chain);
                     // The terminal is where a newcomer is looking; the dashboard's Activity feed gets it too.
                     warn!("The engine couldn't start. {hint} It keeps retrying.");
-                    alerter.error(format!("Wallet saved, but the engine couldn't start. {hint} It keeps retrying."));
+                    alerter.error(
+                        AlertKind::Engine,
+                        None,
+                        format!("Wallet saved, but the engine couldn't start. {hint} It keeps retrying."),
+                    );
                     failure_alerted = true;
                 }
                 set_phase(&state, EnginePhase::Error).await;
@@ -244,6 +256,8 @@ pub async fn run() -> Result<()> {
             error!("Startup cancel failed — refusing to trade with potentially open orders: {}", e);
             if !failure_alerted {
                 alerter.error(
+                    AlertKind::Engine,
+                    None,
                     "Engine start aborted: could not clear existing orders. It will keep retrying — check logs.",
                 );
                 failure_alerted = true;
@@ -316,7 +330,7 @@ pub async fn run() -> Result<()> {
                         let live    = s.order_status.values()
                             .filter(|s| matches!(s, OrderStatus::Live { .. }))
                             .count();
-                        alerter2.info(format!(
+                        alerter2.info(AlertKind::Summary, None, format!(
                             "Hourly summary: {} active markets, {} live orders",
                             active, live
                         ));
@@ -329,7 +343,7 @@ pub async fn run() -> Result<()> {
         });
     }
 
-    alerter.info("Bot started");
+    alerter.info(AlertKind::Engine, None, "Bot started");
     info!("All tasks spawned, bot is running");
 
     // ── Graceful shutdown: Ctrl+C, SIGTERM, or closing the window on Windows ──
@@ -454,9 +468,9 @@ async fn shut_down<A: OrderApi>(state: &RwLock<AppState>, api: &A, alerter: &Ale
     // 5. Report, once every cancel is out. A leg whose order a cancel above
     //    found filled is paused and saved, even if the sweep ran out of
     //    time: the next start must not quote it.
-    alerter.warn("Bot shutting down — cancelling open orders");
+    alerter.warn(AlertKind::Engine, None, "Bot shutting down — cancelling open orders");
     for problem in problems {
-        alerter.error(problem);
+        alerter.error(AlertKind::Engine, None, problem);
     }
     placer::pause_for_fills(state, alerter, &fills, &owners).await;
 }

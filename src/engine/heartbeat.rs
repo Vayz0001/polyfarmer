@@ -2,7 +2,7 @@ use crate::engine::alerts::Alerter;
 use crate::engine::executor::Executor;
 use crate::engine::placer::{self, Bulk, OrderApi};
 use crate::engine::ws_manager::AppState;
-use crate::types::OrderStatus;
+use crate::types::{AlertKind, OrderStatus};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{watch, RwLock};
@@ -74,7 +74,7 @@ async fn beat<A: OrderApi>(
                 let mut s = state.write().await;
                 s.heartbeat_paused = false;
                 drop(s);
-                alerter.info("Heartbeat recovered — resuming order placement");
+                alerter.info(AlertKind::Connection, None, "Heartbeat recovered — resuming order placement");
             }
         }
         Err(e) => {
@@ -86,8 +86,11 @@ async fn beat<A: OrderApi>(
 
             if *failures >= MAX_CONSECUTIVE_FAILURES {
                 error!("Heartbeat failed {} times — cancelling bot orders and pausing placement", failures);
-                alerter
-                    .error(format!("Heartbeat failed {} consecutive times — cancelling orders and pausing", failures));
+                alerter.error(
+                    AlertKind::Connection,
+                    None,
+                    format!("Heartbeat failed {} consecutive times — cancelling orders and pausing", failures),
+                );
 
                 sweep_after_heartbeat_loss(api, state, alerter).await;
                 *failures = 0;
@@ -145,18 +148,30 @@ async fn sweep_after_heartbeat_loss<A: OrderApi>(api: &A, state: &RwLock<AppStat
             s.heartbeat_paused = true;
             drop(s);
             if still_open.is_empty() {
-                alerter.warn("Orders cancelled — placement paused until heartbeat recovers");
+                alerter.warn(
+                    AlertKind::Connection,
+                    None,
+                    "Orders cancelled — placement paused until heartbeat recovers",
+                );
             } else {
-                alerter.error(format!(
-                    "Heartbeat lost: {} order(s) could not be confirmed cancelled and are \
-                     being retried. Placement paused until the heartbeat recovers.",
-                    still_open.len()
-                ));
+                alerter.error(
+                    AlertKind::Connection,
+                    None,
+                    format!(
+                        "Heartbeat lost: {} order(s) could not be confirmed cancelled and are \
+                         being retried. Placement paused until the heartbeat recovers.",
+                        still_open.len()
+                    ),
+                );
             }
         }
         Err(e) => {
             error!("Heartbeat cancel_orders failed: {}", e);
-            alerter.error(format!("Heartbeat cancel failed — manual check required: {}", e));
+            alerter.error(
+                AlertKind::Connection,
+                None,
+                format!("Heartbeat cancel failed — manual check required: {}", e),
+            );
             let mut s = state.write().await;
             s.heartbeat_paused = true;
         }
@@ -166,7 +181,7 @@ async fn sweep_after_heartbeat_loss<A: OrderApi>(api: &A, state: &RwLock<AppStat
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::test_support::{alerts, assert_paused_for_fill, env, leg, Fake};
+    use crate::engine::test_support::{alerts, assert_paused_for_fill, env, kind_of, leg, Fake};
     use rust_decimal_macros::dec;
 
     fn live(order_id: &str) -> OrderStatus {
@@ -345,5 +360,22 @@ mod tests {
             tokio::join!(beat(answered_after(0), &*api, &e.state, &e.alerter, &mut failures), release);
         let stamped = e.state.read().await.last_heartbeat_ok.unwrap();
         assert!(stamped < released_at, "stamped after the lock came free");
+    }
+
+    /// A lost heartbeat, its sweep and the recovery are `Connection`
+    /// alerts about no single market.
+    #[tokio::test]
+    async fn heartbeat_alerts_are_connection_alerts_about_no_market() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        e.state.write().await.order_status.insert("a".into(), live("o1"));
+        let mut failures = 0;
+        for _ in 0..MAX_CONSECUTIVE_FAILURES {
+            beat(failed(), &*api, &e.state, &e.alerter, &mut failures).await;
+        }
+        beat(answered_after(0), &*api, &e.state, &e.alerter, &mut failures).await;
+        for title in ["Heartbeat failed", "Orders cancelled — placement paused", "Heartbeat recovered"] {
+            assert_eq!(kind_of(&e, title), (AlertKind::Connection, None), "{title}");
+        }
     }
 }

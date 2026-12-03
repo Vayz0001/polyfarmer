@@ -1,6 +1,6 @@
 use crate::storage::append_alert;
 use crate::sync_ext::LockExt;
-use crate::types::Alert;
+use crate::types::{Alert, AlertKind, AlertLevel};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -35,16 +35,18 @@ impl Alerter {
         Self { path: path.to_path_buf(), buffer: Mutex::new(VecDeque::new()), tx, last: Mutex::new(None) }
     }
 
-    pub fn info(&self, msg: impl Into<String>) {
-        self.send(Alert::info(msg));
+    /// Each alert states its kind, and the condition id of the one market it
+    /// concerns (`None` for none): see [`Alert::new`].
+    pub fn info(&self, kind: AlertKind, market: Option<&str>, msg: impl Into<String>) {
+        self.send(Alert::new(AlertLevel::Info, kind, market, msg));
     }
 
-    pub fn warn(&self, msg: impl Into<String>) {
-        self.send(Alert::warn(msg));
+    pub fn warn(&self, kind: AlertKind, market: Option<&str>, msg: impl Into<String>) {
+        self.send(Alert::new(AlertLevel::Warn, kind, market, msg));
     }
 
-    pub fn error(&self, msg: impl Into<String>) {
-        self.send(Alert::error(msg));
+    pub fn error(&self, kind: AlertKind, market: Option<&str>, msg: impl Into<String>) {
+        self.send(Alert::new(AlertLevel::Error, kind, market, msg));
     }
 
     fn send(&self, alert: Alert) {

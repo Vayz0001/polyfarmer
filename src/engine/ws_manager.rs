@@ -5,7 +5,7 @@ use crate::engine::pairing;
 use crate::engine::placer::{self, Bulk, OrderApi};
 use crate::engine::quoter::QuoteAction;
 use crate::engine::runner;
-use crate::types::{MarketConfig, OrderStatus, WsCommand, WsPriceChangeEvent};
+use crate::types::{AlertKind, MarketConfig, OrderStatus, WsCommand, WsPriceChangeEvent};
 use futures_util::{Sink, SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -308,6 +308,12 @@ impl AppState {
             })
             .collect()
     }
+
+    /// Leg `config_id`'s market (condition id), for its alerts; `None` once
+    /// the leg was removed.
+    pub fn market_of(&self, config_id: &str) -> Option<String> {
+        self.configs.iter().find(|c| c.id == config_id).map(|c| c.condition_id.clone())
+    }
 }
 
 /// Spawn the WS manager.
@@ -400,7 +406,7 @@ pub fn spawn(
             }
             // Tell the user it's back only if they were told it went down.
             if disconnect_alerted {
-                alerter.info("WS connected");
+                alerter.info(AlertKind::Connection, None, "WS connected");
                 disconnect_alerted = false;
             }
             let mut last_heard = std::time::Instant::now();
@@ -483,11 +489,15 @@ pub fn spawn(
             warn!("WS disconnected: {} — cancelling {} bot orders", disconnect_reason, live_order_ids.len());
             let now = std::time::Instant::now();
             if feed_alert_due(last_feed_alert, now) {
-                alerter.warn(format!(
-                    "WS disconnected ({}) — cancelling {} open orders",
-                    disconnect_reason,
-                    live_order_ids.len()
-                ));
+                alerter.warn(
+                    AlertKind::Connection,
+                    None,
+                    format!(
+                        "WS disconnected ({}) — cancelling {} open orders",
+                        disconnect_reason,
+                        live_order_ids.len()
+                    ),
+                );
                 last_feed_alert = Some(now);
                 disconnect_alerted = true;
             }
@@ -610,22 +620,31 @@ async fn cancel_after_disconnect<A: OrderApi>(
 
     placer::pause_for_fills(state, alerter, &filled, owners).await;
     if answered {
-        let resolved = {
+        let resolved: Vec<(String, Option<String>)> = {
             let mut s = state.write().await;
             let resolved = reset_after_bulk_cancel(&mut s, requested, &remaining);
             s.snapshotted.clear();
             s.books.clear();
-            resolved
+            let label = |id: &str| s.configs.iter().find(|c| c.id == id).map(|c| c.label.clone());
+            resolved.into_iter().map(|id| (label(&id).unwrap_or_else(|| id.clone()), s.market_of(&id))).collect()
         };
-        for label in resolved {
-            alerter.info(format!("Cancel confirmed · {label}\nConfirmed by the reconnect's cancel."));
+        for (label, market) in resolved {
+            alerter.info(
+                AlertKind::OrderCancelled,
+                market.as_deref(),
+                format!("Cancel confirmed · {label}\nConfirmed by the reconnect's cancel."),
+            );
         }
         if !remaining.is_empty() {
-            alerter.error(format!(
-                "{} order(s) could not be confirmed cancelled after the disconnect. They are kept as \
-                 cancelling and retried every 30 s; nothing new is placed on those legs until they are gone.",
-                remaining.len()
-            ));
+            alerter.error(
+                AlertKind::Connection,
+                None,
+                format!(
+                    "{} order(s) could not be confirmed cancelled after the disconnect. They are kept as \
+                     cancelling and retried every 30 s; nothing new is placed on those legs until they are gone.",
+                    remaining.len()
+                ),
+            );
         }
     } else {
         // No answer at all: every order in the request may still rest, and with
@@ -644,6 +663,8 @@ async fn cancel_after_disconnect<A: OrderApi>(
         }
         drop(s);
         alerter.error(
+            AlertKind::Connection,
+            None,
             "Could not cancel orders after the disconnect (3 attempts failed). They are kept as cancelling and \
              retried every 30 s; nothing new is placed on those legs until they are gone. Check your open orders \
              on Polymarket.",
@@ -664,7 +685,8 @@ async fn cancel_after_disconnect<A: OrderApi>(
 ///   leg would place a second one. It sends nothing if this comes before its
 ///   last check before sending, and otherwise its order is cancelled when it lands.
 ///
-/// Returns the labels of stuck cancels this confirmed that had already alerted.
+/// Returns the legs (config ids) of stuck cancels this confirmed that had
+/// already alerted.
 pub fn reset_after_bulk_cancel(s: &mut AppState, requested: &[String], still_open: &[String]) -> Vec<String> {
     let mut had_live: HashSet<String> = HashSet::new();
     let mut freed: HashSet<String> = HashSet::new();
@@ -703,11 +725,7 @@ pub fn reset_after_bulk_cancel(s: &mut AppState, requested: &[String], still_ope
     for (id, _) in &confirmed {
         s.cancel_failures.remove(id);
     }
-    confirmed
-        .into_iter()
-        .filter(|(_, (_, tries))| *tries >= placer::CANCEL_ALERT_AFTER)
-        .map(|(id, _)| s.configs.iter().find(|c| c.id == id).map(|c| c.label.clone()).unwrap_or(id))
-        .collect()
+    confirmed.into_iter().filter(|(_, (_, tries))| *tries >= placer::CANCEL_ALERT_AFTER).map(|(id, _)| id).collect()
 }
 
 /// Handle one incoming WS text message.
