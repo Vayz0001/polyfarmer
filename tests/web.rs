@@ -4198,3 +4198,71 @@ async fn an_unreadable_notify_file_is_shown_and_left_alone() {
     assert!(panel.contains("Fix or delete it, then save Settings again."), "{panel}");
     assert_eq!(std::fs::read_to_string(dir.join("notify.json")).unwrap(), "{ broken");
 }
+
+/// A pasted farm setup: the raw "Copy for Discord" text of a farm.
+const PASTED_SETUP: &str = "```https://polymarket.com/event/e/m```\n\
+**`$150.00` ~ `333` Yes** @`45¢`\n\
+> Depth **`$250.00`** · **`±5¢`** · no expiry\n\
+> Zone: **no**";
+
+async fn get_paste(app: &Router, cookie: &str, text: &str) -> axum::response::Response {
+    let uri = format!("/markets/paste?text={}", enc(text));
+    app.clone()
+        .oneshot(Request::builder().uri(uri).header(header::COOKIE, cookie).body(Body::empty()).unwrap())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn pasting_a_setup_needs_a_login() {
+    let (app, _) = test_app();
+    let res = get_paste(&app, "", PASTED_SETUP).await;
+    assert!(res.status().is_redirection(), "got {}", res.status());
+    assert_eq!(res.headers().get(header::LOCATION).unwrap(), "/login");
+}
+
+/// Text it can't open shows why on Find Markets, without quoting the text.
+/// None of these reach the network.
+#[tokio::test]
+async fn a_paste_without_a_market_link_says_why_on_find_markets() {
+    let (app, pw) = test_app();
+    let cookie = login(&app, &pw).await;
+    let (status, page, _) = get_authed(&app, &cookie, &format!("/markets/paste?text={}", enc("hello there"))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains(r#"id="paste-error""#) && page.contains("no Polymarket market link"), "{page}");
+    assert!(page.contains(r#"id="paste-setup-form""#) && !page.contains("hello there"), "{page}");
+
+    let long = format!("{PASTED_SETUP}\n{}", "x".repeat(5000));
+    let (status, page, _) = get_authed(&app, &cookie, &format!("/markets/paste?text={}", enc(&long))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("too long for a farm setup"), "{page}");
+
+    let (status, page, _) = get_authed(&app, &cookie, "/markets/paste").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains(r#"id="paste-error""#), "{page}");
+}
+
+/// A key-shaped paste goes to the clean refusal page, never further; a market
+/// link alone opens the market as a pasted link does, with the normal defaults.
+#[tokio::test]
+async fn a_pasted_key_is_refused_and_a_link_alone_opens_the_market() {
+    let (app, pw) = test_app();
+    let cookie = login(&app, &pw).await;
+    let res = get_paste(&app, &cookie, &format!("{PASTED_SETUP}\n0x{}", "ab".repeat(32))).await;
+    assert_eq!(res.headers().get(header::LOCATION).unwrap(), "/markets/resolve?notice=key");
+
+    let res = get_paste(&app, &cookie, "  https://polymarket.com/event/some-event/some-market?tid=1 \n").await;
+    assert!(res.status().is_redirection(), "got {}", res.status());
+    assert_eq!(res.headers().get(header::LOCATION).unwrap(), "/markets/view?slug=some-market");
+}
+
+/// Find Markets offers the Paste setup box, a plain GET to the paste route.
+#[tokio::test]
+async fn find_markets_has_a_paste_setup_box() {
+    let (app, pw) = test_app();
+    let cookie = login(&app, &pw).await;
+    let (status, page, _) = get_authed(&app, &cookie, "/markets/browse").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains(r#"id="paste-setup-form""#) && page.contains(r#"action="/markets/paste""#), "{page}");
+    assert!(page.contains(r#"name="text""#) && !page.contains(r#"id="paste-error""#), "{page}");
+}

@@ -38,6 +38,7 @@ use super::auth::{csrf_token, verify_csrf};
 use super::dashboard::{cents, render_markets_table, until};
 use super::input;
 use super::rewards;
+use super::setup_paste;
 use super::shell::{render, shell, Shell};
 use super::state::WebState;
 
@@ -437,6 +438,26 @@ struct MarketViewTemplate {
     /// The header copy button's "Copy for Discord" text when the position
     /// panel has none: the link only.
     copy_discord: String,
+    /// A pasted setup's note box and form values (`/markets/paste`).
+    paste: Option<PasteView>,
+}
+
+impl MarketViewTemplate {
+    /// The zone checkbox: a pasted setup's choice, else the market's switch.
+    fn zone_checked(&self) -> bool {
+        self.paste.as_ref().map_or(self.zone_on, |p| p.zone_checked)
+    }
+}
+
+/// What a pasted setup filled in (see [`setup_paste::prefill`]), as the
+/// market view shows it.
+struct PasteView {
+    filled: Vec<String>,
+    notes: Vec<String>,
+    /// The bid box's value in cents, "" for none.
+    bid_cents: String,
+    bid_warning: Option<String>,
+    zone_checked: bool,
 }
 
 #[derive(Template)]
@@ -466,11 +487,57 @@ pub async fn market_view(State(state): State<WebState>, session: Session, Query(
         Ok(m) => m,
         Err(e) => return view_error(&session, &e).await,
     };
-    let side = p.side.min(mr.outcomes.len().saturating_sub(1));
-    let max_spread = mr.rewards_max_spread.unwrap_or(dec!(0));
+    let both = p.sides.as_deref() == Some("both");
+    view_page(&state, &session, mr, ViewChoice { slug: p.slug, side: p.side, both }, None).await
+}
+
+/// What the view opens on: the slug its links use, the outcome and the mode.
+struct ViewChoice {
+    slug: String,
+    side: usize,
+    both: bool,
+}
+
+/// The market view of `mr`, its form filled from `paste` when given.
+async fn view_page(
+    state: &WebState,
+    session: &Session,
+    mr: MarketRef,
+    choice: ViewChoice,
+    paste: Option<&setup_paste::PastedSetup>,
+) -> Response {
     let defaults = super::defaults::load(state.store.dir());
-    let book = current_book(&state, &mr, side).await;
+    let fill = paste.and_then(|s| setup_paste::prefill(s, &mr, &defaults, Utc::now()));
+    let choice = pasted_choice(choice, fill.as_ref());
+    let side = choice.side.min(mr.outcomes.len().saturating_sub(1));
+    let book = current_book(state, &mr, side).await;
     let mid = midpoint_for(&mr, side, book.as_ref()).await;
+    let inputs = ViewInputs { choice: ViewChoice { side, ..choice }, defaults, book, mid, fill };
+    render(&view_template(state, session, &mr, inputs).await).into_response()
+}
+
+/// The outcome and mode a paste filled in, else the ones asked for.
+fn pasted_choice(choice: ViewChoice, fill: Option<&setup_paste::Prefill>) -> ViewChoice {
+    match fill {
+        Some(f) => ViewChoice { side: f.side.unwrap_or(choice.side), both: f.both, ..choice },
+        None => choice,
+    }
+}
+
+/// Everything [`view_template`] needs besides the market: read from the
+/// network or disk first, so the template itself is built without either.
+struct ViewInputs {
+    choice: ViewChoice,
+    defaults: super::defaults::FormDefaults,
+    book: Option<market_data::BookSnapshot>,
+    mid: Decimal,
+    fill: Option<setup_paste::Prefill>,
+}
+
+async fn view_template(state: &WebState, session: &Session, mr: &MarketRef, inputs: ViewInputs) -> MarketViewTemplate {
+    let ViewInputs { choice, defaults, book, mid, fill } = inputs;
+    let side = choice.side;
+    let max_spread = mr.rewards_max_spread.unwrap_or(dec!(0));
     let (bb, ba) = book.as_ref().map(|b| (b.best_bid, b.best_ask)).unwrap_or((None, None));
 
     // Binary books mirror: the other outcome's bid = 1 − this ask, mid = 1 − mid.
@@ -509,32 +576,41 @@ pub async fn market_view(State(state): State<WebState>, session: Session, Query(
             mid,
             max_spread,
             LADDER_LEVELS,
-            &your_orders_now(&state, &mr, side).await,
+            &your_orders_now(state, mr, side).await,
             mr.tick_size,
         ),
         None => empty_ladder(mid),
     };
 
     let now = Utc::now();
-    let sides_both = p.sides.as_deref() == Some("both");
+    let sides_both = choice.both;
     let ((farming, zone_on, zone_both), zone_revision) = {
         let s = state.engine.read().await;
-        (market_view_zone(&s, &mr, side, sides_both), state.zone_revision.load(Relaxed))
+        (market_view_zone(&s, mr, side, sides_both), state.zone_revision.load(Relaxed))
     };
+    // A paste's values replace the owner's defaults; Start validates them again.
+    let defaults = fill.as_ref().map_or(defaults, |f| f.form.clone());
+    let paste = fill.map(|mut f| PasteView {
+        zone_checked: f.zone_checked(farming, zone_on),
+        bid_cents: f.bid.map(|b| market_data::exact_cents(b, mr.tick_size)).unwrap_or_default(),
+        bid_warning: f.bid_warning(bb, mr.tick_size),
+        filled: f.filled,
+        notes: f.notes,
+    });
     let url = poly_event_url(&mr.event_slug, &mr.market_slug);
     // The link only; while you farm it, the position panel's text (kept
     // current by its refresh) is copied instead.
     let copy_discord = super::dashboard::discord_text(&url, None, &[]);
-    let csrf_token = csrf_token(&session).await;
+    let csrf_token = csrf_token(session).await;
     let position_html = if farming {
-        render(&position_view(&state, &mr.condition_id, Some(&mr), csrf_token.clone()).await).0
+        render(&position_view(state, &mr.condition_id, Some(mr), csrf_token.clone()).await).0
     } else {
         String::new()
     };
-    let tpl = MarketViewTemplate {
-        shell: shell(&session, "markets").await,
+    MarketViewTemplate {
+        shell: shell(session, "markets").await,
         csrf_token,
-        slug: p.slug.clone(),
+        slug: choice.slug,
         url,
         condition_id: mr.condition_id.clone(),
         question: mr.question.clone(),
@@ -584,8 +660,8 @@ pub async fn market_view(State(state): State<WebState>, session: Session, Query(
             .map(|s| s.normalize().to_string())
             .unwrap_or_else(|| "0".to_string()),
         copy_discord,
-    };
-    render(&tpl).into_response()
+        paste,
+    }
 }
 
 fn empty_ladder(mid: Decimal) -> market_data::Ladder {
@@ -1760,14 +1836,21 @@ struct BrowsePageTemplate {
     q: String,
     sort: String,
     dir: String,
+    /// Why the last pasted setup couldn't open a market.
+    paste_error: Option<String>,
 }
 
 pub async fn browse_page(session: Session, Query(params): Query<BrowseParams>) -> Html<String> {
+    browse_page_with(&session, &params, None).await
+}
+
+async fn browse_page_with(session: &Session, params: &BrowseParams, paste_error: Option<String>) -> Html<String> {
     render(&BrowsePageTemplate {
-        shell: shell(&session, "find").await,
+        shell: shell(session, "find").await,
         q: params.q(),
         sort: params.sort_or_default(),
         dir: params.dir_or_default(),
+        paste_error,
     })
 }
 
@@ -1978,31 +2061,94 @@ async fn resolve_text(session: &Session, text: &str) -> Response {
         Ok(Pasted::Search(words)) => return Redirect::to(&browse_search_path(&words)).into_response(),
         Err(msg) => return view_error(session, &msg).await,
     };
-    match tokio::time::timeout(NETWORK_TIMEOUT, gamma_resolve::resolve_url(&url)).await {
-        Ok(Ok(gamma_resolve::Resolved::Single(mr))) => {
+    match resolve_link(&url).await {
+        Ok(gamma_resolve::Resolved::Single(mr)) => {
             Redirect::to(&format!("/markets/view?slug={}", mr.market_slug)).into_response()
         }
-        Ok(Ok(gamma_resolve::Resolved::Multiple(refs))) => {
-            // A short group title ("Duration O/U 32:30") can repeat across a
-            // game's markets; those rows show the full question instead.
-            let mut titles: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-            for t in refs.iter().filter_map(|m| m.group_item_title.as_deref()).filter(|t| !t.is_empty()) {
-                *titles.entry(t.to_string()).or_default() += 1;
-            }
-            let candidates: Vec<PickerCandidate> = refs
-                .into_iter()
-                .map(|mr| {
-                    let unique = mr.group_item_title.as_deref().is_some_and(|t| titles.get(t) == Some(&1));
-                    to_picker_candidate(mr, unique)
-                })
-                .collect();
-            let rewarded = candidates.iter().filter(|c| c.has_rewards).count();
-            render(&MarketPickerTemplate { shell: shell(session, "markets").await, candidates, rewarded })
-                .into_response()
-        }
-        Ok(Err(e)) => view_error(session, &format!("Could not resolve this URL: {e}")).await,
-        Err(_) => view_error(session, "Request to Polymarket timed out — try again.").await,
+        Ok(gamma_resolve::Resolved::Multiple(refs)) => picker_page(session, refs).await,
+        Err(e) => view_error(session, &e).await,
     }
+}
+
+/// [`gamma_resolve::resolve_url`] within [`NETWORK_TIMEOUT`], failures as the
+/// message the error view shows.
+async fn resolve_link(url: &str) -> Result<gamma_resolve::Resolved, String> {
+    match tokio::time::timeout(NETWORK_TIMEOUT, gamma_resolve::resolve_url(url)).await {
+        Ok(Ok(resolved)) => Ok(resolved),
+        Ok(Err(e)) => Err(format!("Could not resolve this URL: {e}")),
+        Err(_) => Err("Request to Polymarket timed out — try again.".to_string()),
+    }
+}
+
+/// The picker for an event with several candidate markets.
+async fn picker_page(session: &Session, refs: Vec<MarketRef>) -> Response {
+    // A short group title ("Duration O/U 32:30") can repeat across a
+    // game's markets; those rows show the full question instead.
+    let mut titles: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for t in refs.iter().filter_map(|m| m.group_item_title.as_deref()).filter(|t| !t.is_empty()) {
+        *titles.entry(t.to_string()).or_default() += 1;
+    }
+    let candidates: Vec<PickerCandidate> = refs
+        .into_iter()
+        .map(|mr| {
+            let unique = mr.group_item_title.as_deref().is_some_and(|t| titles.get(t) == Some(&1));
+            to_picker_candidate(mr, unique)
+        })
+        .collect();
+    let rewarded = candidates.iter().filter(|c| c.has_rewards).count();
+    render(&MarketPickerTemplate { shell: shell(session, "markets").await, candidates, rewarded }).into_response()
+}
+
+// ── Paste a farm setup → the market view with Start farming filled in ───────
+
+#[derive(Deserialize)]
+pub struct PasteParams {
+    #[serde(default)]
+    pub text: String,
+}
+
+/// GET /markets/paste?text= — a farm's "Copy for Discord" text (or a link
+/// alone) opens that market with Start farming filled in from it. Read-only:
+/// it only renders a page, and nothing starts until the user presses Start,
+/// which validates the form as it does a typed one. A link alone opens the
+/// market as a pasted link does; text it can't open shows on Find Markets.
+pub async fn paste_setup(State(state): State<WebState>, session: Session, Query(p): Query<PasteParams>) -> Response {
+    if looks_secret(&p.text) {
+        return Redirect::to(KEY_REFUSED_PAGE).into_response();
+    }
+    let setup = match setup_paste::parse(&p.text) {
+        Ok(s) => s,
+        Err(e) => {
+            return browse_page_with(&session, &BrowseParams::default(), Some(e.to_string())).await.into_response()
+        }
+    };
+    let link_only = setup.legs.is_empty();
+    match &setup.link {
+        setup_paste::MarketLink::Market(slug) if link_only => {
+            Redirect::to(&format!("/markets/view?slug={slug}")).into_response()
+        }
+        setup_paste::MarketLink::Market(slug) => match load_market(slug).await {
+            Ok(mr) => open_pasted(&state, &session, mr, &setup).await,
+            Err(e) => view_error(&session, &e).await,
+        },
+        // An event page, or a standalone market's own slug after /event/.
+        setup_paste::MarketLink::Event(slug) => {
+            let url = format!("https://polymarket.com/event/{slug}");
+            if link_only {
+                return resolve_text(&session, &url).await;
+            }
+            match resolve_link(&url).await {
+                Ok(gamma_resolve::Resolved::Single(mr)) => open_pasted(&state, &session, *mr, &setup).await,
+                Ok(gamma_resolve::Resolved::Multiple(refs)) => picker_page(&session, refs).await,
+                Err(e) => view_error(&session, &e).await,
+            }
+        }
+    }
+}
+
+async fn open_pasted(state: &WebState, session: &Session, mr: MarketRef, setup: &setup_paste::PastedSetup) -> Response {
+    let choice = ViewChoice { slug: mr.market_slug.clone(), side: 0, both: false };
+    view_page(state, session, mr, choice, Some(setup)).await
 }
 
 fn to_picker_candidate(mr: MarketRef, use_group_title: bool) -> PickerCandidate {
@@ -3433,6 +3579,7 @@ mod tests {
             reward_min_shares: "50".into(),
             reward_max_spread_cents: "3".into(),
             copy_discord: "Q <b>&\"?\n```https://polymarket.com/event/e/m```".into(),
+            paste: None,
         }
     }
 
@@ -3573,6 +3720,83 @@ mod tests {
     fn the_market_view_still_prefills_the_size() {
         let html = market_view_page("89.9");
         assert!(input_tag(&html, "order_size").contains("value=\"100\""));
+    }
+
+    /// The market page `text` opens when pasted, today's best bid on Yes
+    /// at `best_bid`: the page's own steps after the market and book are
+    /// loaded (here a fixture market on a 0.1¢ tick and a fixture book).
+    async fn pasted_view(text: &str, best_bid: Decimal) -> String {
+        let env = crate::engine::test_support::env(Vec::new());
+        let store = crate::creds::CredentialStore::open(env.dir.join("data")).unwrap();
+        let state = WebState::new(Arc::new(store), Arc::clone(&env.state));
+        let session = Session::new(None, Arc::new(state.sessions.clone()), None);
+        let mr = MarketRef { tick_size: dec!(0.001), ..two_outcome_market() };
+        let defaults = super::super::defaults::FormDefaults::default();
+        let setup = setup_paste::parse(text).unwrap();
+        let fill = setup_paste::prefill(&setup, &mr, &defaults, Utc::now());
+        let choice = pasted_choice(ViewChoice { slug: "q".into(), side: 0, both: false }, fill.as_ref());
+        let ask = best_bid + dec!(0.02);
+        let book = market_data::BookSnapshot {
+            bids: vec![(best_bid, dec!(100))],
+            asks: vec![(ask, dec!(100))],
+            best_bid: Some(best_bid),
+            best_ask: Some(ask),
+            tick_size: dec!(0.001),
+            min_order_size: dec!(5),
+        };
+        let inputs = ViewInputs { choice, defaults, book: Some(book), mid: best_bid + dec!(0.01), fill };
+        view_template(&state, &session, &mr, inputs).await.render().unwrap()
+    }
+
+    const PASTED_BOTH: &str = "```https://polymarket.com/event/q/q```\n\
+        **`$150.00` ~ `330` YES** @`45.4¢`\n\
+        > Depth **`$250.00`** · **`±5.0¢`** · no expiry\n\n\
+        **`$150.00` ~ `300` No** _2.0¢ below bid_\n\
+        > Depth **`$250.00`** · **`±5.0¢`** · no expiry\n\
+        > Rewards: **`$1.14`** · Zone: **yes**";
+
+    /// A pasted setup fills Start farming: outcome, Both sides with the summed
+    /// size, the bid, the safeguards and the zone switch, with a note saying
+    /// so. It only fills the form: Start is still the user's to press.
+    #[tokio::test]
+    async fn a_pasted_setup_fills_the_start_form() {
+        let html = pasted_view(PASTED_BOTH, dec!(0.46)).await;
+        assert!(input_tag(&html, "price").contains(r#"value="45.4""#), "{html}");
+        assert!(input_tag(&html, "order_size").contains(r#"value="300""#), "{html}");
+        assert!(input_tag(&html, "min_depth_usd").contains(r#"value="250""#), "{html}");
+        assert!(input_tag(&html, "max_volatility_cents").contains(r#"value="5""#), "{html}");
+        assert!(html.contains(r#"id="f-sides" value="both""#) && html.contains(r#"id="f-side" value="0""#), "{html}");
+        assert!(html.contains(r#"<option value="never" selected>"#), "{html}");
+        assert!(html.contains(r#"name="zone_on" value="true" checked"#), "{html}");
+        assert!(html.contains(r#"name="zone_shown" value="false""#), "the switch is still sent as a change: {html}");
+        let note = html.split_once(r#"id="paste-note""#).unwrap().1.split_once("</div>").unwrap().0;
+        for part in ["Both sides", "Size $300", "Bid 45.4¢", "Never expires", "Reward-zone fallback on"] {
+            assert!(note.contains(part), "{part}: {note}");
+        }
+        assert!(!html.contains("paste-bid-warning"), "below the best bid: {html}");
+        assert!(html.contains(r#"<button class="btn primary block" type="submit">Start farming</button>"#));
+    }
+
+    /// At or above today's best bid, the pasted bid is warned about next to
+    /// Your bid; the form is otherwise the same.
+    #[tokio::test]
+    async fn a_pasted_bid_at_the_best_bid_is_warned_about() {
+        for best_bid in [dec!(0.454), dec!(0.45)] {
+            let html = pasted_view(PASTED_BOTH, best_bid).await;
+            let best = market_data::exact_cents(best_bid, dec!(0.001));
+            let warning = format!("Best bid is now {best}¢; your friend&#39;s 45.4¢ would be at the top of the book.");
+            assert!(html.contains(&warning), "{html}");
+            assert!(input_tag(&html, "price").contains(r#"value="45.4""#), "{html}");
+        }
+    }
+
+    /// A pasted link alone opens the page as a typed link does.
+    #[tokio::test]
+    async fn a_pasted_link_alone_fills_nothing() {
+        let html = pasted_view("https://polymarket.com/event/q/q", dec!(0.454)).await;
+        assert!(!html.contains("paste-note") && !html.contains("paste-bid-warning"), "{html}");
+        assert!(!input_tag(&html, "price").contains("value="), "{html}");
+        assert!(input_tag(&html, "order_size").contains(r#"value="100""#), "{html}");
     }
 
     fn two_outcome_market() -> MarketRef {

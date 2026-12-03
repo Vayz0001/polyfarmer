@@ -808,6 +808,9 @@
     priceEl.setCustomValidity(mvNoBid() ? "Pick a bid: type a price or click a bid in the book." : "");
     var hint = $("#peg-hint");
     if (hint) hint.textContent = b && b.bb > 0 && p > 0 && p < b.bb ? "follows " + fmtD((b.bb - p) * 100) + "¢ below best bid" : "";
+    // A pasted bid's warning is about that bid on that side only.
+    var pw = $("#paste-bid-warning");
+    if (pw) pw.hidden = priceEl.value !== pw.dataset.bid || String(MV.side) !== pw.dataset.side;
     mvMarkBid();
     mvDupNote();
     if (!skipPreview) { var pv = $("#placement-preview"); if (pv && window.htmx) htmx.trigger(pv, "pf:preview"); }
@@ -1590,6 +1593,34 @@
     });
   }
 
+  // ── paste a farm setup ──────────────────────────────────────────────────
+  // A farm's "Copy for Discord" text, or a Polymarket event link, pasted
+  // anywhere outside a text field opens that market with Start farming filled
+  // in (/markets/paste, which only renders a page). A key is never sent. The
+  // server refuses over 4 KB, so at most one byte past that is sent.
+  var PASTE_MAX = 4096;
+  function hasEventLink(t) { return /polymarket\.com\/event\//i.test(t); }
+  function initPasteSetup() {
+    document.addEventListener("paste", function (e) {
+      var t = e.target;
+      if (e.defaultPrevented || t.isContentEditable || (t.closest && t.closest("input, textarea, select, [contenteditable]:not([contenteditable=false])"))) return;
+      var text = e.clipboardData ? e.clipboardData.getData("text") : "";
+      if (!hasEventLink(text) || looksSecret(text)) return;
+      e.preventDefault();
+      location.href = "/markets/paste?text=" + encodeURIComponent(text.slice(0, PASTE_MAX + 1));
+    });
+    var form = $("#paste-setup-form"); if (!form) return;
+    var box = $("#paste-setup-text", form);
+    box.addEventListener("input", function () { box.setCustomValidity(""); });
+    form.addEventListener("submit", function (e) {
+      if (!looksSecret(box.value)) return;
+      e.preventDefault();
+      box.value = "";
+      box.setCustomValidity(SECRET_NOTE);
+      box.reportValidity();
+    });
+  }
+
   // ── copy a Polymarket link, or the market for Discord ───────────────────
   // A copy button with a Discord text copies in the format picked last from
   // its chevron menu ("web" or "discord") and shows that format's icon. Kept in
@@ -1736,6 +1767,7 @@
     syncExpiry();
     initPicker();
     initSearch();
+    initPasteSetup();
     initBrowse();
     startedToast();
     PF.relTime();

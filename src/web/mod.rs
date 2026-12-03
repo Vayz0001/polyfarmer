@@ -21,6 +21,7 @@ mod router;
 pub mod security;
 pub mod session_store;
 mod setup;
+mod setup_paste;
 mod share_card;
 mod shell;
 mod state;

@@ -199,6 +199,9 @@ pub struct LegRow {
     pub expires_title: String,
     /// Auto-pause limit ("5¢") and a tooltip naming the prices that trip it.
     pub auto_pause: Option<(String, String)>,
+    /// The market's reward-zone fallback switch. It is per market, so every
+    /// leg of a market carries the same value (set by `build_rows`).
+    zone_on: bool,
     expires_at: DateTime<Utc>,
     token_id: String,
     mid_value: Option<Decimal>,
@@ -395,6 +398,7 @@ pub(super) async fn build_rows(state: &WebState) -> Vec<MarketRow> {
                     let row = with_pair_wait(row, pair_wait.get(&c.id).copied());
                     let mut row = with_low_balance(row, low_balance.contains(&c.id));
                     row.quote_detail = detail.as_ref().and_then(|d| d.label(c, row.status_label));
+                    row.zone_on = zone_on;
                     row
                 })
                 .collect();
@@ -421,18 +425,23 @@ pub(super) fn earned_label(e: &UserRewardsEarningResponse) -> String {
 }
 
 /// Markdown for Discord: a link without a preview, two lines per farmed leg,
-/// then today's rewards when known. An unfarmed market copies only the link.
+/// then a last line with today's rewards (when known) and the market's
+/// reward-zone switch. An unfarmed market copies only the link. The text is
+/// also what a friend pastes into their own dashboard (`setup_paste`).
 pub(super) fn discord_text(url: &str, earned_today: Option<&str>, legs: &[LegRow]) -> String {
     let mut text = format!("```{url}```");
     for (i, leg) in legs.iter().enumerate() {
         text.push_str(if i == 0 { "\n" } else { "\n\n" });
         text.push_str(&discord_leg(leg));
     }
-    if let (false, Some(earned)) = (legs.is_empty(), earned_today) {
-        text.push_str("\n> Rewards: **`");
+    let Some(first) = legs.first() else { return text };
+    text.push_str("\n> ");
+    if let Some(earned) = earned_today {
+        text.push_str("Rewards: **`");
         text.push_str(earned);
-        text.push_str("`**");
+        text.push_str("`** · ");
     }
+    text.push_str(if first.zone_on { "Zone: **yes**" } else { "Zone: **no**" });
     text
 }
 
@@ -716,6 +725,7 @@ fn leg_row(
             let limit = checked_cents(v, c.tick_size).map_or_else(|| "—".to_string(), |l| format!("{l}¢"));
             (limit, auto_pause_title(v, c.benchmark_bid, c.tick_size))
         }),
+        zone_on: false,
         expires_at: c.expires_at,
         token_id: c.token_id.clone(),
         mid_value: mid,
@@ -1750,7 +1760,7 @@ mod tests {
                  > Depth **`$250.00`** · **`±5¢`** · expires <t:{ts}:R>\n\n\
                  **`$150.00` No** _paused_\n\
                  > Depth **`off`** · **`vol off`** · expires <t:{ts}:R>\n\
-                 > Rewards: **`$1.83`**"
+                 > Rewards: **`$1.83`** · Zone: **no**"
             )
         );
     }
@@ -1767,7 +1777,8 @@ mod tests {
              **`$150.00` ~ `330` Yes** @`45.4¢`\n\
              > Depth **`$250.00`** · **`±5.0¢`** · no expiry\n\n\
              **`$150.00` ~ `300` No** _2.0¢ below bid_\n\
-             > Depth **`off`** · **`vol off`** · no expiry"
+             > Depth **`off`** · **`vol off`** · no expiry\n\
+             > Zone: **no**"
         );
     }
 
@@ -1812,6 +1823,70 @@ mod tests {
     #[test]
     fn discord_text_for_a_market_not_farmed_is_link_only() {
         assert_eq!(discord_text(DISCORD_URL, Some("$1.83"), &[]), "```https://polymarket.com/event/e/m```");
+    }
+
+    /// The zone switch is the market's, on its last line, after the rewards
+    /// when they are known and on its own otherwise.
+    #[test]
+    fn discord_text_ends_with_the_markets_zone_switch() {
+        let expires_at = Utc::now() + chrono::Duration::days(6);
+        let mut legs = discord_legs(dec!(0.01), dec!(0.45), true, expires_at);
+        for leg in &mut legs {
+            leg.zone_on = true;
+        }
+        let text = discord_text(DISCORD_URL, Some("$1.83"), &legs);
+        assert!(text.ends_with("\n> Rewards: **`$1.83`** · Zone: **yes**"), "{text}");
+        let text = discord_text(DISCORD_URL, None, &legs[..1]);
+        let ts = expires_at.timestamp();
+        assert!(text.ends_with(&format!("expires <t:{ts}:R>\n> Zone: **yes**")), "{text}");
+    }
+
+    /// What a friend pastes reads back as the legs it was copied from.
+    #[test]
+    fn discord_text_round_trips_through_the_paste_reader() {
+        use super::super::setup_paste::{parse, AutoPause, Depth, Expiry, MarketLink, PastedLeg};
+        let expires_at = Utc::now() + chrono::Duration::days(6);
+        let at = DateTime::from_timestamp(expires_at.timestamp(), 0).map(Expiry::At);
+        for (tick, live, bid, paused) in
+            [(dec!(0.01), dec!(0.45), dec!(45), true), (dec!(0.001), dec!(0.454), dec!(45.4), false)]
+        {
+            let mut legs = discord_legs(tick, live, paused, expires_at);
+            legs[1].zone_on = true;
+            legs[0].zone_on = true;
+            let yes = PastedLeg {
+                side_label: "Yes".into(),
+                size_usd: Some(dec!(150)),
+                bid_cents: Some(bid),
+                depth: Some(Depth::Usd(dec!(250))),
+                auto_pause: Some(AutoPause::Cents(dec!(5))),
+                expiry: at,
+            };
+            let no = PastedLeg {
+                side_label: "No".into(),
+                bid_cents: None,
+                depth: Some(Depth::Off),
+                auto_pause: Some(AutoPause::Off),
+                ..yes.clone()
+            };
+            let both = parse(&discord_text(DISCORD_URL, Some("$1.83"), &legs)).unwrap();
+            assert_eq!(both.link, MarketLink::Market("m".into()));
+            assert_eq!(both.legs, vec![yes.clone(), no], "{tick}");
+            assert!(both.zone_on && both.notes.is_empty(), "{:?}", both.notes);
+            let one = parse(&discord_text(DISCORD_URL, None, &legs[..1])).unwrap();
+            assert_eq!(one.legs, vec![yes], "{tick}");
+            assert!(one.zone_on && one.notes.is_empty(), "{:?}", one.notes);
+        }
+        // An escaped label and a never-expiring leg come back as saved.
+        let c = MarketConfig {
+            token_label: "North** (home)_x".into(),
+            expires_at: Utc::now() + chrono::Duration::days(36500),
+            ..absurd_base()
+        };
+        let leg = leg_row(&c, 0, None, None, None, &HashMap::new());
+        let pasted = parse(&discord_text(DISCORD_URL, None, &[leg])).unwrap();
+        assert_eq!(pasted.legs[0].side_label, "North** (home)_x");
+        assert_eq!(pasted.legs[0].expiry, Some(Expiry::Never));
+        assert!(!pasted.zone_on && pasted.notes.is_empty(), "{:?}", pasted.notes);
     }
 
     /// The side label is saved text: Discord markdown in it is escaped, so
