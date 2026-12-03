@@ -95,7 +95,7 @@ impl FormDefaults {
     }
 
     /// The same values as form fields (what `from_fields` reads back).
-    fn to_fields(&self) -> DefaultsForm {
+    pub(super) fn to_fields(&self) -> DefaultsForm {
         DefaultsForm {
             csrf: String::new(),
             order_size: self.size(),

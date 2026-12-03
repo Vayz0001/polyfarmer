@@ -9,6 +9,14 @@ anything may change between releases.
 
 ### Added
 
+- **Paste a friend's farm.** Copy a farm with "Copy for Discord", and whoever pastes that message into their own
+  Polyfarmer (Ctrl+V anywhere on the dashboard, or the Paste setup box in Find Markets) gets that market's page with
+  Start farming filled in: side, size, bid, depth ahead, auto-pause, expiry and the reward-zone switch. Nothing is
+  placed until they press Start, and every value goes through the same limits as typing it. A note lists what was filled
+  in and which lines couldn't be read, without quoting them. If the pasted bid is at or above today's best bid, a
+  warning says so. Only the first market in a paste is read, and a setup is only applied to the market it was copied
+  from. A Polymarket link pasted alone opens the market with your usual defaults. The copied text now ends with the
+  market's reward-zone switch ("Zone: yes" or "Zone: no").
 - **Discord notifications.** Settings has a Notifications (Discord) panel. Paste a Discord webhook URL, send a test
   message, then pick which alerts go to the channel: per market (fills, pauses and expiry, orders placed and cancelled,
   errors and rejections) and for the whole bot (connection, engine, a daily rewards summary). Every per-market type
