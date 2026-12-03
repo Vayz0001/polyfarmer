@@ -481,12 +481,19 @@
       return;
     }
     w.actions++;
-    xhr.addEventListener("loadend", function () {
+    var released = false, limit;
+    function release() {
+      if (released) return;
+      released = true; clearTimeout(limit);
       w.actions--;
       if (w.actions > 0 || !w.missed) return;
       w.missed = false;
       if (panel.isConnected) htmx.ajax("GET", panel.getAttribute("hx-get"), { source: panel }).catch(function () {});
-    });
+    }
+    xhr.addEventListener("loadend", release);
+    // An answer that never comes (a hung connection) stops holding the
+    // panel's refreshes back after 30s, and the panel catches up once.
+    limit = setTimeout(function () { w.missed = true; release(); }, 30000);
     if (w.refresh) w.refresh.abort();
   });
 
