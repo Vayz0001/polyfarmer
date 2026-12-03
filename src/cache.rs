@@ -231,7 +231,10 @@ mod tests {
         assert_eq!(c.get_swr("k", || async { Ok::<_, ()>(8) }), Some(7));
     }
 
-    const TTL: Duration = Duration::from_secs(60);
+    /// Short, so `ago` never reaches back past boot: on Windows an `Instant`
+    /// counts from boot, and a fresh CI runner may have been up for less than
+    /// the oldest age these tests use (5 TTLs).
+    const TTL: Duration = Duration::from_secs(10);
 
     /// The moment `age` ago.
     fn ago(age: Duration) -> Instant {
@@ -283,7 +286,7 @@ mod tests {
         use futures_util::FutureExt;
         let c: Arc<TtlCache<u32>> = Arc::new(TtlCache::new(TTL));
         // Just inside the horizon: served at once, even with a fetch that never ends.
-        c.put_at("k", 1, ago(TTL * 4 - Duration::from_secs(5)));
+        c.put_at("k", 1, ago(TTL * 4 - Duration::from_secs(1)));
         let read = c.get_swr_or_fetch("k", std::future::pending::<Result<u32, ()>>);
         assert_eq!(read.now_or_never(), Some(Ok(1)));
         // Past it: the fetch is awaited and its value served and cached.
