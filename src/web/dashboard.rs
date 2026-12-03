@@ -8,7 +8,9 @@
 //! load as lazy fragments.
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::future::Future;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use askama::Template;
 use axum::extract::State;
@@ -20,6 +22,7 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use tower_sessions::Session;
 
+use crate::cache::TtlCache;
 use crate::engine::orderbook::TokenBook;
 use crate::engine::pairing::{own_orders, PairWait};
 use crate::engine::ws_manager::AppState;
@@ -191,9 +194,13 @@ pub struct LegRow {
 }
 
 impl LegRow {
-    /// Use the book detail when it doesn't supersede a recorded reason.
-    pub(super) fn quote_tooltip(&self) -> &str {
-        self.quote_detail.as_deref().unwrap_or(self.status_title)
+    /// The status pill's hover text: the book detail (why the leg waits, or how
+    /// its bid differs from its target) first, then what the status means.
+    pub(super) fn quote_tooltip(&self) -> String {
+        match &self.quote_detail {
+            Some(detail) => format!("{detail}\n{}", self.status_title),
+            None => self.status_title.to_string(),
+        }
     }
 
     /// The outcome token this leg bids on.
@@ -219,26 +226,102 @@ pub struct MarketRow {
 }
 
 /// Scoring verdicts for every live order, from a 15s cache — never blocks.
-async fn scoring_swr(state: &WebState, mut live_ids: Vec<String>) -> HashMap<String, bool> {
-    if live_ids.is_empty() {
-        return HashMap::new();
+async fn scoring_swr(state: &WebState, live_ids: Vec<String>) -> HashMap<String, bool> {
+    let executor = state.engine_handle.get().await.map(|(e, _)| e);
+    scoring_verdicts(&state.caches.scoring, live_ids, move |ids| async move {
+        let executor = executor.ok_or_else(|| eyre::eyre!("the engine isn't running"))?;
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        tokio::time::timeout(ACCOUNT_TIMEOUT, executor.are_orders_scoring(&refs))
+            .await
+            .map_err(|_| eyre::eyre!("timeout"))
+            .and_then(|r| r)
+    })
+}
+
+/// One order's entry in the scoring cache.
+#[derive(Clone)]
+pub struct Verdict {
+    /// Polymarket's verdict: is the order scoring. `None` when its last
+    /// answer left the order out: unknown, and not asked again before the
+    /// next recheck.
+    scoring: Option<bool>,
+    /// When a lookup last answered for the order.
+    checked: Instant,
+}
+
+/// The scoring cache's values: order id → [`Verdict`].
+pub type Verdicts = HashMap<String, Verdict>;
+
+/// How long a verdict still shows while lookups fail: four rechecks.
+const VERDICT_MAX_AGE: Duration = Duration::from_secs(60);
+
+/// Scoring cache key of the known verdicts by order id. One entry for all
+/// orders, so a replaced order doesn't hide the others' marks while it is
+/// looked up.
+const VERDICTS: &str = "verdicts";
+/// Scoring cache key whose freshness says when every live order was last
+/// looked up; once stale, they all are again.
+const RECHECK: &str = "recheck";
+/// Scoring cache key of the one background job that looks verdicts up and
+/// writes [`VERDICTS`]. Never stored (the job always ends in `Err`), so
+/// `get_swr` starts a job whenever none is running and never two at once:
+/// [`VERDICTS`] has a single writer, and a later answer can't be overwritten
+/// by an earlier one.
+const LOOKUP: &str = "lookup";
+
+/// [`scoring_swr`] over any `lookup` of order ids → verdicts, run in the
+/// background. Returns the known verdicts of `live_ids` at once; a new order
+/// is looked up on its own, and all of them once the last full check is stale.
+fn scoring_verdicts<F, Fut>(cache: &Arc<TtlCache<Verdicts>>, live_ids: Vec<String>, lookup: F) -> HashMap<String, bool>
+where
+    F: FnOnce(Vec<String>) -> Fut + Send + 'static,
+    Fut: Future<Output = eyre::Result<HashMap<String, bool>>> + Send + 'static,
+{
+    let known = cache.peek(VERDICTS).map(|(v, _)| v).unwrap_or_default();
+    let verdicts: HashMap<String, bool> =
+        live_ids.iter().filter_map(|id| Some((id.clone(), known.get(id)?.scoring?))).collect();
+    let recheck = !live_ids.is_empty() && !matches!(cache.peek(RECHECK), Some((_, true)));
+    let ask: Vec<String> = if recheck {
+        live_ids.clone()
+    } else {
+        live_ids.iter().filter(|id| !known.contains_key(*id)).cloned().collect()
+    };
+    // Nothing to look up and no verdict of a gone order to drop.
+    if ask.is_empty() && live_ids.iter().filter(|id| known.contains_key(*id)).count() == known.len() {
+        return verdicts;
     }
-    let Some((executor, _)) = state.engine_handle.get().await else { return HashMap::new() };
-    // Keyed by the exact set of live orders, so a removed, re-pegged or new
-    // order is looked up at once instead of waiting out a stale entry.
-    live_ids.sort_unstable();
-    let key = live_ids.join(",");
-    state
-        .caches
-        .scoring
-        .get_swr(&key, move || async move {
-            let refs: Vec<&str> = live_ids.iter().map(String::as_str).collect();
-            tokio::time::timeout(ACCOUNT_TIMEOUT, executor.are_orders_scoring(&refs))
-                .await
-                .map_err(|_| eyre::eyre!("timeout"))
-                .and_then(|r| r)
-        })
-        .unwrap_or_default()
+    let store = Arc::clone(cache);
+    cache.get_swr(LOOKUP, move || async move {
+        let found = if ask.is_empty() { Ok(HashMap::new()) } else { lookup(ask.clone()).await };
+        // Only this job writes VERDICTS, so nothing changed it since this read.
+        let known = store.peek(VERDICTS).map(|(v, _)| v).unwrap_or_default();
+        let now = Instant::now();
+        // Live orders that weren't asked about keep their verdict; the others
+        // take the answer, and one it leaves out is unknown at once.
+        let mut next: Verdicts = live_ids
+            .iter()
+            .filter(|id| !ask.contains(id))
+            .filter_map(|id| Some((id.clone(), known.get(id)?.clone())))
+            .collect();
+        match &found {
+            Ok(found) => {
+                let answered = |id: &String| (id.clone(), Verdict { scoring: found.get(id).copied(), checked: now });
+                next.extend(ask.iter().map(answered));
+                if recheck {
+                    store.put(RECHECK, Verdicts::new());
+                }
+            }
+            // A failed lookup says nothing new: a verdict stays until it is too
+            // old to stand for the order now.
+            Err(_) => next.extend(ask.iter().filter_map(|id| {
+                let last = known.get(id)?;
+                (now.saturating_duration_since(last.checked) < VERDICT_MAX_AGE).then(|| (id.clone(), last.clone()))
+            })),
+        }
+        store.put(VERDICTS, next);
+        Err::<Verdicts, ()>(())
+    });
+    verdicts
 }
 
 pub(super) async fn build_rows(state: &WebState) -> Vec<MarketRow> {
@@ -1073,8 +1156,10 @@ mod tests {
                             mismatches.push((case, surface, "tooltip", Some(reason), actual.map(str::to_owned)));
                         }
                     }
-                    if actual != expected {
-                        mismatches.push((case, surface, "detail", expected, actual.map(str::to_owned)));
+                    // Farms gives the reason only in the status pill's title.
+                    let visible = if surface == "Farms" { None } else { expected };
+                    if actual != visible {
+                        mismatches.push((case, surface, "detail", visible, actual.map(str::to_owned)));
                     }
                 }
             }
@@ -1731,5 +1816,367 @@ mod tests {
         };
         let row = leg_row(&c, 0, None, None, None, &HashMap::new());
         assert_eq!((row.status_label, row.expires.as_str()), ("Waiting", "expired"));
+    }
+
+    fn status_row(detail: Option<&str>) -> MarketRow {
+        let c = crate::engine::test_support::leg("a", dec!(0.01));
+        let mut leg = leg_row(&c, 0, None, None, None, &HashMap::new());
+        leg.quote_detail = detail.map(str::to_owned);
+        MarketRow {
+            condition_id: c.condition_id.clone(),
+            label: c.label.clone(),
+            url: c.url.clone(),
+            slug: "x".into(),
+            max_spread: None,
+            all_paused: false,
+            zone_on: false,
+            discord: String::new(),
+            legs: vec![leg],
+        }
+    }
+
+    #[test]
+    fn the_status_pill_title_gives_the_reason_and_what_the_status_means() {
+        let reason = "Only $73.00 ahead at 15¢, needs $250.00";
+        let meaning = "No order right now: waiting until your depth and price conditions are met.";
+        let farms = MarketsTableTemplate { csrf_token: "t".into(), rows: vec![status_row(Some(reason))], flash: None }
+            .render()
+            .unwrap();
+        let book = OverviewBookTemplate { rows: vec![status_row(Some(reason))] }.render().unwrap();
+        for html in [&farms, &book] {
+            assert!(html.contains(&format!("class=\"pill idle\" title=\"{reason}\n{meaning}\">Waiting<")), "{html}");
+        }
+        let plain = OverviewBookTemplate { rows: vec![status_row(None)] }.render().unwrap();
+        assert!(plain.contains(&format!("class=\"pill idle\" title=\"{meaning}\">Waiting<")), "{plain}");
+    }
+
+    #[test]
+    fn farms_and_book_tables_have_a_fixed_width_for_every_column() {
+        let farms = MarketsTableTemplate { csrf_token: "t".into(), rows: vec![status_row(None)], flash: None }
+            .render()
+            .unwrap();
+        let book = OverviewBookTemplate { rows: vec![status_row(None)] }.render().unwrap();
+        for (html, columns) in [(&farms, 11), (&book, 6)] {
+            assert!(html.contains("<table class=\"tbl fixed\">"));
+            let head = html.split_once("<thead>").unwrap().1.split_once("</thead>").unwrap().0;
+            assert_eq!(head.matches("<th").count(), columns);
+            assert_eq!(html.matches("<col class=\"c-").count(), columns);
+        }
+    }
+
+    /// The tags in `html` that post an action.
+    fn action_tags(html: &str) -> Vec<&str> {
+        html.split('<').filter(|tag| tag.contains("hx-post=")).collect()
+    }
+
+    /// The market page's position card, rendered from local values (the
+    /// handler's own template struct is private to `markets`).
+    #[derive(Template)]
+    #[template(path = "_your_position.html")]
+    struct PositionCard {
+        vals: String,
+        discord: Option<String>,
+        row: Option<MarketRow>,
+        farmed_tokens: String,
+        scoring: Option<bool>,
+        reward_pct: Option<String>,
+        earnings_today: Option<String>,
+    }
+
+    #[test]
+    fn row_actions_answer_into_their_panel_on_their_own() {
+        let two_legs = || {
+            let mut row = status_row(None);
+            let c = crate::engine::test_support::leg("b", dec!(0.01));
+            row.legs.push(leg_row(&c, 1, None, None, None, &HashMap::new()));
+            row
+        };
+        let farms =
+            MarketsTableTemplate { csrf_token: "t".into(), rows: vec![two_legs()], flash: None }.render().unwrap();
+        let position = PositionCard {
+            vals: "{}".into(),
+            discord: None,
+            row: Some(two_legs()),
+            farmed_tokens: String::new(),
+            scoring: None,
+            reward_pct: None,
+            earnings_today: None,
+        }
+        .render()
+        .unwrap();
+        for (html, panel) in [(&farms, "#markets-panel"), (&position, "#your-position")] {
+            let actions = action_tags(html);
+            // Pause and Remove for each leg, and the group pause.
+            assert_eq!(actions.len(), 5, "{html}");
+            for tag in actions {
+                // Each action is its own request: none aborts or waits for another (app.js
+                // only holds the panel's background refresh back).
+                assert!(tag.contains(&format!("hx-target=\"{panel}\"")) && !tag.contains("hx-sync"), "{tag}");
+            }
+        }
+    }
+
+    type Calls = Arc<std::sync::Mutex<Vec<Vec<String>>>>;
+
+    /// A scoring lookup that answers `verdict` for every id and records what it was asked.
+    fn lookup(
+        calls: &Calls,
+        verdict: bool,
+    ) -> impl FnOnce(Vec<String>) -> std::future::Ready<eyre::Result<HashMap<String, bool>>> + Send + 'static {
+        let calls = Arc::clone(calls);
+        move |ids| {
+            let answer = ids.iter().map(|id| (id.clone(), verdict)).collect();
+            calls.lock().unwrap().push(ids);
+            std::future::ready(Ok(answer))
+        }
+    }
+
+    type Reply = eyre::Result<HashMap<String, bool>>;
+    type Pending = std::pin::Pin<Box<dyn Future<Output = Reply> + Send>>;
+    type HeldCalls = Vec<(Vec<String>, Option<tokio::sync::oneshot::Sender<Reply>>)>;
+
+    /// A scoring lookup the test answers by hand, call by call.
+    #[derive(Clone, Default)]
+    struct Held(Arc<std::sync::Mutex<HeldCalls>>);
+
+    impl Held {
+        fn lookup(&self) -> impl FnOnce(Vec<String>) -> Pending + Send + 'static {
+            let calls = Arc::clone(&self.0);
+            move |ids| {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                calls.lock().unwrap().push((ids, Some(tx)));
+                Box::pin(async move { rx.await.unwrap_or_else(|_| Err(eyre::eyre!("unanswered"))) })
+            }
+        }
+
+        fn asked(&self) -> Vec<Vec<String>> {
+            self.0.lock().unwrap().iter().map(|(ids, _)| ids.clone()).collect()
+        }
+
+        /// Answers call `n`; false if it was never made.
+        fn answer(&self, n: usize, reply: Reply) -> bool {
+            let tx = self.0.lock().unwrap().get_mut(n).and_then(|(_, tx)| tx.take());
+            tx.is_some_and(|tx| tx.send(reply).is_ok())
+        }
+    }
+
+    fn verdicts(list: &[(&str, bool)]) -> HashMap<String, bool> {
+        list.iter().map(|(id, v)| (id.to_string(), *v)).collect()
+    }
+
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Lets every background lookup that can finish do so: the tests run on
+    /// one thread, so spawned tasks run while this one yields.
+    async fn settle() {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// The verdicts the cache holds, as a render would show them.
+    fn stored(cache: &TtlCache<Verdicts>) -> HashMap<String, bool> {
+        let held = cache.peek(VERDICTS).map(|(v, _)| v).unwrap_or_default();
+        held.into_iter().filter_map(|(id, v)| Some((id, v.scoring?))).collect()
+    }
+
+    /// Moves every stored verdict's last answer `ago` into the past.
+    fn age(cache: &TtlCache<Verdicts>, ago: Duration) {
+        let mut held = cache.peek(VERDICTS).map(|(v, _)| v).unwrap();
+        for v in held.values_mut() {
+            v.checked = v.checked.checked_sub(ago).unwrap();
+        }
+        cache.put(VERDICTS, held);
+    }
+
+    /// A cache whose entries are never fresh: every render rechecks all live orders.
+    fn always_stale() -> Arc<TtlCache<Verdicts>> {
+        Arc::new(TtlCache::new(Duration::ZERO))
+    }
+
+    #[tokio::test]
+    async fn scoring_marks_stay_on_through_a_reprice() {
+        let cache = Arc::new(TtlCache::new(Duration::from_secs(60)));
+        let calls = Calls::default();
+        scoring_verdicts(&cache, ids(&["a", "b"]), lookup(&calls, true));
+        settle().await;
+        let before = scoring_verdicts(&cache, ids(&["a", "b"]), lookup(&calls, true));
+        assert_eq!(before, HashMap::from([("a".into(), true), ("b".into(), true)]));
+
+        // "a" is replaced by "a2": b's order didn't change, so its mark stays.
+        let during = scoring_verdicts(&cache, ids(&["a2", "b"]), lookup(&calls, false));
+        assert_eq!(during, HashMap::from([("b".into(), true)]), "b's verdict is kept while a2 is looked up");
+        settle().await;
+        let after = scoring_verdicts(&cache, ids(&["a2", "b"]), lookup(&calls, false));
+        assert_eq!(after, HashMap::from([("a2".into(), false), ("b".into(), true)]));
+        assert_eq!(*calls.lock().unwrap(), vec![ids(&["a", "b"]), ids(&["a2"])], "only the new order is looked up");
+    }
+
+    #[tokio::test]
+    async fn scoring_verdicts_are_rechecked_and_go_with_their_orders() {
+        let cache = always_stale();
+        let calls = Calls::default();
+        scoring_verdicts(&cache, ids(&["a", "b"]), lookup(&calls, true));
+        settle().await;
+
+        // Stale: the known marks still show while every live order is looked up again.
+        let stale = scoring_verdicts(&cache, ids(&["a", "b"]), lookup(&calls, false));
+        assert_eq!(stale, verdicts(&[("a", true), ("b", true)]));
+        settle().await;
+        let rechecked = scoring_verdicts(&cache, ids(&["b"]), lookup(&calls, false));
+        assert_eq!(rechecked, verdicts(&[("b", false)]));
+        settle().await;
+        assert_eq!(*calls.lock().unwrap(), vec![ids(&["a", "b"]), ids(&["a", "b"]), ids(&["b"])]);
+        assert_eq!(stored(&cache), verdicts(&[("b", false)]), "a cancelled order's verdict is dropped");
+    }
+
+    #[tokio::test]
+    async fn no_live_orders_look_nothing_up() {
+        let cache = Arc::new(TtlCache::new(Duration::from_secs(60)));
+        let calls = Calls::default();
+        assert!(scoring_verdicts(&cache, Vec::new(), lookup(&calls, true)).is_empty());
+        settle().await;
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_order_left_out_of_an_answer_loses_its_mark() {
+        let cache = always_stale();
+        let held = Held::default();
+        scoring_verdicts(&cache, ids(&["a", "b"]), held.lookup());
+        settle().await;
+        assert!(held.answer(0, Ok(verdicts(&[("a", true), ("b", true)]))));
+        settle().await;
+        assert_eq!(scoring_verdicts(&cache, ids(&["a", "b"]), held.lookup()), verdicts(&[("a", true), ("b", true)]));
+        settle().await;
+        // Polymarket no longer confirms b.
+        assert!(held.answer(1, Ok(verdicts(&[("a", true)]))));
+        settle().await;
+        assert_eq!(scoring_verdicts(&cache, ids(&["a", "b"]), held.lookup()), verdicts(&[("a", true)]));
+    }
+
+    #[tokio::test]
+    async fn a_failed_lookup_keeps_a_mark_until_it_is_too_old() {
+        let cache = always_stale();
+        let held = Held::default();
+        scoring_verdicts(&cache, ids(&["a"]), held.lookup());
+        settle().await;
+        assert!(held.answer(0, Ok(verdicts(&[("a", true)]))));
+        settle().await;
+        assert_eq!(scoring_verdicts(&cache, ids(&["a"]), held.lookup()), verdicts(&[("a", true)]));
+        settle().await;
+        assert!(held.answer(1, Err(eyre::eyre!("timeout"))));
+        settle().await;
+        assert_eq!(
+            scoring_verdicts(&cache, ids(&["a"]), held.lookup()),
+            verdicts(&[("a", true)]),
+            "one failure keeps it"
+        );
+        settle().await;
+        // Its last answer is now older than the bound, and the lookup fails again.
+        age(&cache, VERDICT_MAX_AGE);
+        assert!(held.answer(2, Err(eyre::eyre!("timeout"))));
+        settle().await;
+        assert_eq!(scoring_verdicts(&cache, ids(&["a"]), held.lookup()), HashMap::new(), "too old to show");
+    }
+
+    #[tokio::test]
+    async fn an_order_left_out_waits_for_the_next_recheck_and_a_new_one_does_not() {
+        let cache = Arc::new(TtlCache::new(Duration::from_secs(3600)));
+        let held = Held::default();
+        scoring_verdicts(&cache, ids(&["a", "b"]), held.lookup());
+        settle().await;
+        assert!(held.answer(0, Ok(verdicts(&[("a", true)]))));
+        settle().await;
+        assert_eq!(scoring_verdicts(&cache, ids(&["a", "b"]), held.lookup()), verdicts(&[("a", true)]));
+        settle().await;
+        // c is new: it is looked up at once, b (already answered for) is not.
+        scoring_verdicts(&cache, ids(&["a", "b", "c"]), held.lookup());
+        settle().await;
+        assert_eq!(held.asked(), vec![ids(&["a", "b"]), ids(&["c"])]);
+    }
+
+    #[tokio::test]
+    async fn a_lookup_that_works_again_brings_fresh_verdicts() {
+        let cache = always_stale();
+        let held = Held::default();
+        scoring_verdicts(&cache, ids(&["a", "b"]), held.lookup());
+        settle().await;
+        assert!(held.answer(0, Ok(verdicts(&[("a", true), ("b", true)]))));
+        settle().await;
+        scoring_verdicts(&cache, ids(&["a", "b"]), held.lookup());
+        settle().await;
+        assert!(held.answer(1, Err(eyre::eyre!("timeout"))));
+        settle().await;
+        scoring_verdicts(&cache, ids(&["a", "b"]), held.lookup());
+        settle().await;
+        assert!(held.answer(2, Ok(verdicts(&[("a", false), ("b", true)]))));
+        settle().await;
+        assert_eq!(scoring_verdicts(&cache, ids(&["a", "b"]), held.lookup()), verdicts(&[("a", false), ("b", true)]));
+    }
+
+    #[tokio::test]
+    async fn an_older_lookup_never_overwrites_a_newer_verdict() {
+        let cache = Arc::new(TtlCache::new(Duration::from_secs(3600)));
+        let held = Held::default();
+        let live = ids(&["a", "c", "d"]);
+        scoring_verdicts(&cache, ids(&["a"]), held.lookup());
+        settle().await;
+        assert!(held.answer(0, Ok(verdicts(&[("a", true)]))));
+        settle().await;
+        // c goes live, then d, while c's first lookup is still out.
+        scoring_verdicts(&cache, ids(&["a", "c"]), held.lookup());
+        settle().await;
+        scoring_verdicts(&cache, live.clone(), held.lookup());
+        settle().await;
+        // Any lookup started since answers before c's first one does.
+        held.answer(2, Ok(verdicts(&[("c", false), ("d", false)])));
+        settle().await;
+        assert!(held.answer(1, Ok(verdicts(&[("c", true)]))));
+        settle().await;
+        // Let whatever is still unknown be looked up.
+        for n in held.asked().len()..10 {
+            scoring_verdicts(&cache, live.clone(), held.lookup());
+            settle().await;
+            if !held.answer(n, Ok(verdicts(&[("c", false), ("d", false)]))) {
+                break;
+            }
+            settle().await;
+        }
+        let asked = held.asked();
+        // Lookup 1 said c is scoring, every later one that asked about c said it isn't.
+        let newest = asked.iter().rposition(|ids| ids.contains(&"c".to_string())) == Some(1);
+        let shown = scoring_verdicts(&cache, live, held.lookup());
+        assert_eq!(shown.get("c"), Some(&newest), "c shows its newest answer; asked: {asked:?}");
+    }
+
+    #[tokio::test]
+    async fn a_lookup_still_out_never_brings_a_verdict_back_once_nothing_is_live() {
+        let cache = Arc::new(TtlCache::new(Duration::from_secs(3600)));
+        let held = Held::default();
+        scoring_verdicts(&cache, ids(&["a"]), held.lookup());
+        settle().await;
+        assert!(scoring_verdicts(&cache, Vec::new(), held.lookup()).is_empty());
+        settle().await;
+        assert!(held.answer(0, Ok(verdicts(&[("a", true)]))));
+        settle().await;
+        scoring_verdicts(&cache, Vec::new(), held.lookup());
+        settle().await;
+        assert_eq!(stored(&cache), HashMap::new());
+        assert_eq!(held.asked(), vec![ids(&["a"])]);
+    }
+
+    #[tokio::test]
+    async fn verdicts_are_cleared_when_the_last_order_goes() {
+        let e = crate::engine::test_support::env(Vec::new());
+        let store = crate::creds::CredentialStore::open(e.dir.join("data")).unwrap();
+        let state = WebState::new(Arc::new(store), Arc::clone(&e.state));
+        let a = Verdict { scoring: Some(true), checked: Instant::now() };
+        state.caches.scoring.put(VERDICTS, Verdicts::from([("a".to_string(), a)]));
+        assert!(scoring_swr(&state, Vec::new()).await.is_empty());
+        settle().await;
+        assert_eq!(stored(&state.caches.scoring), HashMap::new());
     }
 }
