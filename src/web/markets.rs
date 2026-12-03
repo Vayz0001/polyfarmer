@@ -3673,7 +3673,7 @@ mod tests {
 
         let html = panel(Some(mr.clone())).await;
         let live = format!(
-            "**`$150.00` ~ `500` Yes** @`30¢`\n&#62; Depth **`$500.00`** · **`vol off`** · expires &#60;t:{exp}:R&#62;"
+            "**`$150.00` ~ `500` Yes** @`30¢`\n&#62; Depth **`$500.00`** · **`vol off`** · expires &#60;t:{exp}:R&#62;\n&#62; Zone: **no**"
         );
         assert!(html.contains(&text(&live)), "{html}");
         // The panel itself shows the saved label; the copied text never does.
@@ -3684,7 +3684,7 @@ mod tests {
         e.state.write().await.order_status.insert("a".into(), OrderStatus::Idle);
         let html = panel(Some(mr.clone())).await;
         let paused = format!(
-            "**`$150.00` Yes** _paused_\n&#62; Depth **`$500.00`** · **`vol off`** · expires &#60;t:{exp}:R&#62;"
+            "**`$150.00` Yes** _paused_\n&#62; Depth **`$500.00`** · **`vol off`** · expires &#60;t:{exp}:R&#62;\n&#62; Zone: **no**"
         );
         assert!(html.contains(&text(&paused)), "{html}");
 
