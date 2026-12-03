@@ -1,7 +1,6 @@
 //! Shared web state: credential store, live engine state, caches for slow
 //! upstream reads, the live order-book hub, and a tiny login rate-limiter.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
@@ -85,10 +84,10 @@ pub struct WebState {
 }
 
 pub struct Caches {
-    /// `are_orders_scoring` verdicts of the live orders, by order id, under
-    /// one key, plus the markers that schedule their lookups
-    /// (`dashboard::scoring_verdicts`).
-    pub scoring: Arc<TtlCache<HashMap<String, bool>>>,
+    /// `are_orders_scoring` verdicts of the live orders by order id, each
+    /// with when it was last answered, under one key; plus the markers that
+    /// schedule their lookups (`dashboard::scoring_verdicts`).
+    pub scoring: Arc<TtlCache<super::dashboard::Verdicts>>,
     /// pUSD collateral balance (single key).
     pub balance: Arc<TtlCache<Decimal>>,
     pub positions: Arc<TtlCache<Vec<Position>>>,
