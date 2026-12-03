@@ -195,14 +195,16 @@ impl Notifications {
         Ok(true)
     }
 
-    /// Save `url` as the webhook. Saving the one already set starts delivery
-    /// over: after Discord rejected it, the owner may have fixed it there.
+    /// Save `url` as the webhook. After Discord rejected the webhook, saving
+    /// starts delivery over, even with the same URL: the owner may have fixed
+    /// it there. Otherwise an unchanged URL keeps the alerts already queued.
     pub async fn save_webhook(&self, url: WebhookUrl) -> Result<(), String> {
+        let restart = matches!(self.status(), Some(NotifierStatus::WebhookRejected(_)));
         let change = |s: &mut NotifySettings| {
             s.webhook = Some(url);
             true
         };
-        self.save(change, true).await.map(|_| ())
+        self.save(change, restart).await.map(|_| ())
     }
 
     fn apply(&self, settings: NotifySettings, restart: bool) {
@@ -440,6 +442,20 @@ mod tests {
         assert_eq!(n.status(), Some(NotifierStatus::Ok));
         n.offer(&Alert::new(AlertLevel::Error, AlertKind::Engine, None, "after saving again"));
         assert!(content(&mut rx).await.ends_with("after saving again"));
+    }
+
+    /// Saving the working webhook again (an extra click on Save) keeps the
+    /// alerts already waiting for the batch window: same channel, same toggles.
+    #[tokio::test(start_paused = true)]
+    async fn saving_a_working_webhook_again_keeps_queued_alerts() {
+        let dir = TempDir::new();
+        engine_on(&dir.0);
+        let (n, mut rx) = with_fake(&dir.0);
+        n.offer(&Alert::new(AlertLevel::Error, AlertKind::Engine, None, "queued before saving"));
+        n.save_webhook(URL.parse().unwrap()).await.unwrap();
+        assert!(n.flush(Duration::from_secs(4)).await);
+        let body = rx.try_recv().expect("the queued alert is sent");
+        assert_eq!(body.matches("queued before saving").count(), 1, "{body}");
     }
 
     /// The shutdown's own alerts go out at once when flushed, not after the window.

@@ -209,6 +209,7 @@ pub async fn run() -> Result<()> {
                     waiting_logged = true;
                 }
                 if wait_or_exit(&wallet_ready, WALLET_POLL, &mut shutdown).await {
+                    flush_notifications(&notifications).await;
                     return Ok(());
                 }
                 continue;
@@ -234,6 +235,7 @@ pub async fn run() -> Result<()> {
                 }
                 set_phase(&state, EnginePhase::Error).await;
                 if wait_or_exit(&wallet_ready, START_RETRY, &mut shutdown).await {
+                    flush_notifications(&notifications).await;
                     return Ok(());
                 }
                 continue;
@@ -262,6 +264,7 @@ pub async fn run() -> Result<()> {
                 }
                 set_phase(&state, EnginePhase::Error).await;
                 if wait_or_exit(&wallet_ready, START_RETRY, &mut shutdown).await {
+                    flush_notifications(&notifications).await;
                     return Ok(());
                 }
                 continue;
@@ -282,6 +285,7 @@ pub async fn run() -> Result<()> {
             }
             set_phase(&state, EnginePhase::Error).await;
             if wait_or_exit(&wallet_ready, START_RETRY, &mut shutdown).await {
+                flush_notifications(&notifications).await;
                 return Ok(());
             }
             continue;
@@ -368,9 +372,7 @@ pub async fn run() -> Result<()> {
     shutdown.wait().await;
     info!("Shutdown signal received — cancelling bot orders...");
     shut_down(&state, &*executor, &alerter, &stop_tx).await;
-    if !notifications.flush(SHUTDOWN_NOTIFY_LIMIT).await {
-        warn!("Some Discord notifications may not have been sent before shutdown");
-    }
+    flush_notifications(&notifications).await;
     info!("Shutdown complete");
     Ok(())
 }
@@ -701,6 +703,15 @@ pub async fn shutdown_signal() {
     #[cfg(not(any(unix, windows)))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// On every graceful exit, after any exchange cleanup: send what is still
+/// queued for Discord (a startup failure's alert, the shutdown's own) instead
+/// of losing it with the batch window. Bounded by [`SHUTDOWN_NOTIFY_LIMIT`].
+async fn flush_notifications(notifications: &Notifications) {
+    if !notifications.flush(SHUTDOWN_NOTIFY_LIMIT).await {
+        warn!("Some Discord notifications may not have been sent before shutdown");
     }
 }
 
