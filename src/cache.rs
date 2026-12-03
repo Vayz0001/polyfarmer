@@ -6,8 +6,9 @@
 //!   * [`TtlCache::get_swr`] — stale-while-revalidate: return whatever is cached
 //!     *now* (possibly stale or `None`) and refresh in the background, so a
 //!     page or status strip never blocks on the network.
-//!   * [`TtlCache::get_swr_or_fetch`] — like `get_swr` once a value exists, but
-//!     a key never fetched waits for its first fetch instead of showing nothing.
+//!   * [`TtlCache::get_swr_or_fetch`] — like `get_swr` while the value is a
+//!     little stale, but a key never fetched, or one too old to show, waits for
+//!     the fetch instead of showing nothing or something long out of date.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -80,17 +81,36 @@ impl<V: Clone + Send + 'static> TtlCache<V> {
 
     /// Cached value and whether it is still fresh.
     pub fn peek(&self, key: &str) -> Option<(V, bool)> {
+        self.peek_aged(key).map(|(v, fresh, _)| (v, fresh))
+    }
+
+    /// Cached value, whether it is still fresh, and how old it is.
+    fn peek_aged(&self, key: &str) -> Option<(V, bool, Duration)> {
         let entries = lock(&self.entries);
-        entries.get(key).map(|(at, ttl, v)| (v.clone(), at.elapsed() < *ttl))
+        entries.get(key).map(|(at, ttl, v)| {
+            let age = at.elapsed();
+            (v.clone(), age < *ttl, age)
+        })
+    }
+
+    /// Age past which an entry is too old to show as anything useful: eviction
+    /// drops it first, and [`Self::get_swr_or_fetch`] waits for a new value.
+    fn useless_after(&self) -> Duration {
+        self.ttl.saturating_mul(4)
     }
 
     /// Insert, keeping the cache within capacity: a new key into a full cache first
     /// drops entries past a few TTLs (they can't be served as anything useful),
     /// then the oldest entry until there is room.
     pub fn put(&self, key: &str, value: V) {
+        self.put_at(key, value, Instant::now());
+    }
+
+    /// [`Self::put`] with the time the value was fetched (tests age entries this way).
+    fn put_at(&self, key: &str, value: V, at: Instant) {
         let mut entries = lock(&self.entries);
         if !entries.contains_key(key) && entries.len() >= self.capacity {
-            let horizon = self.ttl.saturating_mul(4);
+            let horizon = self.useless_after();
             entries.retain(|_, (at, _, _)| at.elapsed() < horizon);
             while entries.len() >= self.capacity {
                 let Some(oldest) = entries.iter().min_by_key(|(_, (at, _, _))| *at).map(|(k, _)| k.clone()) else {
@@ -100,7 +120,7 @@ impl<V: Clone + Send + 'static> TtlCache<V> {
             }
         }
         let ttl = self.ttl_for.map_or(self.ttl, |f| f(&value));
-        entries.insert(key.to_string(), (Instant::now(), ttl, value));
+        entries.insert(key.to_string(), (at, ttl, value));
     }
 
     /// Fresh cached value, or await `fetch` and cache its success. Errors are
@@ -139,28 +159,28 @@ impl<V: Clone + Send + 'static> TtlCache<V> {
         current.map(|(v, _)| v)
     }
 
-    /// Cached value at once, fresh or stale, with a stale one refreshed in the
-    /// background (one refresh per key at a time). Only a key that was never
-    /// fetched awaits `fetch`, so a first paint shows data rather than nothing.
-    /// Errors are not cached, and a failed refresh keeps the last value.
+    /// Cached value at once while it is fresh or only a little stale (younger
+    /// than 4 TTLs), with a stale one refreshed in the background. A key never
+    /// fetched, or one too old to show (it may predate a fill since), awaits
+    /// `fetch` as [`Self::get_or_fetch`] does, so the page shows data rather
+    /// than nothing or something long out of date. Errors are not cached, and a
+    /// failed fetch or refresh keeps the last value.
+    ///
+    /// At most one background refresh per key runs at a time; two reads of a
+    /// key that must wait each run their own fetch.
     pub async fn get_swr_or_fetch<F, Fut, E>(self: &Arc<Self>, key: &str, fetch: F) -> Result<V, E>
     where
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = Result<V, E>> + Send + 'static,
         E: Send + 'static,
     {
-        match self.peek(key) {
-            Some((v, fresh)) => {
-                if !fresh {
-                    self.refresh_in_background(key, fetch);
-                }
+        match self.peek_aged(key) {
+            Some((v, true, _)) => Ok(v),
+            Some((v, false, age)) if age < self.useless_after() => {
+                self.refresh_in_background(key, fetch);
                 Ok(v)
             }
-            None => {
-                let v = fetch().await?;
-                self.put(key, v.clone());
-                Ok(v)
-            }
+            _ => self.get_or_fetch(key, fetch).await,
         }
     }
 
@@ -211,9 +231,19 @@ mod tests {
         assert_eq!(c.get_swr("k", || async { Ok::<_, ()>(8) }), Some(7));
     }
 
-    /// Every value in this cache is stale the moment it is stored.
+    const TTL: Duration = Duration::from_secs(60);
+
+    /// The moment `age` ago.
+    fn ago(age: Duration) -> Instant {
+        Instant::now().checked_sub(age).unwrap()
+    }
+
+    /// A cache holding `k` = 1, stale but young enough to show at once.
     fn stale_cache() -> Arc<TtlCache<u32>> {
-        Arc::new(TtlCache::new(Duration::ZERO))
+        let c = Arc::new(TtlCache::new(TTL));
+        c.put_at("k", 1, ago(TTL * 3 / 2));
+        assert_eq!(c.peek("k"), Some((1, false)));
+        c
     }
 
     /// Let background refreshes run (the test runtime is single-threaded) until
@@ -238,7 +268,6 @@ mod tests {
     async fn swr_or_fetch_serves_a_stale_value_without_waiting_for_the_refresh() {
         use futures_util::FutureExt;
         let c = stale_cache();
-        c.put("k", 1);
         let (tx, rx) = tokio::sync::oneshot::channel::<u32>();
         let read = c.get_swr_or_fetch("k", move || async move { rx.await.map_err(|_| "dropped") });
         assert_eq!(read.now_or_never(), Some(Ok(1)), "a stale value is served at once");
@@ -247,11 +276,31 @@ mod tests {
         settle(&c, "k", 2).await;
     }
 
+    /// A value past the useless horizon (4 TTLs) may predate whatever changed
+    /// since, e.g. a fill hours ago: the read waits for a new one instead.
+    #[tokio::test]
+    async fn swr_or_fetch_waits_for_a_value_too_old_to_show() {
+        use futures_util::FutureExt;
+        let c: Arc<TtlCache<u32>> = Arc::new(TtlCache::new(TTL));
+        // Just inside the horizon: served at once, even with a fetch that never ends.
+        c.put_at("k", 1, ago(TTL * 4 - Duration::from_secs(5)));
+        let read = c.get_swr_or_fetch("k", std::future::pending::<Result<u32, ()>>);
+        assert_eq!(read.now_or_never(), Some(Ok(1)));
+        // Past it: the fetch is awaited and its value served and cached.
+        let c: Arc<TtlCache<u32>> = Arc::new(TtlCache::new(TTL));
+        c.put_at("k", 1, ago(TTL * 5));
+        assert_eq!(c.get_swr_or_fetch("k", || async { Ok::<_, &str>(2) }).await, Ok(2), "too old to show");
+        assert_eq!(c.peek("k"), Some((2, true)));
+        // A failed fetch still falls back to the old value, as `get_or_fetch` does.
+        c.put_at("k", 1, ago(TTL * 5));
+        assert_eq!(c.get_swr_or_fetch("k", || async { Err::<u32, _>("down") }).await, Ok(1));
+        assert_eq!(c.peek("k"), Some((1, false)), "the error is not cached");
+    }
+
     #[tokio::test]
     async fn swr_or_fetch_runs_one_refresh_per_key_at_a_time() {
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
         let c = stale_cache();
-        c.put("k", 1);
         let calls = Arc::new(AtomicUsize::new(0));
         let (tx, rx) = tokio::sync::oneshot::channel::<u32>();
         let n = Arc::clone(&calls);
@@ -276,7 +325,6 @@ mod tests {
     #[tokio::test]
     async fn swr_or_fetch_keeps_the_last_value_when_a_refresh_fails() {
         let c = stale_cache();
-        c.put("k", 1);
         assert_eq!(c.get_swr_or_fetch("k", || async { Err::<u32, _>("down") }).await, Ok(1));
         yield_a_while().await;
         assert_eq!(c.peek("k").map(|(v, _)| v), Some(1), "a failure never replaces the value");
