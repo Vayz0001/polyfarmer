@@ -961,6 +961,7 @@
   }
 
   // REST polling while the live book is down, one request at a time: the next
+  // poll is due 3 s after the last one settled, so a slow server never gets a
   // pile of them holding the browser's few connections per host. Stopping aborts
   // the one in flight. At most one chain: the stream's error handler runs again
   // on every failed reconnect.
