@@ -1846,20 +1846,42 @@ mod tests {
         html.split('<').filter(|tag| tag.contains("hx-post=")).collect()
     }
 
-    #[tokio::test]
-    async fn row_actions_answer_into_their_panel_on_their_own() {
-        use crate::engine::test_support::{env, leg};
+    /// The market page's position card, rendered from local values (the
+    /// handler's own template struct is private to `markets`).
+    #[derive(Template)]
+    #[template(path = "_your_position.html")]
+    struct PositionCard {
+        vals: String,
+        discord: Option<String>,
+        row: Option<MarketRow>,
+        farmed_tokens: String,
+        scoring: Option<bool>,
+        reward_pct: Option<String>,
+        earnings_today: Option<String>,
+    }
 
-        let (a, b) = (leg("a", dec!(0.01)), leg("b", dec!(0.01)));
-        let e = env(vec![a.clone(), b]);
-        let store = crate::creds::CredentialStore::open(e.dir.join("data")).unwrap();
-        let state = WebState::new(Arc::new(store), Arc::clone(&e.state));
-        let session = Session::new(None, Arc::new(state.sessions.clone()), None);
-        let farms = render_markets_table(&state, &session, None).await;
-        let position = super::super::markets::render_position(&state, &session, &a.condition_id, "", None, None).await;
-        for (response, panel) in [(farms, "#markets-panel"), (position, "#your-position")] {
-            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
-            let html = std::str::from_utf8(&bytes).unwrap();
+    #[test]
+    fn row_actions_answer_into_their_panel_on_their_own() {
+        let two_legs = || {
+            let mut row = status_row(None);
+            let c = crate::engine::test_support::leg("b", dec!(0.01));
+            row.legs.push(leg_row(&c, 1, None, None, None, &HashMap::new()));
+            row
+        };
+        let farms =
+            MarketsTableTemplate { csrf_token: "t".into(), rows: vec![two_legs()], flash: None }.render().unwrap();
+        let position = PositionCard {
+            vals: "{}".into(),
+            discord: None,
+            row: Some(two_legs()),
+            farmed_tokens: String::new(),
+            scoring: None,
+            reward_pct: None,
+            earnings_today: None,
+        }
+        .render()
+        .unwrap();
+        for (html, panel) in [(&farms, "#markets-panel"), (&position, "#your-position")] {
             let actions = action_tags(html);
             // Pause and Remove for each leg, and the group pause.
             assert_eq!(actions.len(), 5, "{html}");
