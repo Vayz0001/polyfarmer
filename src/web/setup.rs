@@ -40,6 +40,8 @@ struct SetupTemplate {
     d_saved: bool,
     d_notice: Option<String>,
     d_error: Option<String>,
+    /// "Notifications (Discord)" (`_notify_panel.html`).
+    n: super::notify::NotifyView,
 }
 
 #[derive(Deserialize)]
@@ -346,5 +348,6 @@ async fn render_full(
         d_saved: super::defaults::saved(state.store.dir()),
         d_notice: None,
         d_error: None,
+        n: super::notify::view(state, None, None).await,
     })
 }

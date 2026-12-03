@@ -14,6 +14,7 @@ pub mod events;
 mod input;
 pub mod limiter;
 mod markets;
+mod notify;
 mod positions;
 mod rewards;
 mod router;
@@ -25,5 +26,6 @@ mod shell;
 mod state;
 
 pub use markets::prewarm_browse;
+pub use notify::spawn_daily_summary;
 pub use router::router;
 pub use state::{Caches, EngineHandle, WebState};

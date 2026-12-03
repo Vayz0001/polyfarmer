@@ -1,0 +1,73 @@
+<section class="panel" id="notify-panel">
+  <div class="panel-head"><h2>Notifications (Discord)</h2>{% if n.webhook.is_some() %}<span class="pill ok">Webhook set</span>{% else %}<span class="meta">no webhook</span>{% endif %}</div>
+  <div class="panel-body stack">
+    {% if let Some(e) = n.unreadable %}<div class="alert err" role="alert">{{ e }}</div>{% endif %}
+    {% if let Some(m) = n.notice %}<div class="alert ok" role="status">{{ m }}</div>{% endif %}
+    {% if let Some(e) = n.error %}<div class="alert err" role="alert">{{ e }}</div>{% endif %}
+    <p class="help">Alerts you pick below go to a Discord channel through a webhook (channel settings, Integrations, Webhooks). Alerts within 10 seconds of each other arrive as one message.</p>
+
+    {% if let Some(masked) = n.webhook %}
+    <div class="field">
+      <span class="label">Webhook</span>
+      <div class="wallet-box" id="notify-webhook"><span>{{ masked }}</span></div>
+    </div>
+    {% if let Some(s) = n.status %}<div class="kv-row {{ s.tone }}" id="notify-status"><span class="k">Status</span><span class="v">{{ s.text }}</span></div>{% endif %}
+    <div class="actions">
+      <button class="btn" type="button" id="notify-test" hx-post="/setup/notify/test" hx-vals='{"csrf":"{{ csrf_token }}"}' hx-target="#notify-panel" hx-swap="outerHTML">Send test message</button>
+      <button class="btn danger" type="button" id="notify-remove" hx-post="/setup/notify/webhook/remove" hx-vals='{"csrf":"{{ csrf_token }}"}' hx-target="#notify-panel" hx-swap="outerHTML">Remove</button>
+    </div>
+    <details class="adv">
+      <summary id="notify-replace"><svg class="i sm"><use href="#i-chev"/></svg>Replace webhook</summary>
+      <div class="adv-body">
+    {% endif %}
+    <form class="stack" method="post" action="/setup/notify/webhook" hx-post="/setup/notify/webhook" hx-target="#notify-panel" hx-swap="outerHTML">
+      <input type="hidden" name="csrf" value="{{ csrf_token }}" />
+      <div class="field">
+        <label class="label" for="notify-url">{% if n.webhook.is_some() %}New webhook URL{% else %}Webhook URL{% endif %}</label>
+        <input class="input mono" type="password" name="url" id="notify-url" placeholder="https://discord.com/api/webhooks/…" autocomplete="off" spellcheck="false" required maxlength="300" />
+      </div>
+      <div><button class="btn primary" type="submit" id="notify-save-webhook">Save webhook</button></div>
+    </form>
+    {% if n.webhook.is_some() %}
+      </div>
+    </details>
+    {% endif %}
+
+    <form class="stack" method="post" action="/setup/notify" hx-post="/setup/notify" hx-target="#notify-panel" hx-swap="outerHTML">
+      <input type="hidden" name="csrf" value="{{ csrf_token }}" />
+      <div class="field">
+        <span class="label">Whole bot</span>
+        <label><input type="checkbox" name="connection" value="on" id="notify-connection"{% if n.global.connection %} checked{% endif %} /> Connection</label>
+        <label><input type="checkbox" name="engine" value="on" id="notify-engine"{% if n.global.engine %} checked{% endif %} /> Engine</label>
+        <label><input type="checkbox" name="daily_summary" value="on" id="notify-daily"{% if n.global.daily_summary %} checked{% endif %} /> Daily rewards summary</label>
+      </div>
+      <div class="field">
+        <span class="label">Per market</span>
+        {% if n.rows.is_empty() %}
+        <p class="muted">No markets farmed yet.</p>
+        {% else %}
+        <div class="tbl-wrap">
+          <table class="tbl" id="notify-markets">
+            <thead><tr><th>Market</th><th>Fills</th><th>Pauses &amp; expiry</th><th>Orders</th><th>Errors</th></tr></thead>
+            <tbody>
+              {% for row in n.rows %}
+              <tr{% if !row.farmed %} class="dim"{% endif %}>
+                <td class="mkt"><input type="hidden" name="m:{{ row.id }}" value="1" />{{ row.title }}{% if !row.farmed %} <span class="tag">not farmed</span>{% endif %}</td>
+                <td><input type="checkbox" name="fills:{{ row.id }}" value="on" aria-label="Fills: {{ row.title }}"{% if row.t.fills %} checked{% endif %} /></td>
+                <td><input type="checkbox" name="pauses:{{ row.id }}" value="on" aria-label="Pauses and expiry: {{ row.title }}"{% if row.t.pauses %} checked{% endif %} /></td>
+                <td><input type="checkbox" name="orders:{{ row.id }}" value="on" aria-label="Orders placed and cancelled: {{ row.title }}"{% if row.t.orders %} checked{% endif %} /></td>
+                <td><input type="checkbox" name="errors:{{ row.id }}" value="on" aria-label="Errors and rejections: {{ row.title }}"{% if row.t.errors %} checked{% endif %} /></td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% endif %}
+        <p class="help">Fills also covers an order that disappeared (usually filled).</p>
+        <p class="help">Pauses also covers a pause that couldn't be saved.</p>
+        <p class="help">Everything is off until you turn it on.</p>
+      </div>
+      <div><button class="btn" type="submit" id="notify-save">Save notifications</button></div>
+    </form>
+  </div>
+</section>

@@ -15,6 +15,7 @@ use crate::creds::CredentialStore;
 use crate::engine::alerts::Alerter;
 use crate::engine::executor::Executor;
 use crate::engine::ws_manager::AppState;
+use crate::notify::Notifications;
 use crate::rewards::lp_rank::{self, LpRank};
 use crate::rewards::portfolio::{Activity, Position};
 use crate::sync_ext::RwLockExt;
@@ -81,6 +82,10 @@ pub struct WebState {
     pub book_hub: BookHub,
     /// Mark the session cookie `Secure` (see `Config::secure_cookies`).
     pub secure_cookies: bool,
+    /// Discord notification settings (`notify.json` in the data directory),
+    /// shared with the engine's alerter. Without [`Self::with_notifications`]
+    /// nothing can be sent: the settings still load and save.
+    pub notify: Notifications,
 }
 
 pub struct Caches {
@@ -186,6 +191,7 @@ impl WebState {
         quote_nudge: Arc<Notify>,
     ) -> Self {
         let (state_tx, _) = broadcast::channel(16);
+        let notify = Notifications::load(store.dir().to_path_buf(), None);
         Self {
             store,
             engine,
@@ -203,12 +209,20 @@ impl WebState {
             caches: Arc::new(Caches::default()),
             book_hub: BookHub::new(),
             secure_cookies: false,
+            notify,
         }
     }
 
     /// Set the `Secure` attribute on the session cookie (HTTPS-only deployments).
     pub fn with_secure_cookies(mut self, secure: bool) -> Self {
         self.secure_cookies = secure;
+        self
+    }
+
+    /// Use the bot's notifications (the ones its alerter feeds) instead of
+    /// the send-nothing default.
+    pub fn with_notifications(mut self, notify: Notifications) -> Self {
+        self.notify = notify;
         self
     }
 

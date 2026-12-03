@@ -317,7 +317,8 @@ async fn pause_gone<A: OrderApi>(
 /// What [`stop_for_fill`] did, for its alert ([`report_fill`]).
 pub struct FillStop {
     label: String,
-    /// The leg's market (condition id); `None` when the leg was removed.
+    /// The leg's market (condition id), also for a leg the dashboard removed
+    /// ([`removed_leg_fill`]); `None` only when no leg by that id is known.
     market: Option<String>,
     /// The order's price, while `AppState::placed_orders` still has it.
     price: Option<Decimal>,
@@ -488,13 +489,14 @@ pub fn report_fill(alerter: &Alerter, order_id: &str, stop: FillStop) {
     );
 }
 
-/// The dashboard removed leg `label` while its order `order_id` filled: no
-/// leg is left to pause. The fill is noted (`AppState::fills_seen`), so it is
-/// reported once ([`report_fill`]); `None` if it already was.
-pub fn removed_leg_fill(s: &mut AppState, label: &str, order_id: &str) -> Option<FillStop> {
+/// The dashboard removed leg `label` of market `market` (condition id) while
+/// its order `order_id` filled: no leg is left to pause. The fill is noted
+/// (`AppState::fills_seen`), so it is reported once ([`report_fill`]); `None`
+/// if it already was.
+pub fn removed_leg_fill(s: &mut AppState, label: &str, market: &str, order_id: &str) -> Option<FillStop> {
     let price = s.placed_orders.get(order_id).map(|o| o.price);
     let (new, again) = record_fill(s, order_id, &Fill::Whole);
-    new.then(|| FillStop { label: label.to_string(), market: None, price, saved: None, again })
+    new.then(|| FillStop { label: label.to_string(), market: Some(market.to_string()), price, saved: None, again })
 }
 
 /// Leg `config_id`'s order `order_id` filled: stop the leg

@@ -7,6 +7,7 @@ use crate::engine::executor::{cancel_orders_for_tokens, shutdown_sweep, Executor
 use crate::engine::placer::{Bulk, OrderApi};
 use crate::engine::ws_manager::AppState;
 use crate::engine::{heartbeat, pairing, placer, runner, user_feed, ws_manager, zone_data};
+use crate::notify::{HttpTransport, Notifications, Transport};
 use crate::storage::load_markets;
 use crate::types::{AlertKind, EnginePhase, MarketConfig, OrderStatus, WsCommand};
 
@@ -120,7 +121,14 @@ pub async fn run() -> Result<()> {
     // Live alert fan-out: engine publishes here, the Activity feed's SSE
     // endpoint subscribes. Buffered so a briefly-slow client doesn't block.
     let (alert_tx, _) = tokio::sync::broadcast::channel::<crate::types::Alert>(256);
-    let alerter = Arc::new(Alerter::new(&config.alerts_file, alert_tx.clone()));
+    let notifications = start_notifications(config.data_dir.clone());
+    let alerter =
+        Arc::new(Alerter::new(&config.alerts_file, alert_tx.clone()).with_notifications(notifications.clone()));
+    if let Some(problem) = notifications.unreadable() {
+        // Not fatal: the bot trades as before, with notifications off.
+        error!("{problem}");
+        alerter.error(AlertKind::Engine, None, problem);
+    }
     for (market, message) in load_alerts {
         alerter.warn(AlertKind::Paused, Some(&market), message);
     }
@@ -148,7 +156,8 @@ pub async fn run() -> Result<()> {
                     config.alerts_file.clone(),
                     Arc::clone(&quote_nudge),
                 )
-                .with_secure_cookies(config.secure_cookies);
+                .with_secure_cookies(config.secure_cookies)
+                .with_notifications(notifications.clone());
                 let ready = Arc::clone(&web_state.wallet_ready);
                 let handle = web_state.engine_handle.clone();
                 // Show the configured wallet's public address to read-only
@@ -157,6 +166,8 @@ pub async fn run() -> Result<()> {
                     web_state.set_wallet_address(Some(w.proxy_wallet));
                 }
                 crate::web::events::spawn_state_watcher(web_state.clone());
+                // After the wallet address: the summary reads its payouts.
+                crate::web::spawn_daily_summary(web_state.clone());
                 crate::web::prewarm_browse();
                 let svc = crate::web::router(web_state).into_make_service_with_connect_info::<std::net::SocketAddr>();
                 tokio::spawn(async move {
@@ -352,6 +363,19 @@ pub async fn run() -> Result<()> {
     shut_down(&state, &*executor, &alerter, &stop_tx).await;
     info!("Shutdown complete");
     Ok(())
+}
+
+/// Discord notifications from `<data_dir>/notify.json`, sending over HTTPS.
+/// Without an HTTP client nothing is sent, and the bot runs on.
+fn start_notifications(data_dir: PathBuf) -> Notifications {
+    let transport: Option<Arc<dyn Transport>> = match HttpTransport::new() {
+        Ok(http) => Some(Arc::new(http)),
+        Err(e) => {
+            error!("Discord notifications are off: could not build the HTTP client: {e}");
+            None
+        }
+    };
+    Notifications::load(data_dir, transport)
 }
 
 /// What gets logged: `env` (`RUST_LOG`, or `polyfarmer=info` without it),
