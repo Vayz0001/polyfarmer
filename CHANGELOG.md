@@ -52,6 +52,10 @@ anything may change between releases.
 
 ### Changed
 
+- **Every alert knows its type and market.** Each alert now records what it is about (a fill, an order placed or
+  cancelled, a pause, an expiry, a rejection, a connection problem, the engine, a summary) and, when it concerns one
+  market, that market's condition id. Activity sorts alerts by that type instead of guessing from the text. Lines
+  already in the alerts file have neither and still show as before.
 - **Overview and Positions show their numbers at once.** Portfolio value, recent fills and the Positions table show
   the last value they fetched straight away and refresh it in the background, instead of waiting on Polymarket each
   time it went stale. A value more than a minute old, or a first visit, still waits for a fresh one.
