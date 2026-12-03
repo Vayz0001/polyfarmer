@@ -270,38 +270,46 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
 .tbl .num { text-align: right; }
 .tbl th.num { text-align: right; }
 .tbl td.mkt { max-width: 300px; }
-#markets-panel .tbl :is(th, td) { padding-left: 6px; padding-right: 6px; }
+#markets-panel .tbl :is(th, td) { padding-left: 5px; padding-right: 5px; }
 /* Farms and "Your book" have fixed column widths, so a status pill, a scoring
    mark or a number changing never shifts the columns. The market column takes
    what is left and the title fills it (ellipsis, full name in its title); a
    long word wraps inside its cell instead of widening it. */
 .tbl.fixed { table-layout: fixed; }
 .tbl.fixed td:not(.mkt) { overflow-wrap: anywhere; }
-/* The status column fits "Cancelling" on one line; the rare longer pill
-   ("Needs both sides") takes two. */
+/* The status column fits the busy "Cancelling" pill (with its spinner) on one
+   line; the rare longer pill ("Needs both sides") takes two. */
 .tbl.fixed .pill { white-space: normal; height: auto; min-height: 20px; padding-block: 2px; line-height: 1.25; }
-/* Each width fits its column's longest usual content on one line (status
-   "Cancelling", bid "43.95¢", "mid 52.375¢", score "100% ✓" and its header,
-   expires "23h 59m"); Distance fits "12.25¢ below bid" on one line and its
-   tags (±4.0¢, zone) on a second. That leaves the market column ~220px at
-   1280px (a ~1018px Farms panel), ~160px of it for the name next to its
+/* An outcome name can be a team ("Oklahoma City Thunder"): one line, cut with
+   an ellipsis, the full name in the label's title. */
+.tbl.fixed .leg-label { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tbl.fixed .leg-label::before { display: inline-block; margin-right: 6px; vertical-align: middle; }
+/* Widths come from measured content plus ~5% for other font renderers: side
+   "Under", busy "Cancelling", bid "43.95¢", "mid 52.375¢", the Score header,
+   "365d 23h". Distance fits "12.25¢ below bid" on one line and the ±12.345¢
+   and zone tags on a second; Size fits "~250000 shares" on one line; "Depth
+   ahead" takes two header lines. That leaves the market column ~216px at
+   1280px (a ~1018px Farms panel), ~155px of it for the name next to its
    icons; the min-width keeps the column ~180px below that. */
 #markets-panel .tbl.fixed { min-width: 980px; }
 #markets-panel .mkt-title { gap: 6px; }
-#markets-panel .c-side { width: 48px; }
-#markets-panel .c-status { width: 88px; }
-#markets-panel .c-bid { width: 58px; }
-#markets-panel .c-dmid { width: 86px; }
+#markets-panel .tbl.fixed .cell-stack small { font-size: 10.5px; }
+#markets-panel .tag { padding: 0 3px; }
+#markets-panel th.two-line { white-space: normal; line-height: 1.2; }
+#markets-panel .c-side { width: 60px; }
+#markets-panel .c-status { width: 100px; }
+#markets-panel .c-bid { width: 56px; }
+#markets-panel .c-dmid { width: 82px; }
 #markets-panel .c-score { width: 68px; }
-#markets-panel .c-dist { width: 110px; }
-#markets-panel .c-size { width: 88px; }
-#markets-panel .c-depth { width: 90px; }
-#markets-panel .c-exp { width: 66px; }
-#markets-panel .c-act { width: 96px; }
+#markets-panel .c-dist { width: 112px; }
+#markets-panel .c-size { width: 100px; }
+#markets-panel .c-depth { width: 64px; }
+#markets-panel .c-exp { width: 68px; }
+#markets-panel .c-act { width: 92px; }
 #overview-book .tbl.fixed { min-width: 520px; }
 #overview-book .tbl.fixed :is(th, td) { padding-left: 8px; padding-right: 8px; }
-#overview-book .c-side { width: 58px; }
-#overview-book .c-status { width: 104px; }
+#overview-book .c-side { width: 64px; }
+#overview-book .c-status { width: 108px; }
 #overview-book .c-bid { width: 64px; }
 #overview-book .c-dmid { width: 64px; }
 #overview-book .c-score { width: 68px; }
