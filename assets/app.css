@@ -273,7 +273,7 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
 /* The Markets and Overview tables cap the title block itself (a td max-width
    also acts as a floor here), so the other columns keep their room. */
 #markets-panel td.mkt > * { max-width: 240px; }
-#markets-panel .tbl :is(th, td) { padding-left: 8px; padding-right: 8px; }
+#markets-panel .tbl :is(th, td) { padding-left: 6px; padding-right: 6px; }
 #overview-book td.mkt > * { max-width: 200px; }
 /* Farms and "Your book" have fixed column widths, so a status pill, a scoring
    mark or a number changing never shifts the columns. The market column takes
@@ -284,12 +284,18 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
 .tbl.fixed .c-bid { width: 68px; }
 .tbl.fixed .c-dmid { width: 88px; }
 .tbl.fixed .c-score { width: 76px; }
-#markets-panel .tbl.fixed { min-width: 1120px; }
-#markets-panel .c-status { width: 156px; }
-#markets-panel .c-dist { width: 132px; }
-#markets-panel .c-size, #markets-panel .c-depth { width: 92px; }
-#markets-panel .c-exp { width: 72px; }
-#markets-panel .c-act { width: 100px; }
+/* Farms fits a 1280px screen (a ~1018px panel) with room for the title. */
+#markets-panel .tbl.fixed { min-width: 980px; }
+#markets-panel .c-side { width: 60px; }
+#markets-panel .c-status { width: 120px; }
+#markets-panel .c-bid { width: 56px; }
+#markets-panel .c-dmid { width: 84px; }
+#markets-panel .c-score { width: 72px; }
+#markets-panel .c-dist { width: 104px; }
+#markets-panel .c-size { width: 88px; }
+#markets-panel .c-depth { width: 90px; }
+#markets-panel .c-exp { width: 60px; }
+#markets-panel .c-act { width: 96px; }
 #overview-book .tbl.fixed { min-width: 520px; }
 #overview-book .c-status { width: 132px; }
 /* Pause / Edit / Remove stay in reach when the table is wider than its panel. */
