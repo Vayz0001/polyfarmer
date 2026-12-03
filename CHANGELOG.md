@@ -9,6 +9,15 @@ anything may change between releases.
 
 ### Added
 
+- **Discord notifications.** Settings has a Notifications (Discord) panel. Paste a Discord webhook URL, send a test
+  message, then pick which alerts go to the channel: per market (fills, pauses and expiry, orders placed and cancelled,
+  errors and rejections) and for the whole bot (connection, engine, a daily rewards summary). Every per-market type
+  starts off. The daily summary goes out once a day after yesterday's payout lands, with yesterday's rewards, the last 7
+  and 30 days, return on capital, APR and rank. Alerts that arrive within 10 seconds of each other are sent as one
+  message, and the last ones are sent on shutdown, after the orders are cancelled, within 4 seconds. The webhook is kept
+  in `notify.json` in the data folder, readable by the owner only, and the page shows it with its token hidden. Only
+  Discord webhook addresses are accepted. Messages never ping anyone, and market names are shown as plain text. If
+  Discord says the webhook was deleted or not allowed, sending stops until a webhook is saved again.
 - **Share your rewards as an image.** A Share button on the Overview rewards panel and on the Rewards page opens a
   pop-up with three card styles (Poster, Harvest, Report). Arrows or the arrow keys switch styles, and Copy image puts
   a 2400x1350 PNG on the clipboard. The card shows today so far, yesterday, the last 7 and 30 days, a 30-day chart,
