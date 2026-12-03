@@ -241,8 +241,10 @@ async fn scoring_swr(state: &WebState, live_ids: Vec<String>) -> HashMap<String,
 /// One order's entry in the scoring cache.
 #[derive(Clone)]
 pub struct Verdict {
-    /// Polymarket's verdict: is the order scoring.
-    scoring: bool,
+    /// Polymarket's verdict: is the order scoring. `None` when its last
+    /// answer left the order out: unknown, and not asked again before the
+    /// next recheck.
+    scoring: Option<bool>,
     /// When a lookup last answered for the order.
     checked: Instant,
 }
@@ -277,7 +279,7 @@ where
 {
     let known = cache.peek(VERDICTS).map(|(v, _)| v).unwrap_or_default();
     let verdicts: HashMap<String, bool> =
-        live_ids.iter().filter_map(|id| Some((id.clone(), known.get(id)?.scoring))).collect();
+        live_ids.iter().filter_map(|id| Some((id.clone(), known.get(id)?.scoring?))).collect();
     let recheck = !live_ids.is_empty() && !matches!(cache.peek(RECHECK), Some((_, true)));
     let ask: Vec<String> = if recheck {
         live_ids.clone()
@@ -303,8 +305,8 @@ where
             .collect();
         match &found {
             Ok(found) => {
-                let answered = |id: &String| Some((id.clone(), Verdict { scoring: *found.get(id)?, checked: now }));
-                next.extend(ask.iter().filter_map(answered));
+                let answered = |id: &String| (id.clone(), Verdict { scoring: found.get(id).copied(), checked: now });
+                next.extend(ask.iter().map(answered));
                 if recheck {
                     store.put(RECHECK, Verdicts::new());
                 }
@@ -1977,7 +1979,7 @@ mod tests {
     /// The verdicts the cache holds, as a render would show them.
     fn stored(cache: &TtlCache<Verdicts>) -> HashMap<String, bool> {
         let held = cache.peek(VERDICTS).map(|(v, _)| v).unwrap_or_default();
-        held.into_iter().map(|(id, v)| (id, v.scoring)).collect()
+        held.into_iter().filter_map(|(id, v)| Some((id, v.scoring?))).collect()
     }
 
     /// Moves every stored verdict's last answer `ago` into the past.
@@ -2081,6 +2083,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_order_left_out_waits_for_the_next_recheck_and_a_new_one_does_not() {
+        let cache = Arc::new(TtlCache::new(Duration::from_secs(3600)));
+        let held = Held::default();
+        scoring_verdicts(&cache, ids(&["a", "b"]), held.lookup());
+        settle().await;
+        assert!(held.answer(0, Ok(verdicts(&[("a", true)]))));
+        settle().await;
+        assert_eq!(scoring_verdicts(&cache, ids(&["a", "b"]), held.lookup()), verdicts(&[("a", true)]));
+        settle().await;
+        // c is new: it is looked up at once, b (already answered for) is not.
+        scoring_verdicts(&cache, ids(&["a", "b", "c"]), held.lookup());
+        settle().await;
+        assert_eq!(held.asked(), vec![ids(&["a", "b"]), ids(&["c"])]);
+    }
+
+    #[tokio::test]
     async fn a_lookup_that_works_again_brings_fresh_verdicts() {
         let cache = always_stale();
         let held = Held::default();
@@ -2155,7 +2173,7 @@ mod tests {
         let e = crate::engine::test_support::env(Vec::new());
         let store = crate::creds::CredentialStore::open(e.dir.join("data")).unwrap();
         let state = WebState::new(Arc::new(store), Arc::clone(&e.state));
-        let a = Verdict { scoring: true, checked: Instant::now() };
+        let a = Verdict { scoring: Some(true), checked: Instant::now() };
         state.caches.scoring.put(VERDICTS, Verdicts::from([("a".to_string(), a)]));
         assert!(scoring_swr(&state, Vec::new()).await.is_empty());
         settle().await;
