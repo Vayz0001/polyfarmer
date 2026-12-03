@@ -347,8 +347,13 @@ mod tests {
             s.global.engine = true;
             true
         });
-        // A zero timeout polls the save once and then drops it, like a closed tab.
-        assert!(tokio::time::timeout(Duration::ZERO, save).await.is_err());
+        // Poll the save exactly once, then drop it, like a closed tab. Not a
+        // zero timeout: tokio rounds that up to the next 1 ms tick, and a fast
+        // disk can finish the save inside it.
+        let mut save = Box::pin(save);
+        let first = std::future::poll_fn(|cx| std::task::Poll::Ready(save.as_mut().poll(cx))).await;
+        assert!(first.is_pending(), "the save runs in its own task, so one poll can't finish it");
+        drop(save);
         let deadline = Instant::now() + Duration::from_secs(5);
         while !NotifySettings::load(&dir.0).is_ok_and(|s| s.global.engine) {
             assert!(Instant::now() < deadline, "the file was never written");
