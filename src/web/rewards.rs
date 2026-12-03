@@ -2,7 +2,7 @@
 //! call, cached), daily payouts from Polymarket's public activity feed, and
 //! your rewards rank from PolyRewards. Every panel is a lazy fragment.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -242,9 +242,10 @@ struct RewardsTemplate {
 
 /// GET /rewards — the shell; every panel loads as its own fragment.
 pub async fn page(State(state): State<WebState>, session: Session) -> Html<String> {
+    let cached = state.caches.reward_markets.peek(&today_key());
     let skeleton_rows = {
         let engine = state.engine.read().await;
-        today_skeleton_rows(&engine.configs)
+        today_skeleton_rows(&engine.configs, cached.as_ref().map_or(&[][..], |(entries, _)| entries.as_slice()))
     };
     render(&RewardsTemplate {
         shell: shell(&session, "rewards").await,
@@ -253,22 +254,18 @@ pub async fn page(State(state): State<WebState>, session: Session) -> Html<Strin
     })
 }
 
-fn today_skeleton_rows(configs: &[MarketConfig]) -> usize {
-    // Both sides of a condition share one rewards row.
-    let mut conditions = [""; 12];
-    let mut count = 0;
-    for config in configs {
-        let condition = config.condition_id.as_str();
-        if conditions[..count].iter().any(|id| id.eq_ignore_ascii_case(condition)) {
-            continue;
-        }
-        conditions[count] = condition;
-        count += 1;
-        if count == conditions.len() {
+fn today_skeleton_rows(configs: &[MarketConfig], entries: &[UserRewardsEarningResponse]) -> usize {
+    // Two farmed legs or a farmed market with a payout still need only one row.
+    let farmed = configs.iter().map(|c| c.condition_id.to_ascii_lowercase());
+    let paid = entries.iter().filter(|e| earned(e) > Decimal::ZERO).map(|e| e.condition_id.to_string());
+    let mut conditions = HashSet::new();
+    for condition in farmed.chain(paid) {
+        conditions.insert(condition);
+        if conditions.len() == 12 {
             break;
         }
     }
-    count.max(1)
+    conditions.len().max(1)
 }
 
 // ── KPI row ──────────────────────────────────────────────────────────────────
@@ -702,6 +699,32 @@ mod tests {
             "maker_address": zero, "earning_percentage": "1.5", "earnings": earnings,
         }))
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn rewards_skeleton_includes_distinct_removed_markets_paid_today() {
+        let (_env, state) = position_reward_state();
+        {
+            let mut engine = state.engine.write().await;
+            engine.configs[0].condition_id = format!("0X{:064X}", 0xAB);
+            engine.configs.push(config("b", 0xBC, false));
+        }
+        let today = Utc::now().date_naive();
+        state.caches.reward_markets.put(&today.pred_opt().unwrap().to_string(), Arc::new(vec![entry(0xDD, &["1"])]));
+        let entries = vec![entry(0xAB, &["1"]), entry(0xCC, &["1"]), entry(0xCC, &["1"]), entry(0xEE, &["0"])];
+        for (entries, expected) in [(entries, 3), ((1..=15).map(|id| entry(id, &["1"])).collect(), 12)] {
+            let entries = Arc::new(entries);
+            for day in [today, today.succ_opt().unwrap()] {
+                state.caches.reward_markets.put(&day.to_string(), Arc::clone(&entries));
+            }
+            let session = Session::new(None, Arc::new(state.sessions.clone()), None);
+            let Html(html) = page(State(state.clone()), session).await;
+            let (_, panel) = html.split_once("id=\"rewards-today\"").unwrap();
+            let (panel, _) = panel.split_once("</section>").unwrap();
+            let (_, body) = panel.split_once("<tbody>").unwrap();
+            let (body, _) = body.split_once("</tbody>").unwrap();
+            assert_eq!(body.matches("<tr>").count(), expected, "skeleton body rows");
+        }
     }
 
     #[test]

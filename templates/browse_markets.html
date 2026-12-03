@@ -14,7 +14,7 @@
     <form id="browse-form" class="toolbar" style="flex:1"
           hx-get="/markets/browse/results" hx-target="#browse-results" hx-swap="innerHTML"
           hx-sync="#browse-results:replace" hx-indicator="#browse-results"
-          hx-trigger="input changed delay:300ms from:#browse-q, change from:#browse-sort, change from:#browse-dir">
+          hx-trigger="input delay:300ms from:#browse-q, change from:#browse-sort, change from:#browse-dir">
       <div class="affix" style="flex:1;max-width:420px"><input class="input" type="search" name="q" id="browse-q" aria-label="Search markets" placeholder="Search markets…" value="{{ q }}" style="height:30px" /></div>
       <select class="input" name="sort" id="browse-sort" aria-label="Sort by" style="width:auto;height:30px">
         <option value="rate_per_day" {% if sort == "rate_per_day" %}selected{% endif %}>Daily rewards</option>

@@ -112,6 +112,17 @@ async fn rewards_skeleton_counts_distinct_markets_with_a_floor_and_cap() {
 }
 
 #[tokio::test]
+async fn positions_reload_defaults_to_open_without_restoring_a_tab() {
+    let (app, pw, _, _, state) = app_state_with_leg(polyfarmer::types::OrderStatus::Idle);
+    state.set_wallet_address(Some("0x00000000000000000000000000000000000000de".into()));
+    let cookie = login(&app, &pw).await;
+    let (status, page, _) = get_authed(&app, &cookie, "/positions").await;
+    assert_eq!(status, StatusCode::OK);
+    let input = page.split('<').find(|tag| tag.starts_with("input ") && tag.contains("id=\"pos-tab\"")).unwrap();
+    assert!(input.contains("value=\"open\"") && input.contains("autocomplete=\"off\""), "{input}");
+}
+
+#[tokio::test]
 async fn login_page_renders_with_csrf() {
     let (app, _) = test_app();
     let res = app.oneshot(Request::builder().uri("/login").body(Body::empty()).unwrap()).await.unwrap();

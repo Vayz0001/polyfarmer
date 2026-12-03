@@ -1222,6 +1222,19 @@
     });
   }
 
+  function initBrowse() {
+    var form = $("#browse-form");
+    if (!form || !window.htmx) return;
+    var results = $("#browse-results");
+    // All browse requests sync on the results container. Capture before htmx handles change.
+    // The search trigger has no "changed" modifier, so the request aborted here is always
+    // replaced, even when the text ends up as it was.
+    function abort() { htmx.trigger(results, "htmx:abort"); }
+    $("#browse-q", form).addEventListener("input", abort, true);
+    $("#browse-sort", form).addEventListener("change", abort, true);
+    $("#browse-dir", form).addEventListener("change", abort, true);
+  }
+
   // ── click router (data-action) ──────────────────────────────────────────
   document.addEventListener("click", function (e) {
     var el = e.target.closest("[data-action]"); if (!el) return;
@@ -1252,7 +1265,9 @@
           b.classList.toggle("selected", b === el);
           b.setAttribute("aria-pressed", String(b === el));
         });
-        htmx.trigger($("#pos-body"), "pf:position-tab");
+        var body = $("#pos-body");
+        htmx.trigger(body, "htmx:abort");
+        htmx.trigger(body, "pf:position-tab");
         break;
       }
       case "side": if (MV) mvSelectSide(parseInt(el.dataset.side, 10)); break;
@@ -1602,6 +1617,7 @@
     syncExpiry();
     initPicker();
     initSearch();
+    initBrowse();
     startedToast();
     PF.relTime();
     PF.localTimes();

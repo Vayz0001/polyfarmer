@@ -19,8 +19,8 @@
     </div>
     <span class="meta">Polymarket Data API · refreshed every 15s</span>
   </div>
-  <input type="hidden" name="tab" id="pos-tab" value="open" />
-  <div id="pos-body" hx-get="/positions/table" hx-include="#pos-tab" hx-sync="this:replace"
+  <input type="hidden" name="tab" id="pos-tab" value="open" autocomplete="off" />
+  <div id="pos-body" hx-get="/positions/table" hx-include="#pos-tab" hx-sync="this:drop"
        hx-trigger="load, every 15s, pf:state from:body, pf:position-tab" hx-swap="innerHTML">
     <div class="skel-rows"><span class="skel"></span><span class="skel"></span><span class="skel"></span></div>
   </div>
