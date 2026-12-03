@@ -291,14 +291,17 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
    "Under", busy "Cancelling", bid "43.95¢", "mid 52.375¢", the Score header,
    "365d 23h". Distance fits "12.25¢ below bid" on one line and the ±12.345¢
    and zone tags on a second; Size fits "~250000 shares" on one line; "Depth
-   ahead" takes two header lines. That leaves the market column ~216px at
-   1280px (a ~1018px Farms panel), ~155px of it for the name next to its
-   icons; the min-width keeps the column ~180px below that. */
+   ahead" takes two header lines and its cells fit "$1000.00" with almost no
+   left padding (the Size cell before it is right-aligned, so a gap stays).
+   That leaves the market column ~212px at 1280px (a ~1018px Farms panel),
+   ~150px of it for the name next to its icons; the min-width keeps the
+   column ~175px below that. */
 #markets-panel .tbl.fixed { min-width: 980px; }
 #markets-panel .mkt-title { gap: 6px; }
 #markets-panel .tbl.fixed .cell-stack small { font-size: 10.5px; }
 #markets-panel .tag { padding: 0 3px; }
 #markets-panel th.two-line { white-space: normal; line-height: 1.2; }
+#markets-panel td.depth { padding-left: 1px; }
 #markets-panel .c-side { width: 60px; }
 #markets-panel .c-status { width: 100px; }
 #markets-panel .c-bid { width: 56px; }
@@ -306,7 +309,7 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
 #markets-panel .c-score { width: 68px; }
 #markets-panel .c-dist { width: 112px; }
 #markets-panel .c-size { width: 100px; }
-#markets-panel .c-depth { width: 64px; }
+#markets-panel .c-depth { width: 68px; }
 #markets-panel .c-exp { width: 68px; }
 #markets-panel .c-act { width: 92px; }
 #overview-book .tbl.fixed { min-width: 520px; }
@@ -582,6 +585,9 @@ details.adv summary:hover { color: var(--fg); }
   .strip { gap: 10px; padding: 0 16px; }
   .strip-items { gap: 12px; }
   .strip-item { gap: 5px; }
+  /* Long states ("Reconnecting", "Paused · heartbeat") still leave the balance
+     in view: the box shrinks further, keeping its Paste button. */
+  .qbar { min-width: 140px; }
 }
 
 /* ── Laptop widths (1024–1279px): a narrower sidebar and gutters, the
