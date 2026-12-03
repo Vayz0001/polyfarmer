@@ -90,16 +90,20 @@ pub(super) fn tone_for(level: &AlertLevel, msg: &str) -> &'static str {
 }
 
 /// JSON payload for one live alert (`/events` → `alert`).
+/// An alert about no market has no "market" key, as on disk.
 pub(super) fn alert_payload(alert: &Alert) -> serde_json::Value {
-    serde_json::json!({
+    let mut payload = serde_json::json!({
         "level": level_str(&alert.level),
         "tone": tone_for(&alert.level, &alert.message),
         "category": category(alert),
         "message": alert.message,
         "ts": alert.ts.to_rfc3339(),
         "kind": alert.kind,
-        "market": alert.market,
-    })
+    });
+    if let Some(market) = &alert.market {
+        payload["market"] = serde_json::Value::String(market.clone());
+    }
+    payload
 }
 
 /// Day bucket label for a timestamp, relative to now (UTC).
@@ -255,5 +259,14 @@ mod tests {
         assert_eq!(p["message"], "Auto-paused · X\nBest bid moved");
         let none = alert_payload(&Alert::new(AlertLevel::Info, AlertKind::Engine, None, "Bot started"));
         assert!(none["market"].is_null());
+    }
+
+    /// As on disk: an alert about no market has no market key at all.
+    #[test]
+    fn a_live_alert_about_no_market_has_no_market_key() {
+        let none = alert_payload(&Alert::new(AlertLevel::Info, AlertKind::Engine, None, "Bot started"));
+        assert!(none.get("market").is_none(), "{none}");
+        let some = alert_payload(&Alert::new(AlertLevel::Info, AlertKind::Fill, Some("0xab"), "Order filled"));
+        assert_eq!(some.get("market").and_then(|m| m.as_str()), Some("0xab"));
     }
 }

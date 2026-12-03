@@ -92,7 +92,7 @@ mod tests {
             for on in toggles {
                 for level in LEVELS {
                     for market in [Some(FARMED), None] {
-                        let a = alert(level.clone(), kind, market);
+                        let a = alert(level, kind, market);
                         let per_market = matches!(on, "fills" | "pauses" | "orders" | "errors");
                         let expected = toggle(kind) == on
                             && match kind {
@@ -116,7 +116,7 @@ mod tests {
         for kind in KINDS {
             for level in LEVELS {
                 for market in [Some(FARMED), Some("0xother"), None] {
-                    let a = alert(level.clone(), kind, market);
+                    let a = alert(level, kind, market);
                     assert!(!wants(&NotifySettings::default(), &a), "default: {kind:?} {level:?} {market:?}");
                     if market == Some("0xother") && toggle(kind) != "connection" && toggle(kind) != "engine" {
                         assert!(!wants(&all_on, &a), "unlisted market: {kind:?} {level:?}");
@@ -135,7 +135,7 @@ mod tests {
         all_on.set_market(FARMED, MarketToggles { fills: true, pauses: true, orders: true, errors: true });
         for market in [Some(FARMED), None] {
             for level in LEVELS {
-                assert!(!wants(&all_on, &alert(level.clone(), AlertKind::Summary, market)));
+                assert!(!wants(&all_on, &alert(level, AlertKind::Summary, market)));
             }
             for level in [AlertLevel::Info, AlertLevel::Warn] {
                 assert!(!wants(&all_on, &alert(level, AlertKind::Other, market)));

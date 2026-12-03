@@ -4,7 +4,7 @@ use std::pin::Pin;
 use std::sync::Mutex;
 
 use super::*;
-use crate::notify::Level;
+use crate::types::AlertLevel;
 
 const PRIMARY: &str = "https://discord.com/api/webhooks/123456789/stub";
 const REPLACEMENT: &str = "https://canary.discord.com/api/webhooks/987654321/stub";
@@ -51,7 +51,7 @@ fn start(
 }
 
 fn alert(text: impl Into<String>) -> Outgoing {
-    Outgoing { ts: DateTime::from_timestamp(0, 0).unwrap(), level: Level::Info, text: text.into() }
+    Outgoing { ts: DateTime::from_timestamp(0, 0).unwrap(), level: AlertLevel::Info, text: text.into() }
 }
 
 async fn next_post(posted: &mut mpsc::UnboundedReceiver<Posted>) -> Posted {
@@ -197,4 +197,88 @@ async fn push_does_not_block_when_post_hangs() {
     handle.push(alert("after cancelling hung post"));
     let sent = next_post(&mut posted).await;
     assert_eq!(sent.content(), "[INFO 00:00:00 UTC] after cancelling hung post");
+}
+
+/// The first body of a batch runs out of retries on 429s: the second isn't
+/// posted into the same rate limit, but after its last retry_after.
+#[tokio::test(start_paused = true)]
+async fn the_next_body_waits_out_the_last_rate_limit() {
+    let retry_after = Duration::from_secs(10);
+    let (handle, mut posted) = start((0..ATTEMPTS).map(|_| PostResult::RateLimited { retry_after }), false);
+    handle.push(alert("x".repeat(1990)));
+    handle.push(alert("second body"));
+    let mut last_try = None;
+    for _ in 0..ATTEMPTS {
+        last_try = Some(next_post(&mut posted).await.at);
+    }
+    let second = next_post(&mut posted).await;
+    assert!(second.content().ends_with("second body"));
+    let last_try = last_try.unwrap();
+    assert!(second.at - last_try >= retry_after, "posted {:?} after the last 429", second.at - last_try);
+}
+
+const FLUSH_LIMIT: Duration = Duration::from_secs(8);
+
+#[tokio::test(start_paused = true)]
+async fn flush_sends_what_is_queued_now_without_waiting_for_the_window() {
+    let (handle, mut posted) = start([], false);
+    let start = Instant::now();
+    handle.push(alert("first"));
+    tokio::task::yield_now().await;
+    handle.push(alert("second"));
+    assert!(handle.flush(FLUSH_LIMIT).await, "everything handed over");
+    let sent = posted.try_recv().expect("posted before flush returned");
+    assert_eq!(sent.at, start, "no batch window");
+    assert_eq!(sent.content(), "[INFO 00:00:00 UTC] first\n[INFO 00:00:00 UTC] second");
+    assert!(posted.try_recv().is_err());
+
+    // Batching goes on as before afterwards.
+    handle.push(alert("later"));
+    let later = next_post(&mut posted).await;
+    assert_eq!(later.at - start, WINDOW);
+}
+
+#[tokio::test(start_paused = true)]
+async fn flush_sends_a_queue_longer_than_one_batch() {
+    let (handle, mut posted) = start([], false);
+    for _ in 0..CAPACITY {
+        handle.push(alert("queued"));
+    }
+    // The worker takes a full batch; three more wait in the channel.
+    tokio::task::yield_now().await;
+    for _ in 0..3 {
+        handle.push(alert("queued"));
+    }
+    let start = Instant::now();
+    assert!(handle.flush(FLUSH_LIMIT).await);
+    let mut count = 0;
+    while let Ok(sent) = posted.try_recv() {
+        assert_eq!(sent.at, start);
+        count += sent.content().matches("queued").count();
+    }
+    assert_eq!(count, CAPACITY + 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn flush_stops_at_its_limit_when_discord_hangs_or_rate_limits() {
+    let cases = [(vec![], true), (vec![PostResult::RateLimited { retry_after: Duration::from_secs(60) }], false)];
+    for (responses, hangs) in cases {
+        let (handle, mut posted) = start(responses, hangs);
+        handle.push(alert("stuck"));
+        let start = Instant::now();
+        assert!(!handle.flush(FLUSH_LIMIT).await, "not everything was sent");
+        assert_eq!(Instant::now() - start, FLUSH_LIMIT);
+        assert!(posted.try_recv().is_ok(), "it was tried at once");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn flush_returns_at_once_with_nothing_to_send_or_no_webhook() {
+    let (handle, _posted) = start([], false);
+    let start = Instant::now();
+    assert!(handle.flush(FLUSH_LIMIT).await);
+    handle.set_webhook(None);
+    handle.push(alert("never sent"));
+    assert!(handle.flush(FLUSH_LIMIT).await);
+    assert_eq!(Instant::now(), start);
 }

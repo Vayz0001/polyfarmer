@@ -35,11 +35,16 @@ const SHUTDOWN_CANCEL_LIMIT: Duration = Duration::from_secs(20);
 /// before the sweep lists anything. More than one cancel attempt (the executor
 /// gives each 10 s).
 const SHUTDOWN_LANDED_LIMIT: Duration = Duration::from_secs(15);
-// 20 + 15 + 20 stays inside the service's 60 s stop timeout
+/// Shutdown, last: the limit for sending the alerts still queued for Discord
+/// (the shutdown's own among them). The batch window would otherwise outlast
+/// the process.
+const SHUTDOWN_NOTIFY_LIMIT: Duration = Duration::from_secs(4);
+// 20 + 15 + 20 + 4 stays inside the service's 60 s stop timeout
 // (deploy/polyfarmer.service): past it the process is killed before it has swept.
 const _: () = {
     let (settle, cancel) = (SHUTDOWN_SETTLE.as_secs(), SHUTDOWN_CANCEL_LIMIT.as_secs());
-    assert!((if settle > cancel { settle } else { cancel }) + SHUTDOWN_LANDED_LIMIT.as_secs() + cancel < 60);
+    let sweep = (if settle > cancel { settle } else { cancel }) + SHUTDOWN_LANDED_LIMIT.as_secs() + cancel;
+    assert!(sweep + SHUTDOWN_NOTIFY_LIMIT.as_secs() < 60);
 };
 const QUOTE_TIMER_INTERVAL: Duration = Duration::from_secs(30);
 const HOURLY_SUMMARY_INTERVAL: Duration = Duration::from_secs(3600);
@@ -141,6 +146,24 @@ pub async fn run() -> Result<()> {
     // Returns a handle the boot task awaits, so configuring a wallet in the
     // dashboard starts the engine immediately — no restart on first run.
     let (wallet_ready, engine_handle) = {
+        let web_state = crate::web::WebState::with_config(
+            Arc::clone(&store),
+            Arc::clone(&state),
+            config.polygon_rpc_url.clone(),
+            alert_tx.clone(),
+            config.alerts_file.clone(),
+            Arc::clone(&quote_nudge),
+        )
+        .with_secure_cookies(config.secure_cookies)
+        .with_notifications(notifications.clone());
+        // Show the configured wallet's public address to read-only
+        // dashboard lookups (positions / fills) from the start.
+        if let Ok(Some(w)) = store.load_wallet() {
+            web_state.set_wallet_address(Some(w.proxy_wallet));
+        }
+        // After the wallet address, as it reads its payouts; and with or
+        // without a dashboard, whose caches it shares.
+        crate::web::spawn_daily_summary(web_state.clone());
         let bind = config.dashboard_bind.clone();
         match tokio::net::TcpListener::bind(&bind).await {
             Ok(listener) => {
@@ -148,26 +171,9 @@ pub async fn run() -> Result<()> {
                 for w in crate::config::exposure_warnings(&bind, config.secure_cookies) {
                     warn!("{w}");
                 }
-                let web_state = crate::web::WebState::with_config(
-                    Arc::clone(&store),
-                    Arc::clone(&state),
-                    config.polygon_rpc_url.clone(),
-                    alert_tx.clone(),
-                    config.alerts_file.clone(),
-                    Arc::clone(&quote_nudge),
-                )
-                .with_secure_cookies(config.secure_cookies)
-                .with_notifications(notifications.clone());
                 let ready = Arc::clone(&web_state.wallet_ready);
                 let handle = web_state.engine_handle.clone();
-                // Show the configured wallet's public address to read-only
-                // dashboard lookups (positions / fills) from the start.
-                if let Ok(Some(w)) = store.load_wallet() {
-                    web_state.set_wallet_address(Some(w.proxy_wallet));
-                }
                 crate::web::events::spawn_state_watcher(web_state.clone());
-                // After the wallet address: the summary reads its payouts.
-                crate::web::spawn_daily_summary(web_state.clone());
                 crate::web::prewarm_browse();
                 let svc = crate::web::router(web_state).into_make_service_with_connect_info::<std::net::SocketAddr>();
                 tokio::spawn(async move {
@@ -179,9 +185,10 @@ pub async fn run() -> Result<()> {
             }
             // No dashboard means no way to configure a wallet at runtime; the
             // wait-loop below falls back to its periodic re-check of the file.
+            // The engine handle is still shared with the daily summary.
             Err(e) => {
                 error!("Failed to bind dashboard on {}: {}", bind, e);
-                (Arc::new(tokio::sync::Notify::new()), crate::web::EngineHandle::new())
+                (Arc::new(tokio::sync::Notify::new()), web_state.engine_handle.clone())
             }
         }
     };
@@ -361,6 +368,9 @@ pub async fn run() -> Result<()> {
     shutdown.wait().await;
     info!("Shutdown signal received — cancelling bot orders...");
     shut_down(&state, &*executor, &alerter, &stop_tx).await;
+    if !notifications.flush(SHUTDOWN_NOTIFY_LIMIT).await {
+        warn!("Some Discord notifications may not have been sent before shutdown");
+    }
     info!("Shutdown complete");
     Ok(())
 }

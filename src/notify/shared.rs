@@ -7,10 +7,10 @@ use std::time::{Duration, Instant};
 use chrono::NaiveDate;
 
 use crate::sync_ext::{LockExt, RwLockExt};
-use crate::types::{Alert, AlertLevel};
+use crate::types::Alert;
 
 use super::{
-    route, send_test, Level, Notifier, NotifierHandle, NotifierStatus, NotifySettings, Outgoing, PostResult, Transport,
+    route, send_test, Notifier, NotifierHandle, NotifierStatus, NotifySettings, Outgoing, PostResult, Transport,
     WebhookUrl,
 };
 
@@ -118,12 +118,16 @@ impl Notifications {
             state.unreadable.is_none() && route::wants(&state.settings, alert)
         };
         if wanted {
-            let level = match alert.level {
-                AlertLevel::Info => Level::Info,
-                AlertLevel::Warn => Level::Warn,
-                AlertLevel::Error => Level::Error,
-            };
-            sender.handle.push(Outgoing { ts: alert.ts, level, text: alert.message.clone() });
+            sender.handle.push(Outgoing { ts: alert.ts, level: alert.level, text: alert.message.clone() });
+        }
+    }
+
+    /// Send what is queued now and wait for it, for at most `limit`: see
+    /// [`NotifierHandle::flush`]. `true` without a sender (nothing to send).
+    pub async fn flush(&self, limit: Duration) -> bool {
+        match &self.inner.sender {
+            Some(sender) => sender.handle.flush(limit).await,
+            None => true,
         }
     }
 
@@ -138,7 +142,29 @@ impl Notifications {
     /// anything. A change is written to notify.json first, then takes effect
     /// (the webhook included) with no restart. While the file is unreadable
     /// it is read again first, and nothing is written until it reads.
-    pub async fn update(&self, change: impl FnOnce(&mut NotifySettings) -> bool) -> Result<bool, String> {
+    pub async fn update(
+        &self,
+        change: impl FnOnce(&mut NotifySettings) -> bool + Send + 'static,
+    ) -> Result<bool, String> {
+        self.save(change, false).await
+    }
+
+    /// [`Self::update`]; `restart` also starts the sender over on the same
+    /// webhook, clearing a rejection.
+    async fn save(
+        &self,
+        change: impl FnOnce(&mut NotifySettings) -> bool + Send + 'static,
+        restart: bool,
+    ) -> Result<bool, String> {
+        // Its own task, so a caller that goes away (a closed tab) can't stop
+        // it between writing the file and applying what it wrote.
+        let this = self.clone();
+        tokio::spawn(async move { this.save_now(change, restart).await })
+            .await
+            .map_err(|e| format!("Couldn't save the notification settings: {e}"))?
+    }
+
+    async fn save_now(&self, change: impl FnOnce(&mut NotifySettings) -> bool, restart: bool) -> Result<bool, String> {
         let _saving = self.inner.saving.lock().await;
         if self.unreadable().is_some() {
             let dir = self.inner.dir.clone();
@@ -148,7 +174,7 @@ impl Notifications {
             .await
             .map_err(|e| format!("Couldn't read the notification settings: {e}"))?;
             match loaded {
-                Ok(settings) => self.apply(settings, None),
+                Ok(settings) => self.apply(settings, false),
                 Err(message) => {
                     self.inner.state.write_or_recover().unreadable = Some(message.clone());
                     return Err(message);
@@ -165,14 +191,28 @@ impl Notifications {
             .await
             .map_err(|e| format!("Couldn't save the notification settings: {e}"))?
             .map_err(|e| format!("Couldn't save the notification settings: {e:#}"))?;
-        self.apply(next, None);
+        self.apply(next, restart);
         Ok(true)
     }
 
-    fn apply(&self, settings: NotifySettings, unreadable: Option<String>) {
+    /// Save `url` as the webhook. Saving the one already set starts delivery
+    /// over: after Discord rejected it, the owner may have fixed it there.
+    pub async fn save_webhook(&self, url: WebhookUrl) -> Result<(), String> {
+        let change = |s: &mut NotifySettings| {
+            s.webhook = Some(url);
+            true
+        };
+        self.save(change, true).await.map(|_| ())
+    }
+
+    fn apply(&self, settings: NotifySettings, restart: bool) {
         let webhook = settings.webhook.clone();
-        *self.inner.state.write_or_recover() = State { settings, unreadable };
+        *self.inner.state.write_or_recover() = State { settings, unreadable: None };
         if let Some(sender) = &self.inner.sender {
+            // The notifier ignores an unchanged URL, so clear it first.
+            if restart {
+                sender.handle.set_webhook(None);
+            }
             sender.handle.set_webhook(webhook);
         }
     }
@@ -181,7 +221,7 @@ impl Notifications {
     /// and it wasn't sent yet: `Ok(true)` when the caller may send it now.
     /// Saved before anything is sent, so a restart can't send it twice.
     pub async fn claim_daily_summary(&self, day: NaiveDate) -> Result<bool, String> {
-        self.update(|s| {
+        self.update(move |s| {
             let due = s.global.daily_summary && s.webhook.is_some() && s.daily_summary_sent != Some(day);
             if due {
                 s.daily_summary_sent = Some(day);
@@ -221,7 +261,15 @@ fn unreadable_message(dir: &Path, error: &eyre::Report) -> String {
 /// every post succeeds. Nothing reaches the network.
 #[cfg(test)]
 pub(crate) fn fake_transport() -> (Arc<dyn Transport>, tokio::sync::mpsc::UnboundedReceiver<String>) {
-    struct Fake(tokio::sync::mpsc::UnboundedSender<String>);
+    scripted_transport([])
+}
+
+/// [`fake_transport`] that answers its first posts with `replies`, in order.
+#[cfg(test)]
+pub(crate) fn scripted_transport(
+    replies: impl IntoIterator<Item = PostResult>,
+) -> (Arc<dyn Transport>, tokio::sync::mpsc::UnboundedReceiver<String>) {
+    struct Fake(tokio::sync::mpsc::UnboundedSender<String>, Mutex<std::collections::VecDeque<PostResult>>);
 
     impl Transport for Fake {
         fn post<'a>(
@@ -231,20 +279,20 @@ pub(crate) fn fake_transport() -> (Arc<dyn Transport>, tokio::sync::mpsc::Unboun
         ) -> Pin<Box<dyn Future<Output = PostResult> + Send + 'a>> {
             Box::pin(async move {
                 let _ = self.0.send(body);
-                PostResult::Ok
+                self.1.lock_or_recover().pop_front().unwrap_or(PostResult::Ok)
             })
         }
     }
 
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    (Arc::new(Fake(tx)), rx)
+    (Arc::new(Fake(tx, Mutex::new(replies.into_iter().collect()))), rx)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::notify::MarketToggles;
-    use crate::types::AlertKind;
+    use crate::types::{AlertKind, AlertLevel};
     use tokio::sync::mpsc;
 
     struct TempDir(PathBuf);
@@ -287,6 +335,26 @@ mod tests {
         assert_eq!(NotifySettings::load(&dir.0).unwrap(), n.settings());
         assert!(n.settings().markets["0xabc"].fills);
         assert!(!n.update(|_| false).await.unwrap(), "no change, nothing written");
+    }
+
+    #[tokio::test]
+    async fn a_save_its_caller_drops_still_takes_effect() {
+        let dir = TempDir::new();
+        let (n, _rx) = with_fake(&dir.0);
+        let save = n.update(|s| {
+            s.global.engine = true;
+            true
+        });
+        // A zero timeout polls the save once and then drops it, like a closed tab.
+        assert!(tokio::time::timeout(Duration::ZERO, save).await.is_err());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !NotifySettings::load(&dir.0).is_ok_and(|s| s.global.engine) {
+            assert!(Instant::now() < deadline, "the file was never written");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Waits for any save still running.
+        assert!(!n.update(|_| false).await.unwrap());
+        assert!(n.settings().global.engine, "the file and the live settings agree");
     }
 
     #[tokio::test]
@@ -337,6 +405,55 @@ mod tests {
         let body = tokio::time::timeout(Duration::from_secs(60), rx.recv()).await.unwrap().unwrap();
         assert!(body.contains("[ERR ") && body.contains("delivered"), "{body}");
         assert!(!body.contains("skipped"), "{body}");
+    }
+
+    fn engine_on(dir: &Path) {
+        let settings = NotifySettings {
+            webhook: Some(URL.parse().unwrap()),
+            global: crate::notify::GlobalToggles { engine: true, ..Default::default() },
+            ..NotifySettings::default()
+        };
+        settings.save(dir).unwrap();
+    }
+
+    async fn content(rx: &mut mpsc::UnboundedReceiver<String>) -> String {
+        let body = tokio::time::timeout(Duration::from_secs(60), rx.recv()).await.unwrap().unwrap();
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["content"].as_str().unwrap().to_owned()
+    }
+
+    /// Discord said 404; the owner saves the same URL again (recreated in
+    /// Discord, or just retrying): delivery starts over with a clean status.
+    #[tokio::test(start_paused = true)]
+    async fn saving_the_same_webhook_again_clears_a_rejection() {
+        let dir = TempDir::new();
+        engine_on(&dir.0);
+        let (transport, mut rx) = scripted_transport([PostResult::Rejected(404)]);
+        let n = Notifications::load(dir.0.clone(), Some(transport));
+        n.offer(&Alert::new(AlertLevel::Error, AlertKind::Engine, None, "refused"));
+        assert!(content(&mut rx).await.ends_with("refused"));
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(n.status(), Some(NotifierStatus::WebhookRejected(404)));
+
+        n.save_webhook(URL.parse().unwrap()).await.unwrap();
+        assert_eq!(n.status(), Some(NotifierStatus::Ok));
+        n.offer(&Alert::new(AlertLevel::Error, AlertKind::Engine, None, "after saving again"));
+        assert!(content(&mut rx).await.ends_with("after saving again"));
+    }
+
+    /// The shutdown's own alerts go out at once when flushed, not after the window.
+    #[tokio::test(start_paused = true)]
+    async fn a_flush_sends_offered_alerts_at_once() {
+        let dir = TempDir::new();
+        engine_on(&dir.0);
+        let (n, mut rx) = with_fake(&dir.0);
+        let start = tokio::time::Instant::now();
+        n.offer(&Alert::new(AlertLevel::Warn, AlertKind::Engine, None, "Bot shutting down"));
+        assert!(n.flush(Duration::from_secs(4)).await);
+        assert_eq!(tokio::time::Instant::now(), start);
+        assert!(rx.try_recv().unwrap().contains("Bot shutting down"));
+        assert!(Notifications::load(dir.0.clone(), None).flush(Duration::from_secs(4)).await, "no sender");
     }
 
     #[tokio::test]

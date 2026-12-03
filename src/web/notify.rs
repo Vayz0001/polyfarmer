@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use axum::{
     extract::State,
-    http::HeaderMap,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Redirect, Response},
     Form,
 };
@@ -17,12 +17,11 @@ use tower_sessions::Session;
 use zeroize::Zeroizing;
 
 use super::auth::{csrf_token, verify_csrf};
-use super::rewards::{cached_rank, load_payouts};
+use super::rewards::{amount_earned_on, cached_rank, load_payouts};
 use super::shell::{balance_swr, render as render_tpl};
 use super::state::WebState;
-use crate::notify::{
-    GlobalToggles, Level, MarketToggles, NotifierStatus, Outgoing, PostResult, TestRefused, WebhookUrl,
-};
+use crate::notify::{GlobalToggles, MarketToggles, NotifierStatus, Outgoing, PostResult, TestRefused, WebhookUrl};
+use crate::types::AlertLevel;
 
 /// How often the daily summary task looks for yesterday's payout.
 const SUMMARY_EVERY: Duration = Duration::from_secs(600);
@@ -158,11 +157,8 @@ pub async fn save_webhook(
         Ok(url) => url,
         Err(why) => return answer(&state, &session, Err(format!("{why}."))).await,
     };
-    let saved = state.notify.update(|s| {
-        s.webhook = Some(url);
-        true
-    });
-    let outcome = saved.await.map(|_| "Webhook saved. Send a test message to check it.".to_string());
+    let saved = state.notify.save_webhook(url).await;
+    let outcome = saved.map(|()| "Webhook saved. Send a test message to check it.".to_string());
     answer(&state, &session, outcome).await
 }
 
@@ -221,7 +217,9 @@ fn test_outcome(result: Result<PostResult, TestRefused>) -> Result<String, Strin
 }
 
 /// POST /setup/notify: the global and per-market toggles, all at once. An
-/// unchecked box isn't sent, so each table row carries a hidden `m:<id>`.
+/// unchecked box isn't sent, so each table row `i` carries a hidden `m:<i>`
+/// with its condition id; its boxes are `fills:<i>` and so on, keeping a form
+/// of many markets small.
 pub async fn save_toggles(
     State(state): State<WebState>,
     session: Session,
@@ -235,45 +233,73 @@ pub async fn save_toggles(
     if !verify_csrf(&session, csrf).await {
         return answer(&state, &session, Err("Invalid session — reload the page.".into())).await;
     }
+    let Some(toggles) = Toggles::parse(&form) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
     let farmed: HashSet<String> =
         state.engine.read().await.configs.iter().map(|c| c.condition_id.to_lowercase()).collect();
-    let saved = state.notify.update(|s| {
-        apply_toggles(s, &form, &farmed);
+    let saved = state.notify.update(move |s| {
+        toggles.apply(s, &farmed);
         true
     });
     let outcome = saved.await.map(|_| "Notifications saved.".to_string());
     answer(&state, &session, outcome).await
 }
 
-/// Set the toggles from the form's fields. Only markets farmed now or already
-/// in the settings can be set (the form's names are the client's to choose);
-/// a market with every type off is left out of the file.
-fn apply_toggles(
-    settings: &mut crate::notify::NotifySettings,
-    form: &HashMap<String, String>,
-    farmed: &HashSet<String>,
-) {
-    let on = |name: &str| form.contains_key(name);
-    settings.global.connection = on("connection");
-    settings.global.engine = on("engine");
-    settings.global.daily_summary = on("daily_summary");
-    let ids: Vec<String> = form
-        .keys()
-        .filter_map(|k| k.strip_prefix("m:"))
-        .map(str::to_lowercase)
-        .filter(|id| farmed.contains(id) || settings.markets.contains_key(id))
-        .collect();
-    for id in ids {
-        let t = MarketToggles {
-            fills: on(&format!("fills:{id}")),
-            pauses: on(&format!("pauses:{id}")),
-            orders: on(&format!("orders:{id}")),
-            errors: on(&format!("errors:{id}")),
-        };
-        if t == MarketToggles::default() {
-            settings.markets.remove(&id);
-        } else {
-            settings.set_market(&id, t);
+/// The toggles form, read strictly.
+struct Toggles {
+    global: GlobalToggles,
+    /// Condition id (lowercase) and its toggles, one per table row.
+    markets: Vec<(String, MarketToggles)>,
+}
+
+impl Toggles {
+    /// `None` for a field the form doesn't have, a row index out of range,
+    /// or a row with boxes but no `m:<i>`.
+    fn parse(form: &HashMap<String, String>) -> Option<Self> {
+        let rows = form.keys().filter(|k| k.starts_with("m:")).count();
+        let mut ids: Vec<Option<String>> = vec![None; rows];
+        let mut markets = vec![MarketToggles::default(); rows];
+        let mut global = GlobalToggles { connection: false, engine: false, daily_summary: false };
+        for (key, value) in form {
+            match key.as_str() {
+                "csrf" => {}
+                "connection" => global.connection = true,
+                "engine" => global.engine = true,
+                "daily_summary" => global.daily_summary = true,
+                _ => {
+                    let (field, index) = key.split_once(':')?;
+                    let i: usize = index.parse().ok()?;
+                    let t = markets.get_mut(i)?;
+                    match field {
+                        "m" => *ids.get_mut(i)? = Some(value.to_lowercase()),
+                        "fills" => t.fills = true,
+                        "pauses" => t.pauses = true,
+                        "orders" => t.orders = true,
+                        "errors" => t.errors = true,
+                        _ => return None,
+                    }
+                }
+            }
+        }
+        let ids: Vec<String> = ids.into_iter().collect::<Option<_>>()?;
+        Some(Self { global, markets: ids.into_iter().zip(markets).collect() })
+    }
+
+    /// Set these toggles. Only markets farmed now or already in the settings
+    /// can be set (the ids are the client's to send); a market with every
+    /// type off is left out of the file.
+    fn apply(&self, settings: &mut crate::notify::NotifySettings, farmed: &HashSet<String>) {
+        settings.global = self.global;
+        for (id, t) in &self.markets {
+            if !farmed.contains(id) && !settings.markets.contains_key(id) {
+                continue;
+            }
+            if *t == MarketToggles::default() {
+                settings.markets.remove(id);
+            } else {
+                settings.set_market(id, *t);
+            }
         }
     }
 }
@@ -317,6 +343,8 @@ pub(super) async fn daily_summary_tick(
             return None;
         }
     };
+    // Until the day is paid there is nothing to send, so nothing to look up.
+    amount_earned_on(&payouts, day)?;
     let balance = balance_swr(state).await;
     let rank = state.wallet_address().and_then(|user| cached_rank(state, &user));
     let text = super::share_card::daily_summary(&payouts, day, balance, rank.as_ref())?;
@@ -332,7 +360,7 @@ pub(super) async fn daily_summary_tick(
             return None;
         }
     }
-    state.notify.push(Outgoing { ts: now, level: Level::Info, text: text.clone() });
+    state.notify.push(Outgoing { ts: now, level: AlertLevel::Info, text: text.clone() });
     Some(text)
 }
 
@@ -463,6 +491,21 @@ mod tests {
         );
     }
 
+    /// Before yesterday is paid, the tick looks nothing up. The wallet has no
+    /// cached rank, so a lookup would start a refresh task; the test ends
+    /// without yielding to it, so it never reaches the network.
+    #[tokio::test]
+    async fn no_balance_or_rank_lookup_before_the_payout_lands() {
+        let wallet = "no-rank-yet";
+        let (_env, state, _rx) = state(&on(), WALLET);
+        state.set_wallet_address(Some(wallet.into()));
+        paid(&state, wallet, &[(1, "9")]);
+        let tasks = || tokio::runtime::Handle::current().metrics().num_alive_tasks();
+        let before = tasks();
+        assert_eq!(daily_summary_tick(&state, at(3), &mut None).await, None, "Dec 2 not paid yet");
+        assert_eq!(tasks(), before, "no refresh started");
+    }
+
     #[test]
     fn toggles_set_known_markets_only_and_drop_ones_all_off() {
         let mut settings = NotifySettings::default();
@@ -472,17 +515,17 @@ mod tests {
         let form: HashMap<String, String> = [
             ("csrf", "x"),
             ("engine", "on"),
-            ("m:0xABC", "1"),
-            ("fills:0xabc", "on"),
-            ("errors:0xabc", "on"),
-            ("m:0xold", "1"),
-            ("m:0xunknown", "1"),
-            ("fills:0xunknown", "on"),
+            ("m:0", "0xABC"),
+            ("fills:0", "on"),
+            ("errors:0", "on"),
+            ("m:1", "0xold"),
+            ("m:2", "0xunknown"),
+            ("fills:2", "on"),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
-        apply_toggles(&mut settings, &form, &farmed);
+        Toggles::parse(&form).unwrap().apply(&mut settings, &farmed);
         assert_eq!(settings.global, GlobalToggles { connection: false, engine: true, daily_summary: false });
         assert_eq!(settings.markets.len(), 2, "{:?}", settings.markets);
         assert_eq!(settings.markets["0xabc"], MarketToggles { fills: true, errors: true, ..MarketToggles::default() });

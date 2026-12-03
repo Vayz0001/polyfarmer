@@ -69,7 +69,10 @@ impl Alerter {
             let now = Instant::now();
             let key = (alert.kind, alert.market.clone(), alert.message.clone());
             if let Some((previous, t)) = last.as_ref() {
-                if *previous == key && now.duration_since(*t) < DEDUP_WINDOW {
+                // Fills are told once each already (`placer::record_fill`):
+                // two partial fills can read alike and both are real.
+                let repeat = *previous == key && now.duration_since(*t) < DEDUP_WINDOW;
+                if repeat && alert.kind != AlertKind::Fill {
                     return;
                 }
             }
@@ -149,6 +152,30 @@ mod tests {
         assert_eq!(sent(&mut rx).len(), 1);
     }
 
+    /// Partial fills of one order can read the same ("filled again", same
+    /// leg and price). Fills are already told once each (`record_fill`), so
+    /// none is dropped as a duplicate: each reaches the feed and Discord.
+    #[tokio::test(start_paused = true)]
+    async fn identical_fill_texts_are_never_deduplicated() {
+        use crate::notify::{fake_transport, MarketToggles, NotifySettings};
+        let (alerter, mut rx, dir) = alerter();
+        let mut settings = NotifySettings {
+            webhook: Some("https://discord.com/api/webhooks/1/fake".parse().unwrap()),
+            ..NotifySettings::default()
+        };
+        settings.set_market("0xaaa", MarketToggles { fills: true, ..MarketToggles::default() });
+        settings.save(&dir.0).unwrap();
+        let (transport, mut posted) = fake_transport();
+        let alerter = alerter.with_notifications(Notifications::load(dir.0.clone(), Some(transport)));
+        let text = "Order filled · A: BUY @ 21¢ filled again. The leg is paused: resume it when ready.";
+        for _ in 0..3 {
+            alerter.warn(AlertKind::Fill, Some("0xaaa"), text);
+        }
+        assert_eq!(sent(&mut rx).len(), 3, "the live feed");
+        let body = tokio::time::timeout(Duration::from_secs(60), posted.recv()).await.unwrap().unwrap();
+        assert_eq!(body.matches("filled again").count(), 3, "{body}");
+    }
+
     /// An alert the owner asked for reaches Discord, once; one not asked
     /// for, or a duplicate, doesn't.
     #[tokio::test(start_paused = true)]
@@ -159,12 +186,13 @@ mod tests {
             webhook: Some("https://discord.com/api/webhooks/1/fake".parse().unwrap()),
             ..NotifySettings::default()
         };
-        settings.set_market("0xaaa", MarketToggles { fills: true, ..MarketToggles::default() });
+        settings.set_market("0xaaa", MarketToggles { fills: true, pauses: true, ..MarketToggles::default() });
         settings.save(&dir.0).unwrap();
         let (transport, mut posted) = fake_transport();
         let alerter = alerter.with_notifications(Notifications::load(dir.0.clone(), Some(transport)));
 
-        alerter.warn(AlertKind::Fill, Some("0xaaa"), "Order filled · A");
+        alerter.warn(AlertKind::Paused, Some("0xaaa"), "Paused · A");
+        alerter.warn(AlertKind::Paused, Some("0xaaa"), "Paused · A");
         alerter.warn(AlertKind::Fill, Some("0xaaa"), "Order filled · A");
         alerter.warn(AlertKind::Fill, Some("0xbbb"), "Order filled · B");
         alerter.info(AlertKind::OrderPlaced, Some("0xaaa"), "Order placed · A");
@@ -172,6 +200,7 @@ mod tests {
 
         let body = tokio::time::timeout(Duration::from_secs(60), posted.recv()).await.unwrap().unwrap();
         let content = serde_json::from_str::<serde_json::Value>(&body).unwrap()["content"].as_str().unwrap().to_owned();
+        assert_eq!(content.matches("Paused · A").count(), 1, "{content}");
         assert_eq!(content.matches("Order filled · A").count(), 1, "{content}");
         assert!(!content.contains("· B") && !content.contains("placed") && !content.contains("Hourly"), "{content}");
     }

@@ -3960,6 +3960,14 @@ async fn steady_layout_overview_summary_follows_the_status_strip() {
     assert!(strip.contains("Farming 1 market · 0 live orders"), "refresh must supply the updated heading: {strip}");
 }
 
+/// Logged in, with the CSRF token from Settings: unlike /markets, Settings
+/// starts no market lookup, so nothing reaches the network.
+async fn authed_on_settings(app: &Router, pw: &str) -> (String, String) {
+    let cookie = login(app, pw).await;
+    let (_, page, rotated) = get_authed(app, &cookie, "/setup").await;
+    (rotated.unwrap_or(cookie), extract_csrf(&page))
+}
+
 /// Settings → Notifications (Discord): one row per farmed market plus saved
 /// ones no longer farmed; a refused webhook is never echoed back; a saved one
 /// shows masked; toggles and Remove save to notify.json at once.
@@ -3998,7 +4006,7 @@ async fn discord_notifications_save_mask_and_remove() {
         s.order_status.insert(id.into(), OrderStatus::Idle);
     }
     let app = router(WebState::new(Arc::new(store), engine));
-    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    let (cookie, csrf) = authed_on_settings(&app, &pw).await;
     let post = |uri: &'static str, body: String, htmx: bool| {
         let app = app.clone();
         let cookie = cookie.clone();
@@ -4020,12 +4028,14 @@ async fn discord_notifications_save_mask_and_remove() {
     let (_, page, _) = get_authed(&app, &cookie, "/setup").await;
     assert!(page.contains("Notifications (Discord)"), "{page}");
     assert!(page.contains(r#"type="password" name="url" id="notify-url""#) && page.contains(r#"autocomplete="off""#));
-    assert_eq!(page.matches(r#"name="m:0xabc""#).count(), 1, "both legs share one row: {page}");
-    assert!(page.contains(r#"name="m:0xdead""#) && page.contains("not farmed"), "{page}");
-    assert!(page.contains(r#"name="fills:0xdead" value="on" aria-label="Fills: 0xdead" checked"#), "{page}");
+    assert_eq!(page.matches(r#"value="0xabc""#).count(), 1, "both legs share one row: {page}");
+    assert!(page.contains(r#"name="m:0" value="0xabc""#) && !page.contains(r#"name="m:2""#), "{page}");
+    assert!(page.contains(r#"name="m:1" value="0xdead""#) && page.contains("not farmed"), "{page}");
+    assert!(page.contains(r#"name="fills:1" value="on" aria-label="Fills: 0xdead" checked"#), "{page}");
     for line in [
-        "Fills also covers an order that disappeared (usually filled).",
-        "Pauses also covers a pause that couldn't be saved.",
+        "Pauses also covers a pause that couldn't be saved, and an order that vanished from Polymarket \
+         (cancelled outside Polyfarmer, or a fill we couldn't confirm).",
+        "Connection covers outages on any market.",
         "Everything is off until you turn it on.",
     ] {
         assert!(page.contains(line), "{line}");
@@ -4051,8 +4061,7 @@ async fn discord_notifications_save_mask_and_remove() {
 
     // Toggles: one save; a market not farmed and not saved can't be added,
     // and a saved one turned all off is dropped.
-    let toggles =
-        format!("csrf={csrf}&engine=on&m:0xabc=1&fills:0xabc=on&pauses:0xabc=on&m:0xdead=1&m:0xnew=1&fills:0xnew=on");
+    let toggles = format!("csrf={csrf}&engine=on&m:0=0xabc&fills:0=on&pauses:0=on&m:1=0xdead&m:2=0xnew&fills:2=on");
     let (_, panel) = post("/setup/notify", toggles, true).await;
     assert!(panel.contains("Notifications saved."), "{panel}");
     let s = file();
@@ -4061,9 +4070,7 @@ async fn discord_notifications_save_mask_and_remove() {
     assert_eq!(s.markets["0xabc"], MarketToggles { fills: true, pauses: true, ..MarketToggles::default() });
     let (_, page, _) = get_authed(&app, &cookie, "/setup").await;
     assert!(page.contains(r#"id="notify-engine" checked"#) && !page.contains(r#"id="notify-daily" checked"#));
-    assert!(
-        page.contains(r#"name="pauses:0xabc" value="on" aria-label="Pauses and expiry: Will the test pass?" checked"#)
-    );
+    assert!(page.contains(r#"name="pauses:0" value="on" aria-label="Pauses and expiry: Will the test pass?" checked"#));
     assert!(!page.contains("not farmed"), "0xdead dropped: {page}");
 
     // A bad CSRF token or a non-htmx post changes nothing.
@@ -4080,6 +4087,86 @@ async fn discord_notifications_save_mask_and_remove() {
     assert!(file().webhook.is_none() && file().global.engine, "only the webhook goes");
 }
 
+/// Every field of the notifications toggles form in `page`, as a form body
+/// with every box checked.
+fn toggles_body_all_on(page: &str) -> String {
+    let start = page.find(r#"action="/setup/notify""#).expect("toggles form");
+    let form = &page[start..start + page[start..].find("</form>").unwrap()];
+    let mut fields = Vec::new();
+    for chunk in form.split("name=\"").skip(1) {
+        let (name, rest) = chunk.split_once('"').unwrap();
+        let value = rest.split_once("value=\"").map_or("on", |(_, v)| v.split_once('"').unwrap().0);
+        fields.push(format!("{name}={value}"));
+    }
+    fields.join("&")
+}
+
+/// About 200 farmed markets, every type on: the form stays under the body
+/// limit and saves. Its field names carry no ids, which only travel once
+/// per row; a made-up or out-of-range field is refused.
+#[tokio::test]
+async fn notifications_for_two_hundred_markets_save() {
+    use polyfarmer::notify::NotifySettings;
+    use polyfarmer::types::{MarketConfig, OrderStatus};
+    use rust_decimal_macros::dec;
+
+    let dir = unique_dir();
+    let store = CredentialStore::open(&dir).unwrap();
+    let pw = "test-password-123".to_string();
+    store.set_password(&pw).unwrap();
+    let engine = empty_engine();
+    for n in 0..200u32 {
+        let mut s = engine.try_write().unwrap();
+        let id = format!("mar_{n}");
+        s.configs.push(MarketConfig {
+            id: id.clone(),
+            url: "https://polymarket.com/event/test-event/test-market".into(),
+            label: format!("Market number {n}, with a fairly long title as Polymarket's are?"),
+            condition_id: format!("0x{n:064x}"),
+            token_id: format!("tok-{n}"),
+            token_label: "Yes".into(),
+            tick_size: dec!(0.01),
+            distance: dec!(0.02),
+            min_depth_between: dec!(500),
+            order_size: dec!(100),
+            expires_at: chrono::Utc::now() + chrono::Duration::days(7),
+            paused: true,
+            benchmark_bid: None,
+            max_volatility: None,
+        });
+        s.order_status.insert(id, OrderStatus::Idle);
+    }
+    let app = router(WebState::new(Arc::new(store), engine));
+    let (cookie, _) = authed_on_settings(&app, &pw).await;
+    let (_, page, _) = get_authed(&app, &cookie, "/setup").await;
+    let body = toggles_body_all_on(&page);
+    let post = |body: String| {
+        let app = app.clone();
+        let cookie = cookie.clone();
+        async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/setup/notify")
+                .header(header::COOKIE, cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header("HX-Request", "true")
+                .body(Body::from(body))
+                .unwrap();
+            app.oneshot(req).await.unwrap().status()
+        }
+    };
+    assert_eq!(post(body.clone()).await, StatusCode::OK, "{} bytes", body.len());
+    let saved = NotifySettings::load(&dir).unwrap();
+    assert_eq!(saved.markets.len(), 200);
+    assert!(saved.markets.values().all(|t| t.fills && t.pauses && t.orders && t.errors));
+    assert!(saved.global.connection && saved.global.engine && saved.global.daily_summary);
+
+    for extra in ["fills:200=on", "fills:x=on", "made_up=1", "orders:-1=on", "m:=0xabc"] {
+        assert_eq!(post(format!("{body}&{extra}")).await, StatusCode::BAD_REQUEST, "{extra}");
+    }
+    assert_eq!(NotifySettings::load(&dir).unwrap(), saved, "a refused form changes nothing");
+}
+
 /// An unreadable notify.json is shown on Settings, and a save doesn't
 /// overwrite it until it reads again.
 #[tokio::test]
@@ -4090,7 +4177,7 @@ async fn an_unreadable_notify_file_is_shown_and_left_alone() {
     store.set_password(&pw).unwrap();
     std::fs::write(dir.join("notify.json"), "{ broken").unwrap();
     let app = router(WebState::new(Arc::new(store), empty_engine()));
-    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    let (cookie, csrf) = authed_on_settings(&app, &pw).await;
     let (_, page, _) = get_authed(&app, &cookie, "/setup").await;
     assert!(page.contains("Notifications are off: ") && page.contains("notify.json could not be read"), "{page}");
     let res = app

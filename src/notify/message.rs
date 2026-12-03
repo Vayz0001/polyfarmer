@@ -1,22 +1,16 @@
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
+use crate::types::AlertLevel;
+
 // Count UTF-16 units so astral characters cannot push a payload over Discord's limit.
 const LIMIT: usize = 2000;
-
-/// Severity shown on each alert line.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Level {
-    Info,
-    Warn,
-    Error,
-}
 
 /// An alert that has already passed the caller's notification filters.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Outgoing {
     pub ts: DateTime<Utc>,
-    pub level: Level,
+    pub level: AlertLevel,
     pub text: String,
 }
 
@@ -26,11 +20,8 @@ pub(super) fn payload(content: impl Into<String>) -> String {
     body.to_string()
 }
 
-/// Render alerts in order as Discord request bodies, splitting between alerts.
-pub fn build_messages(items: &[Outgoing]) -> Vec<String> {
-    batch(items, 0)
-}
-
+/// Render alerts in order as Discord request bodies, splitting between
+/// alerts, after a note of `dropped` alerts if any.
 pub(super) fn batch(items: &[Outgoing], dropped: u32) -> Vec<String> {
     let mut messages = Vec::new();
     let mut content =
@@ -38,12 +29,20 @@ pub(super) fn batch(items: &[Outgoing], dropped: u32) -> Vec<String> {
     let mut size = content.len(); // The drop note is ASCII.
     for item in items {
         let level = match item.level {
-            Level::Info => "INFO",
-            Level::Warn => "WARN",
-            Level::Error => "ERR",
+            AlertLevel::Info => "INFO",
+            AlertLevel::Warn => "WARN",
+            AlertLevel::Error => "ERR",
         };
         let prefix = format!("[{level} {} UTC] ", item.ts.format("%H:%M:%S"));
-        let (text, units, truncated) = fit(&item.text, LIMIT - prefix.len());
+        let escaped = escape_markdown(&item.text);
+        let (mut text, mut units, truncated) = fit(&escaped, LIMIT - prefix.len());
+        // A cut between a backslash and the character it escapes would
+        // escape the ellipsis instead.
+        let trailing = text.len() - text.trim_end_matches('\\').len();
+        if truncated && trailing % 2 == 1 {
+            text = &text[..text.len() - 1];
+            units -= 1;
+        }
         let line_size = prefix.len() + units + usize::from(truncated);
         if size > 0 && size + 1 + line_size > LIMIT {
             messages.push(payload(std::mem::take(&mut content)));
@@ -66,6 +65,24 @@ pub(super) fn batch(items: &[Outgoing], dropped: u32) -> Vec<String> {
     messages
 }
 
+/// Alert text can carry market titles and exchange errors, which aren't ours:
+/// show their Markdown literally so they can't add links or formatting.
+/// Quote, heading and list marks only act at the start of a line, so they are
+/// escaped only there.
+fn escape_markdown(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut line_start = true;
+    for c in text.chars() {
+        let block = line_start && matches!(c, '>' | '#' | '-');
+        if block || matches!(c, '\\' | '*' | '_' | '~' | '`' | '|' | '[' | ']' | '(' | ')') {
+            out.push('\\');
+        }
+        out.push(c);
+        line_start = c == '\n' || (line_start && c.is_whitespace());
+    }
+    out
+}
+
 fn fit(text: &str, budget: usize) -> (&str, usize, bool) {
     let mut used = 0;
     let mut tail = (0, 0);
@@ -86,12 +103,12 @@ mod tests {
     use super::*;
 
     fn alert(text: String) -> Outgoing {
-        Outgoing { ts: DateTime::from_timestamp(3723, 0).unwrap(), level: Level::Warn, text }
+        Outgoing { ts: DateTime::from_timestamp(3723, 0).unwrap(), level: AlertLevel::Warn, text }
     }
 
     #[test]
     fn messages_keep_mentions_literal_and_disable_all_pings() {
-        let messages = build_messages(&[alert("@everyone <@123>".into())]);
+        let messages = batch(&[alert("@everyone <@123>".into())], 0);
         assert_eq!(messages.len(), 1);
         let body: Value = serde_json::from_str(&messages[0]).unwrap();
         assert_eq!(
@@ -105,11 +122,34 @@ mod tests {
     }
 
     #[test]
+    fn markdown_in_alert_text_comes_out_literal() {
+        let text = "**bold** [click](https://evil.example) _a_ ~~b~~ `c` ||d|| \\ h - i > j # k\n> e\n # f\n- g";
+        let body: Value = serde_json::from_str(&batch(&[alert(text.into())], 0)[0]).unwrap();
+        assert_eq!(
+            body["content"],
+            "[WARN 01:02:03 UTC] \\*\\*bold\\*\\* \\[click\\]\\(https://evil.example\\) \\_a\\_ \\~\\~b\\~\\~ \
+             \\`c\\` \\|\\|d\\|\\| \\\\ h - i > j # k\n\\> e\n \\# f\n\\- g"
+        );
+        assert_eq!(body["allowed_mentions"], json!({"parse": []}));
+    }
+
+    #[test]
+    fn a_truncated_alert_never_ends_in_half_an_escape() {
+        let prefix = "[WARN 01:02:03 UTC] ";
+        let kept = "x".repeat(LIMIT - prefix.len() - 2);
+        let text = format!("{kept}*{}", "y".repeat(10));
+        let body: Value = serde_json::from_str(&batch(&[alert(text)], 0)[0]).unwrap();
+        let content = body["content"].as_str().unwrap();
+        assert_eq!(content, format!("{prefix}{kept}…"));
+        assert!(content.encode_utf16().count() <= LIMIT);
+    }
+
+    #[test]
     fn messages_split_at_item_boundaries_and_truncate_unicode_safely() {
         let prefix = "[WARN 01:02:03 UTC] ";
         let exact = "x".repeat(LIMIT - prefix.len());
         let unicode = "𐐀".repeat(LIMIT);
-        let messages = build_messages(&[alert(exact.clone()), alert("between".into()), alert(unicode)]);
+        let messages = batch(&[alert(exact.clone()), alert("between".into()), alert(unicode)], 0);
         let content: Vec<_> = messages
             .iter()
             .map(|body| serde_json::from_str::<Value>(body).unwrap()["content"].as_str().unwrap().to_owned())

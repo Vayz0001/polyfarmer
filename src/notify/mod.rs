@@ -8,7 +8,7 @@ mod shared;
 mod webhook;
 
 pub use batch::{Notifier, NotifierHandle, NotifierStatus};
-pub use message::{build_messages, Level, Outgoing};
+pub use message::Outgoing;
 pub use route::wants;
 pub use settings::{GlobalToggles, MarketToggles, NotifySettings};
 #[cfg(test)]

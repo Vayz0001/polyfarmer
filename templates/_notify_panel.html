@@ -40,6 +40,7 @@
         <label><input type="checkbox" name="connection" value="on" id="notify-connection"{% if n.global.connection %} checked{% endif %} /> Connection</label>
         <label><input type="checkbox" name="engine" value="on" id="notify-engine"{% if n.global.engine %} checked{% endif %} /> Engine</label>
         <label><input type="checkbox" name="daily_summary" value="on" id="notify-daily"{% if n.global.daily_summary %} checked{% endif %} /> Daily rewards summary</label>
+        <p class="help">Connection covers outages on any market.</p>
       </div>
       <div class="field">
         <span class="label">Per market</span>
@@ -52,19 +53,18 @@
             <tbody>
               {% for row in n.rows %}
               <tr{% if !row.farmed %} class="dim"{% endif %}>
-                <td class="mkt"><input type="hidden" name="m:{{ row.id }}" value="1" />{{ row.title }}{% if !row.farmed %} <span class="tag">not farmed</span>{% endif %}</td>
-                <td><input type="checkbox" name="fills:{{ row.id }}" value="on" aria-label="Fills: {{ row.title }}"{% if row.t.fills %} checked{% endif %} /></td>
-                <td><input type="checkbox" name="pauses:{{ row.id }}" value="on" aria-label="Pauses and expiry: {{ row.title }}"{% if row.t.pauses %} checked{% endif %} /></td>
-                <td><input type="checkbox" name="orders:{{ row.id }}" value="on" aria-label="Orders placed and cancelled: {{ row.title }}"{% if row.t.orders %} checked{% endif %} /></td>
-                <td><input type="checkbox" name="errors:{{ row.id }}" value="on" aria-label="Errors and rejections: {{ row.title }}"{% if row.t.errors %} checked{% endif %} /></td>
+                <td class="mkt"><input type="hidden" name="m:{{ loop.index0 }}" value="{{ row.id }}" />{{ row.title }}{% if !row.farmed %} <span class="tag">not farmed</span>{% endif %}</td>
+                <td><input type="checkbox" name="fills:{{ loop.index0 }}" value="on" aria-label="Fills: {{ row.title }}"{% if row.t.fills %} checked{% endif %} /></td>
+                <td><input type="checkbox" name="pauses:{{ loop.index0 }}" value="on" aria-label="Pauses and expiry: {{ row.title }}"{% if row.t.pauses %} checked{% endif %} /></td>
+                <td><input type="checkbox" name="orders:{{ loop.index0 }}" value="on" aria-label="Orders placed and cancelled: {{ row.title }}"{% if row.t.orders %} checked{% endif %} /></td>
+                <td><input type="checkbox" name="errors:{{ loop.index0 }}" value="on" aria-label="Errors and rejections: {{ row.title }}"{% if row.t.errors %} checked{% endif %} /></td>
               </tr>
               {% endfor %}
             </tbody>
           </table>
         </div>
         {% endif %}
-        <p class="help">Fills also covers an order that disappeared (usually filled).</p>
-        <p class="help">Pauses also covers a pause that couldn't be saved.</p>
+        <p class="help">Pauses also covers a pause that couldn't be saved, and an order that vanished from Polymarket (cancelled outside Polyfarmer, or a fill we couldn't confirm).</p>
         <p class="help">Everything is off until you turn it on.</p>
       </div>
       <div><button class="btn" type="submit" id="notify-save">Save notifications</button></div>
