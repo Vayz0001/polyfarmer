@@ -12,7 +12,7 @@ use tower_sessions::Session;
 use crate::types::{EnginePhase, OrderStatus};
 
 use super::auth::csrf_token;
-use super::dashboard::usd;
+use super::dashboard::usd_exact;
 use super::state::WebState;
 
 /// Data `base.html` reads from every page template (`shell.*`).
@@ -182,7 +182,7 @@ struct StatusStripTemplate {
 /// GET /status/strip — the shell's live status bar (refreshed on state events).
 pub async fn status_strip(State(state): State<WebState>) -> Html<String> {
     let st = engine_status(&state).await;
-    let balance = balance_swr(&state).await.map(usd);
+    let balance = balance_swr(&state).await.map(usd_exact);
     render(&StatusStripTemplate { st, balance })
 }
 
@@ -216,16 +216,56 @@ mod tests {
         state.caches.value.put(wallet, dec!(0));
         state.caches.reward_payouts.put(wallet, vec![]);
         for (amount, expected) in [
-            (dec!(9.996), "$10.00"),
-            (dec!(9.995), "$10.00"),
-            (dec!(0), "$0.00"),
-            (dec!(999.995), "$1000.00"),
-            (dec!(1500), "$1.5k"),
+            (dec!(9.996), "$10"),
+            (dec!(9.995), "$10"),
+            (dec!(0), "$0"),
+            (dec!(999.995), "$1,000"),
+            (dec!(1500), "$1,500"),
         ] {
             state.caches.balance.put("balance", amount);
             let Html(strip) = status_strip(State(state.clone())).await;
             let Html(overview) = super::super::dashboard::overview_kpis(State(state.clone())).await;
             // Line endings differ by checkout (CRLF on Windows): compare with whitespace collapsed.
+            let overview = overview.split_whitespace().collect::<Vec<_>>().join(" ");
+            let tile = format!("Available balance</div> <div class=\"v\">{expected}</div>");
+            assert!(overview.contains(&tile), "{amount}: expected {expected} in the Overview: {overview}");
+            let balance = format!("Balance <b class=\"num\">{expected}</b>");
+            assert!(strip.contains(&balance), "{amount}: expected {expected} in the status strip: {strip}");
+        }
+    }
+
+    /// The wallet balance is shown exactly with thousands separators, never
+    /// compacted ("$4.5k" hides $12.37); cents only when there are some.
+    #[tokio::test]
+    async fn balance_is_exact_to_the_cent() {
+        use std::sync::Arc;
+
+        use rust_decimal_macros::dec;
+
+        let env = crate::engine::test_support::env(vec![]);
+        let store = crate::creds::CredentialStore::open(env.dir.join("data")).unwrap();
+        let state = WebState::new(Arc::new(store), Arc::clone(&env.state));
+        let wallet = "0x0000000000000000000000000000000000000000";
+        state.set_wallet_address(Some(wallet.into()));
+        state.caches.value.put(wallet, dec!(0));
+        state.caches.reward_payouts.put(wallet, vec![]);
+        for (amount, expected) in [
+            (dec!(4512.37), "$4,512.37"),
+            (dec!(4512.365), "$4,512.37"),
+            (dec!(4512.364), "$4,512.36"),
+            (dec!(12345.67), "$12,345.67"),
+            (dec!(1234567.891), "$1,234,567.89"),
+            (dec!(999.995), "$1,000"),
+            (dec!(999.99), "$999.99"),
+            (dec!(1000), "$1,000"),
+            (dec!(1230), "$1,230"),
+            (dec!(1325.348), "$1,325.35"),
+            (dec!(1000.5), "$1,000.50"),
+            (dec!(0.004), "$0"),
+        ] {
+            state.caches.balance.put("balance", amount);
+            let Html(strip) = status_strip(State(state.clone())).await;
+            let Html(overview) = super::super::dashboard::overview_kpis(State(state.clone())).await;
             let overview = overview.split_whitespace().collect::<Vec<_>>().join(" ");
             let tile = format!("Available balance</div> <div class=\"v\">{expected}</div>");
             assert!(overview.contains(&tile), "{amount}: expected {expected} in the Overview: {overview}");

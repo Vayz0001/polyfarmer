@@ -96,7 +96,10 @@ button, input, select { font: inherit; color: inherit; }
 
 .main { min-width: 0; display: flex; flex-direction: column; }
 .strip { position: sticky; top: 0; z-index: 50; height: var(--strip-h); display: flex; align-items: center; gap: 12px; padding: 0 20px; background: color-mix(in srgb, var(--bg) 88%, transparent); backdrop-filter: blur(8px); border-bottom: 1px solid var(--line); }
-#status-strip { flex: 1; min-width: 0; }
+/* The status items take their full width first: the market box gives way
+   (its flex-shrink dwarfs theirs) down to its min-width before any item is
+   clipped. */
+#status-strip { flex: 1 1 auto; min-width: 0; }
 .strip-items { display: flex; align-items: center; gap: 18px; white-space: nowrap; overflow: hidden; }
 .strip-item { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); font-size: 12px; }
 .strip-item b { color: var(--fg); font-weight: 550; }
@@ -108,7 +111,7 @@ button, input, select { font: inherit; color: inherit; }
 .bell .badge-count[hidden] { display: none; }
 
 /* Top-strip market box: paste a link or slug, or type words to search. */
-.qbar { position: relative; flex: none; display: flex; align-items: center; width: 340px; height: 28px; border: 1px solid var(--line-2); border-radius: var(--r-sm); background: var(--panel); }
+.qbar { position: relative; flex: 0 1000 340px; min-width: 220px; display: flex; align-items: center; height: 28px; border: 1px solid var(--line-2); border-radius: var(--r-sm); background: var(--panel); }
 .qbar:focus-within { border-color: var(--accent-line); }
 .qbar > .i { margin: 0 6px 0 9px; color: var(--muted); }
 .qbar input { flex: 1; min-width: 0; height: 100%; border: 0; background: transparent; color: var(--fg); font: inherit; font-size: 12.5px; outline: none; }
@@ -270,36 +273,49 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
 .tbl .num { text-align: right; }
 .tbl th.num { text-align: right; }
 .tbl td.mkt { max-width: 300px; }
-/* The Markets and Overview tables cap the title block itself (a td max-width
-   also acts as a floor here), so the other columns keep their room. */
-#markets-panel td.mkt > * { max-width: 240px; }
-#markets-panel .tbl :is(th, td) { padding-left: 6px; padding-right: 6px; }
-#overview-book td.mkt > * { max-width: 200px; }
+#markets-panel .tbl :is(th, td) { padding-left: 5px; padding-right: 5px; }
 /* Farms and "Your book" have fixed column widths, so a status pill, a scoring
    mark or a number changing never shifts the columns. The market column takes
-   what is left; a long word wraps inside its cell instead of widening it. */
+   what is left and the title fills it (ellipsis, full name in its title); a
+   long word wraps inside its cell instead of widening it. */
 .tbl.fixed { table-layout: fixed; }
 .tbl.fixed td:not(.mkt) { overflow-wrap: anywhere; }
-/* The status column fits "Cancelling" on one line; the rare longer pill
-   ("Needs both sides") takes two. */
+/* The status column fits the busy "Cancelling" pill (with its spinner) on one
+   line; the rare longer pill ("Needs both sides") takes two. */
 .tbl.fixed .pill { white-space: normal; height: auto; min-height: 20px; padding-block: 2px; line-height: 1.25; }
-/* Both keep the market title as wide as it was before the fixed layout, at
-   1280px (a ~1018px Farms panel) and up. */
-#markets-panel .tbl.fixed { min-width: 940px; }
-#markets-panel .c-side { width: 50px; }
+/* An outcome name can be a team ("Oklahoma City Thunder"): one line, cut with
+   an ellipsis, the full name in the label's title. */
+.tbl.fixed .leg-label { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tbl.fixed .leg-label::before { display: inline-block; margin-right: 6px; vertical-align: middle; }
+/* Widths come from measured content plus ~5% for other font renderers: side
+   "Under", busy "Cancelling", bid "43.95¢", "mid 52.375¢", the Score header,
+   "365d 23h". Distance fits "12.25¢ below bid" on one line and the ±12.345¢
+   and zone tags on a second; Size fits "~250000 shares" on one line; "Depth
+   ahead" takes two header lines and its cells fit "$1000.00" with almost no
+   left padding (the Size cell before it is right-aligned, so a gap stays).
+   That leaves the market column ~212px at 1280px (a ~1018px Farms panel),
+   ~150px of it for the name next to its icons; the min-width keeps the
+   column ~175px below that. */
+#markets-panel .tbl.fixed { min-width: 980px; }
+#markets-panel .mkt-title { gap: 6px; }
+#markets-panel .tbl.fixed .cell-stack small { font-size: 10.5px; }
+#markets-panel .tag { padding: 0 3px; }
+#markets-panel th.two-line { white-space: normal; line-height: 1.2; }
+#markets-panel td.depth { padding-left: 1px; }
+#markets-panel .c-side { width: 60px; }
 #markets-panel .c-status { width: 100px; }
 #markets-panel .c-bid { width: 56px; }
-#markets-panel .c-dmid { width: 84px; }
-#markets-panel .c-score { width: 66px; }
-#markets-panel .c-dist { width: 76px; }
-#markets-panel .c-size { width: 88px; }
-#markets-panel .c-depth { width: 90px; }
-#markets-panel .c-exp { width: 60px; }
-#markets-panel .c-act { width: 96px; }
+#markets-panel .c-dmid { width: 82px; }
+#markets-panel .c-score { width: 68px; }
+#markets-panel .c-dist { width: 112px; }
+#markets-panel .c-size { width: 100px; }
+#markets-panel .c-depth { width: 68px; }
+#markets-panel .c-exp { width: 68px; }
+#markets-panel .c-act { width: 92px; }
 #overview-book .tbl.fixed { min-width: 520px; }
 #overview-book .tbl.fixed :is(th, td) { padding-left: 8px; padding-right: 8px; }
-#overview-book .c-side { width: 58px; }
-#overview-book .c-status { width: 104px; }
+#overview-book .c-side { width: 64px; }
+#overview-book .c-status { width: 108px; }
 #overview-book .c-bid { width: 64px; }
 #overview-book .c-dmid { width: 64px; }
 #overview-book .c-score { width: 68px; }
@@ -563,17 +579,23 @@ details.adv summary:hover { color: var(--fg); }
 .pf-rise { animation: pf-rise .25s var(--ease) both; }
 @keyframes pf-rise { from { opacity: 0; transform: translateY(4px); } }
 
+/* Up to 1439px the top bar packs tighter, so every status item (a 5-digit
+   balance included) stays visible next to the market box at 1280px. */
+@media (max-width: 1439px) {
+  .strip { gap: 10px; padding: 0 16px; }
+  .strip-items { gap: 12px; }
+  .strip-item { gap: 5px; }
+  /* Long states ("Reconnecting", "Paused · heartbeat") still leave the balance
+     in view: the box shrinks further, keeping its Paste button. */
+  .qbar { min-width: 140px; }
+}
+
 /* ── Laptop widths (1024–1279px): a narrower sidebar and gutters, the
-   Overview's two columns stacked, shorter market titles in the Markets table. */
+   Overview's two columns stacked, shorter market titles in the Find Markets table. */
 @media (max-width: 1279px) {
   :root { --side-w: 180px; }
   .page { padding: 16px 16px 56px; }
   .grid.side-main { grid-template-columns: minmax(0, 1fr); }
-  #markets-panel td.mkt > * { max-width: 180px; }
-  /* The status items give way (clipped) so the search box and bell always fit. */
-  .strip { gap: 10px; padding: 0 16px; }
-  .strip-items { gap: 12px; }
-  .qbar { width: 280px; }
   #browse-table td.mkt > * { max-width: 200px; }
   #browse-table :is(th, td) { padding-left: 6px; padding-right: 6px; }
 }
