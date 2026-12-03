@@ -9,6 +9,7 @@ pub mod config;
 pub mod creds;
 pub mod engine;
 pub mod fsutil;
+pub mod notify;
 pub mod rewards;
 pub mod storage;
 mod sync_ext;

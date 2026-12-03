@@ -13,7 +13,7 @@ use super::security::harden;
 use super::session_store::SWEEP_INTERVAL;
 use super::state::WebState;
 use super::{
-    activity, assets, auth, dashboard, defaults, events, markets, positions, rewards, setup, share_card, shell,
+    activity, assets, auth, dashboard, defaults, events, markets, notify, positions, rewards, setup, share_card, shell,
 };
 
 /// Build the dashboard router with shared [`WebState`].
@@ -83,6 +83,10 @@ pub fn router(state: WebState) -> Router {
         .route("/setup/defaults", post(defaults::save_settings))
         .route("/setup/defaults/reset", post(defaults::reset_settings))
         .route("/setup/defaults/from-order", post(defaults::save_from_order))
+        .route("/setup/notify", post(notify::save_toggles))
+        .route("/setup/notify/webhook", post(notify::save_webhook))
+        .route("/setup/notify/webhook/remove", post(notify::remove_webhook))
+        .route("/setup/notify/test", post(notify::send_test))
         .route("/launching", get(setup::launching))
         .route("/logout", post(auth::logout))
         .route_layer(axum::middleware::from_fn_with_state(state.clone(), auth::require_auth));

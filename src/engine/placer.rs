@@ -301,8 +301,10 @@ async fn pause_gone<A: OrderApi>(
                 format!("'{label}' is paused but the pause could not be saved: {e}\nIt would resume after a restart."),
             );
         }
+        // Gone is cancelled or not found: a fill confirmed as one takes
+        // `pause_for_fill` above. What is sure is the pause.
         alerter.warn(
-            AlertKind::Fill,
+            AlertKind::Paused,
             Some(&market),
             format!(
                 "Order gone · {label}\nOrder {order_id} (BUY @ {}) is no longer on Polymarket: it filled, or was \
@@ -317,7 +319,8 @@ async fn pause_gone<A: OrderApi>(
 /// What [`stop_for_fill`] did, for its alert ([`report_fill`]).
 pub struct FillStop {
     label: String,
-    /// The leg's market (condition id); `None` when the leg was removed.
+    /// The leg's market (condition id), also for a leg the dashboard removed
+    /// ([`removed_leg_fill`]); `None` only when no leg by that id is known.
     market: Option<String>,
     /// The order's price, while `AppState::placed_orders` still has it.
     price: Option<Decimal>,
@@ -488,13 +491,14 @@ pub fn report_fill(alerter: &Alerter, order_id: &str, stop: FillStop) {
     );
 }
 
-/// The dashboard removed leg `label` while its order `order_id` filled: no
-/// leg is left to pause. The fill is noted (`AppState::fills_seen`), so it is
-/// reported once ([`report_fill`]); `None` if it already was.
-pub fn removed_leg_fill(s: &mut AppState, label: &str, order_id: &str) -> Option<FillStop> {
+/// The dashboard removed leg `label` of market `market` (condition id) while
+/// its order `order_id` filled: no leg is left to pause. The fill is noted
+/// (`AppState::fills_seen`), so it is reported once ([`report_fill`]); `None`
+/// if it already was.
+pub fn removed_leg_fill(s: &mut AppState, label: &str, market: &str, order_id: &str) -> Option<FillStop> {
     let price = s.placed_orders.get(order_id).map(|o| o.price);
     let (new, again) = record_fill(s, order_id, &Fill::Whole);
-    new.then(|| FillStop { label: label.to_string(), market: None, price, saved: None, again })
+    new.then(|| FillStop { label: label.to_string(), market: Some(market.to_string()), price, saved: None, again })
 }
 
 /// Leg `config_id`'s order `order_id` filled: stop the leg
@@ -580,14 +584,16 @@ async fn cancel_strays<A: OrderApi>(
             }
             let n = stray.len() - still_open.len();
             if n > 0 {
-                alerter.warn(
-                    AlertKind::OrderCancelled,
-                    market,
-                    format!(
-                        "Cancelled {n} order(s) on '{label}' that no leg was tracking (from a placement that timed out, \
-                         a failed cancel, or placed by hand)."
-                    ),
+                let cancelled = format!(
+                    "Cancelled {n} order(s) on '{label}' that no leg was tracking (from a placement that timed out, \
+                     a failed cancel, or placed by hand)."
                 );
+                // A fill among them is real money: it is told as a fill.
+                let (kind, message) = match filled.len() {
+                    0 => (AlertKind::OrderCancelled, cancelled),
+                    k => (AlertKind::Fill, format!("{cancelled} {k} of them had already filled.")),
+                };
+                alerter.warn(kind, market, message);
             }
             if still_open.is_empty() {
                 checked_clean(&mut *state.write().await, token);
@@ -1299,8 +1305,9 @@ pub async fn run_place<A: OrderApi>(
                 }
                 if feed_lost {
                     warn!("Order {order_id} landed while the feed or the heartbeat was down — cancelling it");
+                    // Its cancel isn't confirmed yet: an order event, not a cancel.
                     alerter.warn(
-                        AlertKind::OrderCancelled,
+                        AlertKind::OrderPlaced,
                         market.as_deref(),
                         format!(
                             "Order pulled · {label}\nIt reached Polymarket after the market feed dropped or the \
@@ -1851,6 +1858,72 @@ mod tests {
         assert!(!e.state.read().await.configs[0].paused);
         let said = alerts(&e);
         assert!(said.contains("Cancelled 1 order(s) on 'leg a'") && !said.contains("Order filled"), "{said}");
+    }
+
+    /// Cancelled strays are a cancel, unless some had filled: then they are a
+    /// fill (real money), and the alert says how many.
+    #[tokio::test]
+    async fn cancelled_strays_are_a_fill_only_when_one_had_filled() {
+        for filled in [false, true] {
+            let e = env(vec![leg("a", dec!(0.01))]);
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            api.open.lock().unwrap().insert(TOKEN.into(), vec!["stray-1".into(), "stray-2".into()]);
+            if filled {
+                api.filled.lock().unwrap().push("stray-2".into());
+            }
+            assert_eq!(reconcile(&*api, &e.state, &e.alerter, TOKEN).await, 2);
+            let (kind, market) = kind_of(&e, "Cancelled 2 order(s) on 'leg a'");
+            let expected = if filled { AlertKind::Fill } else { AlertKind::OrderCancelled };
+            assert_eq!((kind, market.as_deref()), (expected, Some("0xabc")), "filled: {filled}");
+            assert_eq!(alerts(&e).contains(" 1 of them had already filled."), filled);
+        }
+    }
+
+    /// An order the order check finds gone (cancelled, or not found) pauses
+    /// its leg: a pause. One it finds filled is a fill.
+    #[tokio::test]
+    async fn a_gone_order_is_a_pause_and_a_filled_one_a_fill() {
+        for (filled, title, kind) in
+            [(false, "Order gone · leg a", AlertKind::Paused), (true, "Order filled · leg a", AlertKind::Fill)]
+        {
+            let e = env(vec![leg("a", dec!(0.01))]);
+            let api = Fake::new(dec!(0.01), dec!(0.01)); // lists nothing
+            let live = OrderStatus::Live { order_id: "o1".into(), price: dec!(0.21) };
+            e.state.write().await.order_status.insert("a".into(), live);
+            if filled {
+                api.fill("o1");
+            }
+            assert_eq!(reconcile(&*api, &e.state, &e.alerter, TOKEN).await, 0);
+            assert_eq!(kind_of(&e, title), (kind, Some("0xabc".to_string())), "{title}");
+        }
+    }
+
+    /// An order that lands after the feed dropped is pulled: its cancel is
+    /// sent, not confirmed, so the alert is an order event, not a cancel.
+    #[tokio::test(start_paused = true)]
+    async fn an_order_pulled_on_landing_is_not_tagged_as_cancelled() {
+        let e = env_with_book(vec![leg("a", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        let answer = Arc::new(tokio::sync::Notify::new());
+        *api.place_gate.lock().unwrap() = Some(Arc::clone(&answer));
+        let claimed = begin_place(&mut *e.state.write().await, "a", dec!(0.21), Instant::now()).unwrap();
+        let call = tokio::spawn(run_place(
+            Arc::clone(&api),
+            Arc::clone(&e.state),
+            Arc::clone(&e.alerter),
+            "a".into(),
+            claimed,
+            TOKEN.into(),
+            dec!(150),
+            dec!(0.21),
+            dec!(0.01),
+        ));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!call.is_finished(), "the POST is out, its answer held");
+        e.state.write().await.feed_down = true;
+        answer.notify_one();
+        assert_eq!(call.await.unwrap(), Outcome::Superseded);
+        assert_eq!(kind_of(&e, "Order pulled · leg a"), (AlertKind::OrderPlaced, Some("0xabc".to_string())));
     }
 
     /// A market with a placement in flight is left alone (its order may be

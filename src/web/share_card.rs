@@ -221,6 +221,34 @@ fn apr(pct: Decimal) -> Option<String> {
     })
 }
 
+/// The daily rewards summary sent to Discord, with the cards' numbers and
+/// formats: "Daily rewards · Dec 2: $14.79 · last 7 days $257.07 · last 30
+/// days $386.74 · 0.33% return on capital (121% APR) · rank #5,893 (Top 4%)".
+/// `None` until `day`'s payout has landed. The return leaves out an unknown
+/// or empty balance, and the rank leaves out an unknown or missing rank.
+pub(super) fn daily_summary(
+    payouts: &[DailyPayout],
+    day: NaiveDate,
+    balance: Option<Decimal>,
+    rank: Option<&LpRank>,
+) -> Option<String> {
+    let paid = Paid::from_payouts(payouts, day);
+    let amount = paid.yesterday?;
+    let mut parts = vec![
+        format!("Daily rewards · {}: {}", day.format("%b %-d"), dollars(amount)),
+        format!("last 7 days {}", dollars(paid.last_7)),
+        format!("last 30 days {}", dollars(paid.last_30)),
+    ];
+    if let Some(r) = balance.and_then(|balance| Returns::new(amount, balance)) {
+        parts.push(format!("{} return on capital ({} APR)", r.day, r.apr));
+    }
+    if let Some(r @ (LpRank::Ranked { rank, .. } | LpRank::Outdated { rank, .. })) = rank {
+        let tier = r.tier().map(|t| format!(" ({t})")).unwrap_or_default();
+        parts.push(format!("rank #{}{tier}", thousands(*rank)));
+    }
+    Some(parts.join(" · "))
+}
+
 impl Card {
     fn new(d: &CardData) -> Self {
         let paid_or_unknown = |f: fn(&Paid) -> Decimal| d.paid.as_ref().map_or(UNKNOWN.to_string(), |p| dollars(f(p)));
@@ -1496,5 +1524,52 @@ mod tests {
         let h = harvest(&card);
         assert!(h.stats.windows(2).all(|w| w[0].x.0 < w[1].x.0), "columns in order");
         assert!(h.stats.last().is_some_and(|s| s.x.0 < 1144.0));
+    }
+
+    fn payout(day: NaiveDate, amount: Decimal) -> DailyPayout {
+        DailyPayout {
+            earned_day: day,
+            paid_at: (day + chrono::Duration::days(1)).and_hms_opt(0, 5, 0).unwrap().and_utc(),
+            amount,
+        }
+    }
+
+    #[test]
+    fn the_daily_summary_uses_the_cards_numbers_and_formats() {
+        let dec2 = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        let days_ago = |n| dec2 - chrono::Duration::days(n);
+        let payouts = [
+            payout(dec2, dec!(14.79)),
+            payout(days_ago(2), dec!(242.28)),
+            payout(days_ago(22), dec!(129.67)),
+            payout(days_ago(30), dec!(1000)),
+        ];
+        let rank = LpRank::Ranked { rank: 5_893, total: 150_000 };
+        assert_eq!(
+            daily_summary(&payouts, dec2, Some(dec!(4460)), Some(&rank)).unwrap(),
+            "Daily rewards · Dec 2: $14.79 · last 7 days $257.07 · last 30 days $386.74 · \
+             0.33% return on capital (121% APR) · rank #5,893 (Top 4%)"
+        );
+        let plain = "Daily rewards · Dec 2: $14.79 · last 7 days $257.07 · last 30 days $386.74";
+        for (balance, rank) in [
+            (None, None),
+            (Some(Decimal::ZERO), Some(LpRank::NotRanked { total: 150_000 })),
+            (None, Some(LpRank::Unavailable)),
+        ] {
+            assert_eq!(daily_summary(&payouts, dec2, balance, rank.as_ref()).unwrap(), plain, "{balance:?} {rank:?}");
+        }
+        let outdated = LpRank::Outdated { rank: 900, total: 150_000 };
+        assert!(daily_summary(&payouts, dec2, None, Some(&outdated)).unwrap().ends_with(" · rank #900 (Top 1000)"));
+    }
+
+    #[test]
+    fn no_daily_summary_before_the_days_payout_lands() {
+        let dec2 = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        let older = [payout(dec2 - chrono::Duration::days(1), dec!(5))];
+        assert_eq!(daily_summary(&older, dec2, Some(dec!(100)), None), None);
+        assert_eq!(daily_summary(&[], dec2, None, None), None);
+        // A payout of zero landed: it is a day like any other.
+        let zero = [payout(dec2, Decimal::ZERO)];
+        assert!(daily_summary(&zero, dec2, None, None).unwrap().starts_with("Daily rewards · Dec 2: $0.00 ·"));
     }
 }

@@ -220,7 +220,7 @@ pub enum EnginePhase {
 
 // ── Alert (appended to alerts.json by the engine, shown in the Activity feed) ─
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AlertLevel {
     Info,

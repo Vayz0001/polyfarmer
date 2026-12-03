@@ -2601,15 +2601,15 @@ async fn remove_leg<A: OrderApi>(
     //    an order check) is stopped for it like any fill.
     let (removal, fill) = {
         let mut s = engine.write().await;
-        let label = s.configs.iter().find(|c| c.id == id).map(|c| c.label.clone());
+        let leg = s.configs.iter().find(|c| c.id == id).map(|c| (c.label.clone(), c.condition_id.clone()));
         let zones = s.zone_fallback.len();
         let removal = finish_remove(&mut s, id, order_id.as_deref());
         if zones != s.zone_fallback.len() {
             revision.fetch_add(1, Relaxed);
         }
-        let fill = match (order_id.as_deref().filter(|_| filled), &removal, label) {
-            (Some(order_id), Removal::Removed { .. } | Removal::RemovedWithWarning { .. }, Some(label)) => {
-                crate::engine::placer::removed_leg_fill(&mut s, &label, order_id)
+        let fill = match (order_id.as_deref().filter(|_| filled), &removal, leg) {
+            (Some(order_id), Removal::Removed { .. } | Removal::RemovedWithWarning { .. }, Some((label, market))) => {
+                crate::engine::placer::removed_leg_fill(&mut s, &label, &market, order_id)
             }
             (Some(order_id), ..) => crate::engine::placer::stop_for_fill(&mut s, id, order_id),
             (None, ..) => None,
@@ -4541,6 +4541,19 @@ mod tests {
             let said = alerts(&e);
             assert_eq!(said.matches("Order filled · leg a: BUY filled.").count(), 1, "{said}");
             assert!(!said.contains("The leg is paused"), "{said}");
+        }
+
+        /// A removed leg's fill is real money: its alert names the leg's
+        /// market, so a Discord notification for that market's fills sends it.
+        #[tokio::test]
+        async fn a_removed_legs_fill_alert_names_its_market() {
+            let e = leg_with(live("old")).await;
+            let fake = Fake::new(dec!(0.01), dec!(0.01));
+            fake.fill("old");
+            let outcome = remove_leg(&e.state, Some((fake.as_ref(), &*e.alerter)), "a").await;
+            assert!(matches!(outcome, Removal::Removed { .. }), "{outcome:?}");
+            let (kind, market) = crate::engine::test_support::kind_of(&e, "Order filled · leg a");
+            assert_eq!((kind, market.as_deref()), (crate::types::AlertKind::Fill, Some("0xabc")));
         }
 
         /// Resumed in another tab while Remove's cancel ran, and the order
