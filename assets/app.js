@@ -1251,8 +1251,10 @@
   var SHARE_STYLES = ["poster", "harvest", "report"];
   var SHARE_NAMES = ["Poster", "Harvest", "Report"];
   var SHARE_FAILED = "Couldn't copy here. Right-click the preview to copy or save it.";
-  // loaded: the current style's preview is in. copying: a copy is in flight.
-  var share = { at: 0, stamp: 0, noteTimer: 0, opener: null, loaded: false, copying: false };
+  // loaded: the current preview is in. copying: a copy is in flight. gen:
+  // bumped for every preview shown and on close, so a late load, error or
+  // copy result from an earlier one is ignored.
+  var share = { at: 0, stamp: 0, gen: 0, noteTimer: 0, opener: null, loaded: false, copying: false };
   function shareUrl() { return "/rewards/share/" + SHARE_STYLES[share.at] + ".svg?t=" + share.stamp; }
   function shareNote(text, tone) {
     var note = $("#pf-share-note");
@@ -1260,13 +1262,25 @@
     note.textContent = text; note.className = "share-note" + (tone ? " " + tone : "");
     if (tone === "ok") share.noteTimer = setTimeout(function () { shareNote(""); }, 2000);
   }
-  function shareSyncCopy() { $("#pf-share-copy").disabled = !share.loaded || share.copying; }
+  // aria-disabled, not disabled: a disabled button drops focus to <body>,
+  // where the dialog's arrow keys no longer reach. shareCopy checks the state.
+  function shareSyncCopy() { $("#pf-share-copy").setAttribute("aria-disabled", String(!share.loaded || share.copying)); }
   function shareShow() {
-    var img = $("#pf-share-img");
+    var gen = ++share.gen;
     share.loaded = false; shareSyncCopy();
+    // A fresh image per preview: events from the one it replaces can't reach it.
+    var old = $("#pf-share-img"), img = old.cloneNode(false);
+    img.removeAttribute("src");
     img.style.visibility = "";   // the page hides images that failed once
     img.alt = "Rewards card, " + SHARE_NAMES[share.at] + " style";
+    img.addEventListener("load", function () {
+      if (gen === share.gen) { share.loaded = true; shareSyncCopy(); }
+    });
+    img.addEventListener("error", function () {
+      if (gen === share.gen) shareNote("Couldn't load the card. Try again in a moment.", "err");
+    });
     img.src = shareUrl();
+    old.replaceWith(img);
     $$("#pf-share .share-dot").forEach(function (d, i) { d.setAttribute("aria-current", String(i === share.at)); });
     shareNote("");
   }
@@ -1296,12 +1310,12 @@
   function shareCopy() {
     if (!share.loaded || share.copying) return;
     if (!navigator.clipboard || !navigator.clipboard.write || typeof ClipboardItem === "undefined") { shareNote(SHARE_FAILED, "err"); return; }
-    var btn = $("#pf-share-copy"), dlg = $("#pf-share"), at = share.at, stamp = share.stamp;
+    var btn = $("#pf-share-copy"), dlg = $("#pf-share"), gen = share.gen;
     share.copying = true; shareSyncCopy();
     // Report only on the card still shown; otherwise just re-enable.
     var done = function (text, tone) {
       share.copying = false; shareSyncCopy();
-      if (!dlg.open || share.at !== at || share.stamp !== stamp) return;
+      if (!dlg.open || share.gen !== gen) return;
       shareNote(text, tone);
       if (!dlg.contains(document.activeElement) || document.activeElement === dlg) btn.focus();
     };
@@ -1317,14 +1331,6 @@
   }
   function initShare() {
     var d = $("#pf-share"); if (!d) return;
-    var preview = $("#pf-share-img");
-    preview.addEventListener("load", function () {
-      if (preview.getAttribute("src") !== shareUrl()) return;   // an earlier style, since replaced
-      share.loaded = true; shareSyncCopy();
-    });
-    preview.addEventListener("error", function () {
-      if (preview.getAttribute("src")) shareNote("Couldn't load the card. Try again in a moment.", "err");
-    });
     $("#pf-share-copy").addEventListener("click", shareCopy);
     d.addEventListener("click", function (e) {
       if (e.target === d) { d.close(); return; }   // the backdrop
@@ -1338,8 +1344,8 @@
     });
     d.addEventListener("close", function () {
       clearTimeout(share.noteTimer);
-      share.loaded = false; shareSyncCopy();
-      preview.removeAttribute("src");
+      share.gen++; share.loaded = false; shareSyncCopy();
+      $("#pf-share-img").removeAttribute("src");
       // Back to the Share button that opened it, if a refresh hasn't replaced it.
       if (share.opener && share.opener.isConnected) share.opener.focus();
       share.opener = null;

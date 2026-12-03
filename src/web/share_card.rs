@@ -562,15 +562,17 @@ fn leaf_path(len: f64) -> String {
 }
 
 /// A round step for chart guides: 1, 2, 2.5 or 5 times a power of ten, about
-/// `max / 2.6`, so two or three guides fall under the highest day. None
-/// under a cent: such a guide would read "$0.00".
+/// `max / 2.6`, so two or three guides fall under the highest day. Never under
+/// a cent (it would read "$0.00"), and none at all when the highest day is.
+/// Below a dime the step is whole cents: 2.5¢ would read "$0.03".
 fn guide_step(max: f64) -> Option<f64> {
-    if max <= 0.0 || !max.is_finite() {
+    if !max.is_finite() || max < 0.01 {
         return None;
     }
-    let raw = max / 2.6;
+    let raw = (max / 2.6).max(0.01);
     let mag = 10f64.powf(raw.log10().floor());
-    [1.0, 2.0, 2.5, 5.0, 10.0].into_iter().map(|m| m * mag).find(|s| *s >= raw).filter(|s| *s >= 0.01 - 1e-9)
+    let whole_cents = |s: &f64| (s * 100.0 - (s * 100.0).round()).abs() < 1e-6;
+    [1.0, 2.0, 2.5, 5.0, 10.0].into_iter().map(|m| m * mag).filter(|s| *s >= 0.1 || whole_cents(s)).find(|s| *s >= raw)
 }
 
 /// A guide's value, short enough for the card's edge: "$0.25", "$5",
@@ -1135,24 +1137,27 @@ mod tests {
         let (_env, state) = state();
         let wallet = "0x00000000000000000000000000000000000000de";
         state.set_wallet_address(Some(wallet.into()));
-        let now = DateTime::parse_from_rfc3339("2026-12-03T23:59:59Z").unwrap().with_timezone(&Utc);
-        // Today (Dec 3) so far, and the next day's, already refreshed.
-        state.caches.reward_markets.put("2026-12-03", Arc::new(vec![earning("1.25")]));
-        state.caches.reward_markets.put("2026-12-04", Arc::new(vec![earning("9.99")]));
-        // Each payout lands just after the midnight that ends its day: Dec 2's
-        // on Dec 3, and Dec 3's on Dec 4, after the card's instant.
+        // A cached rank, so the card starts no background PolyRewards fetch.
+        state.caches.lp_rank.put(wallet, LpRank::Ranked { rank: 7, total: 100 });
+        // A day far from any real "now", so a card that used the clock would fail.
+        let now = DateTime::parse_from_rfc3339("2025-06-14T23:59:59Z").unwrap().with_timezone(&Utc);
+        // Today (Jun 14) so far, and the next day's, already refreshed.
+        state.caches.reward_markets.put("2025-06-14", Arc::new(vec![earning("1.25")]));
+        state.caches.reward_markets.put("2025-06-15", Arc::new(vec![earning("9.99")]));
+        // Each payout lands just after the midnight that ends its day: Jun 13's
+        // on Jun 14, and Jun 14's on Jun 15, after the card's instant.
         let payout = |day: &str, amount: &str| {
             let at = DateTime::parse_from_rfc3339(&format!("{day}T00:00:10Z")).unwrap().timestamp();
             serde_json::from_value(serde_json::json!({ "timestamp": at, "type": "REWARD", "usdc_size": amount }))
                 .unwrap()
         };
-        state.caches.reward_payouts.put(wallet, vec![payout("2026-12-04", "7.77"), payout("2026-12-03", "2.50")]);
+        state.caches.reward_payouts.put(wallet, vec![payout("2025-06-15", "7.77"), payout("2025-06-14", "2.50")]);
 
         let card = Card::new(&card_data_at(&state, now).await);
-        assert_eq!((card.date.as_str(), card.time.as_str()), ("Dec 3, 2026", "23:59 UTC"));
-        assert_eq!(card.hero, "1.25", "Dec 3's earnings, not Dec 4's");
-        assert_eq!((card.yesterday.as_str(), card.last_7.as_str()), ("$2.50", "$2.50"), "Dec 3 isn't paid yet");
-        assert_eq!(card.first_day, "Nov 3", "30 days ending Dec 2");
+        assert_eq!((card.date.as_str(), card.time.as_str()), ("Jun 14, 2025", "23:59 UTC"));
+        assert_eq!(card.hero, "1.25", "Jun 14's earnings, not Jun 15's");
+        assert_eq!((card.yesterday.as_str(), card.last_7.as_str()), ("$2.50", "$2.50"), "Jun 14 isn't paid yet");
+        assert_eq!(card.first_day, "May 15", "30 days ending Jun 13");
     }
 
     fn earning(amount: &str) -> polymarket_client_sdk_v2::clob::types::response::UserRewardsEarningResponse {
@@ -1182,6 +1187,14 @@ mod tests {
             for g in &h.guides {
                 assert!(g.x.0 + text_width(&g.label, 15.0, 400.0) <= 1196.0, "{} clips at {top}", g.label);
             }
+        }
+    }
+
+    #[test]
+    fn cent_charts_get_whole_cent_guides() {
+        for (max, want) in [(0.012, "$0.01"), (0.06, "$0.05"), (0.065, "$0.05"), (0.3, "$0.20")] {
+            let step = guide_step(max).unwrap_or_else(|| panic!("no guide for {max}"));
+            assert_eq!(guide_label(step), want, "{max}");
         }
     }
 
