@@ -335,7 +335,12 @@ pub struct ViewParams {
     pub side: usize,
     /// "one" | "both" — farm one outcome or both legs. Defaults to "one".
     pub sides: Option<String>,
+    /// [`SETUP_NOTICE`]: a pasted setup opened this market without its values.
+    pub notice: Option<String>,
 }
+
+/// The `notice` naming [`setup_paste::SETUP_UNAPPLIED`] (a code, never text).
+const SETUP_NOTICE: &str = "setup-unapplied";
 
 /// One outcome's pre-rendered data. Both sides are embedded so switching the
 /// outcome tab is a client-side swap; the live book re-streams for that side.
@@ -488,7 +493,11 @@ pub async fn market_view(State(state): State<WebState>, session: Session, Query(
         Err(e) => return view_error(&session, &e).await,
     };
     let both = p.sides.as_deref() == Some("both");
-    view_page(&state, &session, mr, ViewChoice { slug: p.slug, side: p.side, both }, None).await
+    let unapplied = p.notice.as_deref() == Some(SETUP_NOTICE);
+    let fill = |_: &MarketRef, d: &super::defaults::FormDefaults| {
+        unapplied.then(|| setup_paste::unapplied(d, vec![setup_paste::SETUP_UNAPPLIED.into()]))
+    };
+    view_page(&state, &session, mr, ViewChoice { slug: p.slug, side: p.side, both }, fill).await
 }
 
 /// What the view opens on: the slug its links use, the outcome and the mode.
@@ -498,16 +507,16 @@ struct ViewChoice {
     both: bool,
 }
 
-/// The market view of `mr`, its form filled from `paste` when given.
+/// The market view of `mr`, its form filled by `fill` from the owner's defaults.
 async fn view_page(
     state: &WebState,
     session: &Session,
     mr: MarketRef,
     choice: ViewChoice,
-    paste: Option<&setup_paste::PastedSetup>,
+    fill: impl FnOnce(&MarketRef, &super::defaults::FormDefaults) -> Option<setup_paste::Prefill>,
 ) -> Response {
     let defaults = super::defaults::load(state.store.dir());
-    let fill = paste.and_then(|s| setup_paste::prefill(s, &mr, &defaults, Utc::now()));
+    let fill = fill(&mr, &defaults);
     let choice = pasted_choice(choice, fill.as_ref());
     let side = choice.side.min(mr.outcomes.len().saturating_sub(1));
     let book = current_book(state, &mr, side).await;
@@ -2026,6 +2035,8 @@ struct MarketPickerTemplate {
     candidates: Vec<PickerCandidate>,
     /// How many candidates pay rewards (they are listed first).
     rewarded: usize,
+    /// Why a pasted setup's values weren't applied.
+    notice: Option<&'static str>,
 }
 
 /// GET /markets/resolve?url= — the paste-a-URL entry point kept for old links
@@ -2035,7 +2046,7 @@ pub async fn resolve_url(session: Session, Query(p): Query<ResolveUrlParams>) ->
     if p.notice.as_deref() == Some("key") && p.url.is_empty() {
         return view_error(&session, SECRET_REFUSED).await;
     }
-    resolve_text(&session, &p.url).await
+    resolve_text(&session, &p.url, false).await
 }
 
 /// POST /markets/resolve — what a market box sends. Answers with a 303 to the
@@ -2044,14 +2055,16 @@ pub async fn resolve_post(session: Session, Form(form): Form<ResolveForm>) -> Re
     if !verify_csrf(&session, &form.csrf).await {
         return view_error(&session, "Invalid session — reload the page.").await;
     }
-    resolve_text(&session, &form.url).await
+    resolve_text(&session, &form.url, false).await
 }
 
 /// Open what a market box holds. A market URL (or an event with one tradeable
 /// market) goes straight to the view; an event with several candidates shows a
 /// picker instead of guessing. A dashboard market link (a friend's too) opens
 /// that slug here; plain words search the markets; a key goes to a clean page.
-async fn resolve_text(session: &Session, text: &str) -> Response {
+/// `unapplied`: a pasted setup's market couldn't be opened, so the page opened
+/// instead says the setup wasn't applied.
+async fn resolve_text(session: &Session, text: &str, unapplied: bool) -> Response {
     if looks_secret(text) {
         return Redirect::to(KEY_REFUSED_PAGE).into_response();
     }
@@ -2061,94 +2074,79 @@ async fn resolve_text(session: &Session, text: &str) -> Response {
         Ok(Pasted::Search(words)) => return Redirect::to(&browse_search_path(&words)).into_response(),
         Err(msg) => return view_error(session, &msg).await,
     };
-    match resolve_link(&url).await {
-        Ok(gamma_resolve::Resolved::Single(mr)) => {
-            Redirect::to(&format!("/markets/view?slug={}", mr.market_slug)).into_response()
+    let notice = unapplied.then_some(setup_paste::SETUP_UNAPPLIED);
+    match tokio::time::timeout(NETWORK_TIMEOUT, gamma_resolve::resolve_url(&url)).await {
+        Ok(Ok(gamma_resolve::Resolved::Single(mr))) => {
+            let notice = if unapplied { format!("&notice={SETUP_NOTICE}") } else { String::new() };
+            Redirect::to(&format!("/markets/view?slug={}{notice}", mr.market_slug)).into_response()
         }
-        Ok(gamma_resolve::Resolved::Multiple(refs)) => picker_page(session, refs).await,
-        Err(e) => view_error(session, &e).await,
+        Ok(Ok(gamma_resolve::Resolved::Multiple(refs))) => {
+            // A short group title ("Duration O/U 32:30") can repeat across a
+            // game's markets; those rows show the full question instead.
+            let mut titles: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+            for t in refs.iter().filter_map(|m| m.group_item_title.as_deref()).filter(|t| !t.is_empty()) {
+                *titles.entry(t.to_string()).or_default() += 1;
+            }
+            let candidates: Vec<PickerCandidate> = refs
+                .into_iter()
+                .map(|mr| {
+                    let unique = mr.group_item_title.as_deref().is_some_and(|t| titles.get(t) == Some(&1));
+                    to_picker_candidate(mr, unique)
+                })
+                .collect();
+            let rewarded = candidates.iter().filter(|c| c.has_rewards).count();
+            render(&MarketPickerTemplate { shell: shell(session, "markets").await, candidates, rewarded, notice })
+                .into_response()
+        }
+        Ok(Err(e)) => view_error(session, &format!("Could not resolve this URL: {e}")).await,
+        Err(_) => view_error(session, "Request to Polymarket timed out — try again.").await,
     }
-}
-
-/// [`gamma_resolve::resolve_url`] within [`NETWORK_TIMEOUT`], failures as the
-/// message the error view shows.
-async fn resolve_link(url: &str) -> Result<gamma_resolve::Resolved, String> {
-    match tokio::time::timeout(NETWORK_TIMEOUT, gamma_resolve::resolve_url(url)).await {
-        Ok(Ok(resolved)) => Ok(resolved),
-        Ok(Err(e)) => Err(format!("Could not resolve this URL: {e}")),
-        Err(_) => Err("Request to Polymarket timed out — try again.".to_string()),
-    }
-}
-
-/// The picker for an event with several candidate markets.
-async fn picker_page(session: &Session, refs: Vec<MarketRef>) -> Response {
-    // A short group title ("Duration O/U 32:30") can repeat across a
-    // game's markets; those rows show the full question instead.
-    let mut titles: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for t in refs.iter().filter_map(|m| m.group_item_title.as_deref()).filter(|t| !t.is_empty()) {
-        *titles.entry(t.to_string()).or_default() += 1;
-    }
-    let candidates: Vec<PickerCandidate> = refs
-        .into_iter()
-        .map(|mr| {
-            let unique = mr.group_item_title.as_deref().is_some_and(|t| titles.get(t) == Some(&1));
-            to_picker_candidate(mr, unique)
-        })
-        .collect();
-    let rewarded = candidates.iter().filter(|c| c.has_rewards).count();
-    render(&MarketPickerTemplate { shell: shell(session, "markets").await, candidates, rewarded }).into_response()
 }
 
 // ── Paste a farm setup → the market view with Start farming filled in ───────
 
+/// The paste boxes' form (POST, so pasted text never travels in a URL).
 #[derive(Deserialize)]
-pub struct PasteParams {
+pub struct PasteForm {
+    #[serde(default)]
+    pub csrf: String,
     #[serde(default)]
     pub text: String,
 }
 
-/// GET /markets/paste?text= — a farm's "Copy for Discord" text (or a link
-/// alone) opens that market with Start farming filled in from it. Read-only:
-/// it only renders a page, and nothing starts until the user presses Start,
-/// which validates the form as it does a typed one. A link alone opens the
-/// market as a pasted link does; text it can't open shows on Find Markets.
-pub async fn paste_setup(State(state): State<WebState>, session: Session, Query(p): Query<PasteParams>) -> Response {
-    if looks_secret(&p.text) {
+/// POST /markets/paste — a farm's "Copy for Discord" text (or a link alone)
+/// opens that market with Start farming filled in from it. It only renders a
+/// page: nothing starts until the user presses Start, which validates the
+/// form as it does a typed one. A link alone opens as a pasted link does;
+/// text without a link shows why on Find Markets.
+pub async fn paste_setup(State(state): State<WebState>, session: Session, Form(form): Form<PasteForm>) -> Response {
+    if !verify_csrf(&session, &form.csrf).await {
+        return view_error(&session, "Invalid session — reload the page.").await;
+    }
+    if looks_secret(&form.text) {
         return Redirect::to(KEY_REFUSED_PAGE).into_response();
     }
-    let setup = match setup_paste::parse(&p.text) {
+    let setup = match setup_paste::parse(&form.text) {
         Ok(s) => s,
         Err(e) => {
             return browse_page_with(&session, &BrowseParams::default(), Some(e.to_string())).await.into_response()
         }
     };
-    let link_only = setup.legs.is_empty();
     match &setup.link {
-        setup_paste::MarketLink::Market(slug) if link_only => {
+        setup_paste::MarketLink::Market(slug) if setup.link_only() => {
             Redirect::to(&format!("/markets/view?slug={slug}")).into_response()
         }
-        setup_paste::MarketLink::Market(slug) => match load_market(slug).await {
-            Ok(mr) => open_pasted(&state, &session, mr, &setup).await,
-            Err(e) => view_error(&session, &e).await,
+        _ if setup.link_only() => resolve_text(&session, &setup.url, false).await,
+        // Only the market the setup was copied from, by its own slug.
+        link => match load_market(link.slug()).await {
+            Ok(mr) => {
+                let choice = ViewChoice { slug: mr.market_slug.clone(), side: 0, both: false };
+                let fill = |mr: &MarketRef, d: &_| Some(setup_paste::prefill(&setup, mr, d, Utc::now()));
+                view_page(&state, &session, mr, choice, fill).await
+            }
+            Err(_) => resolve_text(&session, &setup.url, true).await,
         },
-        // An event page, or a standalone market's own slug after /event/.
-        setup_paste::MarketLink::Event(slug) => {
-            let url = format!("https://polymarket.com/event/{slug}");
-            if link_only {
-                return resolve_text(&session, &url).await;
-            }
-            match resolve_link(&url).await {
-                Ok(gamma_resolve::Resolved::Single(mr)) => open_pasted(&state, &session, *mr, &setup).await,
-                Ok(gamma_resolve::Resolved::Multiple(refs)) => picker_page(&session, refs).await,
-                Err(e) => view_error(&session, &e).await,
-            }
-        }
     }
-}
-
-async fn open_pasted(state: &WebState, session: &Session, mr: MarketRef, setup: &setup_paste::PastedSetup) -> Response {
-    let choice = ViewChoice { slug: mr.market_slug.clone(), side: 0, both: false };
-    view_page(state, session, mr, choice, Some(setup)).await
 }
 
 fn to_picker_candidate(mr: MarketRef, use_group_title: bool) -> PickerCandidate {
@@ -3733,7 +3731,8 @@ mod tests {
         let mr = MarketRef { tick_size: dec!(0.001), ..two_outcome_market() };
         let defaults = super::super::defaults::FormDefaults::default();
         let setup = setup_paste::parse(text).unwrap();
-        let fill = setup_paste::prefill(&setup, &mr, &defaults, Utc::now());
+        // As the paste route: a link alone opens the page without a note.
+        let fill = (!setup.link_only()).then(|| setup_paste::prefill(&setup, &mr, &defaults, Utc::now()));
         let choice = pasted_choice(ViewChoice { slug: "q".into(), side: 0, both: false }, fill.as_ref());
         let ask = best_bid + dec!(0.02);
         let book = market_data::BookSnapshot {
@@ -3788,6 +3787,29 @@ mod tests {
             assert!(html.contains(&warning), "{html}");
             assert!(input_tag(&html, "price").contains(r#"value="45.4""#), "{html}");
         }
+    }
+
+    /// A link with only unreadable lines after it says so: nothing applied.
+    #[tokio::test]
+    async fn a_link_with_only_unreadable_lines_says_nothing_was_applied() {
+        let html = pasted_view("https://polymarket.com/event/q/q\nnonsense here", dec!(0.454)).await;
+        let note = html.split_once(r#"id="paste-note""#).map(|(_, n)| n).unwrap_or_default();
+        assert!(
+            note.contains("No setup values were applied.") && note.contains("Line 2 couldn&#39;t be read."),
+            "{html}"
+        );
+        assert!(!note.contains("nonsense"), "{note}");
+        assert!(!input_tag(&html, "price").contains("value="), "{html}");
+    }
+
+    /// Legs copied from another market are not applied here.
+    #[tokio::test]
+    async fn a_setup_from_another_market_is_not_applied() {
+        let other = PASTED_BOTH.replace("/event/q/q", "/event/q/other");
+        let html = pasted_view(&other, dec!(0.46)).await;
+        assert!(html.contains("No setup values were applied.") && html.contains("wasn&#39;t applied"), "{html}");
+        assert!(!input_tag(&html, "price").contains("value="), "{html}");
+        assert!(input_tag(&html, "order_size").contains(r#"value="100""#), "{html}");
     }
 
     /// A pasted link alone opens the page as a typed link does.

@@ -4206,18 +4206,21 @@ const PASTED_SETUP: &str = "```https://polymarket.com/event/e/m```\n\
 > Depth **`$250.00`** · **`±5¢`** · no expiry\n\
 > Zone: **no**";
 
-async fn get_paste(app: &Router, cookie: &str, text: &str) -> axum::response::Response {
-    let uri = format!("/markets/paste?text={}", enc(text));
-    app.clone()
-        .oneshot(Request::builder().uri(uri).header(header::COOKIE, cookie).body(Body::empty()).unwrap())
-        .await
-        .unwrap()
+/// POST `text` to the paste route, as the paste boxes do.
+async fn post_paste(app: &Router, cookie: &str, csrf: &str, text: &str) -> axum::response::Response {
+    let body = format!("csrf={csrf}&text={}", enc(text));
+    let req = Request::builder()
+        .method("POST")
+        .uri("/markets/paste")
+        .header(header::COOKIE, cookie)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+    app.clone().oneshot(req.body(Body::from(body)).unwrap()).await.unwrap()
 }
 
 #[tokio::test]
 async fn pasting_a_setup_needs_a_login() {
     let (app, _) = test_app();
-    let res = get_paste(&app, "", PASTED_SETUP).await;
+    let res = post_paste(&app, "", "", PASTED_SETUP).await;
     assert!(res.status().is_redirection(), "got {}", res.status());
     assert_eq!(res.headers().get(header::LOCATION).unwrap(), "/login");
 }
@@ -4227,18 +4230,19 @@ async fn pasting_a_setup_needs_a_login() {
 #[tokio::test]
 async fn a_paste_without_a_market_link_says_why_on_find_markets() {
     let (app, pw) = test_app();
-    let cookie = login(&app, &pw).await;
-    let (status, page, _) = get_authed(&app, &cookie, &format!("/markets/paste?text={}", enc("hello there"))).await;
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    let paste = |text: String| post_form(&app, &cookie, "/markets/paste", format!("csrf={csrf}&text={}", enc(&text)));
+    let (status, page) = paste("hello there".into()).await;
     assert_eq!(status, StatusCode::OK);
     assert!(page.contains(r#"id="paste-error""#) && page.contains("no Polymarket market link"), "{page}");
     assert!(page.contains(r#"id="paste-setup-form""#) && !page.contains("hello there"), "{page}");
 
     let long = format!("{PASTED_SETUP}\n{}", "x".repeat(5000));
-    let (status, page, _) = get_authed(&app, &cookie, &format!("/markets/paste?text={}", enc(&long))).await;
+    let (status, page) = paste(long).await;
     assert_eq!(status, StatusCode::OK);
     assert!(page.contains("too long for a farm setup"), "{page}");
 
-    let (status, page, _) = get_authed(&app, &cookie, "/markets/paste").await;
+    let (status, page) = post_form(&app, &cookie, "/markets/paste", format!("csrf={csrf}")).await;
     assert_eq!(status, StatusCode::OK);
     assert!(page.contains(r#"id="paste-error""#), "{page}");
 }
@@ -4248,16 +4252,45 @@ async fn a_paste_without_a_market_link_says_why_on_find_markets() {
 #[tokio::test]
 async fn a_pasted_key_is_refused_and_a_link_alone_opens_the_market() {
     let (app, pw) = test_app();
-    let cookie = login(&app, &pw).await;
-    let res = get_paste(&app, &cookie, &format!("{PASTED_SETUP}\n0x{}", "ab".repeat(32))).await;
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    let res = post_paste(&app, &cookie, &csrf, &format!("{PASTED_SETUP}\n0x{}", "ab".repeat(32))).await;
     assert_eq!(res.headers().get(header::LOCATION).unwrap(), "/markets/resolve?notice=key");
 
-    let res = get_paste(&app, &cookie, "  https://polymarket.com/event/some-event/some-market?tid=1 \n").await;
+    let res = post_paste(&app, &cookie, &csrf, "  https://polymarket.com/event/some-event/some-market?tid=1 \n").await;
     assert!(res.status().is_redirection(), "got {}", res.status());
     assert_eq!(res.headers().get(header::LOCATION).unwrap(), "/markets/view?slug=some-market");
 }
 
-/// Find Markets offers the Paste setup box, a plain GET to the paste route.
+/// Pasted text travels in a POST body with the CSRF token, never in a URL.
+#[tokio::test]
+async fn pasting_posts_the_text_with_the_csrf_token() {
+    let (app, pw) = test_app();
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    let link = "https://polymarket.com/event/some-event/some-market";
+    let (status, location, _) =
+        post_no_follow(&app, &cookie, "/markets/paste", format!("csrf={csrf}&text={}", enc(link))).await;
+    assert!(status.is_redirection(), "got {status}");
+    assert_eq!(location.as_deref(), Some("/markets/view?slug=some-market"));
+    let (_, location, page) =
+        post_no_follow(&app, &cookie, "/markets/paste", format!("csrf=wrong&text={}", enc(link))).await;
+    assert!(location.is_none() && page.contains("Invalid session"), "{page}");
+    let (status, _, _) = get_authed(&app, &cookie, &format!("/markets/paste?text={}", enc(link))).await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+}
+
+/// The box posts with the CSRF token and has no length cap that would cut a
+/// paste short (the length is checked whole, in the page and the server).
+#[tokio::test]
+async fn find_markets_paste_box_posts_without_a_length_cap() {
+    let (app, pw) = test_app();
+    let cookie = login(&app, &pw).await;
+    let (_, page, _) = get_authed(&app, &cookie, "/markets/browse").await;
+    let form = page.split_once(r#"id="paste-setup-form""#).unwrap().1.split_once("</form>").unwrap().0;
+    assert!(form.contains(r#"method="post""#) && form.contains(r#"name="csrf""#), "{form}");
+    assert!(!form.contains("maxlength"), "{form}");
+}
+
+/// Find Markets offers the Paste setup box, posting to the paste route.
 #[tokio::test]
 async fn find_markets_has_a_paste_setup_box() {
     let (app, pw) = test_app();

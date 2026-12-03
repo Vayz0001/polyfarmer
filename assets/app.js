@@ -1595,11 +1595,25 @@
 
   // ── paste a farm setup ──────────────────────────────────────────────────
   // A farm's "Copy for Discord" text, or a Polymarket event link, pasted
-  // anywhere outside a text field opens that market with Start farming filled
-  // in (/markets/paste, which only renders a page). A key is never sent. The
-  // server refuses over 4 KB, so at most one byte past that is sent.
+  // anywhere outside a text field (or into Find Markets' Paste setup box)
+  // opens that market with Start farming filled in. It is POSTed with the
+  // CSRF token, never put in a URL; /markets/paste only renders a page. A key
+  // is never sent, and a paste over 4 KB is refused whole, never cut short.
+  // Line breaks count once, as on the server.
   var PASTE_MAX = 4096;
+  var PASTE_TOO_LONG = "That paste is too long for a farm setup (over 4 KB), so it wasn’t opened.";
   function hasEventLink(t) { return /polymarket\.com\/event\//i.test(t); }
+  function pasteTooLong(t) { return new TextEncoder().encode(t.replace(/\r/g, "")).length > PASTE_MAX; }
+  function postPaste(text) {
+    var csrf = $('#pf-search input[name="csrf"]'); if (!csrf) return;
+    var f = document.createElement("form");
+    f.method = "post"; f.action = "/markets/paste"; f.hidden = true;
+    [["csrf", csrf.value], ["text", text]].forEach(function (kv) {
+      var i = document.createElement("textarea"); i.name = kv[0]; i.value = kv[1]; f.appendChild(i);
+    });
+    document.body.appendChild(f);
+    f.submit();
+  }
   function initPasteSetup() {
     document.addEventListener("paste", function (e) {
       var t = e.target;
@@ -1607,16 +1621,18 @@
       var text = e.clipboardData ? e.clipboardData.getData("text") : "";
       if (!hasEventLink(text) || looksSecret(text)) return;
       e.preventDefault();
-      location.href = "/markets/paste?text=" + encodeURIComponent(text.slice(0, PASTE_MAX + 1));
+      if (pasteTooLong(text)) return toast("Paste not opened", PASTE_TOO_LONG, "err");
+      postPaste(text);
     });
     var form = $("#paste-setup-form"); if (!form) return;
     var box = $("#paste-setup-text", form);
     box.addEventListener("input", function () { box.setCustomValidity(""); });
     form.addEventListener("submit", function (e) {
-      if (!looksSecret(box.value)) return;
+      var secret = looksSecret(box.value);
+      if (!secret && !pasteTooLong(box.value)) return;
       e.preventDefault();
-      box.value = "";
-      box.setCustomValidity(SECRET_NOTE);
+      if (secret) box.value = "";
+      box.setCustomValidity(secret ? SECRET_NOTE : PASTE_TOO_LONG);
       box.reportValidity();
     });
   }

@@ -13,9 +13,10 @@
 
 <section class="panel paste-setup">
   <div class="panel-head"><h2>Paste setup</h2></div>
-  <form id="paste-setup-form" class="panel-body stack" method="get" action="/markets/paste">
+  <form id="paste-setup-form" class="panel-body stack" method="post" action="/markets/paste">
+    <input type="hidden" name="csrf" value="{{ shell.csrf }}" />
     <label class="help" for="paste-setup-text">Paste a farm a friend copied with Copy for Discord, or a Polymarket link. The market opens with Start farming filled in; nothing starts until you press Start.</label>
-    <textarea class="input mono" name="text" id="paste-setup-text" rows="4" maxlength="4096" required placeholder="```https://polymarket.com/event/…```"></textarea>
+    <textarea class="input mono" name="text" id="paste-setup-text" rows="4" required placeholder="```https://polymarket.com/event/…```"></textarea>
     <div class="actions"><button class="btn primary" type="submit">Open market</button></div>
   </form>
 </section>

@@ -1,13 +1,11 @@
 //! Paste a farm setup: the "Copy for Discord" text of a farm (see
 //! `dashboard::discord_text`) read into typed values, then turned into Start
-//! farming's starting values on one market.
+//! farming's starting values on that same market.
 //!
-//! This only fills the form. Nothing here places, saves or changes anything:
-//! the user still presses Start, and Start farming validates the submitted
-//! form as it does a typed one.
-//!
-//! The text is read as Discord's "Copy Text" gives it: the raw Markdown,
-//! exactly as copied. Discord's rendered plain text is not read.
+//! This only fills the form: the user still presses Start, which validates
+//! it as a typed one. The raw Markdown is read, as Discord's "Copy Text"
+//! gives it; Discord's rendered plain text is not. Notes name a line or a
+//! field, never the pasted text.
 
 use std::fmt;
 
@@ -16,16 +14,16 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 
 use super::dashboard::usd_exact;
-use super::defaults::{DefaultsForm, FormDefaults};
+use super::defaults::FormDefaults;
 use super::input;
 use crate::rewards::gamma_resolve::{self, MarketRef};
 use crate::rewards::market_data;
 
 /// Longest paste read. A two-leg setup is under 500 bytes.
 pub const MAX_PASTE_BYTES: usize = 4096;
-/// Pasted text quoted back in a note is cut to this many characters.
-const MAX_QUOTE_CHARS: usize = 60;
 const LINK_MARK: &str = "polymarket.com/event/";
+/// Why a setup's market opened without it.
+pub const SETUP_UNAPPLIED: &str = "The pasted setup wasn't applied: its market couldn't be opened here.";
 
 /// Why a paste can't open a market at all. Anything else unreadable is a note.
 #[derive(Debug, PartialEq, Eq)]
@@ -46,13 +44,22 @@ impl fmt::Display for PasteError {
     }
 }
 
-/// The market a paste names.
+/// The market a paste names, by the last slug of its link.
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub enum MarketLink {
     /// `/event/<event>/<market>`: that market.
     Market(String),
     /// `/event/<slug>`: a whole event, or a standalone market's own slug.
     Event(String),
+}
+
+impl MarketLink {
+    /// The copied market's slug (a standalone market's is its event's).
+    pub fn slug(&self) -> &str {
+        match self {
+            Self::Market(s) | Self::Event(s) => s,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -75,15 +82,14 @@ pub enum Expiry {
     Expired,
 }
 
-/// One copied leg. `None` is a value the paste didn't hold or that couldn't be
-/// read (each with a note); the owner's default stays for it.
+/// One copied leg. `None` is a value the paste didn't hold or that couldn't
+/// be read (with a note); the owner's default stays for it.
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct PastedLeg {
-    /// The outcome as the copy shows it, Discord escapes removed.
+    /// The outcome as copied, Discord escapes removed.
     pub side_label: String,
     pub size_usd: Option<Decimal>,
-    /// The live bid in cents; `None` when the leg wasn't quoting (paused,
-    /// waiting, expired…).
+    /// The live bid in cents; `None` when the leg wasn't quoting.
     pub bid_cents: Option<Decimal>,
     pub depth: Option<Depth>,
     pub auto_pause: Option<AutoPause>,
@@ -101,6 +107,8 @@ impl PastedLeg {
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct PastedSetup {
     pub link: MarketLink,
+    /// The link as Polymarket writes it, to open the market without the setup.
+    pub url: String,
     pub legs: Vec<PastedLeg>,
     /// The market's reward-zone switch; a copy without a Zone part is off.
     pub zone_on: bool,
@@ -108,71 +116,84 @@ pub struct PastedSetup {
     pub notes: Vec<String>,
 }
 
-/// Read a pasted copy. Only a missing link (or an oversize paste) fails:
-/// lines it can't read are skipped and listed in `notes`.
+impl PastedSetup {
+    /// A link and nothing else: the market opens as a pasted link does.
+    pub fn link_only(&self) -> bool {
+        self.legs.is_empty() && self.notes.is_empty()
+    }
+}
+
+/// Read a pasted copy of one market. Only a missing link or an oversize
+/// paste fails: lines it can't read are skipped with a note. Reading stops
+/// at a second market's link.
 pub fn parse(text: &str) -> Result<PastedSetup, PasteError> {
-    if text.len() > MAX_PASTE_BYTES {
+    // Line breaks count once: a browser may send a text box's as CRLF.
+    if text.len() - text.matches('\r').count() > MAX_PASTE_BYTES {
         return Err(PasteError::TooLong);
     }
-    let link = find_link(text).ok_or(PasteError::NoLink)?;
-    let mut setup = PastedSetup { link, legs: Vec::new(), zone_on: false, notes: Vec::new() };
+    let (link, url) = find_link(text).ok_or(PasteError::NoLink)?;
+    let mut setup = PastedSetup { link, url, legs: Vec::new(), zone_on: false, notes: Vec::new() };
+    let mut seen_link = false;
     // A Depth line belongs to the leg line right above it.
     let mut awaiting_settings = false;
-    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+    for (n, line) in text.lines().enumerate().map(|(i, l)| (i + 1, l.trim())).filter(|(_, l)| !l.is_empty()) {
         if line.to_ascii_lowercase().contains(LINK_MARK) {
+            if seen_link || !setup.legs.is_empty() {
+                setup.notes.push("Only the first market was read.".into());
+                break;
+            }
+            seen_link = true;
             continue;
         }
         let body = line.strip_prefix('>').map_or(line, str::trim_start);
         if let Some(head) = line.strip_prefix("**`") {
-            awaiting_settings = match leg_line(head, &mut setup.notes) {
-                Some(leg) => {
-                    setup.legs.push(leg);
-                    true
-                }
-                None => {
-                    setup.notes.push(skipped(line));
-                    false
-                }
-            };
+            let leg = leg_line(head, n, &mut setup.notes);
+            awaiting_settings = leg.is_some();
+            match leg {
+                Some(leg) => setup.legs.push(leg),
+                None => setup.notes.push(format!("Line {n} couldn't be read.")),
+            }
         } else if let Some(rest) = body.strip_prefix("Depth") {
             match setup.legs.last_mut().filter(|_| awaiting_settings) {
-                Some(leg) => settings_line(rest, leg, &mut setup.notes),
-                None => setup.notes.push(skipped(line)),
+                Some(leg) => settings_line(rest, n, leg, &mut setup.notes),
+                None => setup.notes.push(format!("Line {n} couldn't be read.")),
             }
             awaiting_settings = false;
-        } else if body.starts_with("Rewards:") || body.starts_with("Zone:") {
-            match zone_part(body) {
+        } else if let Some(on) = (body.starts_with("Rewards:") || body.starts_with("Zone:")).then(|| zone_part(body)) {
+            match on {
                 Some(on) => setup.zone_on = on,
-                None => setup.notes.push(skipped(line)),
+                None => setup.notes.push(format!("Line {n}: the zone couldn't be read.")),
             }
         } else {
-            setup.notes.push(skipped(line));
+            setup.notes.push(format!("Line {n} couldn't be read."));
         }
     }
     Ok(setup)
 }
 
-/// The first `polymarket.com/event/…` link: one slug is an event (or a
-/// standalone market), two are an event and its market.
-fn find_link(text: &str) -> Option<MarketLink> {
+/// The first `polymarket.com/event/…` link and its URL: one slug is an event
+/// (or a standalone market), two are an event and its market.
+fn find_link(text: &str) -> Option<(MarketLink, String)> {
     // ASCII lowercasing keeps byte offsets, so `at` indexes `text` too.
     let at = text.to_ascii_lowercase().find(LINK_MARK)? + LINK_MARK.len();
     let path: String =
         text.get(at..)?.chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/')).collect();
     let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    match segs.as_slice() {
-        [event] if gamma_resolve::valid_slug(event) => Some(MarketLink::Event((*event).to_string())),
-        [_, market] if gamma_resolve::valid_slug(market) => Some(MarketLink::Market((*market).to_string())),
-        _ => None,
-    }
+    let link = match segs.as_slice() {
+        [event] if gamma_resolve::valid_slug(event) => MarketLink::Event((*event).to_string()),
+        [event, market] if gamma_resolve::valid_slug(event) && gamma_resolve::valid_slug(market) => {
+            MarketLink::Market((*market).to_string())
+        }
+        _ => return None,
+    };
+    Some((link, format!("https://polymarket.com/event/{}", segs.join("/"))))
 }
 
-/// A leg's first line after its opening "**`":
+/// A leg's first line after its opening "**`", line `n`:
 /// "$150.00` ~ `333` Yes** @`45¢`", or "… Yes** _paused_" when not quoting.
-/// `None` when it isn't shaped like one.
-fn leg_line(head: &str, notes: &mut Vec<String>) -> Option<PastedLeg> {
+fn leg_line(head: &str, n: usize, notes: &mut Vec<String>) -> Option<PastedLeg> {
     let (size, rest) = head.split_once('`')?;
-    // The share count is shown only; the size in USD is what the form takes.
+    // The share count is shown only; the form takes the size in USD.
     let rest = match rest.strip_prefix(" ~ `") {
         Some(shares) => shares.split_once('`')?.1,
         None => rest,
@@ -182,22 +203,20 @@ fn leg_line(head: &str, notes: &mut Vec<String>) -> Option<PastedLeg> {
     if side_label.is_empty() {
         return None;
     }
-    let size_usd = usd(size);
-    if size_usd.is_none() {
-        notes.push(format!("Couldn't read the size “{}” of {}.", quote(size), quote(&side_label)));
-    }
+    let mut read = |what: &str, value: Option<Decimal>| {
+        if value.is_none() {
+            notes.push(format!("Line {n}: the {what} couldn't be read."));
+        }
+        value
+    };
+    let size_usd = read("size", usd(size));
     let state = state.trim();
     let bid_cents = match state.strip_prefix("@`").and_then(|p| p.strip_suffix("¢`")) {
-        Some(price) => {
-            let bid = plain_decimal(price);
-            if bid.is_none() {
-                notes.push(format!("Couldn't read the bid “{}” of {}.", quote(price), quote(&side_label)));
-            }
-            bid
-        }
+        Some(price) => read("bid", plain_decimal(price)),
+        // A leg not quoting shows its status or peg in italics instead.
         None => {
             if !(state.len() > 1 && state.starts_with('_') && state.ends_with('_')) {
-                notes.push(format!("Couldn't read the status “{}” of {}.", quote(state), quote(&side_label)));
+                notes.push(format!("Line {n}: the status couldn't be read."));
             }
             None
         }
@@ -220,30 +239,23 @@ fn unescape_until_bold_end(s: &str) -> Option<(String, &str)> {
     None
 }
 
-/// A leg's second line after "Depth":
+/// A leg's second line after "Depth", line `n`:
 /// " **`$250.00`** · **`±5¢`** · expires <t:1796523505:R>".
-fn settings_line(rest: &str, leg: &mut PastedLeg, notes: &mut Vec<String>) {
+fn settings_line(rest: &str, n: usize, leg: &mut PastedLeg, notes: &mut Vec<String>) {
     let mut parts = rest.split('·').map(|p| p.trim().trim_start_matches("**`").trim_end_matches("`**"));
     let (depth, vol, expires) = (parts.next(), parts.next(), parts.next());
-    let label = quote(&leg.side_label);
-    leg.depth = depth.and_then(|d| match d {
-        "off" => Some(Depth::Off),
-        _ => usd(d).map(Depth::Usd),
-    });
-    if leg.depth.is_none() {
-        notes.push(format!("Couldn't read the depth ahead “{}” of {label}.", quote(depth.unwrap_or_default())));
-    }
+    leg.depth = depth.and_then(|d| if d == "off" { Some(Depth::Off) } else { usd(d).map(Depth::Usd) });
     leg.auto_pause = vol.and_then(|v| match v {
         "vol off" => Some(AutoPause::Off),
         _ => v.strip_prefix('±').and_then(cents).map(AutoPause::Cents),
     });
-    if leg.auto_pause.is_none() {
-        notes.push(format!("Couldn't read the auto-pause “{}” of {label}.", quote(vol.unwrap_or_default())));
-    }
     leg.expiry = expires.and_then(expiry);
-    if leg.expiry.is_none() {
-        notes.push(format!("Couldn't read the expiry “{}” of {label}.", quote(expires.unwrap_or_default())));
-    }
+    let read = [
+        ("depth ahead", leg.depth.is_some()),
+        ("auto-pause", leg.auto_pause.is_some()),
+        ("expiry", leg.expiry.is_some()),
+    ];
+    notes.extend(read.iter().filter(|(_, ok)| !ok).map(|(what, _)| format!("Line {n}: the {what} couldn't be read.")));
 }
 
 /// "no expiry", "expires <t:TS:R>" or "expired <t:TS:R>" (a Discord timestamp).
@@ -278,17 +290,26 @@ fn zone_part(body: &str) -> Option<bool> {
     }
 }
 
-/// "$150.00", "$4,512.37", "$4.3k" or "$1.2M" (as `dashboard::usd` writes them).
+/// "$150.00", "$4,512.37", "$4.3k" or "$1.2M" (as `dashboard::usd` writes
+/// them). Commas only group thousands, and never in a compact amount.
 fn usd(s: &str) -> Option<Decimal> {
-    let t = s.trim().strip_prefix('$')?.replace(',', "");
+    let t = s.trim().strip_prefix('$')?;
     let (num, scale) = match t.strip_suffix(['k', 'K']) {
         Some(n) => (n, dec!(1000)),
         None => match t.strip_suffix(['m', 'M']) {
             Some(n) => (n, dec!(1000000)),
-            None => (t.as_str(), dec!(1)),
+            None => (t, dec!(1)),
         },
     };
-    plain_decimal(num)?.checked_mul(scale)
+    let (int, frac) = num.split_once('.').unwrap_or((num, ""));
+    let mut groups = int.split(',');
+    let first = groups.next().unwrap_or_default();
+    let grouped =
+        !int.contains(',') || (scale == dec!(1) && (1..=3).contains(&first.len()) && groups.all(|g| g.len() == 3));
+    if !grouped || frac.contains(',') {
+        return None;
+    }
+    plain_decimal(&num.replace(',', ""))?.checked_mul(scale)
 }
 
 /// "45", "45.4" or "5.0" followed by "¢".
@@ -302,23 +323,7 @@ fn plain_decimal(s: &str) -> Option<Decimal> {
         && s.len() <= 32
         && s.bytes().all(|b| b.is_ascii_digit() || b == b'.')
         && s.bytes().filter(|b| *b == b'.').count() <= 1;
-    if !ok {
-        return None;
-    }
-    s.parse::<Decimal>().ok()
-}
-
-/// Pasted text quoted in a note, cut short.
-fn quote(s: &str) -> String {
-    let mut out: String = s.chars().take(MAX_QUOTE_CHARS).collect();
-    if s.chars().count() > MAX_QUOTE_CHARS {
-        out.push('…');
-    }
-    out
-}
-
-fn skipped(line: &str) -> String {
-    format!("Skipped a line it couldn't read: “{}”", quote(line))
+    ok.then(|| s.parse::<Decimal>().ok()).flatten()
 }
 
 // ── Filling the form ─────────────────────────────────────────────────────────
@@ -326,43 +331,51 @@ fn skipped(line: &str) -> String {
 /// Start farming's starting values from a paste, checked against one market.
 #[derive(Debug, Clone)]
 pub struct Prefill {
-    /// The pasted outcome, when it is one of this market's.
+    /// The copied outcome, when it is one of this market's.
     pub side: Option<usize>,
     pub both: bool,
-    /// The pasted bid in price units, on this market's tick.
+    /// The copied bid in price units, on this market's tick.
     pub bid: Option<Decimal>,
-    /// The owner's defaults with every pasted value that passed the form's rules.
+    /// The owner's defaults with every copied value that passed the form's rules.
     pub form: FormDefaults,
-    pub zone_on: bool,
+    /// The copied zone switch; `None` when no setup values were applied.
+    pub zone_on: Option<bool>,
     /// What was filled in, for the note box.
     pub filled: Vec<String>,
     /// What couldn't be read or used.
     pub notes: Vec<String>,
 }
 
-/// The form a paste fills on `mr`, or `None` for a link alone (the normal
-/// defaults). Every value goes through the same rules as a typed form; one
-/// that fails keeps the default and gets a note. Both legs with the same
-/// settings fill Both sides with their sizes summed; legs that differ fill
-/// the first leg only.
-pub fn prefill(setup: &PastedSetup, mr: &MarketRef, defaults: &FormDefaults, now: DateTime<Utc>) -> Option<Prefill> {
-    let first = setup.legs.first()?;
+/// The owner's defaults, unchanged, with `notes` on why.
+pub fn unapplied(defaults: &FormDefaults, notes: Vec<String>) -> Prefill {
+    Prefill { side: None, both: false, bid: None, form: defaults.clone(), zone_on: None, filled: Vec::new(), notes }
+}
+
+/// The form a paste fills on `mr`. Legs copied from another market are never
+/// applied. Every value goes through the same rules as a typed form; one that
+/// fails keeps the default and gets a note. Both legs with the same settings
+/// fill Both sides with their sizes summed; legs that differ fill the first
+/// leg only.
+pub fn prefill(setup: &PastedSetup, mr: &MarketRef, defaults: &FormDefaults, now: DateTime<Utc>) -> Prefill {
+    if setup.link.slug() != mr.market_slug {
+        return unapplied(defaults, vec![SETUP_UNAPPLIED.into()]);
+    }
+    let Some(first) = setup.legs.first() else { return unapplied(defaults, setup.notes.clone()) };
     let mut fill = Filler { form: defaults.clone(), filled: Vec::new(), notes: setup.notes.clone() };
     let side = outcome_index(mr, &first.side_label);
     match side.and_then(|i| mr.outcomes.get(i)) {
         Some(outcome) => fill.filled.push(outcome.clone()),
-        None => fill.notes.push(format!(
-            "{} isn't an outcome of this market, so the outcome and bid weren't filled in.",
-            quote(&first.side_label)
-        )),
+        None => fill.notes.push(
+            "The copied outcome doesn't match one of this market's outcomes, so the outcome and bid weren't filled in."
+                .into(),
+        ),
     }
     let both = both_sides(setup, mr, side, &mut fill.notes);
     if both {
         fill.filled.push("Both sides".into());
     }
-    if let Some(size) = first.size_usd.and_then(|s| s.checked_mul(if both { dec!(2) } else { dec!(1) })) {
-        let note = if size >= dec!(1000) { " (rounded in the copy)" } else { "" };
-        fill.set(format!("Size {}{note}", usd_exact(size)), |f| f.order_size = size);
+    if let Some(size) = first.size_usd {
+        fill_size(&mut fill, size, both);
     }
     match first.depth {
         Some(Depth::Off) => fill.set("Depth ahead off".into(), |f| f.min_depth_usd = dec!(0)),
@@ -383,28 +396,29 @@ pub fn prefill(setup: &PastedSetup, mr: &MarketRef, defaults: &FormDefaults, now
         None => {}
     }
     let bid = side.and_then(|_| bid(first, mr, &mut fill));
-    Some(Prefill { side, both, bid, form: fill.form, zone_on: setup.zone_on, filled: fill.filled, notes: fill.notes })
+    Prefill { side, both, bid, form: fill.form, zone_on: Some(setup.zone_on), filled: fill.filled, notes: fill.notes }
 }
 
 impl Prefill {
     /// The zone checkbox's starting state. On a market you already farm the
     /// switch is shared with your legs there, so a paste doesn't flip it.
     pub fn zone_checked(&mut self, farming: bool, current: bool) -> bool {
-        if farming {
-            if self.zone_on != current {
-                self.notes.push(format!(
-                    "The copy has the reward-zone fallback {}; yours stays {} because your legs here share it.",
-                    on_off(self.zone_on),
-                    on_off(current)
-                ));
-            }
-            return current;
+        let Some(pasted) = self.zone_on else { return current };
+        if !farming {
+            self.filled.push(format!("Reward-zone fallback {}", on_off(pasted)));
+            return pasted;
         }
-        self.filled.push(format!("Reward-zone fallback {}", on_off(self.zone_on)));
-        self.zone_on
+        if pasted != current {
+            self.notes.push(format!(
+                "The copy has the reward-zone fallback {}; yours stays {} because your legs here share it.",
+                on_off(pasted),
+                on_off(current)
+            ));
+        }
+        current
     }
 
-    /// A warning when the pasted bid is at or above today's best bid on its
+    /// A warning when the copied bid is at or above today's best bid on its
     /// side: placed there it would be the top of the book.
     pub fn bid_warning(&self, best_bid: Option<Decimal>, tick: Decimal) -> Option<String> {
         let (bid, best) = (self.bid?, best_bid?);
@@ -434,12 +448,13 @@ struct Filler {
 }
 
 impl Filler {
-    /// Apply one pasted value if the whole form still passes the form's rules;
+    /// Apply one copied value if the whole form still passes the rules saved
+    /// defaults meet (Start farming's own plus the form inputs' limits);
     /// otherwise keep the default and say why.
     fn set(&mut self, what: String, change: impl FnOnce(&mut FormDefaults)) {
         let mut next = self.form.clone();
         change(&mut next);
-        match form_rules(&next) {
+        match FormDefaults::from_fields(&next.to_fields()) {
             Ok(checked) => {
                 self.form = checked;
                 self.filled.push(what);
@@ -449,20 +464,18 @@ impl Filler {
     }
 }
 
-/// `d` through the rules every new-order value meets: Start farming's own
-/// plus the form inputs' limits, as `FormDefaults::from_fields` applies them
-/// to saved defaults. The values go in as the form's text fields.
-fn form_rules(d: &FormDefaults) -> Result<FormDefaults, String> {
-    let fields = serde_json::json!({
-        "order_size": d.size(),
-        "min_depth_usd": d.depth(),
-        "max_volatility_cents": d.auto_pause(),
-        "expires_in": d.expires,
-        "expires_custom": d.custom(),
-        "expires_custom_unit": d.expires_custom_unit,
-    });
-    let form: DefaultsForm = serde_json::from_value(fields).map_err(|e| e.to_string())?;
-    FormDefaults::from_fields(&form)
+/// The copied size (each leg's), summed for Both sides once it is in bounds.
+fn fill_size(fill: &mut Filler, size: Decimal, both: bool) {
+    if let Err(e) = input::order_size_usd(&size.to_string()) {
+        fill.notes.push(format!("The size wasn't filled in: {e}"));
+        return;
+    }
+    let Some(total) = size.checked_mul(if both { dec!(2) } else { dec!(1) }) else {
+        fill.notes.push("The size wasn't filled in: both sides together are too large.".into());
+        return;
+    };
+    let rounded = if total >= dec!(1000) { " (rounded in the copy)" } else { "" };
+    fill.set(format!("Size {}{rounded}", usd_exact(total)), |f| f.order_size = total);
 }
 
 /// The time left until `at`, in whole hours (at least one), as the form's
@@ -476,12 +489,8 @@ fn fill_expiry(fill: &mut Filler, at: DateTime<Utc>, now: DateTime<Utc>) {
     let hours = ((secs + 1800) / 3600).max(1);
     let (n, unit) = if hours % 24 == 0 { (hours / 24, "d") } else { (hours, "h") };
     let preset = (unit == "d" && matches!(n, 1 | 3 | 7 | 30)).then(|| format!("{n}d"));
-    let shown = match (n, unit) {
-        (1, "d") => "Expires in 1 day".to_string(),
-        (_, "d") => format!("Expires in {n} days"),
-        (1, _) => "Expires in 1 hour".to_string(),
-        _ => format!("Expires in {n} hours"),
-    };
+    let plural = if n == 1 { "" } else { "s" };
+    let shown = format!("Expires in {n} {}{plural}", if unit == "d" { "day" } else { "hour" });
     fill.set(shown, |f| match preset {
         Some(p) => f.expires = p,
         None => {
@@ -502,28 +511,27 @@ fn both_sides(setup: &PastedSetup, mr: &MarketRef, side: Option<usize>, notes: &
         return false;
     };
     let other = outcome_index(mr, &second.side_label);
-    let label = quote(&first.side_label);
-    if !first.same_settings(second) {
-        notes.push(format!("The two legs have different settings, so only the first one ({label}) was filled in."));
-        return false;
-    }
-    if side.is_none() || other.is_none() || side == other {
-        notes.push(format!(
-            "The two legs aren't this market's two outcomes, so only the first one ({label}) was filled in."
-        ));
-        return false;
-    }
-    true
+    let why = if !first.same_settings(second) {
+        "have different settings"
+    } else if side.is_none() || other.is_none() || side == other {
+        "aren't this market's two outcomes"
+    } else {
+        if first.bid_cents != second.bid_cents {
+            notes.push("Both sides use one bid distance; the second leg's bid was not used.".into());
+        }
+        return true;
+    };
+    notes.push(format!("The two legs {why}, so only the first one was filled in."));
+    false
 }
 
-/// The pasted bid in price units if the form would take it on `mr`.
+/// The copied bid in price units if the form would take it on `mr`.
 fn bid(leg: &PastedLeg, mr: &MarketRef, fill: &mut Filler) -> Option<Decimal> {
     let Some(c) = leg.bid_cents else {
         fill.notes.push("The copied leg wasn't live, so there's no bid to copy: pick one.".into());
         return None;
     };
-    let checked = input::price_cents(&c.to_string()).and_then(|p| input::on_tick(p, mr.tick_size, "The bid"));
-    match checked {
+    match input::price_cents(&c.to_string()).and_then(|p| input::on_tick(p, mr.tick_size, "The bid")) {
         Ok(p) => {
             fill.filled.push(format!("Bid {}¢", market_data::exact_cents(p, mr.tick_size)));
             Some(p)
@@ -535,9 +543,17 @@ fn bid(leg: &PastedLeg, mr: &MarketRef, fill: &mut Filler) -> Option<Decimal> {
     }
 }
 
-/// The outcome whose name is `label`, ignoring case.
+/// The outcome named `label`: the one exact match, else the one match
+/// ignoring case; `None` when there is no such single outcome.
 fn outcome_index(mr: &MarketRef, label: &str) -> Option<usize> {
-    mr.outcomes.iter().position(|o| o.trim().eq_ignore_ascii_case(label.trim()))
+    let only = |matches: &dyn Fn(&str) -> bool| {
+        let mut found = mr.outcomes.iter().enumerate().filter(|(_, o)| matches(o.trim())).map(|(i, _)| i);
+        match (found.next(), found.next()) {
+            (Some(i), None) => Some(i),
+            _ => None,
+        }
+    };
+    only(&|o| o == label).or_else(|| only(&|o| o.eq_ignore_ascii_case(label)))
 }
 
 #[cfg(test)]
@@ -581,11 +597,17 @@ mod tests {
     }
 
     fn setup(legs: Vec<PastedLeg>) -> PastedSetup {
-        PastedSetup { link: MarketLink::Market("m".into()), legs, zone_on: false, notes: Vec::new() }
+        PastedSetup {
+            link: MarketLink::Market("m".into()),
+            url: "https://polymarket.com/event/e/m".into(),
+            legs,
+            zone_on: false,
+            notes: Vec::new(),
+        }
     }
 
     fn fill_at(legs: Vec<PastedLeg>, tick: Decimal, now: DateTime<Utc>) -> Prefill {
-        prefill(&setup(legs), &market(tick), &FormDefaults::default(), now).unwrap()
+        prefill(&setup(legs), &market(tick), &FormDefaults::default(), now)
     }
 
     fn fill(legs: Vec<PastedLeg>, tick: Decimal) -> Prefill {
@@ -768,14 +790,7 @@ mod tests {
         assert_eq!(s.legs.len(), 1);
         assert_eq!(s.legs[0].depth, Some(Depth::Off));
         assert_eq!(s.notes.len(), 3, "{:?}", s.notes);
-        assert!(s.notes[0].contains("“hey, try this”"), "{:?}", s.notes);
-    }
-
-    /// A long unreadable line is quoted cut short.
-    #[test]
-    fn notes_quote_pasted_text_cut_short() {
-        let s = parse(&format!("{LINK}\n{}", "é".repeat(500))).unwrap();
-        assert!(s.notes[0].chars().count() < 120 && s.notes[0].contains('…'), "{:?}", s.notes);
+        assert_eq!(s.notes[0], "Line 1 couldn't be read.");
     }
 
     #[test]
@@ -811,7 +826,8 @@ mod tests {
 
     #[test]
     fn a_link_alone_fills_nothing() {
-        assert!(prefill(&setup(vec![]), &market(dec!(0.01)), &FormDefaults::default(), Utc::now()).is_none());
+        let f = prefill(&setup(vec![]), &market(dec!(0.01)), &FormDefaults::default(), Utc::now());
+        assert!(f.filled.is_empty() && f.notes.is_empty() && f.zone_on.is_none() && f.bid.is_none());
     }
 
     /// Values the form would refuse keep the owner's default, with a note.
@@ -845,7 +861,7 @@ mod tests {
     fn an_unknown_outcome_fills_no_side_or_bid() {
         let f = fill(vec![leg("Maybe", Some(dec!(45)))], dec!(0.01));
         assert_eq!((f.side, f.bid, f.form.order_size), (None, None, dec!(150)));
-        assert!(f.notes[0].contains("Maybe isn't an outcome"), "{:?}", f.notes);
+        assert!(f.notes[0].contains("doesn't match one of this market's outcomes"), "{:?}", f.notes);
     }
 
     /// The hours left become the form's expiry: a preset when one fits, else
@@ -877,7 +893,7 @@ mod tests {
     /// do, the switch is shared with your legs and stays, with a note.
     #[test]
     fn the_zone_box_follows_the_paste_unless_you_farm_the_market() {
-        let pasted = |zone_on| Prefill { zone_on, ..fill(vec![leg("Yes", Some(dec!(45)))], dec!(0.01)) };
+        let pasted = |zone_on| Prefill { zone_on: Some(zone_on), ..fill(vec![leg("Yes", Some(dec!(45)))], dec!(0.01)) };
         let mut f = pasted(true);
         assert!(f.zone_checked(false, false));
         assert!(f.filled.contains(&"Reward-zone fallback on".to_string()) && f.notes.is_empty());
@@ -903,5 +919,111 @@ mod tests {
         assert_eq!(warn(None), None);
         let paused = fill(vec![leg("Yes", None)], dec!(0.001));
         assert_eq!(paused.bid_warning(Some(dec!(0.1)), dec!(0.001)), None);
+    }
+
+    /// Two farms pasted together: only the first market's legs and zone are read.
+    #[test]
+    fn two_copies_read_the_first_market_only() {
+        let text = "```https://polymarket.com/event/a/m```\n\
+            **`$100.00` Yes** @`45¢`\n\
+            > Depth **`off`** · **`vol off`** · no expiry\n\
+            > Zone: **no**\n\n\
+            ```https://polymarket.com/event/b/other```\n\
+            **`$100.00` No** @`30¢`\n\
+            > Depth **`off`** · **`vol off`** · no expiry\n\
+            > Zone: **yes**";
+        let s = parse(text).unwrap();
+        assert_eq!(s.link, MarketLink::Market("m".into()));
+        assert_eq!(s.legs.len(), 1, "{s:?}");
+        assert_eq!(s.legs[0].side_label, "Yes");
+        assert!(!s.zone_on, "the second market's zone");
+        assert_eq!(s.notes, ["Only the first market was read."]);
+        let f = prefill(&s, &market(dec!(0.01)), &FormDefaults::default(), Utc::now());
+        assert_eq!((f.both, f.form.order_size), (false, dec!(100)));
+    }
+
+    /// Commas only group thousands; anything else is unreadable, with a note.
+    #[test]
+    fn commas_must_group_thousands() {
+        for good in ["$1,325.35", "$4,300", "$1,000,000", "$999"] {
+            assert!(usd(good).is_some(), "{good}");
+        }
+        for bad in ["$4,3k", "$43,00", "$1,0000", "$,100", "$1.2,3", "$1,,000", "$1,000k"] {
+            assert_eq!(usd(bad), None, "{bad}");
+        }
+        let s = parse(&format!("{LINK}\n**`$4,3k` Yes** _paused_")).unwrap();
+        assert_eq!(s.legs[0].size_usd, None);
+        assert_eq!(s.notes, ["Line 2: the size couldn't be read."]);
+    }
+
+    /// Each copied amount meets the money bound before Both sides sums it,
+    /// and a refused size always says so.
+    #[test]
+    fn an_oversized_amount_is_refused_before_summing() {
+        let huge = || PastedLeg { size_usd: Some(Decimal::MAX), ..leg("Yes", Some(dec!(45))) };
+        let f = fill(vec![huge(), PastedLeg { side_label: "No".into(), ..huge() }], dec!(0.01));
+        assert_eq!(f.form.order_size, FormDefaults::default().order_size);
+        assert!(f.notes.iter().any(|n| n.starts_with("The size wasn't filled in")), "{:?}", f.notes);
+    }
+
+    /// A unique exact match wins, then a unique case-insensitive one;
+    /// otherwise no outcome and no bid, with a note.
+    #[test]
+    fn outcome_prefers_a_unique_exact_match() {
+        let mr = MarketRef { outcomes: vec!["Up".into(), "UP".into()], ..market(dec!(0.01)) };
+        let open = |label: &str| {
+            let s = setup(vec![leg(label, Some(dec!(45)))]);
+            prefill(&s, &mr, &FormDefaults::default(), Utc::now())
+        };
+        assert_eq!((open("UP").side, open("UP").bid), (Some(1), Some(dec!(0.45))));
+        assert_eq!(open("Up").side, Some(0));
+        let f = open("up");
+        assert_eq!((f.side, f.bid), (None, None));
+        assert!(f.notes.iter().any(|n| n.contains("outcome")), "{:?}", f.notes);
+    }
+
+    #[test]
+    fn both_sides_notes_an_unused_second_bid() {
+        let f = fill(vec![leg("Yes", Some(dec!(45))), leg("No", Some(dec!(52)))], dec!(0.01));
+        assert!(f.both);
+        assert!(f.notes.contains(&"Both sides use one bid distance; the second leg's bid was not used.".to_string()));
+        let f = fill(vec![leg("Yes", None), leg("No", None)], dec!(0.01));
+        assert!(f.both && !f.notes.iter().any(|n| n.contains("bid distance")), "{:?}", f.notes);
+    }
+
+    /// Notes name a line or a field, never the pasted text.
+    #[test]
+    fn notes_name_lines_not_pasted_text() {
+        let s = parse(&format!("hey, try this\n{LINK}\n**`$1x` Yes** @`4z¢`\n> Depth **`lots`** · **`±q¢`** · soon"))
+            .unwrap();
+        assert_eq!(
+            s.notes,
+            [
+                "Line 1 couldn't be read.",
+                "Line 3: the size couldn't be read.",
+                "Line 3: the bid couldn't be read.",
+                "Line 4: the depth ahead couldn't be read.",
+                "Line 4: the auto-pause couldn't be read.",
+                "Line 4: the expiry couldn't be read.",
+            ]
+        );
+    }
+
+    /// A browser may send a box's line breaks as CRLF: they count once.
+    #[test]
+    fn line_breaks_count_once_toward_the_limit() {
+        let lines = format!("{LINK}\n{}", "x\n".repeat((MAX_PASTE_BYTES - LINK.len() - 1) / 2));
+        assert!(lines.len() <= MAX_PASTE_BYTES);
+        assert!(parse(&lines.replace('\n', "\r\n")).is_ok());
+    }
+
+    /// Legs copied from one market are never applied to another.
+    #[test]
+    fn a_setup_is_never_applied_to_another_market() {
+        let s = PastedSetup { link: MarketLink::Event("other".into()), ..setup(vec![leg("Yes", Some(dec!(45)))]) };
+        let f = prefill(&s, &market(dec!(0.01)), &FormDefaults::default(), Utc::now());
+        assert_eq!((f.side, f.bid, f.both), (None, None, false));
+        assert_eq!(f.form, FormDefaults::default());
+        assert!(f.filled.is_empty() && f.notes.iter().any(|n| n.contains("wasn't applied")), "{:?}", f.notes);
     }
 }

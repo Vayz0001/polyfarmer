@@ -5,6 +5,7 @@
 <div class="page-head">
   <div><h1>Choose a market</h1><div class="sub">{% if rewarded == 0 %}None of these {{ candidates.len() }} markets pays rewards right now.{% else if rewarded == candidates.len() %}All {{ rewarded }} markets pay rewards. Pick the one to farm.{% else %}{{ rewarded }} of {{ candidates.len() }} markets pay rewards. They are listed first.{% endif %}</div></div>
 </div>
+{% if let Some(n) = notice %}<div class="alert warn" role="status" id="paste-note">{{ n }}</div>{% endif %}
 <section class="panel">
   <table class="tbl" id="picker-table">
     <thead><tr><th>Market</th><th class="num">Prices</th><th>Daily rewards</th><th></th></tr></thead>
