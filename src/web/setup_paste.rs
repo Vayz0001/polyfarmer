@@ -127,8 +127,9 @@ impl PastedSetup {
 /// paste fails: lines it can't read are skipped with a note. Reading stops
 /// at a second market's link.
 pub fn parse(text: &str) -> Result<PastedSetup, PasteError> {
-    // Line breaks count once: a browser may send a text box's as CRLF.
-    if text.len() - text.matches('\r').count() > MAX_PASTE_BYTES {
+    // Line breaks count once: a browser may send a text box's as CRLF. A
+    // lone CR is a byte like any other.
+    if text.len() - text.matches("\r\n").count() > MAX_PASTE_BYTES {
         return Err(PasteError::TooLong);
     }
     let (link, url) = find_link(text).ok_or(PasteError::NoLink)?;
@@ -137,8 +138,11 @@ pub fn parse(text: &str) -> Result<PastedSetup, PasteError> {
     // A Depth line belongs to the leg line right above it.
     let mut awaiting_settings = false;
     for (n, line) in text.lines().enumerate().map(|(i, l)| (i + 1, l.trim())).filter(|(_, l)| !l.is_empty()) {
-        if line.to_ascii_lowercase().contains(LINK_MARK) {
-            if seen_link || !setup.legs.is_empty() {
+        let links = line.to_ascii_lowercase().matches(LINK_MARK).count();
+        if links > 0 {
+            // A second link, on its own line or beside the first, starts
+            // another market's copy.
+            if seen_link || links > 1 || !setup.legs.is_empty() {
                 setup.notes.push("Only the first market was read.".into());
                 break;
             }
@@ -516,7 +520,9 @@ fn both_sides(setup: &PastedSetup, mr: &MarketRef, side: Option<usize>, notes: &
     } else if side.is_none() || other.is_none() || side == other {
         "aren't this market's two outcomes"
     } else {
-        if first.bid_cents != second.bid_cents {
+        // Start places the second leg at the first one's distance, so a
+        // copied second bid is never used, even an equal one.
+        if second.bid_cents.is_some() {
             notes.push("Both sides use one bid distance; the second leg's bid was not used.".into());
         }
         return true;
@@ -942,6 +948,31 @@ mod tests {
         assert_eq!((f.both, f.form.order_size), (false, dec!(100)));
     }
 
+    /// Two links on one line are two markets too: nothing after them is read.
+    #[test]
+    fn two_links_on_one_line_read_no_legs() {
+        let text = "```https://polymarket.com/event/a``` https://polymarket.com/event/b/other\n\
+            **`$100.00` Yes** @`45¢`\n\
+            > Depth **`off`** · **`vol off`** · no expiry";
+        let s = parse(text).unwrap();
+        assert_eq!(s.link, MarketLink::Event("a".into()));
+        assert!(s.legs.is_empty(), "{s:?}");
+        assert_eq!(s.notes, ["Only the first market was read."]);
+    }
+
+    /// Only a CRLF pair counts as one byte; a lone CR counts like any byte.
+    #[test]
+    fn only_crlf_pairs_count_once_toward_the_limit() {
+        let link = "https://polymarket.com/event/a/m";
+        let fill = |sep: &str| format!("{link}{}", sep.repeat((MAX_PASTE_BYTES - link.len()) / sep.len() + 1));
+        assert_eq!(parse(&fill("\r")), Err(PasteError::TooLong));
+        assert!(parse(&format!("{link}{}", "\r\n".repeat(MAX_PASTE_BYTES - link.len()))).is_ok());
+        assert_eq!(
+            parse(&format!("{link}{}", "\r\n".repeat(MAX_PASTE_BYTES - link.len() + 1))),
+            Err(PasteError::TooLong)
+        );
+    }
+
     /// Commas only group thousands; anything else is unreadable, with a note.
     #[test]
     fn commas_must_group_thousands() {
@@ -989,6 +1020,13 @@ mod tests {
         assert!(f.notes.contains(&"Both sides use one bid distance; the second leg's bid was not used.".to_string()));
         let f = fill(vec![leg("Yes", None), leg("No", None)], dec!(0.01));
         assert!(f.both && !f.notes.iter().any(|n| n.contains("bid distance")), "{:?}", f.notes);
+    }
+
+    /// Equal copied bids still sit at different distances once placed.
+    #[test]
+    fn both_sides_notes_an_equal_second_bid_too() {
+        let f = fill(vec![leg("Yes", Some(dec!(45))), leg("No", Some(dec!(45)))], dec!(0.01));
+        assert!(f.both && f.notes.iter().any(|n| n.contains("bid distance")), "{:?}", f.notes);
     }
 
     /// Notes name a line or a field, never the pasted text.

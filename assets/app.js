@@ -1603,9 +1603,10 @@
   var PASTE_MAX = 4096;
   var PASTE_TOO_LONG = "That paste is too long for a farm setup (over 4 KB), so it wasn’t opened.";
   function hasEventLink(t) { return /polymarket\.com\/event\//i.test(t); }
-  function pasteTooLong(t) { return new TextEncoder().encode(t.replace(/\r/g, "")).length > PASTE_MAX; }
+  function pasteTooLong(t) { return new TextEncoder().encode(t.replace(/\r\n/g, "\n")).length > PASTE_MAX; }
   function postPaste(text) {
-    var csrf = $('#pf-search input[name="csrf"]'); if (!csrf) return;
+    // The logout form is on every page; the search box isn't (Settings).
+    var csrf = $('form[action="/logout"] input[name="csrf"]'); if (!csrf) return;
     var f = document.createElement("form");
     f.method = "post"; f.action = "/markets/paste"; f.hidden = true;
     [["csrf", csrf.value], ["text", text]].forEach(function (kv) {
