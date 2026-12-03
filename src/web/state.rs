@@ -85,7 +85,9 @@ pub struct WebState {
 }
 
 pub struct Caches {
-    /// `are_orders_scoring` results, keyed by the sorted order-id list.
+    /// `are_orders_scoring` verdicts of the live orders, by order id, under
+    /// one key, plus the markers that schedule their lookups
+    /// (`dashboard::scoring_verdicts`).
     pub scoring: Arc<TtlCache<HashMap<String, bool>>>,
     /// pUSD collateral balance (single key).
     pub balance: Arc<TtlCache<Decimal>>,
