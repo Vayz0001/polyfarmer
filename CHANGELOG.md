@@ -47,6 +47,9 @@ anything may change between releases.
 
 ### Fixed
 
+- **Dependency check passes again.** `pin-project-lite` (pulled in by axum, tokio and alloy) yanked every release up to
+  0.2.18 for a macro bug that accepted code breaking the pin drop guarantee. The lockfile moves to the fixed 0.2.19.
+  It is younger than the 7-day minimum, so this is a one-off exception the owner approved after a source review.
 - **Rewards, balances and fills round instead of cutting digits.** Your market reward share matches the Rewards table.
   Market earnings, the Overview reward KPIs, and fill amounts round to cents. The status bar balance matches the
   Overview balance tile, and fills show full share counts like "16,013.50".
