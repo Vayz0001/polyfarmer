@@ -249,6 +249,7 @@
     if (streamsOff) return;
     streamsOff = true;
     hiddenAt = Date.now();
+    clearTimeout(stateTimer);
     disconnectEvents();
     if (MV) mvDisconnect();
   }
@@ -257,7 +258,7 @@
     streamsOff = false;
     connectEvents();
     if (eventsEs) catchUpAlerts(eventsEs, hiddenAt);
-    if (window.htmx) htmx.trigger(document.body, "pf:state");
+    refreshOnReturn();
     if (MV) { mvFetchBook(); mvConnect(); }
   }
   function initStreams() {
@@ -417,19 +418,57 @@
     });
   }
 
+  var pollTrigger = /(?:^|,)\s*every\s/;
+  var stateTrigger = /(?:^|,)\s*pf:state(?:\s|,|$)/;
+  function refreshTriggers(el) { return el.getAttribute("hx-trigger") || ""; }
+  function isBackgroundRefresh(req) {
+    // htmx's timer (and the first load on the same element) has no DOM event.
+    return req && req.verb === "get" && (req.triggeringEvent
+      ? req.triggeringEvent.type === "pf:state"
+      : pollTrigger.test(refreshTriggers(req.elt)));
+  }
+  document.addEventListener("htmx:beforeRequest", function (e) {
+    if (document.hidden && isBackgroundRefresh(e.detail.requestConfig)) e.preventDefault();
+  });
+  function refreshOnReturn() {
+    if (!window.htmx) return;
+    htmx.trigger(document.body, "pf:state");
+    // Timed panels without a state listener (e.g. Rewards) also missed ticks.
+    $$("[hx-get][hx-trigger]").forEach(function (el) {
+      var triggers = refreshTriggers(el);
+      if (pollTrigger.test(triggers) && !stateTrigger.test(triggers)) {
+        htmx.ajax("GET", el.getAttribute("hx-get"), { source: el }).catch(function () {});
+      }
+    });
+  }
+
   // ── refreshes keep your place ───────────────────────────────────────────
   // Live fragments (the Markets table every 5s, the Overview book every 10s)
   // are replaced wholesale. Focus survives because every control in them has
   // a stable id (htmx restores focus by id); the sideways scroll of their
   // tables is carried across the swap here.
-  var keptScroll = null;
+  var keptScroll = null, lastRefreshHtml = new WeakMap();
   document.addEventListener("htmx:beforeSwap", function (e) {
-    var t = e.detail.target; keptScroll = null;
-    if (!t) return;
+    var d = e.detail, t = d.target; keptScroll = null;
+    if (!d.shouldSwap || !t) return;
+    if (isBackgroundRefresh(d.requestConfig)) {
+      // The menu might have opened after the refresh request went out.
+      if ($(".copy-menu:not([hidden])", t)) { d.shouldSwap = false; return; }
+      if (lastRefreshHtml.get(t) === d.serverResponse) {
+        // "none" preserves htmx's out-of-band updates without replacing the panel.
+        if (d.serverResponse.indexOf("hx-swap-oob") !== -1) d.swapOverride = "none";
+        else d.shouldSwap = false;
+        return;
+      }
+    }
     var wraps = $$(".tbl-wrap", t);
     if (wraps.some(function (w) { return w.scrollLeft > 0; })) keptScroll = { target: t, left: wraps.map(function (w) { return w.scrollLeft; }) };
   });
   document.addEventListener("htmx:afterSwap", function (e) {
+    var d = e.detail, triggers = refreshTriggers(d.target);
+    if (d.xhr && (pollTrigger.test(triggers) || stateTrigger.test(triggers))) {
+      lastRefreshHtml.set(d.target, d.xhr.responseText);
+    }
     if (!keptScroll || keptScroll.target !== e.detail.target) return;
     var left = keptScroll.left; keptScroll = null;
     $$(".tbl-wrap", e.detail.target).forEach(function (w, i) { if (left[i]) w.scrollLeft = left[i]; });
@@ -531,12 +570,15 @@
       poll: null,
       scrolled: false,
       book: null,
+      bookPointers: new Set(),
+      pendingBook: null,
       // The owner last typed shares while no bid was picked (USD couldn't follow).
       sharesFirst: false
     };
     // What the ladder on screen shows: the server renders the page's side at
     // the raw tick; later swaps say which side and grouping they were asked for.
     MV.shown = { side: MV.side, group: "" };
+    mvHoldBook($("#book"));
     var g = pref("pf-group", "");
     if (g && $('#group button[data-group="' + g + '"]')) { MV.group = g; mvSyncGroup(); }
     $("#price").addEventListener("input", function () { mvSyncShares(); mvUpdate(); });
@@ -620,11 +662,10 @@
   }
 
   function mvReadBook() {
-    var d = $("#book-data");
-    if (!d) { MV.book = null; return; }
-    MV.book = { bb: num(d.dataset.bb), ba: num(d.dataset.ba), mid: num(d.dataset.mid) };
-    $("#zone-bounds").textContent = d.dataset.blo + "–" + d.dataset.bhi + "¢";
-    $("#zone-liq").textContent = d.dataset.usdc;
+    var d = MV.shown ? $("#book-data") : null;
+    MV.book = d ? { bb: num(d.dataset.bb), ba: num(d.dataset.ba), mid: num(d.dataset.mid) } : null;
+    $("#zone-bounds").textContent = d ? d.dataset.blo + "–" + d.dataset.bhi + "¢" : "—";
+    $("#zone-liq").textContent = d ? d.dataset.usdc : "—";
   }
 
   // Polymarket scoring: ((v − s) / v)², s = distance from mid in cents.
@@ -715,7 +756,6 @@
 
   // Show the price in the form on the bid ladder: its level is outlined, or a
   // marker line sits where the bid would go when nobody bids that price.
-  // The ladder is re-rendered on every book update, so this runs after each.
   function mvMarkBid() {
     var side = $("#book .book-side.bids"); if (!side) return;
     $$(".book-row.picked", side).forEach(function (r) { r.classList.remove("picked"); });
@@ -749,15 +789,71 @@
     if (b && bids) b.scrollTop = Math.max(0, bids.offsetTop - b.clientHeight / 2);
   }
 
+  function mvHoldBook(book) {
+    var pointers = MV.bookPointers;
+    function flush() {
+      var pending = MV.pendingBook;
+      if (pointers.size || !pending) return;
+      MV.pendingBook = null;
+      mvSwapBook(pending.html, pending.shown);
+    }
+    function release(e) {
+      if (!pointers.has(e.pointerId)) return;
+      // The click still needs its pointerup target after pointerup dispatch.
+      setTimeout(function () { pointers.delete(e.pointerId); flush(); }, 0);
+    }
+    book.addEventListener("pointerdown", function (e) { pointers.add(e.pointerId); });
+    book.addEventListener("pointerleave", release);
+    document.addEventListener("pointerup", release, true);
+    document.addEventListener("pointercancel", release, true);
+    window.addEventListener("blur", function () { pointers.clear(); flush(); });
+  }
+
+  function mvPatchRows(side, incoming) {
+    var pick = $(".pick-line", side); if (pick) pick.remove();
+    var old = new Map(), anchor = null;
+    for (var current = side.firstElementChild; current; current = current.nextElementSibling) old.set(current.dataset.price, current);
+    for (var next = incoming.lastElementChild, prev; next; next = prev) {
+      prev = next.previousElementSibling;
+      var key = next.dataset.price, row = old.get(key) || next;
+      old.delete(key);
+      if (row !== next) {
+        if (row.className !== next.className) row.className = next.className;
+        if (!row.isEqualNode(next)) row.replaceChildren.apply(row, next.childNodes);
+      }
+      if (row.parentNode !== side || row.nextElementSibling !== anchor) side.insertBefore(row, anchor);
+      anchor = row;
+    }
+    old.forEach(function (row) { row.remove(); });
+  }
+
+  function mvPatchBook(book, html) {
+    var template = document.createElement("template"); template.innerHTML = html;
+    var next = template.content;
+    if (!$("#book-data", book) || !$("#book-data", next)) { book.replaceChildren(next); return; }
+    ["#book-data", "#book-spread"].forEach(function (sel) {
+      var old = $(sel, book), fresh = $(sel, next);
+      if (!old.isEqualNode(fresh)) old.replaceWith(fresh);
+    });
+    mvPatchRows($(".book-side.asks", book), $(".book-side.asks", next));
+    mvPatchRows($(".book-side.bids", book), $(".book-side.bids", next));
+  }
+
   // `shown` is the side and grouping the ladder was asked for. A reply asked
   // before a Yes/No or grouping switch can land after it (a slow REST reply):
   // it would put the other outcome's ladder under this one, so it is dropped.
   function mvSwapBook(html, shown) {
     var b = $("#book"); if (!b) return;
     if (shown.side !== MV.side || shown.group !== MV.group) return;
+    if (MV.bookPointers.size) { MV.pendingBook = { html: html, shown: shown }; return; }
+    var wasLoading = !MV.shown;
     MV.shown = shown;
     var top = b.scrollTop;
-    b.innerHTML = html;
+    mvPatchBook(b, html);
+    if (wasLoading) {
+      $("#book-title").textContent = mvSideButton().dataset.label;
+      mvSetLoading(b, false);
+    }
     if (MV.scrolled) b.scrollTop = top; else mvCenterBook();
     mvReadBook();
     mvUpdate(true);
@@ -772,7 +868,7 @@
 
   function mvBookParams() { return "slug=" + encodeURIComponent(MV.slug) + "&side=" + MV.side + (MV.group ? "&group=" + encodeURIComponent(MV.group) : ""); }
   function mvAsked() { return { side: MV.side, group: MV.group }; }
-  // Settles (never rejects) once the reply is swapped in or has failed.
+  // Settles (never rejects) once the reply has been received or has failed.
   function mvFetchBook(signal) {
     var asked = mvAsked();
     return fetchFragment("/markets/view/book?" + mvBookParams(), signal).then(function (h) { mvSwapBook(h, asked); }).catch(function () {});
@@ -832,23 +928,49 @@
   }
 
   function mvSyncGroup() { $$("#group button").forEach(function (b) { b.classList.toggle("selected", b.dataset.group === MV.group || (!MV.group && b === $("#group button"))); }); }
-  function mvSetGroup(g) { MV.group = g; setPref("pf-group", g); mvSyncGroup(); mvFetchBook(); mvConnect(); }
+  function mvSetGroup(g) {
+    if (g !== MV.group) MV.pendingBook = null;
+    MV.group = g; setPref("pf-group", g); mvSyncGroup(); mvFetchBook(); mvConnect();
+  }
 
   function mvLoadChart() {
     if (window.htmx) htmx.ajax("GET", "/markets/view/chart?slug=" + encodeURIComponent(MV.slug) + "&side=" + MV.side + "&range=" + MV.range, "#chart");
+  }
+  document.addEventListener("htmx:beforeSwap", function (e) {
+    var d = e.detail;
+    if (!MV || d.target.id !== "chart" || !d.shouldSwap) return;
+    var asked = new URL(d.pathInfo.requestPath, location.href).searchParams;
+    if (asked.get("side") !== String(MV.side) || asked.get("range") !== MV.range) d.shouldSwap = false;
+  });
+  document.addEventListener("htmx:afterSwap", function (e) {
+    if (!MV || e.target.id !== "chart") return;
+    $("#chart-title").textContent = mvSideButton().dataset.label;
+    mvSetLoading(e.target, false);
+  });
+
+  function mvSideButton() { return $('#side-toggle button[data-side="' + MV.side + '"]'); }
+  function mvSetLoading(panel, loading) {
+    panel.inert = loading;
+    panel.style.opacity = loading ? "0.5" : "";
+    if (loading) panel.setAttribute("aria-busy", "true");
+    else panel.removeAttribute("aria-busy");
   }
 
   function mvSelectSide(i) {
     var changed = i !== MV.side;
     MV.side = i;
     $("#f-side").value = i;
-    var btn = $('#side-toggle button[data-side="' + i + '"]');
+    var btn = mvSideButton();
     $$("#side-toggle button").forEach(function (b) { b.classList.toggle("selected", b === btn); });
-    var label = btn ? btn.dataset.label : "";
-    $("#book-title").textContent = label; $("#chart-title").textContent = label;
     // A picked bid was a price on the other outcome's book: start this one
     // unpicked, with its own suggestion as the hint.
     if (changed) {
+      MV.shown = null;
+      MV.pendingBook = null;
+      mvReadBook();
+      $("#book-title").textContent = "Loading " + btn.dataset.label + "…";
+      mvSetLoading($("#book"), true);
+      mvSetLoading($("#chart"), true);
       $("#price").value = "";
       if (btn) $("#price").placeholder = btn.dataset.defaultPrice || "";
     }
@@ -1014,7 +1136,7 @@
       case "mode": if (MV) mvSetMode(el.dataset.mode); break;
       // Right after a Yes/No switch the other outcome's ladder is still on
       // screen until the new one arrives: its prices aren't this outcome's.
-      case "book-price": if (MV && MV.shown.side === MV.side) { $("#price").value = fmtC(num(el.dataset.price) * 100); mvSyncShares(); mvUpdate(); } break;
+      case "book-price": if (MV && MV.shown && MV.shown.side === MV.side) { $("#price").value = fmtC(num(el.dataset.price) * 100); mvSyncShares(); mvUpdate(); } break;
       case "group": if (MV) mvSetGroup(el.dataset.group); break;
       case "collapse": setCollapsed(el.dataset.key, el.getAttribute("aria-expanded") === "true"); break;
       case "range": if (MV) { MV.range = el.dataset.range; $$("#ranges button").forEach(function (b) { b.classList.toggle("selected", b === el); }); mvLoadChart(); } break;
@@ -1034,13 +1156,20 @@
     tip.setAttribute("aria-hidden", "true");
     document.body.appendChild(tip);
     var owner = null;
+    function unlink() {
+      if (owner && owner.getAttribute("aria-describedby") === tip.id) owner.removeAttribute("aria-describedby");
+      owner = null;
+    }
     function show(el) {
       var text = el.getAttribute("data-tip"); if (!text) return;
       tip.textContent = text;
       tip.removeAttribute("aria-hidden");
-      if (owner && owner !== el) owner.removeAttribute("aria-describedby");
-      // Only link the bubble when the element has no description of its own.
-      if (!el.hasAttribute("aria-describedby")) { el.setAttribute("aria-describedby", "pf-tip"); owner = el; }
+      if (owner !== el) {
+        unlink();
+        owner = el;
+        // Keep any description provided by the markup.
+        if (!owner.hasAttribute("aria-describedby")) owner.setAttribute("aria-describedby", tip.id);
+      }
       tip.style.left = "0px"; tip.style.top = "0px";
       var r = el.getBoundingClientRect(), w = tip.offsetWidth, h = tip.offsetHeight;
       var left = Math.min(Math.max(8, r.left + r.width / 2 - w / 2), innerWidth - w - 8);
@@ -1051,15 +1180,21 @@
     }
     function hide() {
       tip.classList.remove("show"); tip.setAttribute("aria-hidden", "true");
-      if (owner) { owner.removeAttribute("aria-describedby"); owner = null; }
+      unlink();
     }
     document.addEventListener("mouseover", function (e) { var el = e.target.closest && e.target.closest(".tip"); if (el) show(el); });
-    document.addEventListener("mouseout", function (e) { if (e.target.closest && e.target.closest(".tip")) hide(); });
+    function leave(e) { if (owner && owner.contains(e.target) && !owner.contains(e.relatedTarget)) hide(); }
+    document.addEventListener("mouseout", leave);
     document.addEventListener("focusin", function (e) { var el = e.target.closest && e.target.closest(".tip"); if (el) show(el); });
-    document.addEventListener("focusout", hide);
-    document.addEventListener("scroll", hide, true);
-    // Fragments re-render under the cursor; drop the bubble so it can't get stuck.
-    document.body.addEventListener("htmx:beforeSwap", hide);
+    document.addEventListener("focusout", leave);
+    document.addEventListener("scroll", function (e) { if (owner && e.target.contains(owner)) hide(); }, true);
+    function beforeSwap(e) {
+      var d = e.detail;
+      if (owner && d.shouldSwap && d.swapOverride !== "none" && d.target.contains(owner)) hide();
+    }
+    document.addEventListener("htmx:beforeSwap", beforeSwap);
+    document.addEventListener("htmx:oobBeforeSwap", beforeSwap);
+    document.addEventListener("htmx:afterSwap", function () { if (owner && !owner.isConnected) hide(); });
   }
 
   // ── "Expires → Custom…" ──────────────────────────────────────────────────
