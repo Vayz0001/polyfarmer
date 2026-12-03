@@ -808,11 +808,20 @@ struct KpisTemplate {
     paused_legs: usize,
 }
 
-/// GET /overview/kpis — account numbers (lazy: balance / value / today's
-/// rewards are network reads, each cached).
-pub async fn overview_kpis(State(state): State<WebState>) -> Html<String> {
-    let (in_orders, bids, cancelling) = {
-        let s = state.engine.read().await;
+/// What our bids may have resting on the book: the live ones, plus those whose
+/// cancel Polymarket hasn't confirmed yet.
+pub(super) struct RestingBids {
+    pub usd: Decimal,
+    /// Live bids and bids being cancelled.
+    pub bids: usize,
+    /// Of `bids`, those whose cancel Polymarket hasn't confirmed yet.
+    pub cancelling: usize,
+}
+
+/// The Overview's "Resting in orders": live bids at the leg's size, plus bids
+/// being cancelled.
+pub(super) fn resting_bids(s: &AppState) -> RestingBids {
+    let (usd, bids, cancelling) =
         s.configs.iter().fold((dec!(0), 0, 0), |(sum, n, k), c| match s.order_status.get(&c.id) {
             Some(OrderStatus::Live { .. }) => (sum + c.order_size, n + 1, k),
             // Only a confirmed cancel counts as cancelled: until then the order
@@ -822,8 +831,14 @@ pub async fn overview_kpis(State(state): State<WebState>) -> Html<String> {
                 (sum + s.placed_orders.get(order_id).map_or(c.order_size, |o| o.usd), n + 1, k + 1)
             }
             _ => (sum, n, k),
-        })
-    };
+        });
+    RestingBids { usd, bids, cancelling }
+}
+
+/// GET /overview/kpis — account numbers (lazy: balance / value / today's
+/// rewards are network reads, each cached).
+pub async fn overview_kpis(State(state): State<WebState>) -> Html<String> {
+    let resting = resting_bids(&*state.engine.read().await);
     let executor = state.engine_handle.get().await.map(|(e, _)| e);
     let balance = balance_swr(&state).await;
 
@@ -855,9 +870,9 @@ pub async fn overview_kpis(State(state): State<WebState>) -> Html<String> {
     render(&KpisTemplate {
         running: executor.is_some(),
         balance: balance.map(usd_exact),
-        in_orders: usd(in_orders),
-        bids,
-        cancelling,
+        in_orders: usd(resting.usd),
+        bids: resting.bids,
+        cancelling: resting.cancelling,
         portfolio_value: value.map(usd),
         rewards_today: today.map(money),
         rewards_yesterday: yesterday_payout_swr(&state).map(money),

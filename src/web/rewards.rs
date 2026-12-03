@@ -175,7 +175,7 @@ pub(super) fn yesterday_payout_swr(state: &WebState) -> Option<Decimal> {
 }
 
 /// "1,234,567".
-fn thousands(n: u64) -> String {
+pub(super) fn thousands(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (i, c) in digits.chars().enumerate() {
@@ -368,21 +368,27 @@ pub async fn kpis(State(state): State<WebState>) -> Html<String> {
     render(&KpisTemplate { kpis, rank: rank_view(&state) })
 }
 
+/// `user`'s cached rank, refreshed in the background, so a caller never waits
+/// for a download of PolyRewards' public list (~26 MB). `None` until the first
+/// lookup lands.
+pub(super) fn cached_rank(state: &WebState, user: &str) -> Option<LpRank> {
+    let fetch_user = user.to_string();
+    let cache = Arc::clone(&state.caches.lp_rank);
+    state.caches.lp_rank.get_swr(user, move || async move {
+        let now = lp_rank::fetch(&fetch_user).await;
+        let previous = cache.peek(&fetch_user).map(|(v, _)| v);
+        Ok::<_, std::convert::Infallible>(now.after(previous.as_ref()))
+    })
+}
+
 /// The rank card never waits: it shows the cached rank and refreshes it in
-/// the background (a download of PolyRewards' public list, ~26 MB).
+/// the background.
 fn rank_view(state: &WebState) -> RankView {
     let link = lp_rank::SITE_URL;
     let Some(user) = state.wallet_address() else {
         return RankView { value: "—".into(), tier: None, sub: "configure your wallet".into(), link };
     };
-    let fetch_user = user.clone();
-    let cache = Arc::clone(&state.caches.lp_rank);
-    let cached = state.caches.lp_rank.get_swr(&user, move || async move {
-        let now = lp_rank::fetch(&fetch_user).await;
-        let previous = cache.peek(&fetch_user).map(|(v, _)| v);
-        Ok::<_, std::convert::Infallible>(now.after(previous.as_ref()))
-    });
-    match cached {
+    match cached_rank(state, &user) {
         Some(r @ LpRank::Ranked { rank, total }) => RankView {
             value: format!("#{}", thousands(rank)),
             tier: r.tier(),
