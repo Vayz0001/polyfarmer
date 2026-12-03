@@ -2,9 +2,10 @@
 //! served under `/assets/*`.
 //!
 //! Pages link scripts and styles through [`url`], which adds `?v=<content hash>`.
-//! A request whose `v` matches the file being served is cached for a year
-//! (`immutable`): new content gets a new URL, so navigation never re-checks it.
-//! Anything else (no `v`, an old `v`, fonts linked from the CSS) is served with a
+//! A request with exactly one `v`, matching the file being served, is kept in
+//! the browser's cache for a year (`private, immutable`): new content gets a new
+//! URL, so navigation never re-checks it. Anything else (no `v`, an old `v`, two
+//! `v`s, fonts linked from the CSS) is served with a
 //! content-hash `ETag` and `Cache-Control: no-cache` (always revalidate):
 //! browsers keep it but ask "changed?" each time and get a body-less `304` when
 //! not. An old `v` is never cached as immutable, so it cannot pin new content to
@@ -26,7 +27,10 @@ struct Assets;
 /// Hex digits of the content hash that make up an asset's version.
 const VERSION_LEN: usize = 12;
 
-const IMMUTABLE: &str = "public, max-age=31536000, immutable";
+/// `private`: the session layer re-saves the cookie on every request, so a
+/// logged-in user's asset response carries `Set-Cookie`. A shared cache (proxy,
+/// CDN) must never store that; the browser's own cache may.
+const IMMUTABLE: &str = "private, max-age=31536000, immutable";
 
 fn version(content: &rust_embed::EmbeddedFile) -> String {
     let mut hex = hex::encode(content.metadata.sha256_hash());
@@ -45,14 +49,25 @@ pub fn url(href: &str) -> String {
     }
 }
 
+/// The value of the query's `v` parameter if it has exactly one. With two
+/// (`?v=A&v=B`) the URL names no single build, so it gets none.
+fn only_version(query: &str) -> Option<&str> {
+    let mut versions = query.split('&').filter_map(|pair| match pair.split_once('=') {
+        Some(("v", value)) => Some(value),
+        None if pair == "v" => Some(""),
+        _ => None,
+    });
+    let first = versions.next()?;
+    versions.next().is_none().then_some(first)
+}
+
 /// Serve an embedded asset by path, with a guessed content-type and an ETag.
 pub async fn serve(Path(path): Path<String>, RawQuery(query): RawQuery, headers: HeaderMap) -> Response {
     let Some(content) = Assets::get(&path) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let etag = format!("\"{}\"", hex::encode(content.metadata.sha256_hash()));
-    let current = format!("v={}", version(&content));
-    let versioned = query.as_deref().is_some_and(|q| q.split('&').any(|pair| pair == current));
+    let versioned = query.as_deref().is_some_and(|q| only_version(q) == Some(version(&content).as_str()));
     let policy = if versioned { IMMUTABLE } else { "no-cache" };
     let cache = [(header::ETAG, etag.clone()), (header::CACHE_CONTROL, policy.to_string())];
 
@@ -122,7 +137,7 @@ mod tests {
     async fn the_current_version_is_cached_as_immutable() {
         let res = fetch(&url("/assets/app.css"), None).await;
         assert_eq!(res.status(), StatusCode::OK);
-        assert_eq!(header_of(&res, header::CACHE_CONTROL), IMMUTABLE);
+        assert_eq!(header_of(&res, header::CACHE_CONTROL), "private, max-age=31536000, immutable");
         assert!(header_of(&res, header::CONTENT_TYPE).contains("css"));
         // Other query parameters next to it do not matter.
         let res = fetch(&format!("{}&x=1", url("/assets/app.js")), None).await;
@@ -145,6 +160,22 @@ mod tests {
         let full = hex::encode(content.metadata.sha256_hash());
         let res = fetch(&format!("/assets/app.css?v={full}"), None).await;
         assert_eq!(header_of(&res, header::CACHE_CONTROL), "no-cache");
+    }
+
+    /// `?v=A&v=B` names two builds at once: neither may pin it as immutable.
+    #[tokio::test]
+    async fn conflicting_versions_must_revalidate() {
+        let v = version(&Assets::get("app.css").unwrap());
+        for uri in [
+            format!("/assets/app.css?v={v}&v=000000000000"),
+            format!("/assets/app.css?v=000000000000&v={v}"),
+            format!("/assets/app.css?v={v}&v={v}"),
+            format!("/assets/app.css?v&v={v}"),
+        ] {
+            let res = fetch(&uri, None).await;
+            assert_eq!(res.status(), StatusCode::OK, "{uri}");
+            assert_eq!(header_of(&res, header::CACHE_CONTROL), "no-cache", "{uri}");
+        }
     }
 
     #[tokio::test]
