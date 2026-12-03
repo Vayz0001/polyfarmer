@@ -280,24 +280,29 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
    what is left; a long word wraps inside its cell instead of widening it. */
 .tbl.fixed { table-layout: fixed; }
 .tbl.fixed td:not(.mkt) { overflow-wrap: anywhere; }
-.tbl.fixed .c-side { width: 72px; }
-.tbl.fixed .c-bid { width: 68px; }
-.tbl.fixed .c-dmid { width: 88px; }
-.tbl.fixed .c-score { width: 76px; }
-/* Farms fits a 1280px screen (a ~1018px panel) with room for the title. */
-#markets-panel .tbl.fixed { min-width: 980px; }
-#markets-panel .c-side { width: 60px; }
-#markets-panel .c-status { width: 120px; }
+/* The status column fits "Cancelling" on one line; the rare longer pill
+   ("Needs both sides") takes two. */
+.tbl.fixed .pill { white-space: normal; height: auto; min-height: 20px; padding-block: 2px; line-height: 1.25; }
+/* Both keep the market title as wide as it was before the fixed layout, at
+   1280px (a ~1018px Farms panel) and up. */
+#markets-panel .tbl.fixed { min-width: 940px; }
+#markets-panel .c-side { width: 50px; }
+#markets-panel .c-status { width: 100px; }
 #markets-panel .c-bid { width: 56px; }
 #markets-panel .c-dmid { width: 84px; }
-#markets-panel .c-score { width: 72px; }
-#markets-panel .c-dist { width: 104px; }
+#markets-panel .c-score { width: 66px; }
+#markets-panel .c-dist { width: 76px; }
 #markets-panel .c-size { width: 88px; }
 #markets-panel .c-depth { width: 90px; }
 #markets-panel .c-exp { width: 60px; }
 #markets-panel .c-act { width: 96px; }
 #overview-book .tbl.fixed { min-width: 520px; }
-#overview-book .c-status { width: 132px; }
+#overview-book .tbl.fixed :is(th, td) { padding-left: 8px; padding-right: 8px; }
+#overview-book .c-side { width: 58px; }
+#overview-book .c-status { width: 104px; }
+#overview-book .c-bid { width: 64px; }
+#overview-book .c-dmid { width: 64px; }
+#overview-book .c-score { width: 68px; }
 /* Pause / Edit / Remove stay in reach when the table is wider than its panel. */
 #markets-panel .actions-col { position: sticky; right: 0; z-index: 1; background: var(--panel); box-shadow: inset 1px 0 0 var(--line); }
 #markets-panel .tbl tbody tr:hover td.actions-col { background: color-mix(in srgb, var(--hover) 55%, var(--panel)); }
