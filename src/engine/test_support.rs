@@ -25,7 +25,7 @@ use crate::engine::user_feed::FillLookup;
 use crate::engine::ws_manager::AppState;
 use crate::engine::zone_data::{RewardTerms, ZoneCache, ZoneSource};
 use crate::storage::save_markets;
-use crate::types::{MarketConfig, OrderStatus};
+use crate::types::{Alert, AlertKind, MarketConfig, OrderStatus};
 
 pub(crate) const TOKEN: &str = "20006732765674855733524007935991362439352594042415161039767275461950712817548";
 
@@ -382,6 +382,19 @@ pub(crate) fn env(legs: Vec<MarketConfig>) -> Env {
 }
 pub(crate) fn alerts(e: &Env) -> String {
     std::fs::read_to_string(e.dir.join("alerts.json")).unwrap_or_default()
+}
+
+/// The kind and market of the one alert written whose message starts with
+/// `title`. Fails the test unless exactly one does.
+pub(crate) fn kind_of(e: &Env, title: &str) -> (AlertKind, Option<String>) {
+    let text = alerts(e);
+    let found: Vec<Alert> = text
+        .lines()
+        .map(|line| serde_json::from_str::<Alert>(line).unwrap())
+        .filter(|a| a.message.starts_with(title))
+        .collect();
+    assert_eq!(found.len(), 1, "one alert titled {title:?} in {text}");
+    (found[0].kind, found[0].market.clone())
 }
 
 /// Polymarket answering every market's reward terms with the same ones.

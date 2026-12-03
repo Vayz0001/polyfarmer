@@ -193,6 +193,7 @@ pub fn read_recent_alerts(path: &Path, limit: usize) -> Vec<Alert> {
 #[cfg(test)]
 mod tail_tests {
     use super::*;
+    use crate::types::{AlertKind, AlertLevel};
 
     fn tmp() -> std::path::PathBuf {
         std::env::temp_dir().join(format!("pf-alerts-{}.json", uuid::Uuid::new_v4()))
@@ -205,7 +206,13 @@ mod tail_tests {
             writeln!(
                 f,
                 "{}",
-                serde_json::to_string(&Alert::info(format!("event {i} — some typical message text here"))).unwrap()
+                serde_json::to_string(&Alert::new(
+                    AlertLevel::Info,
+                    AlertKind::Other,
+                    None,
+                    format!("event {i} — some typical message text here")
+                ))
+                .unwrap()
             )
             .unwrap();
         }
@@ -266,7 +273,7 @@ mod tail_tests {
 #[allow(unsafe_code)]
 mod tests {
     use super::*;
-    use crate::types::Alert;
+    use crate::types::{Alert, AlertKind, AlertLevel};
     use std::os::unix::fs::PermissionsExt;
 
     fn mode(p: &Path) -> std::io::Result<u32> {
@@ -282,7 +289,7 @@ mod tests {
 
         let old = unsafe { libc::umask(0o000) };
         let r1 = save_markets(&dir.join("markets.json"), &[]);
-        let r2 = append_alert(&dir.join("alerts.json"), &Alert::info("hello"));
+        let r2 = append_alert(&dir.join("alerts.json"), &Alert::new(AlertLevel::Info, AlertKind::Other, None, "hello"));
         unsafe { libc::umask(old) };
         r1.unwrap();
         r2.unwrap();
@@ -291,7 +298,8 @@ mod tests {
             assert_eq!(mode(&dir.join(f)).unwrap(), 0o600, "{f}");
         }
         // Still readable by the app, and appends keep working.
-        append_alert(&dir.join("alerts.json"), &Alert::warn("second")).unwrap();
+        append_alert(&dir.join("alerts.json"), &Alert::new(AlertLevel::Warn, AlertKind::Other, None, "second"))
+            .unwrap();
         assert_eq!(read_recent_alerts(&dir.join("alerts.json"), 10).len(), 2);
         assert!(load_markets(&dir.join("markets.json")).unwrap().is_empty());
         let _ = fs::remove_dir_all(&dir);

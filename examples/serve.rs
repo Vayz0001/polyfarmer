@@ -30,7 +30,7 @@ use polyfarmer::engine::ws_manager::AppState;
 use polyfarmer::rewards::lp_rank::LpRank;
 use polyfarmer::rewards::{gamma_resolve, market_data, markets_browse};
 use polyfarmer::storage::append_alert;
-use polyfarmer::types::{Alert, AlertLevel, EnginePhase, MarketConfig, OrderStatus};
+use polyfarmer::types::{Alert, AlertKind, AlertLevel, EnginePhase, MarketConfig, OrderStatus};
 use polyfarmer::web::{events, router, Caches, WebState};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
@@ -195,24 +195,30 @@ async fn seed_demo(state: &WebState, dir: &str) -> eyre::Result<()> {
     // Sample alerts (only once per demo dir).
     let alerts_path = std::path::PathBuf::from(format!("{dir}/alerts.json"));
     if !alerts_path.exists() {
-        let label =
-            state.engine.read().await.configs.first().map(|c| c.label.clone()).unwrap_or_else(|| "Demo market".into());
-        let mk = |mins: i64, level: AlertLevel, msg: String| Alert {
+        let (label, market) = state
+            .engine
+            .read()
+            .await
+            .configs
+            .first()
+            .map(|c| (c.label.clone(), Some(c.condition_id.clone())))
+            .unwrap_or_else(|| ("Demo market".into(), None));
+        let market = market.as_deref();
+        let mk = |mins: i64, level: AlertLevel, kind: AlertKind, market: Option<&str>, msg: String| Alert {
             ts: Utc::now() - Duration::minutes(mins),
-            level,
-            message: msg,
+            ..Alert::new(level, kind, market, msg)
         };
         for a in [
-            mk(400, AlertLevel::Info, "Bot started".into()),
-            mk(399, AlertLevel::Info, "WS connected".into()),
-            mk(398, AlertLevel::Info, format!("Order placed · {label}\nBUY 166.67 Yes shares @ 45¢ ($75)")),
-            mk(220, AlertLevel::Info, format!("Order replaced · {label}\nBUY 163.04 Yes shares @ 46¢ ($75)")),
-            mk(130, AlertLevel::Warn, "WS disconnected (stream ended) — cancelling 3 open orders".into()),
-            mk(129, AlertLevel::Info, "WS connected".into()),
-            mk(64, AlertLevel::Info, format!("Order cancelled · {label}\n$75 of Yes — depth ahead fell below your minimum")),
-            mk(30, AlertLevel::Warn, format!("Auto-paused · {label}\nBest bid moved past your volatility limit — resume from Markets when stable")),
-            mk(12, AlertLevel::Error, "Order placement failed: not enough balance / allowance".into()),
-            mk(3, AlertLevel::Info, "Hourly summary: 3 active markets, 3 live orders".into()),
+            mk(400, AlertLevel::Info, AlertKind::Engine, None, "Bot started".into()),
+            mk(399, AlertLevel::Info, AlertKind::Connection, None, "WS connected".into()),
+            mk(398, AlertLevel::Info, AlertKind::OrderPlaced, market, format!("Order placed · {label}\nBUY 166.67 Yes shares @ 45¢ ($75)")),
+            mk(220, AlertLevel::Info, AlertKind::OrderPlaced, market, format!("Order replaced · {label}\nBUY 163.04 Yes shares @ 46¢ ($75)")),
+            mk(130, AlertLevel::Warn, AlertKind::Connection, None, "WS disconnected (stream ended) — cancelling 3 open orders".into()),
+            mk(129, AlertLevel::Info, AlertKind::Connection, None, "WS connected".into()),
+            mk(64, AlertLevel::Info, AlertKind::OrderCancelled, market, format!("Order cancelled · {label}\n$75 of Yes — depth ahead fell below your minimum")),
+            mk(30, AlertLevel::Warn, AlertKind::Paused, market, format!("Auto-paused · {label}\nBest bid moved past your volatility limit — resume from Markets when stable")),
+            mk(12, AlertLevel::Error, AlertKind::Rejected, market, "Order placement failed: not enough balance / allowance".into()),
+            mk(3, AlertLevel::Info, AlertKind::Summary, None, "Hourly summary: 3 active markets, 3 live orders".into()),
         ] {
             let _ = append_alert(&alerts_path, &a);
         }

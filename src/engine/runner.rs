@@ -24,7 +24,7 @@ use crate::engine::pairing::{self, Decision};
 use crate::engine::placer::{self, Fate, OrderApi};
 use crate::engine::quoter::{CancelReason, DeactivateReason, QuoteAction};
 use crate::engine::ws_manager::AppState;
-use crate::types::OrderStatus;
+use crate::types::{AlertKind, OrderStatus};
 
 /// Run one batch of decisions. Placements and cancels are spawned; the
 /// function returns once each decision has claimed (or skipped) its leg.
@@ -122,12 +122,12 @@ async fn cancel<A: OrderApi>(
     order_id: String,
     reason: CancelReason,
 ) {
-    let leg = {
+    let (leg, market) = {
         let mut s = state.write().await;
         if !placer::begin_cancel(&mut s, &config_id, &order_id) {
             return;
         }
-        names(&s, &config_id)
+        (names(&s, &config_id), s.market_of(&config_id))
     };
     let (api, state, alerter, nudge) = (Arc::clone(api), Arc::clone(state), Arc::clone(alerter), Arc::clone(nudge));
     tokio::spawn(async move {
@@ -135,7 +135,11 @@ async fn cancel<A: OrderApi>(
             Ok(Fate::Gone) => {
                 if let Some((label, token_label, size)) = leg {
                     let why = reason.describe();
-                    alerter.info(format!("Order cancelled · {label}\n${size} of {token_label} — {why}"));
+                    alerter.info(
+                        AlertKind::OrderCancelled,
+                        market.as_deref(),
+                        format!("Order cancelled · {label}\n${size} of {token_label} — {why}"),
+                    );
                 }
                 let freed = placer::free_if_cancelling(&mut *state.write().await, &config_id, &order_id);
                 if freed && matches!(reason, CancelReason::DepthDropped | CancelReason::OutOfZone) {
@@ -145,7 +149,11 @@ async fn cancel<A: OrderApi>(
             Ok(Fate::Filled) => placer::pause_for_fill(&state, &alerter, &config_id, &order_id).await,
             Ok(Fate::Open) => {
                 warn!("Order {order_id} still on the book after a verified cancel — the timer retries it");
-                alerter.warn(format!("Order {order_id} cancel unconfirmed (still live) — will retry via 30s timer"));
+                alerter.warn(
+                    AlertKind::Rejected,
+                    market.as_deref(),
+                    format!("Order {order_id} cancel unconfirmed (still live) — will retry via 30s timer"),
+                );
             }
             Err(e) => error!("Cancel order {order_id} failed (the timer retries it): {e}"),
         }
@@ -265,10 +273,12 @@ async fn deactivate<A: OrderApi>(
     order_id: Option<String>,
     reason: DeactivateReason,
 ) {
-    let label = {
+    let (label, market) = {
         let s = state.read().await;
-        s.configs.iter().find(|c| c.id == config_id).map(|c| c.label.clone()).unwrap_or_else(|| config_id.clone())
+        let label = s.configs.iter().find(|c| c.id == config_id).map(|c| c.label.clone());
+        (label.unwrap_or_else(|| config_id.clone()), s.market_of(&config_id))
     };
+    let market = market.as_deref();
     // Auto-pause so the bot doesn't re-place while the market is swinging.
     let saved = match reason {
         DeactivateReason::Volatility => placer::auto_pause(state, &config_id).await,
@@ -304,18 +314,33 @@ async fn deactivate<A: OrderApi>(
         DeactivateReason::Volatility => {
             if let Some((_, Err(e))) = saved {
                 error!("Failed to save markets after volatility pause of '{label}': {e}");
-                alerter.error(format!(
-                    "Auto-pause of '{label}' could not be saved: {e}\nIt is paused now but would resume after a restart."
-                ));
+                alerter.error(
+                    AlertKind::Paused,
+                    market,
+                    format!(
+                        "Auto-pause of '{label}' could not be saved: {e}\nIt is paused now but would resume after a \
+                         restart."
+                    ),
+                );
             }
-            alerter.warn(format!(
-                "Auto-paused · {label}\nBest bid moved past your auto-pause limit — resume from Markets to restart \
-                 from the current price"
-            ));
+            alerter.warn(
+                AlertKind::Paused,
+                market,
+                format!(
+                    "Auto-paused · {label}\nBest bid moved past your auto-pause limit — resume from Markets to restart \
+                     from the current price"
+                ),
+            );
         }
-        DeactivateReason::Paused => alerter.info(format!("Paused · {label}\nOrder cancelled — resume from Markets")),
+        DeactivateReason::Paused => {
+            alerter.info(AlertKind::Paused, market, format!("Paused · {label}\nOrder cancelled — resume from Markets"))
+        }
         DeactivateReason::Expired => {
-            alerter.info(format!("Expired · {label}\nOrder cancelled — edit the leg to extend it"));
+            alerter.info(
+                AlertKind::Expired,
+                market,
+                format!("Expired · {label}\nOrder cancelled — edit the leg to extend it"),
+            );
         }
     }
     if let Some(oid) = target {
@@ -1901,5 +1926,89 @@ mod tests {
         assert_eq!(s.order_status.get("huge"), Some(&OrderStatus::Idle), "freed, not left Placing");
         assert!(!s.placing_usd.contains_key("huge"));
         assert!(matches!(s.order_status.get("a"), Some(OrderStatus::Live { .. })));
+    }
+
+    // ── alert kinds ─────────────────────────────────────────────────────
+
+    /// Leg `id` on a market whose condition id is written in mixed case.
+    fn leg_on_market(id: &str) -> MarketConfig {
+        MarketConfig { condition_id: "0xAbC1".into(), ..leg(id, dec!(0.01)) }
+    }
+    /// What an alert about that market carries: `kind`, and the condition id lowercased.
+    fn on_market(kind: AlertKind) -> (AlertKind, Option<String>) {
+        (kind, Some("0xabc1".into()))
+    }
+
+    /// A placement and a replacement are `OrderPlaced`, a confirmed cancel
+    /// `OrderCancelled`, each about the leg's market.
+    #[tokio::test]
+    async fn place_replace_and_cancel_alerts_name_their_kind_and_market() {
+        let (e, api, n) = setup(vec![leg_on_market("a")]);
+        e.state.write().await.books.insert(TOKEN.into(), book_at(dec!(0.23), dec!(600)));
+        run(&e, &api, &n, vec![d("a", QuoteAction::Place { price: dec!(0.20) })]).await;
+        assert_eq!(kind_of(&e, "Order placed · leg a"), on_market(AlertKind::OrderPlaced));
+
+        let pull = QuoteAction::Cancel { order_id: "0xorder".into(), reason: CancelReason::DepthDropped };
+        run(&e, &api, &n, vec![d("a", pull)]).await;
+        assert_eq!(kind_of(&e, "Order cancelled · leg a"), on_market(AlertKind::OrderCancelled));
+
+        e.state.write().await.repegging.insert("a".into());
+        run(&e, &api, &n, vec![d("a", QuoteAction::Place { price: dec!(0.20) })]).await;
+        assert_eq!(kind_of(&e, "Order replaced · leg a"), on_market(AlertKind::OrderPlaced));
+    }
+
+    /// A fill found by a pull's cancel is `Fill`, about the leg's market.
+    #[tokio::test]
+    async fn a_fill_alert_is_a_fill_about_its_market() {
+        let (e, api, n) = setup(vec![leg_on_market("a")]);
+        e.state.write().await.books.insert(TOKEN.into(), book_at(dec!(0.23), dec!(600)));
+        run(&e, &api, &n, vec![d("a", QuoteAction::Place { price: dec!(0.20) })]).await;
+        api.fill("0xorder");
+        let pull = QuoteAction::Cancel { order_id: "0xorder".into(), reason: CancelReason::DepthDropped };
+        run(&e, &api, &n, vec![d("a", pull)]).await;
+        assert_eq!(kind_of(&e, "Order filled · leg a"), on_market(AlertKind::Fill));
+    }
+
+    /// An auto-pause and a pause are `Paused`, an expiry `Expired`, each about
+    /// the leg's market.
+    #[tokio::test]
+    async fn pause_auto_pause_and_expiry_alerts_name_their_kind_and_market() {
+        let (e, api, n) = setup(vec![leg_on_market("a"), leg_on_market("b")]);
+        {
+            let mut s = e.state.write().await;
+            s.order_status.insert("a".into(), live("o1", dec!(0.2)));
+            s.configs[0].paused = true;
+        }
+        let trip = QuoteAction::Deactivate { order_id: Some("o1".into()), reason: DeactivateReason::Volatility };
+        run(&e, &api, &n, vec![d("a", trip)]).await;
+        assert_eq!(kind_of(&e, "Auto-paused · leg a"), on_market(AlertKind::Paused));
+
+        e.state.write().await.configs[1].paused = true;
+        let pause = QuoteAction::Deactivate { order_id: None, reason: DeactivateReason::Paused };
+        run(&e, &api, &n, vec![d("b", pause)]).await;
+        assert_eq!(kind_of(&e, "Paused · leg b"), on_market(AlertKind::Paused));
+
+        let (e, api, n) = expired().await;
+        e.state.write().await.configs[0].condition_id = "0xAbC1".into();
+        let decided = decide_now(&mut *e.state.write().await);
+        run(&e, &api, &n, decided).await;
+        assert_eq!(kind_of(&e, "Expired · leg a"), on_market(AlertKind::Expired));
+    }
+
+    /// A rejected placement is `Rejected`; the pause after the last rejection
+    /// allowed is `Paused`. Both are about the leg's market.
+    #[tokio::test]
+    async fn a_rejection_and_the_pause_it_ends_in_name_their_kind_and_market() {
+        let (e, api, n) = setup(vec![leg_on_market("a")]);
+        {
+            let mut s = e.state.write().await;
+            s.books.insert(TOKEN.into(), book_at(dec!(0.23), dec!(600)));
+            s.place_failures.insert("a".into(), crate::engine::ws_manager::MAX_PLACE_FAILURES - 1);
+        }
+        api.script(Err("invalid order size"));
+        run(&e, &api, &n, vec![d("a", QuoteAction::Place { price: dec!(0.20) })]).await;
+        assert!(e.state.read().await.configs[0].paused);
+        assert_eq!(kind_of(&e, "Order placement failed"), on_market(AlertKind::Rejected));
+        assert_eq!(kind_of(&e, "Paused · leg a"), on_market(AlertKind::Paused));
     }
 }

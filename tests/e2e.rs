@@ -18,7 +18,7 @@ use polyfarmer::creds::CredentialStore;
 use polyfarmer::engine::orderbook::TokenBook;
 use polyfarmer::engine::quoter::{self, CancelReason, DeactivateReason, QuoteAction};
 use polyfarmer::engine::ws_manager::AppState;
-use polyfarmer::types::{Alert, AlertLevel, EnginePhase, MarketConfig, OrderStatus};
+use polyfarmer::types::{Alert, AlertKind, AlertLevel, EnginePhase, MarketConfig, OrderStatus};
 use polyfarmer::web::{router, WebState};
 use reqwest::header::{self, HeaderMap};
 use reqwest::StatusCode;
@@ -237,7 +237,7 @@ async fn e2e_complete_server_and_trading_lifecycle() {
     server
         .state
         .alert_tx
-        .send(Alert { ts: Utc::now(), level: AlertLevel::Info, message: "E2E synthetic alert test".into() })
+        .send(Alert::new(AlertLevel::Info, AlertKind::Other, None, "E2E synthetic alert test"))
         .unwrap();
 
     let chunk = sse_res.chunk().await.unwrap().expect("SSE chunk delivered over live TCP");
