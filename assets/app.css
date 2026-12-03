@@ -96,7 +96,10 @@ button, input, select { font: inherit; color: inherit; }
 
 .main { min-width: 0; display: flex; flex-direction: column; }
 .strip { position: sticky; top: 0; z-index: 50; height: var(--strip-h); display: flex; align-items: center; gap: 12px; padding: 0 20px; background: color-mix(in srgb, var(--bg) 88%, transparent); backdrop-filter: blur(8px); border-bottom: 1px solid var(--line); }
-#status-strip { flex: 1; min-width: 0; }
+/* The status items take their full width first: the market box gives way
+   (its flex-shrink dwarfs theirs) down to its min-width before any item is
+   clipped. */
+#status-strip { flex: 1 1 auto; min-width: 0; }
 .strip-items { display: flex; align-items: center; gap: 18px; white-space: nowrap; overflow: hidden; }
 .strip-item { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); font-size: 12px; }
 .strip-item b { color: var(--fg); font-weight: 550; }
@@ -108,7 +111,7 @@ button, input, select { font: inherit; color: inherit; }
 .bell .badge-count[hidden] { display: none; }
 
 /* Top-strip market box: paste a link or slug, or type words to search. */
-.qbar { position: relative; flex: none; display: flex; align-items: center; width: 340px; height: 28px; border: 1px solid var(--line-2); border-radius: var(--r-sm); background: var(--panel); }
+.qbar { position: relative; flex: 0 1000 340px; min-width: 220px; display: flex; align-items: center; height: 28px; border: 1px solid var(--line-2); border-radius: var(--r-sm); background: var(--panel); }
 .qbar:focus-within { border-color: var(--accent-line); }
 .qbar > .i { margin: 0 6px 0 9px; color: var(--muted); }
 .qbar input { flex: 1; min-width: 0; height: 100%; border: 0; background: transparent; color: var(--fg); font: inherit; font-size: 12.5px; outline: none; }
@@ -573,16 +576,20 @@ details.adv summary:hover { color: var(--fg); }
 .pf-rise { animation: pf-rise .25s var(--ease) both; }
 @keyframes pf-rise { from { opacity: 0; transform: translateY(4px); } }
 
+/* Up to 1439px the top bar packs tighter, so every status item (a 5-digit
+   balance included) stays visible next to the market box at 1280px. */
+@media (max-width: 1439px) {
+  .strip { gap: 10px; padding: 0 16px; }
+  .strip-items { gap: 12px; }
+  .strip-item { gap: 5px; }
+}
+
 /* ── Laptop widths (1024–1279px): a narrower sidebar and gutters, the
    Overview's two columns stacked, shorter market titles in the Find Markets table. */
 @media (max-width: 1279px) {
   :root { --side-w: 180px; }
   .page { padding: 16px 16px 56px; }
   .grid.side-main { grid-template-columns: minmax(0, 1fr); }
-  /* The status items give way (clipped) so the search box and bell always fit. */
-  .strip { gap: 10px; padding: 0 16px; }
-  .strip-items { gap: 12px; }
-  .qbar { width: 280px; }
   #browse-table td.mkt > * { max-width: 200px; }
   #browse-table :is(th, td) { padding-left: 6px; padding-right: 6px; }
 }
