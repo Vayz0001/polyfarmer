@@ -51,17 +51,15 @@ pub(super) fn sum_last_days(series: &[(NaiveDate, Decimal)], days: usize) -> Dec
     series.iter().rev().take(days).map(|(_, v)| *v).sum()
 }
 
-/// Daily rewards as a bar chart — server-rendered SVG (no JS/chart lib).
-/// Each bar carries a `<title>` for a native hover tooltip.
+/// Daily rewards as a bar chart (no JS/chart lib). Bars have native hover
+/// tooltips; the empty message stays outside the scaled SVG.
 pub(super) fn rewards_chart_svg(series: &[(NaiveDate, Decimal)]) -> String {
     const W: f64 = 600.0;
     const H: f64 = 120.0;
     if series.iter().all(|(_, v)| *v <= dec!(0)) {
-        return format!(
-            "<svg viewBox=\"0 0 {W} {H}\" class=\"bars-svg\" preserveAspectRatio=\"none\" role=\"img\" aria-label=\"Daily reward payouts, last 30 days: none yet\">\
-             <text x=\"{}\" y=\"{}\" class=\"chart-empty\" text-anchor=\"middle\">No payouts in the last 30 days — each day is paid after midnight UTC</text></svg>",
-            W / 2.0, H / 2.0
-        );
+        return "<div class=\"payout-empty\" role=\"img\" aria-label=\"Daily reward payouts, last 30 days: none yet\">\
+                No payouts in the last 30 days — each day is paid after midnight UTC</div>"
+            .into();
     }
     let max = series.iter().map(|(_, v)| v.to_f64().unwrap_or(0.0)).fold(0.0_f64, f64::max).max(0.0001);
     let n = series.len() as f64;
@@ -596,6 +594,14 @@ mod tests {
     fn payout(day: NaiveDate, amount: Decimal) -> DailyPayout {
         let paid_at = (day + chrono::Duration::days(1)).and_hms_opt(0, 0, 10).unwrap().and_utc();
         DailyPayout { earned_day: day, paid_at, amount }
+    }
+
+    #[test]
+    fn steady_layout_empty_rewards_message_is_readable_html() {
+        let day = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let empty = rewards_chart_svg(&[(day, Decimal::ZERO)]);
+        assert!(empty.contains("No payouts in the last 30 days"), "{empty}");
+        assert!(!empty.contains("<svg"), "empty message must not scale with the SVG: {empty}");
     }
 
     #[test]

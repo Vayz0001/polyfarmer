@@ -88,7 +88,7 @@
   </div>
 
   <div class="stack-lg">
-    <div id="your-position" tabindex="-1" hx-get="/markets/view/position?cid={{ condition_id }}&amp;slug={{ slug }}" hx-include="#f-side,#f-sides" hx-trigger="load, every 5s, pf:state from:body, click delay:100ms from:#side-toggle, click delay:100ms from:#mode-toggle" hx-swap="innerHTML"></div>
+    <div id="your-position" tabindex="-1" hx-get="/markets/view/position?cid={{ condition_id }}&amp;slug={{ slug }}" hx-include="#f-side,#f-sides" hx-trigger="every 5s, pf:state from:body, click delay:100ms from:#side-toggle, click delay:100ms from:#mode-toggle" hx-swap="innerHTML">{{ position_html|safe }}</div>
 
     <section class="panel">
       <div class="panel-head"><h2>New farming order</h2>{% if !has_rewards %}<span class="pill warn">no rewards</span>{% endif %}</div>

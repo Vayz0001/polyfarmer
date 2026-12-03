@@ -3902,3 +3902,20 @@ async fn market_sidebar_highlights_find_markets_on_the_browse_page() {
     let crumb = r##"<a class="crumb" href="/markets"><svg class="i sm"><use href="#i-back"/></svg>Farms</a>"##;
     assert!(page.contains(crumb));
 }
+
+#[tokio::test]
+async fn steady_layout_overview_summary_follows_the_status_strip() {
+    use polyfarmer::types::{EnginePhase, OrderStatus};
+    use rust_decimal_macros::dec;
+
+    let (app, pw, engine, _) = app_with_leg(OrderStatus::Live { order_id: "ord-yes".into(), price: dec!(0.3) });
+    engine.write().await.engine_phase = EnginePhase::Running;
+    let cookie = login(&app, &pw).await;
+    let (_, overview, _) = get_authed(&app, &cookie, "/").await;
+    assert!(overview.contains("Farming 1 market · 1 live order"), "{overview}");
+
+    engine.write().await.order_status.insert("mar_leg".into(), OrderStatus::Idle);
+    let (_, strip, _) = get_authed(&app, &cookie, "/status/strip").await;
+    assert!(strip.contains(r#"Live orders <b class="num">0</b>"#), "{strip}");
+    assert!(strip.contains("Farming 1 market · 0 live orders"), "refresh must supply the updated heading: {strip}");
+}

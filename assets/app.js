@@ -387,7 +387,11 @@
     d.removeAttribute("inert"); d.setAttribute("aria-hidden", "false");
     requestAnimationFrame(function () {
       d.classList.add("open");
-      var f = $("[data-autofocus]", d) || $("input:not([type=hidden])", d); if (f) f.focus({ preventScroll: true });
+      var f = $("[data-autofocus]", d) || $("input:not([type=hidden])", d);
+      if (f) {
+        f.focus({ preventScroll: true });
+        if (f.id === "e-size") f.select();
+      }
     });
   }
   function drawerClose() {
@@ -445,6 +449,13 @@
       }
     });
   }
+
+  document.addEventListener("htmx:afterSwap", function (e) {
+    if (e.target.id !== "status-strip") return;
+    var summary = $("#overview-summary");
+    var items = summary && $("[data-overview-summary]", e.target);
+    if (items) summary.textContent = items.dataset.overviewSummary;
+  });
 
   // ── row actions win over their panel's refresh ──────────────────────────
   // A row action (Pause, Remove…) answers with its live panel re-rendered, and
@@ -1233,7 +1244,17 @@
         applyActivityFilter(); break;
       }
       case "picker-toggle": setPickerDim(!!el.dataset.shown); break;
-      case "tab": $$("button", el.parentElement).forEach(function (b) { b.classList.toggle("selected", b === el); if (b.hasAttribute("aria-pressed")) b.setAttribute("aria-pressed", String(b === el)); }); break;
+      case "position-tab": {
+        var tab = $("#pos-tab");
+        if (tab.value === el.dataset.tab || !window.htmx) break;
+        tab.value = el.dataset.tab;
+        $$("button", el.parentElement).forEach(function (b) {
+          b.classList.toggle("selected", b === el);
+          b.setAttribute("aria-pressed", String(b === el));
+        });
+        htmx.trigger($("#pos-body"), "pf:position-tab");
+        break;
+      }
       case "side": if (MV) mvSelectSide(parseInt(el.dataset.side, 10)); break;
       case "mode": if (MV) mvSetMode(el.dataset.mode); break;
       // Right after a Yes/No switch the other outcome's ladder is still on
