@@ -1226,14 +1226,22 @@
     var form = $("#browse-form");
     if (!form || !window.htmx) return;
     var results = $("#browse-results");
-    // All browse requests sync on the results container. Capture before htmx handles change.
-    // The search trigger has no "changed" modifier, so the request aborted here is always
-    // replaced, even when the text ends up as it was.
-    function abort() { htmx.trigger(results, "htmx:abort"); }
-    $("#browse-q", form).addEventListener("input", abort, true);
-    $("#browse-sort", form).addEventListener("change", abort, true);
-    $("#browse-dir", form).addEventListener("change", abort, true);
+    // All browse requests sync on the results container. Listening in the capture phase on
+    // the form runs before htmx's own handlers on the controls, in every engine. The search
+    // trigger has no "changed" modifier, so the request aborted here is always replaced,
+    // even when the text ends up as it was. Load more still carries the old query until the
+    // new results replace it, so it is disabled in the meantime.
+    function abort() {
+      htmx.trigger(results, "htmx:abort");
+      var more = $("#browse-more button");
+      if (more) more.disabled = true;
+    }
+    form.addEventListener("input", function (e) { if (e.target.id === "browse-q") abort(); }, true);
+    form.addEventListener("change", function (e) {
+      if (e.target.id === "browse-sort" || e.target.id === "browse-dir") abort();
+    }, true);
   }
+
 
   // ── click router (data-action) ──────────────────────────────────────────
   document.addEventListener("click", function (e) {
