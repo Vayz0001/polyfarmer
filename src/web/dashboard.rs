@@ -236,21 +236,52 @@ async fn scoring_swr(state: &WebState, live_ids: Vec<String>) -> HashMap<String,
     })
 }
 
-/// [`scoring_swr`] over any `lookup` of order ids → verdicts, run in the background.
+/// Scoring cache key of the known verdicts by order id. One entry for all
+/// orders, so a replaced order doesn't hide the others' marks while it is
+/// looked up.
+const VERDICTS: &str = "verdicts";
+/// Scoring cache key whose freshness says when every live order was last
+/// looked up; once stale, they all are again.
+const RECHECK: &str = "recheck";
+
+/// [`scoring_swr`] over any `lookup` of order ids → verdicts, run in the
+/// background. Returns the known verdicts of `live_ids` at once; a new order
+/// is looked up on its own, and all of them once the last full check is stale.
 fn scoring_verdicts<F, Fut>(
     cache: &Arc<TtlCache<HashMap<String, bool>>>,
-    mut live_ids: Vec<String>,
+    live_ids: Vec<String>,
     lookup: F,
 ) -> HashMap<String, bool>
 where
     F: FnOnce(Vec<String>) -> Fut + Send + 'static,
     Fut: Future<Output = eyre::Result<HashMap<String, bool>>> + Send + 'static,
 {
-    // Keyed by the exact set of live orders, so a removed, re-pegged or new
-    // order is looked up at once instead of waiting out a stale entry.
-    live_ids.sort_unstable();
-    let key = live_ids.join(",");
-    cache.get_swr(&key, move || lookup(live_ids)).unwrap_or_default()
+    let known = cache.peek(VERDICTS).map(|(v, _)| v).unwrap_or_default();
+    let verdicts: HashMap<String, bool> =
+        live_ids.iter().filter_map(|id| Some((id.clone(), *known.get(id)?))).collect();
+    // Only live orders keep a verdict, so replaced orders don't pile up.
+    if verdicts.len() < known.len() {
+        cache.put(VERDICTS, verdicts.clone());
+    }
+    let recheck = !matches!(cache.peek(RECHECK), Some((_, true)));
+    let mut ids: Vec<String> =
+        if recheck { live_ids } else { live_ids.into_iter().filter(|id| !verdicts.contains_key(id)).collect() };
+    if ids.is_empty() {
+        return verdicts;
+    }
+    ids.sort_unstable();
+    // `get_swr` keeps one lookup in flight per key. A new-orders key stays
+    // cached after its lookup, but holds an empty map and the cache is bounded.
+    let key = if recheck { RECHECK.to_string() } else { format!("new:{}", ids.join(",")) };
+    let store = Arc::clone(cache);
+    cache.get_swr(&key, move || async move {
+        let found = lookup(ids).await?;
+        let mut merged = store.peek(VERDICTS).map(|(v, _)| v).unwrap_or_default();
+        merged.extend(found);
+        store.put(VERDICTS, merged);
+        Ok::<_, eyre::Report>(HashMap::new())
+    });
+    verdicts
 }
 
 pub(super) async fn build_rows(state: &WebState) -> Vec<MarketRow> {
@@ -1743,5 +1774,79 @@ mod tests {
         };
         let row = leg_row(&c, 0, None, None, None, &HashMap::new());
         assert_eq!((row.status_label, row.expires.as_str()), ("Waiting", "expired"));
+    }
+
+    type Calls = Arc<std::sync::Mutex<Vec<Vec<String>>>>;
+
+    /// A scoring lookup that answers `verdict` for every id and records what it was asked.
+    fn lookup(
+        calls: &Calls,
+        verdict: bool,
+    ) -> impl FnOnce(Vec<String>) -> std::future::Ready<eyre::Result<HashMap<String, bool>>> + Send + 'static {
+        let calls = Arc::clone(calls);
+        move |ids| {
+            let answer = ids.iter().map(|id| (id.clone(), verdict)).collect();
+            calls.lock().unwrap().push(ids);
+            std::future::ready(Ok(answer))
+        }
+    }
+
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Lets the background lookup finish.
+    async fn settle() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    #[tokio::test]
+    async fn scoring_marks_stay_on_through_a_reprice() {
+        let cache = Arc::new(TtlCache::new(Duration::from_secs(60)));
+        let calls = Calls::default();
+        scoring_verdicts(&cache, ids(&["a", "b"]), lookup(&calls, true));
+        settle().await;
+        let before = scoring_verdicts(&cache, ids(&["a", "b"]), lookup(&calls, true));
+        assert_eq!(before, HashMap::from([("a".into(), true), ("b".into(), true)]));
+
+        // "a" is replaced by "a2": b's order didn't change, so its mark stays.
+        let during = scoring_verdicts(&cache, ids(&["a2", "b"]), lookup(&calls, false));
+        assert_eq!(during, HashMap::from([("b".into(), true)]), "b's verdict is kept while a2 is looked up");
+        settle().await;
+        let after = scoring_verdicts(&cache, ids(&["a2", "b"]), lookup(&calls, false));
+        assert_eq!(after, HashMap::from([("a2".into(), false), ("b".into(), true)]));
+        assert_eq!(*calls.lock().unwrap(), vec![ids(&["a", "b"]), ids(&["a2"])], "only the new order is looked up");
+    }
+
+    #[tokio::test]
+    async fn scoring_verdicts_are_rechecked_and_go_with_their_orders() {
+        let ttl = Duration::from_millis(200);
+        let cache = Arc::new(TtlCache::new(ttl));
+        let calls = Calls::default();
+        scoring_verdicts(&cache, ids(&["a", "b"]), lookup(&calls, true));
+        settle().await;
+        tokio::time::sleep(ttl + Duration::from_millis(50)).await;
+
+        // Stale: the known marks still show while every live order is looked up again.
+        let stale = scoring_verdicts(&cache, ids(&["a", "b"]), lookup(&calls, false));
+        assert_eq!(stale, HashMap::from([("a".into(), true), ("b".into(), true)]));
+        settle().await;
+        let rechecked = scoring_verdicts(&cache, ids(&["b"]), lookup(&calls, true));
+        assert_eq!(rechecked, HashMap::from([("b".into(), false)]));
+        assert_eq!(*calls.lock().unwrap(), vec![ids(&["a", "b"]), ids(&["a", "b"])]);
+        assert_eq!(
+            cache.peek(VERDICTS).map(|(v, _)| v),
+            Some(HashMap::from([("b".into(), false)])),
+            "a cancelled order's verdict is dropped"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_live_orders_look_nothing_up() {
+        let cache = Arc::new(TtlCache::new(Duration::from_secs(60)));
+        let calls = Calls::default();
+        assert!(scoring_verdicts(&cache, Vec::new(), lookup(&calls, true)).is_empty());
+        settle().await;
+        assert!(calls.lock().unwrap().is_empty());
     }
 }
