@@ -9,6 +9,11 @@ anything may change between releases.
 
 ### Added
 
+- **Share your rewards as an image.** A Share button on the Overview rewards panel and on the Rewards page opens a
+  pop-up with three card styles (Poster, Harvest, Report). Arrows or the arrow keys switch styles, and Copy image puts
+  a 2400x1350 PNG on the clipboard. The card shows today so far, yesterday, the last 7 and 30 days, a 30-day chart,
+  your PolyRewards rank, and the capital resting in live bids (the same amount as the Overview's "Resting in orders").
+  Anything not known yet shows as a dash, never as $0.00.
 - **Why a leg is waiting.** Farms and the market page's position panel show why a leg has no order (for example "Only
   $73.00 ahead at 15¢, needs $250.00") and when a bid rests below your price (for example at a reward-zone fallback).
 - **Reward-zone fallback switch on the dashboard.** Start farming and Edit have a "Reward-zone fallback" box, one per
