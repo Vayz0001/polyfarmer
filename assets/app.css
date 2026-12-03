@@ -310,7 +310,6 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
 .cell-stack { display: flex; flex-direction: column; gap: 1px; line-height: 1.3; }
 .cell-stack small { color: var(--faint); font-size: 11px; white-space: nowrap; }
 .quote-detail { display: block; color: var(--muted); font-size: 11.5px; line-height: 1.35; }
-.tbl .quote-detail { margin-top: 3px; min-width: 15ch; max-width: 22ch; }
 .check { color: var(--bid); } .cross { color: var(--ask); }
 
 /* KPIs */

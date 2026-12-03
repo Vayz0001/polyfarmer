@@ -1120,8 +1120,10 @@ mod tests {
                             mismatches.push((case, surface, "tooltip", Some(reason), actual.map(str::to_owned)));
                         }
                     }
-                    if actual != expected {
-                        mismatches.push((case, surface, "detail", expected, actual.map(str::to_owned)));
+                    // Farms gives the reason only in the status pill's title.
+                    let visible = if surface == "Farms" { None } else { expected };
+                    if actual != visible {
+                        mismatches.push((case, surface, "detail", visible, actual.map(str::to_owned)));
                     }
                 }
             }
