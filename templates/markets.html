@@ -20,6 +20,9 @@
 <div class="alert warn" style="margin-bottom:14px"><svg class="i"><use href="#i-warn"/></svg><span>No wallet configured — nothing will be placed. <a href="/setup">Add it in Settings</a>.</span></div>
 {% endif %}
 
+{# Row actions sync on this panel (hx-sync replace): a click aborts a refresh in
+   flight, and a refresh that fires during the action waits for it (htmx queues
+   it on the panel), so neither overwrites the other. #}
 <section class="panel" id="markets-panel" tabindex="-1" hx-get="/markets/table" hx-trigger="pf:state from:body, every 5s" hx-swap="innerHTML">
   {% include "_markets_table.html" %}
 </section>

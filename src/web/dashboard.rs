@@ -1826,6 +1826,34 @@ mod tests {
         }
     }
 
+    /// The tags in `html` that post an action.
+    fn action_tags(html: &str) -> Vec<&str> {
+        html.split('<').filter(|tag| tag.contains("hx-post=")).collect()
+    }
+
+    #[tokio::test]
+    async fn row_actions_take_over_the_panel_they_refresh() {
+        use crate::engine::test_support::{env, leg};
+
+        let (a, b) = (leg("a", dec!(0.01)), leg("b", dec!(0.01)));
+        let e = env(vec![a.clone(), b]);
+        let store = crate::creds::CredentialStore::open(e.dir.join("data")).unwrap();
+        let state = WebState::new(Arc::new(store), Arc::clone(&e.state));
+        let session = Session::new(None, Arc::new(state.sessions.clone()), None);
+        let farms = render_markets_table(&state, &session, None).await;
+        let position = super::super::markets::render_position(&state, &session, &a.condition_id, "", None, None).await;
+        for (response, panel) in [(farms, "#markets-panel"), (position, "#your-position")] {
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            let html = std::str::from_utf8(&bytes).unwrap();
+            let actions = action_tags(html);
+            // Pause and Remove for each leg, and the group pause.
+            assert_eq!(actions.len(), 5, "{html}");
+            for tag in actions {
+                assert!(tag.contains(&format!("hx-target=\"{panel}\" hx-sync=\"{panel}:replace\"")), "{tag}");
+            }
+        }
+    }
+
     type Calls = Arc<std::sync::Mutex<Vec<Vec<String>>>>;
 
     /// A scoring lookup that answers `verdict` for every id and records what it was asked.
