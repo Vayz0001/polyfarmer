@@ -70,6 +70,17 @@ anything may change between releases.
 - **Farms and Overview tables hold still.** Columns have fixed widths, so a status pill or a score changing no longer
   shifts the row, and Farms fits a 1280px screen without scrolling sideways. On Farms the reason a leg is waiting moved
   from a line under the status into the status pill's tooltip; the market page card still shows it.
+- **Pages hold still while they load.** Rewards "Today, by market" starts with one placeholder row per market, so
+  "Daily payouts" below it no longer jumps down, and a farmed market's page shows its position card at once instead
+  of pushing the order form down.
+- **Find markets keeps up with typing.** A new search, sort or direction cancels the one in flight, so results for
+  older text never show up late. The results dim while a search runs, and Load more waits for the new results. Rows
+  without an image line up with the others, and long names wrap to two lines.
+- **Positions refreshes every 15s, as it says.** The selected tab refreshes on its own and after the bot acts; a reply
+  for the other tab can no longer replace the one you chose.
+- **Small fixes.** The empty rewards chart's message is no longer squashed. The market page header has no stray dot
+  when it wraps. Edit selects the size, so typing replaces it. The Overview heading's live-order count follows the
+  status bar.
 - **Farms rows stay two lines tall again.** The fixed-width Farms table left the Distance column too narrow, so a
   leg with its ± and zone tags grew to four lines, and the market name stopped at a set width next to an empty gap. The
   name now fills its column, and Status, Side, Size, Distance and Depth ahead fit their longest values (a "Cancelling"
