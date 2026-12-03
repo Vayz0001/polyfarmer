@@ -8,6 +8,8 @@
 //! load as lazy fragments.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use askama::Template;
@@ -20,6 +22,7 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use tower_sessions::Session;
 
+use crate::cache::TtlCache;
 use crate::engine::orderbook::TokenBook;
 use crate::engine::pairing::{own_orders, PairWait};
 use crate::engine::ws_manager::AppState;
@@ -219,26 +222,35 @@ pub struct MarketRow {
 }
 
 /// Scoring verdicts for every live order, from a 15s cache — never blocks.
-async fn scoring_swr(state: &WebState, mut live_ids: Vec<String>) -> HashMap<String, bool> {
+async fn scoring_swr(state: &WebState, live_ids: Vec<String>) -> HashMap<String, bool> {
     if live_ids.is_empty() {
         return HashMap::new();
     }
     let Some((executor, _)) = state.engine_handle.get().await else { return HashMap::new() };
+    scoring_verdicts(&state.caches.scoring, live_ids, move |ids| async move {
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        tokio::time::timeout(ACCOUNT_TIMEOUT, executor.are_orders_scoring(&refs))
+            .await
+            .map_err(|_| eyre::eyre!("timeout"))
+            .and_then(|r| r)
+    })
+}
+
+/// [`scoring_swr`] over any `lookup` of order ids → verdicts, run in the background.
+fn scoring_verdicts<F, Fut>(
+    cache: &Arc<TtlCache<HashMap<String, bool>>>,
+    mut live_ids: Vec<String>,
+    lookup: F,
+) -> HashMap<String, bool>
+where
+    F: FnOnce(Vec<String>) -> Fut + Send + 'static,
+    Fut: Future<Output = eyre::Result<HashMap<String, bool>>> + Send + 'static,
+{
     // Keyed by the exact set of live orders, so a removed, re-pegged or new
     // order is looked up at once instead of waiting out a stale entry.
     live_ids.sort_unstable();
     let key = live_ids.join(",");
-    state
-        .caches
-        .scoring
-        .get_swr(&key, move || async move {
-            let refs: Vec<&str> = live_ids.iter().map(String::as_str).collect();
-            tokio::time::timeout(ACCOUNT_TIMEOUT, executor.are_orders_scoring(&refs))
-                .await
-                .map_err(|_| eyre::eyre!("timeout"))
-                .and_then(|r| r)
-        })
-        .unwrap_or_default()
+    cache.get_swr(&key, move || lookup(live_ids)).unwrap_or_default()
 }
 
 pub(super) async fn build_rows(state: &WebState) -> Vec<MarketRow> {
