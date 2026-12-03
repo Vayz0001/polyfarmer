@@ -411,6 +411,7 @@ struct MarketViewTemplate {
     resolves: Option<String>,
     countdown: Option<String>,
     farming: bool,
+    position_html: String,
     sides: Vec<SideView>,
     selected_idx: usize,
     selected_label: String,
@@ -458,8 +459,8 @@ fn market_view_zone(s: &AppState, mr: &MarketRef, side: usize, both: bool) -> (b
 }
 
 /// GET /markets/view?slug=&side=&sides= — the trading-terminal-style view.
-/// First paint needs only cached metadata + one book read; the price chart and
-/// your position load lazily, and the book then streams live.
+/// First paint needs only cached metadata + one book read. The chart loads
+/// lazily, the position refreshes in place, and the book then streams live.
 pub async fn market_view(State(state): State<WebState>, session: Session, Query(p): Query<ViewParams>) -> Response {
     let mr = match load_market(&p.slug).await {
         Ok(m) => m,
@@ -524,9 +525,15 @@ pub async fn market_view(State(state): State<WebState>, session: Session, Query(
     // The link only; while you farm it, the position panel's text (kept
     // current by its refresh) is copied instead.
     let copy_discord = super::dashboard::discord_text(&url, None, &[]);
+    let csrf_token = csrf_token(&session).await;
+    let position_html = if farming {
+        render(&position_view(&state, &mr.condition_id, Some(&mr), csrf_token.clone()).await).0
+    } else {
+        String::new()
+    };
     let tpl = MarketViewTemplate {
         shell: shell(&session, "markets").await,
-        csrf_token: csrf_token(&session).await,
+        csrf_token,
         slug: p.slug.clone(),
         url,
         condition_id: mr.condition_id.clone(),
@@ -556,6 +563,7 @@ pub async fn market_view(State(state): State<WebState>, session: Session, Query(
             }
         }),
         farming,
+        position_html,
         selected_label: mr.outcomes.get(side).cloned().unwrap_or_default(),
         group_opts: group_options(mr.tick_size),
         sides_both,
@@ -1105,8 +1113,8 @@ async fn position_view(state: &WebState, cid: &str, market: Option<&MarketRef>, 
     YourPositionTemplate { vals, discord, row, farmed_tokens, scoring, reward_pct, earnings_today }
 }
 
-/// GET /markets/view/position?cid=&slug= — the panel, loaded after the page
-/// and refreshed every 5s and after every change.
+/// GET /markets/view/position?cid=&slug= — refreshes the panel every 5s
+/// and after every change.
 pub async fn view_position(
     State(state): State<WebState>,
     session: Session,
@@ -3407,6 +3415,7 @@ mod tests {
             resolves: None,
             countdown: None,
             farming: true,
+            position_html: String::new(),
             sides,
             selected_idx: 0,
             selected_label: "Yes".into(),

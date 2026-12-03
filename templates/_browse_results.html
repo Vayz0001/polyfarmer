@@ -12,7 +12,7 @@
     <tr>
       <td class="mkt">
         <div class="mkt-title">
-          {% if let Some(img) = row.image %}<img class="thumb" src="{{ img }}" alt="" loading="lazy" />{% endif %}
+          {% if let Some(img) = row.image %}<img class="thumb" src="{{ img }}" alt="" loading="lazy" />{% else %}<span class="thumb" aria-hidden="true"></span>{% endif %}
           <div style="min-width:0">
             <a class="name" href="/markets/view?slug={{ row.market_slug }}" target="_blank" rel="noopener" title="{{ row.question }}">{{ row.question }}</a>
             <div class="mkt-sub">
@@ -38,7 +38,7 @@
     {% if has_more %}
     <tr id="browse-more"><td colspan="8" class="right" style="text-align:center">
       <button class="btn sm" hx-get="/markets/browse/results?q={{ q|urlencode }}&sort={{ sort }}&dir={{ dir }}&cursor={{ next_cursor|urlencode }}"
-              hx-target="#browse-more" hx-swap="outerHTML">Load more</button>
+              hx-target="#browse-more" hx-swap="outerHTML" hx-sync="#browse-results:drop" hx-indicator="#browse-results">Load more</button>
     </td></tr>
     {% endif %}
 {% if !append %}

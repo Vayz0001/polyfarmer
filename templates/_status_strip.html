@@ -1,4 +1,7 @@
-<div class="strip-items">
+{% macro summary(st) -%}
+{% if st.running %}Farming {{ st.markets }} market{% if st.markets != 1 %}s{% endif %} · {{ st.live_orders }} live order{% if st.live_orders != 1 %}s{% endif %}{% else %}Engine {{ st.phase_label|lower }}{% endif %}
+{%- endmacro %}
+<div class="strip-items" data-overview-summary="{% call summary(st) %}{% endcall %}">
   <span class="strip-item" title="Trading engine"><span class="dot {{ st.phase_tone }}"></span>Engine <b>{{ st.phase_label }}</b></span>
   <span class="strip-sep"></span>
   <span class="strip-item" title="Engine's market data WebSocket"><span class="dot {{ st.ws_tone }}"></span>Feed <b>{{ st.ws_label }}</b></span>

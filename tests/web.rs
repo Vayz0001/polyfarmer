@@ -83,6 +83,46 @@ async fn reward_fragments_without_a_wallet_say_so_and_skip_the_network() {
 }
 
 #[tokio::test]
+async fn rewards_skeleton_counts_distinct_markets_with_a_floor_and_cap() {
+    let (app, pw, engine, _) = app_with_leg(polyfarmer::types::OrderStatus::Idle);
+    let cookie = login(&app, &pw).await;
+    let leg = engine.read().await.configs[0].clone();
+    for (markets, expected) in [(0, 1), (1, 1), (5, 5), (15, 12)] {
+        let mut state = engine.write().await;
+        state.configs.clear();
+        for market in 0..markets {
+            for side in 0..2 {
+                let mut config = leg.clone();
+                config.id = format!("leg-{market}-{side}");
+                let prefix = if side == 0 { "0x" } else { "0X" };
+                config.condition_id = format!("{prefix}{market:064x}");
+                state.configs.push(config);
+            }
+        }
+        drop(state);
+
+        let (status, page, _) = get_authed(&app, &cookie, "/rewards").await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, panel) = page.split_once("id=\"rewards-today\"").expect("today's rewards panel");
+        let (today, _) = panel.split_once("</section>").expect("end of today's rewards panel");
+        let rows = today.split_once("<tbody>").and_then(|(_, rest)| rest.split_once("</tbody>"));
+        let actual = rows.map_or(0, |(body, _)| body.matches("<tr>").count());
+        assert_eq!(actual, expected, "{markets} farmed markets");
+    }
+}
+
+#[tokio::test]
+async fn positions_reload_defaults_to_open_without_restoring_a_tab() {
+    let (app, pw, _, _, state) = app_state_with_leg(polyfarmer::types::OrderStatus::Idle);
+    state.set_wallet_address(Some("0x00000000000000000000000000000000000000de".into()));
+    let cookie = login(&app, &pw).await;
+    let (status, page, _) = get_authed(&app, &cookie, "/positions").await;
+    assert_eq!(status, StatusCode::OK);
+    let input = page.split('<').find(|tag| tag.starts_with("input ") && tag.contains("id=\"pos-tab\"")).unwrap();
+    assert!(input.contains("value=\"open\"") && input.contains("autocomplete=\"off\""), "{input}");
+}
+
+#[tokio::test]
 async fn login_page_renders_with_csrf() {
     let (app, _) = test_app();
     let res = app.oneshot(Request::builder().uri("/login").body(Body::empty()).unwrap()).await.unwrap();
@@ -3901,4 +3941,21 @@ async fn market_sidebar_highlights_find_markets_on_the_browse_page() {
     );
     let crumb = r##"<a class="crumb" href="/markets"><svg class="i sm"><use href="#i-back"/></svg>Farms</a>"##;
     assert!(page.contains(crumb));
+}
+
+#[tokio::test]
+async fn steady_layout_overview_summary_follows_the_status_strip() {
+    use polyfarmer::types::{EnginePhase, OrderStatus};
+    use rust_decimal_macros::dec;
+
+    let (app, pw, engine, _) = app_with_leg(OrderStatus::Live { order_id: "ord-yes".into(), price: dec!(0.3) });
+    engine.write().await.engine_phase = EnginePhase::Running;
+    let cookie = login(&app, &pw).await;
+    let (_, overview, _) = get_authed(&app, &cookie, "/").await;
+    assert!(overview.contains("Farming 1 market · 1 live order"), "{overview}");
+
+    engine.write().await.order_status.insert("mar_leg".into(), OrderStatus::Idle);
+    let (_, strip, _) = get_authed(&app, &cookie, "/status/strip").await;
+    assert!(strip.contains(r#"Live orders <b class="num">0</b>"#), "{strip}");
+    assert!(strip.contains("Farming 1 market · 0 live orders"), "refresh must supply the updated heading: {strip}");
 }
