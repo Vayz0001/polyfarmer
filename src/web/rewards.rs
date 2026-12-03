@@ -176,12 +176,12 @@ pub(super) async fn load_payouts(state: &WebState) -> Result<Vec<DailyPayout>, S
 
 /// Yesterday's payout (0 if none has landed yet).
 pub(super) fn yesterday_amount(days: &[DailyPayout]) -> Decimal {
-    amount_earned_on(days, Utc::now().date_naive() - chrono::Duration::days(1))
+    amount_earned_on(days, Utc::now().date_naive() - chrono::Duration::days(1)).unwrap_or_default()
 }
 
-/// The payout for rewards earned on `day` (0 if none has landed yet).
-pub(super) fn amount_earned_on(days: &[DailyPayout], day: NaiveDate) -> Decimal {
-    days.iter().find(|d| d.earned_day == day).map(|d| d.amount).unwrap_or_default()
+/// The payout for rewards earned on `day`; `None` until it has landed.
+pub(super) fn amount_earned_on(days: &[DailyPayout], day: NaiveDate) -> Option<Decimal> {
+    days.iter().find(|d| d.earned_day == day).map(|d| d.amount)
 }
 
 /// Yesterday's payout from the cache, refreshed in the background, so a caller

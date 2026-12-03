@@ -45,7 +45,7 @@
 {% endfor -%}
 {% if let Some(r) = c.returns -%}
 <rect x="56" y="604" width="1088" height="1" fill="#0e1530"/>
-<text x="56" y="634" font-size="17" fill="#55607a"><tspan font-weight="600" fill="#0e1530">{{ r.last_30 }}</tspan> return on capital, last 30 days</text>
-<text x="1144" y="634" text-anchor="end" font-size="17" fill="#55607a"><tspan font-weight="600" fill="#0e1530">{{ r.daily }}</tspan> a day on average</text>
+<text x="56" y="634" font-size="17" fill="#55607a"><tspan font-weight="600" fill="#0e1530">{{ r.day }}</tspan> return on capital yesterday</text>
+<text x="1144" y="634" text-anchor="end" font-size="17" fill="#55607a"><tspan font-weight="600" fill="#0e1530">{{ r.apr }}</tspan> APR at that rate</text>
 {%- endif %}
 </svg>
