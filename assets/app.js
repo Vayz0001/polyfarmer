@@ -446,6 +446,50 @@
     });
   }
 
+  // ── row actions win over their panel's refresh ──────────────────────────
+  // A row action (Pause, Remove…) answers with its live panel re-rendered, and
+  // so does the panel's own background refresh. A refresh that started before
+  // the action could land after it and show the old state (or swap away the
+  // clicked button). So an action aborts its panel's refresh in flight, and
+  // refreshes are refused until the panel's last action has answered, then
+  // run once if any was refused. Actions never wait for or abort each other.
+  var panelWork = new WeakMap();   // live panel → { actions, refresh, missed }
+  function isLivePanel(el) {
+    var triggers = el ? refreshTriggers(el) : "";
+    return pollTrigger.test(triggers) || stateTrigger.test(triggers);
+  }
+  function work(panel) {
+    var w = panelWork.get(panel);
+    if (!w) { w = { actions: 0, refresh: null, missed: false }; panelWork.set(panel, w); }
+    return w;
+  }
+  document.addEventListener("htmx:beforeRequest", function (e) {
+    var d = e.detail, w = isLivePanel(d.target) && panelWork.get(d.target);
+    if (w && w.actions > 0 && isBackgroundRefresh(d.requestConfig)) { w.missed = true; e.preventDefault(); }
+  });
+  // Counted once the request is really sent, and released on the XHR's own
+  // loadend (after htmx has swapped the response, and also on an error, a
+  // timeout or an abort): htmx:afterRequest goes to the clicked button, which
+  // another action's answer may already have taken off the page.
+  document.addEventListener("htmx:beforeSend", function (e) {
+    var d = e.detail, panel = d.target, xhr = d.xhr;
+    if (!isLivePanel(panel)) return;
+    var w = work(panel);
+    if (isBackgroundRefresh(d.requestConfig)) {
+      w.refresh = xhr;
+      xhr.addEventListener("loadend", function () { if (w.refresh === xhr) w.refresh = null; });
+      return;
+    }
+    w.actions++;
+    xhr.addEventListener("loadend", function () {
+      w.actions--;
+      if (w.actions > 0 || !w.missed) return;
+      w.missed = false;
+      if (panel.isConnected) htmx.ajax("GET", panel.getAttribute("hx-get"), { source: panel }).catch(function () {});
+    });
+    if (w.refresh) w.refresh.abort();
+  });
+
   // ── refreshes keep your place ───────────────────────────────────────────
   // Live fragments (the Markets table every 5s, the Overview book every 10s)
   // are replaced wholesale. Focus survives because every control in them has

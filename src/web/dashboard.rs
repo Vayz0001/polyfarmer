@@ -1832,7 +1832,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn row_actions_take_over_the_panel_they_refresh() {
+    async fn row_actions_answer_into_their_panel_on_their_own() {
         use crate::engine::test_support::{env, leg};
 
         let (a, b) = (leg("a", dec!(0.01)), leg("b", dec!(0.01)));
@@ -1849,7 +1849,9 @@ mod tests {
             // Pause and Remove for each leg, and the group pause.
             assert_eq!(actions.len(), 5, "{html}");
             for tag in actions {
-                assert!(tag.contains(&format!("hx-target=\"{panel}\" hx-sync=\"{panel}:replace\"")), "{tag}");
+                // Each action is its own request: none aborts or waits for another (app.js
+                // only holds the panel's background refresh back).
+                assert!(tag.contains(&format!("hx-target=\"{panel}\"")) && !tag.contains("hx-sync"), "{tag}");
             }
         }
     }
