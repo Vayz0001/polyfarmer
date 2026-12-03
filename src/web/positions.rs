@@ -128,11 +128,14 @@ pub async fn table(State(state): State<WebState>, Query(p): Query<TabParams>) ->
             error: Some("No wallet configured yet.".into()),
         });
     };
+    let owner = user.clone();
     let res = state
         .caches
         .positions
-        .get_or_fetch(&user, || async {
-            tokio::time::timeout(TIMEOUT, portfolio::positions(&user, 200)).await.map_err(|_| eyre::eyre!("timeout"))?
+        .get_swr_or_fetch(&user, move || async move {
+            tokio::time::timeout(TIMEOUT, portfolio::positions(&owner, 200))
+                .await
+                .map_err(|_| eyre::eyre!("timeout"))?
         })
         .await;
     match res {

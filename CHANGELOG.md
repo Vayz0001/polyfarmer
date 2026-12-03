@@ -47,6 +47,12 @@ anything may change between releases.
 
 ### Changed
 
+- **Overview and Positions show their numbers at once.** Portfolio value, recent fills and the Positions table show
+  the last value they fetched straight away and refresh it in the background, instead of waiting on Polymarket each
+  time it went stale. A value more than a minute old, or a first visit, still waits for a fresh one.
+- **The browser keeps the dashboard's styles and scripts.** Pages link `app.css`, `app.js`, `htmx.min.js`, `theme.js`
+  and `launch.js` with a version taken from their content, and those links are cached in the browser for a year, so a
+  page change no longer asks for them again. A new release changes the version, so the browser fetches the new file.
 - **Exact balance.** The top bar's Balance and Overview's "Available balance" show the amount to the cent with
   thousands separators, and cents only when there are some: "$1,000", "$1,325.35", not "$1.3k".
 

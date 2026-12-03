@@ -829,11 +829,12 @@ pub async fn overview_kpis(State(state): State<WebState>) -> Html<String> {
 
     let value_fut = async {
         let user = state.wallet_address()?;
+        let owner = user.clone();
         state
             .caches
             .value
-            .get_or_fetch(&user, || async {
-                tokio::time::timeout(ACCOUNT_TIMEOUT, portfolio::value(&user))
+            .get_swr_or_fetch(&user, move || async move {
+                tokio::time::timeout(ACCOUNT_TIMEOUT, portfolio::value(&owner))
                     .await
                     .map_err(|_| eyre::eyre!("timeout"))?
             })
@@ -901,14 +902,16 @@ pub(super) fn fill_rows(acts: &[portfolio::Activity], tracked: &[String], limit:
         .collect()
 }
 
-/// Recent wallet activity via the Data API, cached.
+/// Recent wallet activity via the Data API, cached: a stale list is shown at
+/// once and refreshed in the background.
 pub(super) async fn recent_activity(state: &WebState) -> Result<Vec<portfolio::Activity>, String> {
     let user = state.wallet_address().ok_or_else(|| "No wallet configured yet.".to_string())?;
+    let owner = user.clone();
     state
         .caches
         .activity
-        .get_or_fetch(&user, || async {
-            tokio::time::timeout(ACCOUNT_TIMEOUT, portfolio::activity(&user, 100))
+        .get_swr_or_fetch(&user, move || async move {
+            tokio::time::timeout(ACCOUNT_TIMEOUT, portfolio::activity(&owner, 100))
                 .await
                 .map_err(|_| eyre::eyre!("timeout"))?
         })
