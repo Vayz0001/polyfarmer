@@ -54,6 +54,13 @@ anything may change between releases.
   - A refresh that brings nothing new leaves the panel alone, so hover and selection survive.
   - Switching Yes/No dims the old book and chart until the new outcome's data arrives.
   - Hidden tabs stop polling and catch up once when you come back.
+- **Scoring ✓/✗ marks no longer blink.** Each live order keeps its own Polymarket verdict: a repriced order is looked
+  up on its own while the others keep their marks, and a failed check keeps the last marks for up to a minute.
+- **Farms and Overview tables hold still.** Columns have fixed widths, so a status pill or a score changing no longer
+  shifts the row, and Farms fits a 1280px screen without scrolling sideways. On Farms the reason a leg is waiting moved
+  from a line under the status into the status pill's tooltip; the market page card still shows it.
+- **Buttons win over a refresh.** Pause, Resume, Remove and "pause both" cancel a table refresh that is still on its
+  way, refreshes wait until the action's answer is in, and two quick actions no longer cancel each other.
 - **Dependency check passes again.** `pin-project-lite` (pulled in by axum, tokio and alloy) yanked every release up to
   0.2.18 for a macro bug that accepted code breaking the pin drop guarantee. The lockfile moves to the fixed 0.2.19.
   It is younger than the 7-day minimum, so this is a one-off exception the owner approved after a source review.
