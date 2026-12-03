@@ -4,6 +4,7 @@
 <rect width="768" height="675" fill="#2ebd73"/>
 <svg x="52" y="44" width="44" height="44" viewBox="0 0 64 64">{{ logo|safe }}</svg>
 <text x="110" y="77" font-size="30" font-weight="700" letter-spacing="-0.6" fill="#06080c">Polyfarmer</text>
+<text x="294" y="77" font-size="17" font-weight="500" fill="#06080c" fill-opacity="0.62">polyfarmer.xyz</text>
 <text x="52" y="167" font-size="28" font-weight="500" letter-spacing="-0.28" fill="#06080c">Liquidity rewards earned today</text>
 {% if c.hero_known -%}
 <text x="{{ hero_x }}" y="{{ hero_y }}" font-size="{{ hero_size }}" font-weight="800" fill="#06080c"><tspan font-size="{{ cur_size }}" font-weight="700" dy="-{{ cur_rise }}">$</tspan><tspan dx="{{ cur_gap }}" dy="{{ cur_rise }}" letter-spacing="{{ hero_ls }}">{{ c.hero }}</tspan></text>

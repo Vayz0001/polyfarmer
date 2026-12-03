@@ -4,7 +4,7 @@
 //! Each style is a self-contained SVG drawn here: the font is inlined as a data
 //! URL and nothing else is referenced, and there is no `foreignObject` (it
 //! taints a canvas in some browsers). The browser shows it in an `<img>` and
-//! draws the same URL onto a canvas to copy it as a PNG (`assets/app.js`).
+//! draws that image onto a canvas to copy it as a PNG (`assets/app.js`).
 //! Text is fitted here, from the length of what it says, so a long amount
 //! shrinks instead of being clipped.
 
@@ -17,19 +17,18 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::prelude::ToPrimitive;
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, RoundingStrategy};
 use rust_decimal_macros::dec;
 
 use crate::rewards::lp_rank::LpRank;
 use crate::rewards::market_data::fmt_shares;
 use crate::rewards::portfolio::DailyPayout;
 
-use super::dashboard::{resting_bids, usd_exact, RestingBids};
 use super::rewards::{
-    amount_earned_on, cached_rank, entries_cached_on, history_series_to, load_payouts, share_percent, sum_last_days,
-    thousands, total_earned,
+    amount_earned_on, cached_rank, entries_cached_on, history_series_to, load_payouts, sum_last_days, thousands,
+    total_earned,
 };
-use super::shell::render_failed;
+use super::shell::{balance_swr, render_failed};
 use super::state::WebState;
 
 /// Geist, the dashboard's own font, as base64 for the cards' `@font-face`.
@@ -81,7 +80,8 @@ pub async fn card(State(state): State<WebState>, Path(file): Path<String>) -> Re
 
 /// Paid rewards, counted as the Rewards page counts them.
 struct Paid {
-    yesterday: Decimal,
+    /// Yesterday's payout; `None` until it lands, shortly after midnight UTC.
+    yesterday: Option<Decimal>,
     last_7: Decimal,
     last_30: Decimal,
     /// The last 30 UTC days, oldest first, ending yesterday.
@@ -107,7 +107,9 @@ struct CardData {
     today: Option<Decimal>,
     paid: Option<Paid>,
     rank: Option<LpRank>,
-    resting: RestingBids,
+    /// Spendable pUSD, the Overview's "Available balance". Open bids don't
+    /// move pUSD out of the wallet, so this is the whole bankroll.
+    balance: Option<Decimal>,
     now: DateTime<Utc>,
 }
 
@@ -121,13 +123,13 @@ async fn card_data(state: &WebState) -> CardData {
 /// refresh in the background, as on the Overview.
 async fn card_data_at(state: &WebState, now: DateTime<Utc>) -> CardData {
     let today = now.date_naive();
-    let (entries, payouts) = tokio::join!(entries_cached_on(state, today), load_payouts(state));
-    let resting = resting_bids(&*state.engine.read().await);
+    let (entries, payouts, balance) =
+        tokio::join!(entries_cached_on(state, today), load_payouts(state), balance_swr(state));
     CardData {
         today: entries.map(|entries| total_earned(&entries)),
         paid: payouts.ok().map(|p| Paid::from_payouts(&p, today - chrono::Duration::days(1))),
         rank: state.wallet_address().and_then(|user| cached_rank(state, &user)),
-        resting,
+        balance,
         now,
     }
 }
@@ -161,13 +163,9 @@ struct Card {
     /// `None` when not ranked, or the rank isn't known; then `no_rank` says why.
     rank: Option<RankLine>,
     no_rank: &'static str,
-    capital: String,
-    /// "24 bids".
-    bids: String,
-    /// "14 markets".
-    markets: String,
-    /// The 7-day average a day on the capital resting: "0.23%".
-    daily_yield: Option<String>,
+    /// `None` when yesterday's payout or the balance is unknown, or there is
+    /// no balance.
+    returns: Option<Returns>,
     /// "Dec 3, 2026".
     date: String,
     /// "08:20 UTC".
@@ -179,8 +177,48 @@ fn dollars(v: Decimal) -> String {
     format!("${}", fmt_shares(v))
 }
 
-fn count(n: usize, one: &str, many: &str) -> String {
-    format!("{} {}", thousands(n as u64), if n == 1 { one } else { many })
+/// Yesterday's payout as a share of the available balance, and the APR it
+/// makes at that rate.
+struct Returns {
+    /// "0.33%".
+    day: String,
+    /// The day's return times 365, without compounding: "121%".
+    apr: String,
+}
+
+impl Returns {
+    fn new(yesterday: Decimal, balance: Decimal) -> Option<Self> {
+        if balance <= Decimal::ZERO {
+            return None;
+        }
+        let day = yesterday.checked_div(balance)?.checked_mul(dec!(100))?;
+        Some(Returns { day: percent(day), apr: apr(day.checked_mul(dec!(365))?)? })
+    }
+}
+
+/// A percentage to the hundredth with thousands separators: "0.33%",
+/// "1,234.57%". A positive one too small for that reads "<0.01%", not "0.00%".
+fn percent(pct: Decimal) -> String {
+    if pct > Decimal::ZERO && pct < dec!(0.005) {
+        "<0.01%".to_string()
+    } else {
+        format!("{}%", fmt_shares(pct))
+    }
+}
+
+/// An APR: whole percent with thousands separators from 10% ("121%",
+/// "1,234%"), one decimal under it ("4.5%"); a positive one too small for
+/// that reads "<0.1%".
+fn apr(pct: Decimal) -> Option<String> {
+    let tenths = pct.round_dp_with_strategy(1, RoundingStrategy::MidpointAwayFromZero);
+    Some(if tenths >= dec!(10) {
+        let whole = pct.round_dp_with_strategy(0, RoundingStrategy::MidpointAwayFromZero);
+        format!("{}%", thousands(whole.to_u64()?))
+    } else if pct > Decimal::ZERO && tenths.is_zero() {
+        "<0.1%".to_string()
+    } else {
+        format!("{tenths:.1}%")
+    })
 }
 
 impl Card {
@@ -209,17 +247,15 @@ impl Card {
             Some(LpRank::Unavailable) => "Rank unavailable",
             _ => "Not ranked yet",
         };
-        let capital = d.resting.usd;
-        let daily_yield = match &d.paid {
-            Some(p) if capital > Decimal::ZERO => {
-                (p.last_7 / dec!(7)).checked_div(capital).and_then(|y| y.checked_mul(dec!(100))).map(share_percent)
-            }
+        // No record for yesterday yet means it isn't paid yet, not 0%.
+        let returns = match (d.paid.as_ref().and_then(|p| p.yesterday), d.balance) {
+            (Some(yesterday), Some(balance)) => Returns::new(yesterday, balance),
             _ => None,
         };
         Card {
             hero: d.today.map_or(UNKNOWN.to_string(), fmt_shares),
             hero_known: d.today.is_some(),
-            yesterday: paid_or_unknown(|p| p.yesterday),
+            yesterday: paid_or_unknown(|p| p.yesterday.unwrap_or_default()),
             last_7: paid_or_unknown(|p| p.last_7),
             last_30: paid_or_unknown(|p| p.last_30),
             bars,
@@ -227,10 +263,7 @@ impl Card {
             first_day: first_day.unwrap_or_default(),
             rank,
             no_rank,
-            capital: usd_exact(capital),
-            bids: count(d.resting.bids, "bid", "bids"),
-            markets: count(d.resting.markets, "market", "markets"),
-            daily_yield,
+            returns,
             date: d.now.format("%b %-d, %Y").to_string(),
             time: d.now.format("%H:%M UTC").to_string(),
         }
@@ -428,24 +461,19 @@ fn poster(c: &Card) -> PosterSvg<'_> {
     let rank_size = c.rank.as_ref().map_or(96.0, |r| fit(96.0, 560.0, r.number.chars().count() as f64));
     let rank_y = 160.0 + 0.75 * rank_size;
 
-    let mut foot_words: Vec<(String, bool)> = vec![(c.capital.clone(), true)];
-    foot_words.extend(words("resting in", false));
-    foot_words.extend(words(&c.bids, false));
-    foot_words.extend(words("across", false));
-    foot_words.extend(words(&c.markets, false));
-    if let Some(y) = &c.daily_yield {
-        if let Some((last, _)) = foot_words.last_mut() {
-            last.push(',');
-        }
-        foot_words.extend(words("earning", false));
-        foot_words.push((y.clone(), true));
-        foot_words.extend(words("a day (7-day average)", false));
-    }
+    // The return on capital, each figure starting its own line; without it
+    // the ledger moves down to the foot.
+    let phrases: Vec<Vec<(String, bool)>> = c.returns.as_ref().map_or_else(Vec::new, |r| {
+        vec![
+            std::iter::once((r.day.clone(), true)).chain(words("return on capital yesterday", false)).collect(),
+            std::iter::once((r.apr.clone(), true)).chain(words("APR at that rate", false)).collect(),
+        ]
+    });
     const LINE: f64 = 23.2;
-    let lines = wrap(&foot_words, 16.0, 340.0);
+    let lines: Vec<Vec<Seg>> = phrases.iter().flat_map(|p| wrap(p, 16.0, 340.0)).collect();
     let first = 633.0 - (lines.len().saturating_sub(1)) as f64 * LINE;
+    let rows_top = if lines.is_empty() { 633.0 - 180.0 } else { first - 34.0 - 180.0 };
     let foot = lines.into_iter().enumerate().map(|(i, l)| (Px(first + i as f64 * LINE), l)).collect();
-    let rows_top = first - 34.0 - 180.0;
     let rows = [("Yesterday", &c.yesterday), ("Last 7 days", &c.last_7), ("Last 30 days", &c.last_30)]
         .into_iter()
         .enumerate()
@@ -506,7 +534,7 @@ struct Guide {
 struct Stat {
     label: &'static str,
     value: String,
-    /// Small text after the value ("24 bids, 14 markets").
+    /// Small text after the value ("121% APR").
     note: Option<String>,
     x: Px,
 }
@@ -674,17 +702,16 @@ fn harvest(c: &Card) -> HarvestSvg<'_> {
         _ => Vec::new(),
     };
 
-    // Capital, then yield when known; each column as wide as its label or
+    // The return on capital when known; each column as wide as its label or
     // value, spread across the card. Values shrink if they would collide.
-    let note = format!("{}, {}", c.bids, c.markets);
     let mut stats = vec![
         Stat { label: "Yesterday", value: c.yesterday.clone(), note: None, x: Px(0.0) },
         Stat { label: "Last 7 days", value: c.last_7.clone(), note: None, x: Px(0.0) },
         Stat { label: "Last 30 days", value: c.last_30.clone(), note: None, x: Px(0.0) },
-        Stat { label: "Capital resting", value: c.capital.clone(), note: Some(note), x: Px(0.0) },
     ];
-    if let Some(y) = &c.daily_yield {
-        stats.push(Stat { label: "Daily yield, 7d avg", value: y.clone(), note: None, x: Px(0.0) });
+    if let Some(r) = &c.returns {
+        let note = Some(format!("{} APR", r.apr));
+        stats.push(Stat { label: "Return yesterday", value: r.day.clone(), note, x: Px(0.0) });
     }
     let widths = |stats: &[Stat], value_size: f64| -> Vec<f64> {
         stats
@@ -837,16 +864,11 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
-    use crate::types::OrderStatus;
 
     const STYLES: [Style; 3] = [Style::Poster, Style::Harvest, Style::Report];
 
     fn at_0820() -> DateTime<Utc> {
         DateTime::parse_from_rfc3339("2026-12-03T08:20:00Z").unwrap().with_timezone(&Utc)
-    }
-
-    fn resting(usd: Decimal, bids: usize, markets: usize) -> RestingBids {
-        RestingBids { usd, bids, cancelling: 0, markets }
     }
 
     /// Paid days ending Dec 2, 2026, oldest first.
@@ -858,7 +880,7 @@ mod tests {
             .map(|(i, v)| (last - chrono::Duration::days((days.len() - 1 - i) as i64), *v))
             .collect();
         Paid {
-            yesterday: days.last().map(|(_, v)| *v).unwrap_or_default(),
+            yesterday: days.last().map(|(_, v)| *v),
             last_7: sum_last_days(&days, 7),
             last_30: sum_last_days(&days, 30),
             days,
@@ -872,7 +894,7 @@ mod tests {
             today: Some(dec!(12.48)),
             paid: Some(paid(&days)),
             rank: Some(LpRank::Ranked { rank: 1_284, total: 171_709 }),
-            resting: resting(dec!(4512), 24, 14),
+            balance: Some(dec!(4512)),
             now: at_0820(),
         }
     }
@@ -928,7 +950,7 @@ mod tests {
 
     #[test]
     fn cards_reference_nothing_outside_themselves() {
-        let empty = CardData { today: None, paid: None, rank: None, resting: resting(dec!(0), 0, 0), now: at_0820() };
+        let empty = CardData { today: None, paid: None, rank: None, balance: None, now: at_0820() };
         for svg in svgs(&sample()).into_iter().chain(svgs(&empty)) {
             assert!(!svg.contains("foreignObject"));
             assert!(!svg.contains("href"), "no links, <use> or <image> references");
@@ -948,7 +970,6 @@ mod tests {
         for svg in svgs(&d) {
             assert!(svg.contains(">1,284.90</tspan>"), "hero: {svg}");
             assert!(svg.matches(">$1,234.50<").count() >= 3, "yesterday, last 7 and last 30 days");
-            assert!(svg.contains(">$4,512<"), "capital in whole dollars");
             assert!(svg.contains("Dec 3, 2026") && svg.contains("08:20 UTC"));
         }
         assert_eq!(dollars(dec!(12345.675)), "$12,345.68", "half away from zero");
@@ -998,7 +1019,7 @@ mod tests {
             today: Some(dec!(0)),
             paid: Some(paid(&[dec!(0); 30])),
             rank: None,
-            resting: resting(dec!(0), 0, 0),
+            balance: Some(dec!(0)),
             now: at_0820(),
         };
         let card = Card::new(&d);
@@ -1022,7 +1043,7 @@ mod tests {
         let d = CardData { paid: None, ..sample() };
         let card = Card::new(&d);
         assert_eq!((card.yesterday.as_str(), card.last_7.as_str(), card.last_30.as_str()), (UNKNOWN, UNKNOWN, UNKNOWN));
-        assert!(card.bars.is_empty() && card.daily_yield.is_none());
+        assert!(card.bars.is_empty() && card.returns.is_none());
         assert!(poster(&card).bars.is_empty() && report(&card).bars.is_empty() && harvest(&card).stalks.is_empty());
         for svg in svgs(&d) {
             assert!(!svg.contains("$0.00"), "{svg}");
@@ -1068,8 +1089,12 @@ mod tests {
             .collect();
         state.caches.reward_payouts.put(wallet, payouts);
         state.caches.lp_rank.put(wallet, LpRank::Ranked { rank: 1_284, total: 171_709 });
+        state.caches.balance.put("balance", dec!(1000));
         let (_, _, _, svg) = get(&state, "report.svg").await;
         assert!(svg.contains(">$10.92<"), "{svg}");
+        // 10.92 / 1000 = 1.092% yesterday; times 365 is 398.6%.
+        assert!(svg.contains(">1.09%</tspan> return on capital yesterday<"), "the cached balance: {svg}");
+        assert!(svg.contains(">399%</tspan> APR at that rate<"), "{svg}");
         assert!(svg.contains(">1,284</tspan>") && svg.contains(">Top 1%<") && svg.contains(">of 171,709 LPs<"));
         assert!(svg.contains(">—</text>"), "today is unknown: no engine and nothing cached");
     }
@@ -1139,6 +1164,7 @@ mod tests {
         state.set_wallet_address(Some(wallet.into()));
         // A cached rank, so the card starts no background PolyRewards fetch.
         state.caches.lp_rank.put(wallet, LpRank::Ranked { rank: 7, total: 100 });
+        state.caches.balance.put("balance", dec!(100));
         // A day far from any real "now", so a card that used the clock would fail.
         let now = DateTime::parse_from_rfc3339("2025-06-14T23:59:59Z").unwrap().with_timezone(&Utc);
         // Today (Jun 14) so far, and the next day's, already refreshed.
@@ -1220,16 +1246,6 @@ mod tests {
         assert!(!svg.contains(">$5<") && svg.matches("stroke-dasharray").count() == 1, "{svg}");
     }
 
-    #[test]
-    fn counts_have_thousands_separators() {
-        let d = CardData { resting: resting(dec!(1234567), 1234, 1567), ..sample() };
-        let s = svgs(&d);
-        let (_, poster) = s[0].split_once("</style>").unwrap();
-        assert!(poster.contains("1,234") && poster.contains("1,567") && !poster.contains("1234"), "{poster}");
-        assert!(s[1].contains(">1,234 bids, 1,567 markets<"));
-        assert!(s[2].contains(" resting in 1,234 bids across 1,567 markets<"));
-    }
-
     /// Log in through the real router: the session cookie.
     async fn login(app: &axum::Router, password: &str) -> String {
         let res = app.clone().oneshot(Request::builder().uri("/login").body(Body::empty()).unwrap()).await.unwrap();
@@ -1272,58 +1288,107 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn capital_sums_live_and_cancelling_bids_across_distinct_markets() {
-        use crate::engine::test_support::leg;
-        let mut legs = vec![leg("a", dec!(0.01)), leg("b", dec!(0.01)), leg("c", dec!(0.01)), leg("d", dec!(0.01))];
-        for (l, cid) in legs.iter_mut().zip(["0xABC", "0xabc", "0xdef", "0x123"]) {
-            l.condition_id = cid.into();
-        }
-        let env = crate::engine::test_support::env(legs);
-        {
-            let mut s = env.state.write().await;
-            s.order_status.insert("a".into(), OrderStatus::Live { order_id: "o1".into(), price: dec!(0.49) });
-            s.order_status.insert("b".into(), OrderStatus::Live { order_id: "o2".into(), price: dec!(0.49) });
-            let since = std::time::Instant::now();
-            s.order_status.insert("c".into(), OrderStatus::Cancelling { order_id: "o3".into(), since });
-            s.order_status.insert("d".into(), OrderStatus::Placing { price: dec!(0.49) });
-        }
-        let r = resting_bids(&*env.state.read().await);
-        assert_eq!((r.usd, r.bids, r.cancelling, r.markets), (dec!(450), 3, 1, 2), "0xABC and 0xabc are one market");
-
-        let render = |style, usd, bids, markets| {
-            render_svg(style, &Card::new(&CardData { resting: resting(usd, bids, markets), ..sample() })).unwrap()
-        };
-        let line = |usd, bids, markets| {
-            let svg = render(Style::Report, usd, bids, markets);
-            let (_, after) = svg.split_once(" resting in ").unwrap();
-            after.split_once('<').unwrap().0.to_string()
-        };
-        assert_eq!(line(dec!(450), 3, 2), "3 bids across 2 markets");
-        assert_eq!(line(dec!(150), 1, 1), "1 bid across 1 market");
-        assert_eq!(line(dec!(0), 0, 0), "0 bids across 0 markets");
-        let poster = render(Style::Poster, dec!(150), 1, 1);
-        assert!(poster.contains(">$150</tspan><tspan> resting in 1 bid across 1 market,"), "{poster}");
-        let harvest = render(Style::Harvest, dec!(150), 1, 1);
-        assert!(harvest.contains(">1 bid, 1 market<"), "{harvest}");
+    /// Paid days ending Dec 2, yesterday paying `yesterday`.
+    fn paid_yesterday(yesterday: Decimal) -> Paid {
+        let mut days = vec![dec!(3); 30];
+        days[29] = yesterday;
+        paid(&days)
     }
 
     #[test]
-    fn daily_yield_shows_only_with_capital_and_known_payouts() {
-        let mut days = vec![dec!(0); 30];
-        days[29] = dec!(41.44);
-        let d = CardData { paid: Some(paid(&days)), resting: resting(dec!(400), 3, 2), ..sample() };
-        // (41.44 / 7) / 400 = 1.48% a day.
-        assert_eq!(Card::new(&d).daily_yield.as_deref(), Some("1.48%"));
-        for svg in svgs(&d) {
-            let (_, drawing) = svg.split_once("</style>").unwrap();
-            assert!(drawing.contains(">1.48%<"), "{drawing}");
-        }
-        for d in [CardData { resting: resting(dec!(0), 0, 0), ..sample() }, CardData { paid: None, ..sample() }] {
-            assert_eq!(Card::new(&d).daily_yield, None);
+    fn return_on_capital_is_yesterdays_payout_over_the_balance() {
+        let d = CardData { paid: Some(paid_yesterday(dec!(33.2))), balance: Some(dec!(10000)), ..sample() };
+        let card = Card::new(&d);
+        let r = card.returns.as_ref().unwrap();
+        // 33.20 / 10,000 = 0.332% yesterday; times 365 is 121.18%.
+        assert_eq!((r.day.as_str(), r.apr.as_str()), ("0.33%", "121%"));
+        let s = svgs(&d);
+        assert!(s[0].contains(">0.33%</tspan><tspan> return on capital yesterday</tspan>"), "{}", s[0]);
+        assert!(s[0].contains(">121%</tspan><tspan> APR at that rate</tspan>"), "{}", s[0]);
+        assert!(s[1].contains(">Return yesterday<") && s[1].contains(">0.33%<tspan"), "{}", s[1]);
+        assert!(s[1].contains(">121% APR</tspan>"), "{}", s[1]);
+        assert!(s[2].contains(">0.33%</tspan> return on capital yesterday<"), "{}", s[2]);
+        assert!(s[2].contains(">121%</tspan> APR at that rate<"), "{}", s[2]);
+    }
+
+    #[test]
+    fn a_recorded_zero_payout_is_a_zero_return() {
+        let d = CardData { paid: Some(paid_yesterday(dec!(0))), balance: Some(dec!(4512)), ..sample() };
+        let r = Card::new(&d).returns.unwrap();
+        assert_eq!((r.day.as_str(), r.apr.as_str()), ("0.00%", "0.0%"));
+    }
+
+    #[test]
+    fn return_on_capital_hides_until_yesterday_is_paid_and_with_no_balance() {
+        let unpaid = Paid { yesterday: None, ..paid_yesterday(dec!(0)) };
+        let hidden = [
+            ("yesterday not paid yet", CardData { paid: Some(unpaid), ..sample() }),
+            ("payouts unknown", CardData { paid: None, ..sample() }),
+            ("balance unknown", CardData { balance: None, ..sample() }),
+            ("no balance", CardData { balance: Some(dec!(0)), ..sample() }),
+            ("negative balance", CardData { balance: Some(dec!(-5)), ..sample() }),
+        ];
+        for (why, d) in hidden {
+            let card = Card::new(&d);
+            assert!(card.returns.is_none(), "{why}");
+            let p = poster(&card);
+            assert!(p.foot.is_empty(), "{why}");
+            assert_eq!(p.rows_top, Px(633.0 - 180.0 - 1.0), "{why}: the ledger moves down to the foot");
+            assert_eq!(harvest(&card).stats.len(), 3, "{why}");
             for svg in svgs(&d) {
-                assert!(!svg.contains("a day (7-day") && !svg.contains("a day on capital"), "{svg}");
-                assert!(!svg.contains("Daily yield") && !svg.contains("earning"), "{svg}");
+                let (_, drawing) = svg.split_once("</style>").unwrap();
+                for gone in ["return on capital", "Return yesterday", "APR"] {
+                    assert!(!drawing.contains(gone), "{why}: {gone} in {drawing}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn returns_read_to_the_hundredth_and_aprs_to_the_whole_percent() {
+        assert_eq!(percent(dec!(0.325)), "0.33%", "half away from zero");
+        assert_eq!(percent(dec!(0)), "0.00%");
+        assert_eq!(percent(dec!(0.004)), "<0.01%", "a positive return never reads as none");
+        assert_eq!(percent(dec!(0.005)), "0.01%");
+        assert_eq!(percent(dec!(1234.567)), "1,234.57%");
+        let cases = [
+            (dec!(121.18), "121%"),
+            (dec!(1234.4), "1,234%"),
+            (dec!(1234567.5), "1,234,568%"),
+            (dec!(10), "10%"),
+            (dec!(9.96), "10%"),
+            (dec!(9.94), "9.9%"),
+            (dec!(4.54), "4.5%"),
+            (dec!(0.05), "0.1%"),
+            (dec!(0.04), "<0.1%"),
+            (dec!(0), "0.0%"),
+        ];
+        for (pct, want) in cases {
+            assert_eq!(apr(pct).as_deref(), Some(want), "{pct}");
+        }
+        let tiny = Returns::new(dec!(0.01), dec!(1000)).unwrap();
+        assert_eq!((tiny.day.as_str(), tiny.apr.as_str()), ("<0.01%", "0.4%"));
+    }
+
+    #[test]
+    fn no_card_shows_a_30_day_return() {
+        for svg in svgs(&sample()) {
+            let (_, drawing) = svg.split_once("</style>").unwrap();
+            for gone in ["return on capital, last 30 days", "Return on capital, 30 days", "a day on average", "% a day"]
+            {
+                assert!(!drawing.contains(gone), "{gone}: {drawing}");
+            }
+        }
+    }
+
+    #[test]
+    fn no_card_mentions_resting_capital() {
+        for d in [sample(), CardData { balance: None, ..sample() }] {
+            for svg in svgs(&d) {
+                let (_, drawing) = svg.split_once("</style>").unwrap();
+                for gone in ["resting", "Capital", "bids", "markets", "yield", "7-day", "$4,512"] {
+                    assert!(!drawing.contains(gone), "{gone}: {drawing}");
+                }
             }
         }
     }
@@ -1332,13 +1397,71 @@ mod tests {
     fn every_value_is_escaped() {
         let mut card = Card::new(&sample());
         card.date = "<b>Dec & 3</b>".into();
-        card.capital = "<script>".into();
+        card.returns = Some(Returns { day: "<script>".into(), apr: "1%".into() });
         for style in STYLES {
             let svg = render_svg(style, &card).unwrap();
             let (_, drawing) = svg.split_once("</style>").unwrap();
             assert!(!drawing.contains("<b>") && !drawing.contains("<script>"), "{style:?} {drawing}");
             assert!(drawing.contains("&#60;b&#62;Dec &#38; 3&#60;/b&#62;"), "{style:?} {drawing}");
             assert!(drawing.contains("&#60;script&#62;"), "{style:?} {drawing}");
+        }
+    }
+
+    /// Long amounts, a seven-digit rank and a cent of balance (a six-digit return).
+    fn long_values() -> CardData {
+        let mut days = vec![dec!(98765.43); 30];
+        days[29] = dec!(1092.37);
+        CardData {
+            today: Some(dec!(12345678.90)),
+            paid: Some(paid(&days)),
+            rank: Some(LpRank::Ranked { rank: 1_234_567, total: 9_999_999 }),
+            balance: Some(dec!(0.01)),
+            now: DateTime::parse_from_rfc3339("2026-09-30T23:59:00Z").unwrap().with_timezone(&Utc),
+        }
+    }
+
+    /// The site's address sits in each header beside the wordmark, clear of it
+    /// and of the date, whatever the card shows.
+    #[test]
+    fn every_card_names_the_site_beside_the_wordmark() {
+        const SITE: &str = "polyfarmer.xyz";
+        let site_x = |svg: &str| -> f64 {
+            let (before, _) = svg.split_once(&format!(">{SITE}</text>")).unwrap();
+            let tag = &before[before.rfind("<text x=\"").unwrap() + 9..];
+            tag.split('"').next().unwrap().parse().unwrap()
+        };
+        // Per style: the wordmark (x, size, weight, letter-spacing), the
+        // address (size, weight), and where the header's other text begins.
+        let header_right = |card: &Card, style| match style {
+            // The green field's right margin; the date is in the dark panel.
+            Style::Poster => 716.0,
+            Style::Harvest => 1144.0 - text_width(&card.stamp(), 20.0, 400.0),
+            Style::Report => 1144.0 - text_width(&format!("Liquidity rewards report, {}", card.stamp()), 18.0, 600.0),
+        };
+        let wordmark_end = |style| {
+            let (x, size, weight, spacing) = match style {
+                Style::Poster => (110.0, 30.0, 700.0, -0.6),
+                Style::Harvest => (114.0, 28.0, 600.0, -0.28),
+                Style::Report => (106.0, 26.0, 700.0, -0.52),
+            };
+            x + text_width("Polyfarmer", size, weight) + spacing * 10.0
+        };
+        let site_size = |style| match style {
+            Style::Poster => (17.0, 500.0),
+            Style::Harvest => (17.0, 400.0),
+            Style::Report => (16.0, 450.0),
+        };
+        let cases = [sample(), CardData { balance: None, ..sample() }, long_values()];
+        for d in cases {
+            let card = Card::new(&d);
+            for style in STYLES {
+                let svg = render_svg(style, &card).unwrap();
+                assert_eq!(svg.matches(SITE).count(), 1, "{style:?}");
+                let x = site_x(&svg);
+                let (size, weight) = site_size(style);
+                assert!(x > wordmark_end(style) + 8.0, "{style:?}: {x}");
+                assert!(x + text_width(SITE, size, weight) + 16.0 < header_right(&card, style), "{style:?}: {x}");
+            }
         }
     }
 
@@ -1360,9 +1483,12 @@ mod tests {
 
     #[test]
     fn long_text_wraps_or_spreads_within_its_column() {
-        let card = Card::new(&CardData { resting: resting(dec!(1234567), 1234, 567), ..sample() });
+        // A balance of a cent: a return of over a hundred thousand percent.
+        let card = Card::new(&CardData { balance: Some(dec!(0.01)), ..sample() });
+        let r = card.returns.as_ref().unwrap();
+        assert_eq!((r.day.as_str(), r.apr.as_str()), ("109,200.00%", "39,858,000%"));
         let p = poster(&card);
-        assert!(p.foot.len() >= 3, "a long footer takes more lines");
+        assert!(p.foot.len() >= 2, "each figure starts a line");
         for (_, line) in &p.foot {
             let width: f64 = line.iter().map(|s| text_width(&s.text, 16.0, if s.bold { 600.0 } else { 400.0 })).sum();
             assert!(width <= 345.0, "{width}");

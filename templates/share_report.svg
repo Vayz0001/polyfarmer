@@ -3,6 +3,7 @@
 <rect width="1200" height="675" fill="#eef1f6"/>
 <svg x="56" y="40" width="38" height="38" viewBox="0 0 64 64">{{ logo|safe }}</svg>
 <text x="106" y="68" font-size="26" font-weight="700" letter-spacing="-0.52" fill="#0e1530">Polyfarmer</text>
+<text x="266" y="68" font-size="16" font-weight="450" fill="#55607a">polyfarmer.xyz</text>
 <text x="1144" y="66" text-anchor="end" font-size="18" font-weight="450" fill="#55607a">Liquidity rewards report, <tspan font-weight="600" fill="#0e1530">{{ c.date }}</tspan>, {{ c.time }}</text>
 <rect x="56" y="94" width="1088" height="4" fill="#0e1530"/>
 <rect x="779" y="98" width="1" height="494" fill="#c3cad8"/>
@@ -43,9 +44,9 @@
 <text x="1144" y="{{ r.y }}" text-anchor="end" font-size="26" font-weight="600" letter-spacing="-0.52" fill="#0e1530">{{ r.value }}</text>
 <rect x="804" y="{{ r.rule }}" width="340" height="1" fill="#c3cad8"/>
 {% endfor -%}
+{% if let Some(r) = c.returns -%}
 <rect x="56" y="604" width="1088" height="1" fill="#0e1530"/>
-<text x="56" y="634" font-size="17" fill="#55607a"><tspan font-weight="600" fill="#0e1530">{{ c.capital }}</tspan> resting in {{ c.bids }} across {{ c.markets }}</text>
-{% if let Some(y) = c.daily_yield -%}
-<text x="1144" y="634" text-anchor="end" font-size="17" fill="#55607a"><tspan font-weight="600" fill="#0e1530">{{ y }}</tspan> a day on capital, 7-day average</text>
+<text x="56" y="634" font-size="17" fill="#55607a"><tspan font-weight="600" fill="#0e1530">{{ r.day }}</tspan> return on capital yesterday</text>
+<text x="1144" y="634" text-anchor="end" font-size="17" fill="#55607a"><tspan font-weight="600" fill="#0e1530">{{ r.apr }}</tspan> APR at that rate</text>
 {%- endif %}
 </svg>
