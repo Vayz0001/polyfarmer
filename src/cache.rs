@@ -1,11 +1,13 @@
 //! Tiny in-memory TTL cache for dashboard reads of slow / rate-limited
 //! upstreams (Gamma metadata, reward scoring, balance, Data API).
 //!
-//! Two read styles:
+//! Three read styles:
 //!   * [`TtlCache::get_or_fetch`] — await a fresh value (fetches on miss/stale).
 //!   * [`TtlCache::get_swr`] — stale-while-revalidate: return whatever is cached
 //!     *now* (possibly stale or `None`) and refresh in the background, so a
 //!     page or status strip never blocks on the network.
+//!   * [`TtlCache::get_swr_or_fetch`] — like `get_swr` once a value exists, but
+//!     a key never fetched waits for its first fetch instead of showing nothing.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -131,17 +133,55 @@ impl<V: Clone + Send + 'static> TtlCache<V> {
         E: Send + 'static,
     {
         let current = self.peek(key);
-        let needs_refresh = !matches!(current, Some((_, true)));
-        if needs_refresh && lock(&self.refreshing).insert(key.to_string()) {
-            let guard = RefreshGuard { cache: Arc::clone(self), key: key.to_string() };
-            tokio::spawn(async move {
-                if let Ok(v) = fetch().await {
-                    guard.cache.put(&guard.key, v);
-                }
-                // `guard` drops here (or during unwind), releasing the refresh slot.
-            });
+        if !matches!(current, Some((_, true))) {
+            self.refresh_in_background(key, fetch);
         }
         current.map(|(v, _)| v)
+    }
+
+    /// Cached value at once, fresh or stale, with a stale one refreshed in the
+    /// background (one refresh per key at a time). Only a key that was never
+    /// fetched awaits `fetch`, so a first paint shows data rather than nothing.
+    /// Errors are not cached, and a failed refresh keeps the last value.
+    pub async fn get_swr_or_fetch<F, Fut, E>(self: &Arc<Self>, key: &str, fetch: F) -> Result<V, E>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<V, E>> + Send + 'static,
+        E: Send + 'static,
+    {
+        match self.peek(key) {
+            Some((v, fresh)) => {
+                if !fresh {
+                    self.refresh_in_background(key, fetch);
+                }
+                Ok(v)
+            }
+            None => {
+                let v = fetch().await?;
+                self.put(key, v.clone());
+                Ok(v)
+            }
+        }
+    }
+
+    /// Run `fetch` in a background task and cache its success, unless a refresh
+    /// for `key` is already in flight. A failure leaves the cached value as is.
+    fn refresh_in_background<F, Fut, E>(self: &Arc<Self>, key: &str, fetch: F)
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<V, E>> + Send + 'static,
+        E: Send + 'static,
+    {
+        if !lock(&self.refreshing).insert(key.to_string()) {
+            return;
+        }
+        let guard = RefreshGuard { cache: Arc::clone(self), key: key.to_string() };
+        tokio::spawn(async move {
+            if let Ok(v) = fetch().await {
+                guard.cache.put(&guard.key, v);
+            }
+            // `guard` drops here (or during unwind), releasing the refresh slot.
+        });
     }
 }
 
@@ -169,6 +209,100 @@ mod tests {
         assert_eq!(c.get_swr("k", || async { Ok::<_, ()>(7) }), None);
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(c.get_swr("k", || async { Ok::<_, ()>(8) }), Some(7));
+    }
+
+    /// Every value in this cache is stale the moment it is stored.
+    fn stale_cache() -> Arc<TtlCache<u32>> {
+        Arc::new(TtlCache::new(Duration::ZERO))
+    }
+
+    /// Let background refreshes run (the test runtime is single-threaded) until
+    /// `key` holds `want`.
+    async fn settle(c: &TtlCache<u32>, key: &str, want: u32) {
+        for _ in 0..100 {
+            if c.peek(key).map(|(v, _)| v) == Some(want) {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("{key} never became {want}: {:?}", c.peek(key));
+    }
+
+    async fn yield_a_while() {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn swr_or_fetch_serves_a_stale_value_without_waiting_for_the_refresh() {
+        use futures_util::FutureExt;
+        let c = stale_cache();
+        c.put("k", 1);
+        let (tx, rx) = tokio::sync::oneshot::channel::<u32>();
+        let read = c.get_swr_or_fetch("k", move || async move { rx.await.map_err(|_| "dropped") });
+        assert_eq!(read.now_or_never(), Some(Ok(1)), "a stale value is served at once");
+        // The refresh carries on in the background and lands for the next read.
+        tx.send(2).unwrap();
+        settle(&c, "k", 2).await;
+    }
+
+    #[tokio::test]
+    async fn swr_or_fetch_runs_one_refresh_per_key_at_a_time() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let c = stale_cache();
+        c.put("k", 1);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = tokio::sync::oneshot::channel::<u32>();
+        let n = Arc::clone(&calls);
+        let first = c.get_swr_or_fetch("k", move || {
+            n.fetch_add(1, SeqCst);
+            async move { rx.await.map_err(|_| ()) }
+        });
+        assert_eq!(first.await, Ok(1));
+        yield_a_while().await;
+        let n = Arc::clone(&calls);
+        let second = c.get_swr_or_fetch("k", move || {
+            n.fetch_add(1, SeqCst);
+            async { Ok::<_, ()>(9) }
+        });
+        assert_eq!(second.await, Ok(1), "still the stale value while the first refresh is out");
+        yield_a_while().await;
+        assert_eq!(calls.load(SeqCst), 1, "no second refresh while one is in flight");
+        tx.send(2).unwrap();
+        settle(&c, "k", 2).await;
+    }
+
+    #[tokio::test]
+    async fn swr_or_fetch_keeps_the_last_value_when_a_refresh_fails() {
+        let c = stale_cache();
+        c.put("k", 1);
+        assert_eq!(c.get_swr_or_fetch("k", || async { Err::<u32, _>("down") }).await, Ok(1));
+        yield_a_while().await;
+        assert_eq!(c.peek("k").map(|(v, _)| v), Some(1), "a failure never replaces the value");
+        // The failed refresh freed its slot: the next stale read refreshes again.
+        assert_eq!(c.get_swr_or_fetch("k", || async { Ok::<_, &str>(3) }).await, Ok(1));
+        settle(&c, "k", 3).await;
+    }
+
+    #[tokio::test]
+    async fn swr_or_fetch_awaits_only_a_cold_key_and_never_caches_an_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let c: Arc<TtlCache<u32>> = Arc::new(TtlCache::new(Duration::from_secs(60)));
+        assert_eq!(c.get_swr_or_fetch("k", || async { Err::<u32, _>("down") }).await, Err("down"));
+        assert!(c.peek("k").is_none(), "an error is never cached");
+        assert_eq!(c.get_swr_or_fetch("k", || async { Ok::<_, &str>(4) }).await, Ok(4));
+        assert_eq!(c.peek("k"), Some((4, true)));
+        // A fresh value is served without any refresh.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let n = Arc::clone(&calls);
+        let read = c.get_swr_or_fetch("k", move || {
+            n.fetch_add(1, SeqCst);
+            async { Ok::<_, &str>(5) }
+        });
+        assert_eq!(read.await, Ok(4));
+        yield_a_while().await;
+        assert_eq!(calls.load(SeqCst), 0);
     }
 
     #[test]
