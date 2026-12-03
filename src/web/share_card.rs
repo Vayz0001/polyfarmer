@@ -1407,6 +1407,64 @@ mod tests {
         }
     }
 
+    /// Long amounts, a seven-digit rank and a cent of balance (a six-digit return).
+    fn long_values() -> CardData {
+        let mut days = vec![dec!(98765.43); 30];
+        days[29] = dec!(1092.37);
+        CardData {
+            today: Some(dec!(12345678.90)),
+            paid: Some(paid(&days)),
+            rank: Some(LpRank::Ranked { rank: 1_234_567, total: 9_999_999 }),
+            balance: Some(dec!(0.01)),
+            now: DateTime::parse_from_rfc3339("2026-09-30T23:59:00Z").unwrap().with_timezone(&Utc),
+        }
+    }
+
+    /// The site's address sits in each header beside the wordmark, clear of it
+    /// and of the date, whatever the card shows.
+    #[test]
+    fn every_card_names_the_site_beside_the_wordmark() {
+        const SITE: &str = "polyfarmer.xyz";
+        let site_x = |svg: &str| -> f64 {
+            let (before, _) = svg.split_once(&format!(">{SITE}</text>")).unwrap();
+            let tag = &before[before.rfind("<text x=\"").unwrap() + 9..];
+            tag.split('"').next().unwrap().parse().unwrap()
+        };
+        // Per style: the wordmark (x, size, weight, letter-spacing), the
+        // address (size, weight), and where the header's other text begins.
+        let header_right = |card: &Card, style| match style {
+            // The green field's right margin; the date is in the dark panel.
+            Style::Poster => 716.0,
+            Style::Harvest => 1144.0 - text_width(&card.stamp(), 20.0, 400.0),
+            Style::Report => 1144.0 - text_width(&format!("Liquidity rewards report, {}", card.stamp()), 18.0, 600.0),
+        };
+        let wordmark_end = |style| {
+            let (x, size, weight, spacing) = match style {
+                Style::Poster => (110.0, 30.0, 700.0, -0.6),
+                Style::Harvest => (114.0, 28.0, 600.0, -0.28),
+                Style::Report => (106.0, 26.0, 700.0, -0.52),
+            };
+            x + text_width("Polyfarmer", size, weight) + spacing * 10.0
+        };
+        let site_size = |style| match style {
+            Style::Poster => (17.0, 500.0),
+            Style::Harvest => (17.0, 400.0),
+            Style::Report => (16.0, 450.0),
+        };
+        let cases = [sample(), CardData { balance: None, ..sample() }, long_values()];
+        for d in cases {
+            let card = Card::new(&d);
+            for style in STYLES {
+                let svg = render_svg(style, &card).unwrap();
+                assert_eq!(svg.matches(SITE).count(), 1, "{style:?}");
+                let x = site_x(&svg);
+                let (size, weight) = site_size(style);
+                assert!(x > wordmark_end(style) + 8.0, "{style:?}: {x}");
+                assert!(x + text_width(SITE, size, weight) + 16.0 < header_right(&card, style), "{style:?}: {x}");
+            }
+        }
+    }
+
     #[test]
     fn the_logo_is_the_favicons_mark() {
         assert!(LOGO.starts_with("<rect") && LOGO.contains("#2ebd73") && LOGO.contains("#4a6cf7"), "{}", *LOGO);

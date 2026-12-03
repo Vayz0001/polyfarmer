@@ -29,6 +29,7 @@
 {%- endif %}
 <svg x="56" y="44" width="44" height="44" viewBox="0 0 64 64">{{ logo|safe }}</svg>
 <text x="114" y="76" font-size="28" font-weight="600" letter-spacing="-0.28" fill="#e6e9ee">Polyfarmer</text>
+<text x="286" y="76" font-size="17" fill="#7d8794">polyfarmer.xyz</text>
 <text x="1144" y="73" text-anchor="end" font-size="20" fill="#8791a0">{{ stamp }}</text>
 <text x="56" y="164" font-size="24" font-weight="450" fill="#8791a0">Rewards earned today</text>
 {% if c.hero_known -%}
