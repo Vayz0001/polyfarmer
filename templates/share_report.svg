@@ -19,7 +19,7 @@
 <rect x="56" y="553" width="684" height="2" fill="#0e1530"/>
 <text x="56" y="578" font-size="15" fill="#55607a">{{ c.first_day }}</text>
 <text x="398" y="578" text-anchor="middle" font-size="15" fill="#55607a">Daily rewards, last 30 days</text>
-<text x="740" y="578" text-anchor="end" font-size="15" font-weight="600" fill="#178a50">Today</text>
+{% if c.hero_known %}<text x="740" y="578" text-anchor="end" font-size="15" font-weight="600" fill="#178a50">Today</text>{% endif %}
 {%- endif %}
 <text x="804" y="143" font-size="20" font-weight="450" fill="#55607a">Rank on PolyRewards</text>
 {% if let Some(r) = c.rank -%}
@@ -32,7 +32,7 @@
 <text x="804" y="{{ Px(rank_y.0 + 51.0) }}" font-size="18" fill="#55607a">{{ r.of }}</text>
 {%- endif %}
 {%- else -%}
-<text x="804" y="214" font-size="40" font-weight="300" letter-spacing="-1.2" fill="#0e1530">Not ranked yet</text>
+<text x="804" y="214" font-size="40" font-weight="300" letter-spacing="-1.2" fill="#0e1530">{{ c.no_rank }}</text>
 {%- endif %}
 <rect x="804" y="409.5" width="340" height="1" fill="#c3cad8"/>
 {% for r in rows -%}

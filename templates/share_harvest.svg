@@ -11,8 +11,8 @@
 {% endfor -%}
 <rect y="535.25" width="1200" height="1.5" fill="#2a3d33"/>
 {% for g in guides -%}
-<line x1="612" x2="1134" y1="{{ g.y }}" y2="{{ g.y }}" stroke="#1a2028" stroke-width="1" stroke-dasharray="2 6"/>
-<text x="1142" y="{{ Px(g.y.0 + 5.0) }}" font-size="15" fill="#4d5664">{{ g.label }}</text>
+<line x1="612" x2="{{ Px(g.x.0 - 8.0) }}" y1="{{ g.y }}" y2="{{ g.y }}" stroke="#1a2028" stroke-width="1" stroke-dasharray="2 6"/>
+<text x="{{ g.x }}" y="{{ Px(g.y.0 + 5.0) }}" font-size="15" fill="#4d5664">{{ g.label }}</text>
 {% endfor -%}
 {% for s in stalks -%}
 <path d="{{ s.d }}" fill="none" stroke="{{ s.stroke }}" stroke-width="{{ s.width }}" stroke-linecap="round" opacity="{{ s.opacity }}"/>
@@ -20,9 +20,11 @@
 <path d="{{ l.d }}" fill="{{ l.fill }}" opacity="{{ l.opacity }}" transform="translate({{ l.x }} {{ l.y }}) rotate({{ l.angle }})"/>
 {% endfor -%}
 {% endfor -%}
+{% if !stalks.is_empty() -%}
+<text x="622" y="156" font-size="16" fill="#5d6775">Last 30 days, one stalk a day</text>
+{% endif -%}
 {% if let Some((x, y, label_y)) = today -%}
 <circle cx="{{ x }}" cy="{{ y }}" r="5" fill="#e6e9ee"/>
-<text x="622" y="156" font-size="16" fill="#5d6775">Last 30 days, one stalk a day</text>
 <text x="1136" y="{{ label_y }}" text-anchor="middle" font-size="16" font-weight="600" fill="#2ebd73">Today</text>
 {%- endif %}
 <svg x="56" y="44" width="44" height="44" viewBox="0 0 64 64">{{ logo|safe }}</svg>
@@ -37,7 +39,7 @@
 {% if let Some(r) = c.rank -%}
 <text x="56" y="{{ rank_y }}" font-size="23" fill="#aab2bf">{% if let Some(t) = r.tier %}<tspan font-size="46" font-weight="650" letter-spacing="-0.92" fill="#f0b04a">{{ t }}</tspan><tspan dx="16">#</tspan>{% else %}<tspan>#</tspan>{% endif %}<tspan font-weight="600" fill="#e6e9ee">{{ r.number }}</tspan><tspan> {{ r.of }}</tspan></text>
 {%- else -%}
-<text x="56" y="{{ rank_y }}" font-size="34" font-weight="600" letter-spacing="-0.68" fill="#8791a0">Not ranked yet</text>
+<text x="56" y="{{ rank_y }}" font-size="34" font-weight="600" letter-spacing="-0.68" fill="#8791a0">{{ c.no_rank }}</text>
 {%- endif %}
 {% for s in stats -%}
 <text x="{{ s.x }}" y="580" font-size="17" fill="#7d8794">{{ s.label }}</text>

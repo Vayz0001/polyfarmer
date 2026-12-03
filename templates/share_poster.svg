@@ -12,8 +12,10 @@
 {%- endif %}
 {% if !bars.is_empty() -%}
 <text x="52" y="503" font-size="17" font-weight="500" fill="#06080c">Daily rewards, last 30 days</text>
+{% if c.hero_known -%}
 <rect x="275" y="491" width="12" height="12" fill="#ffffff"/>
 <text x="297" y="503" font-size="17" font-weight="500" fill="#06080c">today so far</text>
+{% endif -%}
 {% for b in bars -%}
 <rect x="{{ b.x }}" y="{{ b.y }}" width="{{ b.w }}" height="{{ b.h }}" fill="{% if b.today %}#ffffff{% else %}#06080c{% endif %}"/>
 {% endfor -%}
@@ -24,7 +26,7 @@
 <text x="812" y="{{ rank_y }}" font-size="{{ rank_size }}" font-weight="800" letter-spacing="{{ Px(rank_size.0 * -0.05) }}" fill="#e6e9ee"><tspan font-size="{{ Px(rank_size.0 * 0.6) }}" font-weight="600" fill="#8791a0" letter-spacing="{{ Px(rank_size.0 * -0.012) }}" dy="-{{ Px(rank_size.0 * 0.18) }}">#</tspan><tspan dx="{{ Px(rank_size.0 * 0.03) }}" dy="{{ Px(rank_size.0 * 0.18) }}">{{ r.number }}</tspan></text>
 <text x="812" y="{{ tier_y }}">{% if let Some(t) = r.tier %}<tspan font-size="30" font-weight="800" letter-spacing="-0.6" fill="#2ebd73">{{ t }}</tspan><tspan dx="14" font-size="17" fill="#8791a0">{{ r.of }}</tspan>{% else %}<tspan font-size="17" fill="#8791a0">{{ r.of }}</tspan>{% endif %}</text>
 {%- else -%}
-<text x="812" y="206" font-size="40" font-weight="800" letter-spacing="-1.2" fill="#8791a0">Not ranked yet</text>
+<text x="812" y="206" font-size="40" font-weight="800" letter-spacing="-1.2" fill="#8791a0">{{ c.no_rank }}</text>
 {%- endif %}
 <rect x="812" y="{{ rows_top }}" width="340" height="2" fill="#e6e9ee"/>
 {% for r in rows -%}

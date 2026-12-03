@@ -1245,12 +1245,14 @@
   // ── rewards share card ──────────────────────────────────────────────────
   // One dialog for every Share button (found by the click router, as htmx may
   // re-render them). The server draws each style as a self-contained SVG;
-  // Copy image draws that SVG at 2x on a canvas and copies it as a PNG. It
-  // always opens on the first style: nothing is remembered.
+  // Copy image draws the preview, as loaded, at 2x on a canvas and copies it
+  // as a PNG, so what is copied is what is shown. It always opens on the
+  // first style: nothing is remembered.
   var SHARE_STYLES = ["poster", "harvest", "report"];
   var SHARE_NAMES = ["Poster", "Harvest", "Report"];
   var SHARE_FAILED = "Couldn't copy here. Right-click the preview to copy or save it.";
-  var share = { at: 0, stamp: 0, noteTimer: 0, opener: null };
+  // loaded: the current style's preview is in. copying: a copy is in flight.
+  var share = { at: 0, stamp: 0, noteTimer: 0, opener: null, loaded: false, copying: false };
   function shareUrl() { return "/rewards/share/" + SHARE_STYLES[share.at] + ".svg?t=" + share.stamp; }
   function shareNote(text, tone) {
     var note = $("#pf-share-note");
@@ -1258,8 +1260,10 @@
     note.textContent = text; note.className = "share-note" + (tone ? " " + tone : "");
     if (tone === "ok") share.noteTimer = setTimeout(function () { shareNote(""); }, 2000);
   }
+  function shareSyncCopy() { $("#pf-share-copy").disabled = !share.loaded || share.copying; }
   function shareShow() {
     var img = $("#pf-share-img");
+    share.loaded = false; shareSyncCopy();
     img.style.visibility = "";   // the page hides images that failed once
     img.alt = "Rewards card, " + SHARE_NAMES[share.at] + " style";
     img.src = shareUrl();
@@ -1275,36 +1279,52 @@
     d.showModal();
     $("#pf-share-copy").focus();
   }
-  // The card as a 2400x1350 PNG. Same origin, so the canvas isn't tainted.
-  function shareImage(url) {
+  // The loaded preview as a 2400x1350 PNG. Same origin, so the canvas isn't
+  // tainted. Every failure rejects, so the caller always hears back.
+  function shareImage(img) {
     return new Promise(function (resolve, reject) {
-      var img = new Image();
-      img.onload = function () {
+      try {
         var c = document.createElement("canvas");
         c.width = 2400; c.height = 1350;
-        c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+        var ctx = c.getContext("2d");
+        if (!ctx) throw new Error("no canvas");
+        ctx.drawImage(img, 0, 0, c.width, c.height);
         c.toBlob(function (b) { if (b) resolve(b); else reject(new Error("no image")); }, "image/png");
-      };
-      img.onerror = function () { reject(new Error("the card didn't load")); };
-      img.src = url;
+      } catch (err) { reject(err); }
     });
   }
   function shareCopy() {
-    var btn = $("#pf-share-copy");
+    if (!share.loaded || share.copying) return;
     if (!navigator.clipboard || !navigator.clipboard.write || typeof ClipboardItem === "undefined") { shareNote(SHARE_FAILED, "err"); return; }
-    btn.disabled = true;
-    var done = function () { btn.disabled = false; btn.focus(); };
+    var btn = $("#pf-share-copy"), dlg = $("#pf-share"), at = share.at, stamp = share.stamp;
+    share.copying = true; shareSyncCopy();
+    // Report only on the card still shown; otherwise just re-enable.
+    var done = function (text, tone) {
+      share.copying = false; shareSyncCopy();
+      if (!dlg.open || share.at !== at || share.stamp !== stamp) return;
+      shareNote(text, tone);
+      if (!dlg.contains(document.activeElement) || document.activeElement === dlg) btn.focus();
+    };
     try {
       // The PNG goes in as a promise, inside the click: Safari refuses a
       // clipboard write that starts after the click has been handled.
-      navigator.clipboard.write([new ClipboardItem({ "image/png": shareImage(shareUrl()) })]).then(function () {
-        shareNote("Copied", "ok"); done();
-      }, function () { shareNote(SHARE_FAILED, "err"); done(); });
-    } catch (err) { shareNote(SHARE_FAILED, "err"); done(); }
+      var png = shareImage($("#pf-share-img"));
+      png.catch(function () {});   // the write below reports it; not an unhandled rejection
+      navigator.clipboard.write([new ClipboardItem({ "image/png": png })]).then(
+        function () { done("Copied", "ok"); },
+        function () { done(SHARE_FAILED, "err"); });
+    } catch (err) { done(SHARE_FAILED, "err"); }
   }
   function initShare() {
     var d = $("#pf-share"); if (!d) return;
-    $("#pf-share-img").addEventListener("error", function () { shareNote("Couldn't load the card. Try again in a moment.", "err"); });
+    var preview = $("#pf-share-img");
+    preview.addEventListener("load", function () {
+      if (preview.getAttribute("src") !== shareUrl()) return;   // an earlier style, since replaced
+      share.loaded = true; shareSyncCopy();
+    });
+    preview.addEventListener("error", function () {
+      if (preview.getAttribute("src")) shareNote("Couldn't load the card. Try again in a moment.", "err");
+    });
     $("#pf-share-copy").addEventListener("click", shareCopy);
     d.addEventListener("click", function (e) {
       if (e.target === d) { d.close(); return; }   // the backdrop
@@ -1318,7 +1338,8 @@
     });
     d.addEventListener("close", function () {
       clearTimeout(share.noteTimer);
-      $("#pf-share-img").removeAttribute("src");
+      share.loaded = false; shareSyncCopy();
+      preview.removeAttribute("src");
       // Back to the Share button that opened it, if a refresh hasn't replaced it.
       if (share.opener && share.opener.isConnected) share.opener.focus();
       share.opener = null;

@@ -26,8 +26,8 @@ use crate::rewards::portfolio::DailyPayout;
 
 use super::dashboard::{resting_bids, usd_exact, RestingBids};
 use super::rewards::{
-    cached_rank, history_series, load_payouts, share_percent, sum_last_days, thousands, today_entries_cached,
-    total_earned, yesterday_amount,
+    amount_earned_on, cached_rank, entries_cached_on, history_series_to, load_payouts, share_percent, sum_last_days,
+    thousands, total_earned,
 };
 use super::shell::render_failed;
 use super::state::WebState;
@@ -89,10 +89,11 @@ struct Paid {
 }
 
 impl Paid {
-    fn from_payouts(payouts: &[DailyPayout]) -> Self {
-        let days = history_series(payouts, 30);
+    /// The payouts up to `yesterday`, the last whole UTC day.
+    fn from_payouts(payouts: &[DailyPayout], yesterday: NaiveDate) -> Self {
+        let days = history_series_to(payouts, 30, yesterday);
         Paid {
-            yesterday: yesterday_amount(payouts),
+            yesterday: amount_earned_on(payouts, yesterday),
             last_7: sum_last_days(&days, 7),
             last_30: sum_last_days(&days, 30),
             days,
@@ -110,17 +111,24 @@ struct CardData {
     now: DateTime<Utc>,
 }
 
-/// Only cached numbers or the cached payouts: the slow calls refresh in the
-/// background, as on the Overview.
 async fn card_data(state: &WebState) -> CardData {
-    let (today, payouts) = tokio::join!(today_entries_cached(state), load_payouts(state));
+    card_data_at(state, Utc::now()).await
+}
+
+/// The card as of `now`: one instant names its day, its yesterday, its
+/// 30-day window and its timestamp, so a card made at midnight can't mix
+/// two days. Only cached numbers or the cached payouts: the slow calls
+/// refresh in the background, as on the Overview.
+async fn card_data_at(state: &WebState, now: DateTime<Utc>) -> CardData {
+    let today = now.date_naive();
+    let (entries, payouts) = tokio::join!(entries_cached_on(state, today), load_payouts(state));
     let resting = resting_bids(&*state.engine.read().await);
     CardData {
-        today: today.map(|entries| total_earned(&entries)),
-        paid: payouts.ok().map(|p| Paid::from_payouts(&p)),
+        today: entries.map(|entries| total_earned(&entries)),
+        paid: payouts.ok().map(|p| Paid::from_payouts(&p, today - chrono::Duration::days(1))),
         rank: state.wallet_address().and_then(|user| cached_rank(state, &user)),
         resting,
-        now: Utc::now(),
+        now,
     }
 }
 
@@ -143,14 +151,16 @@ struct Card {
     last_7: String,
     last_30: String,
     /// One bar a day, oldest first, today last, each 0 to 1 of the highest.
-    /// Empty when the payouts are unknown.
-    bars: Vec<f64>,
+    /// Today's is `None` when today is unknown (its slot stays empty). Empty
+    /// when the payouts are unknown.
+    bars: Vec<Option<f64>>,
     /// The highest of `bars` in dollars (for chart guides).
     bar_max: f64,
     /// The first bar's day: "Nov 3".
     first_day: String,
-    /// `None` when not ranked, or the rank isn't known.
+    /// `None` when not ranked, or the rank isn't known; then `no_rank` says why.
     rank: Option<RankLine>,
+    no_rank: &'static str,
     capital: String,
     /// "24 bids".
     bids: String,
@@ -170,7 +180,7 @@ fn dollars(v: Decimal) -> String {
 }
 
 fn count(n: usize, one: &str, many: &str) -> String {
-    format!("{n} {}", if n == 1 { one } else { many })
+    format!("{} {}", thousands(n as u64), if n == 1 { one } else { many })
 }
 
 impl Card {
@@ -178,11 +188,11 @@ impl Card {
         let paid_or_unknown = |f: fn(&Paid) -> Decimal| d.paid.as_ref().map_or(UNKNOWN.to_string(), |p| dollars(f(p)));
         let (bars, bar_max) = match &d.paid {
             Some(p) => {
-                let today = d.today.unwrap_or_default();
-                let days: Vec<f64> =
-                    p.days.iter().map(|(_, v)| *v).chain([today]).map(|v| v.to_f64().unwrap_or(0.0).max(0.0)).collect();
-                let max = days.iter().copied().fold(0.0, f64::max);
-                (days.iter().map(|v| if max > 0.0 { v / max } else { 0.0 }).collect(), max)
+                let chart = |v: Decimal| v.to_f64().unwrap_or(0.0).max(0.0);
+                let days: Vec<Option<f64>> =
+                    p.days.iter().map(|(_, v)| Some(chart(*v))).chain([d.today.map(chart)]).collect();
+                let max = days.iter().flatten().copied().fold(0.0, f64::max);
+                (days.iter().map(|v| v.map(|v| if max > 0.0 { v / max } else { 0.0 })).collect(), max)
             }
             None => (Vec::new(), 0.0),
         };
@@ -192,6 +202,12 @@ impl Card {
                 Some(RankLine { number: thousands(*rank), tier: r.tier(), of: format!("of {} LPs", thousands(*total)) })
             }
             Some(LpRank::NotRanked { .. } | LpRank::Unavailable) | None => None,
+        };
+        // As the Rewards page's rank card: a failed lookup with no earlier
+        // rank to fall back on is unavailable, not "not ranked".
+        let no_rank = match d.rank {
+            Some(LpRank::Unavailable) => "Rank unavailable",
+            _ => "Not ranked yet",
         };
         let capital = d.resting.usd;
         let daily_yield = match &d.paid {
@@ -210,6 +226,7 @@ impl Card {
             bar_max,
             first_day: first_day.unwrap_or_default(),
             rank,
+            no_rank,
             capital: usd_exact(capital),
             bids: count(d.resting.bids, "bid", "bids"),
             markets: count(d.resting.markets, "market", "markets"),
@@ -290,8 +307,8 @@ struct Bar {
 
 /// Bars side by side from `left` to `right`, standing on `bottom`, the highest
 /// `height` tall; every bar at least `stub` tall, so a day without rewards
-/// still marks its place.
-fn lay_bars(fracs: &[f64], left: f64, right: f64, gap: f64, bottom: f64, height: f64, stub: f64) -> Vec<Bar> {
+/// still marks its place. An unknown value keeps its slot but draws nothing.
+fn lay_bars(fracs: &[Option<f64>], left: f64, right: f64, gap: f64, bottom: f64, height: f64, stub: f64) -> Vec<Bar> {
     let n = fracs.len();
     if n == 0 {
         return Vec::new();
@@ -300,9 +317,9 @@ fn lay_bars(fracs: &[f64], left: f64, right: f64, gap: f64, bottom: f64, height:
     fracs
         .iter()
         .enumerate()
-        .map(|(i, f)| {
-            let h = (f * height).max(stub);
-            Bar { x: Px(left + i as f64 * (w + gap)), y: Px(bottom - h), w: Px(w), h: Px(h), today: i + 1 == n }
+        .filter_map(|(i, f)| {
+            let h = ((*f)? * height).max(stub);
+            Some(Bar { x: Px(left + i as f64 * (w + gap)), y: Px(bottom - h), w: Px(w), h: Px(h), today: i + 1 == n })
         })
         .collect()
 }
@@ -482,6 +499,7 @@ struct Stalk {
 
 struct Guide {
     y: Px,
+    x: Px,
     label: String,
 }
 
@@ -544,19 +562,30 @@ fn leaf_path(len: f64) -> String {
 }
 
 /// A round step for chart guides: 1, 2, 2.5 or 5 times a power of ten, about
-/// `max / 2.6`, so two or three guides fall under the highest day.
+/// `max / 2.6`, so two or three guides fall under the highest day. None
+/// under a cent: such a guide would read "$0.00".
 fn guide_step(max: f64) -> Option<f64> {
     if max <= 0.0 || !max.is_finite() {
         return None;
     }
     let raw = max / 2.6;
     let mag = 10f64.powf(raw.log10().floor());
-    [1.0, 2.0, 2.5, 5.0, 10.0].into_iter().map(|m| m * mag).find(|s| *s >= raw)
+    [1.0, 2.0, 2.5, 5.0, 10.0].into_iter().map(|m| m * mag).find(|s| *s >= raw).filter(|s| *s >= 0.01 - 1e-9)
 }
 
+/// A guide's value, short enough for the card's edge: "$0.25", "$5",
+/// "$2.5", "$1.2k", "$100k", "$2.5M".
 fn guide_label(v: f64) -> String {
-    if v >= 1.0 && v.fract() == 0.0 {
-        format!("${}", thousands(v as u64))
+    let short = |x: f64| {
+        let s = format!("{x:.1}");
+        s.strip_suffix(".0").map_or_else(|| s.clone(), str::to_string)
+    };
+    if v >= 1e6 {
+        format!("${}M", short(v / 1e6))
+    } else if v >= 1e3 {
+        format!("${}k", short(v / 1e3))
+    } else if v >= 1.0 {
+        format!("${}", short(v))
     } else {
         format!("${v:.2}")
     }
@@ -578,11 +607,12 @@ fn harvest(c: &Card) -> HarvestSvg<'_> {
         .bars
         .iter()
         .enumerate()
-        .map(|(i, f)| {
+        .filter_map(|(i, f)| {
             let is_today = i + 1 == n;
             let x = X0 + i as f64 * step;
-            // A day without rewards is a seedling, not nothing.
-            let h = (f * TALLEST).max(8.0);
+            // A day without rewards is a seedling, not nothing; an unknown
+            // today grows nothing.
+            let h = ((*f)? * TALLEST).max(8.0);
             let t = if n > 1 { i as f64 / (n - 1) as f64 } else { 1.0 };
             let op = if is_today { 1.0 } else { 0.28 + 0.55 * t };
             let col = if is_today { "#2ebd73" } else { "#2a9d62" };
@@ -614,21 +644,30 @@ fn harvest(c: &Card) -> HarvestSvg<'_> {
             if is_today {
                 today = Some((Px(tx), Px(ty), Px(ty - 30.0)));
             }
-            Stalk {
+            Some(Stalk {
                 d: format!("M{} {}Q{} {} {} {}", Px(x), Px(GROUND), Px(x), Px(GROUND - h * 0.6), Px(tx), Px(ty)),
                 stroke: col,
                 width: Px(if is_today { 3.2 } else { 2.2 }),
                 opacity: Px(op),
                 leaves,
-            }
+            })
         })
         .collect();
 
+    // Labels end before the card's edge; a guide whose label would sit on
+    // the "Today" label is left out, line and all.
+    const GUIDE_TEXT: f64 = 15.0;
+    let near_today = |label_y: f64| today.is_some_and(|(_, _, t): (Px, Px, Px)| (label_y - t.0).abs() < 16.0);
     let guides = match guide_step(c.bar_max) {
         Some(step) if n > 0 => (1..=3)
             .map(|k| step * k as f64)
             .filter(|v| *v <= c.bar_max)
-            .map(|v| Guide { y: Px(GROUND - v / c.bar_max * TALLEST), label: guide_label(v) })
+            .map(|v| (GROUND - v / c.bar_max * TALLEST, guide_label(v)))
+            .filter(|(y, _)| !near_today(y + 5.0))
+            .map(|(y, label)| {
+                let x = 1142.0_f64.min(1196.0 - text_width(&label, GUIDE_TEXT, 400.0));
+                Guide { y: Px(y), x: Px(x), label }
+            })
             .collect(),
         _ => Vec::new(),
     };
@@ -961,7 +1000,7 @@ mod tests {
             now: at_0820(),
         };
         let card = Card::new(&d);
-        assert_eq!(card.bars, vec![0.0; 31], "30 days and today");
+        assert_eq!(card.bars, vec![Some(0.0); 31], "30 days and today");
         assert_eq!(poster(&card).bars.len(), 31);
         assert_eq!(report(&card).bars.len(), 31);
         assert_eq!(harvest(&card).stalks.len(), 31);
@@ -1043,11 +1082,180 @@ mod tests {
                 assert!(!svg.contains("Not ranked yet"));
             }
         }
-        for rank in [Some(LpRank::NotRanked { total: 171_709 }), Some(LpRank::Unavailable), None] {
+        for rank in [Some(LpRank::NotRanked { total: 171_709 }), None] {
             for svg in svgs(&CardData { rank: rank.clone(), ..sample() }) {
                 assert!(svg.contains(">Not ranked yet<"), "{rank:?}");
                 assert!(!svg.contains("Top ") && !svg.contains("LPs"), "{rank:?}");
             }
+        }
+    }
+
+    /// As the Rewards page's rank card: a failed lookup with nothing known
+    /// before is "unavailable", not "not ranked".
+    #[test]
+    fn an_unavailable_rank_says_so() {
+        for svg in svgs(&CardData { rank: Some(LpRank::Unavailable), ..sample() }) {
+            assert!(svg.contains(">Rank unavailable<"), "{svg}");
+            assert!(!svg.contains("Not ranked yet") && !svg.contains("Top ") && !svg.contains("LPs"));
+        }
+    }
+
+    /// Today's bar (stalk, seedling) is drawn only when today is known: an
+    /// unknown today is left out, not drawn as zero.
+    #[test]
+    fn an_unknown_today_keeps_the_history_and_draws_no_today_mark() {
+        let unknown = svgs(&CardData { today: None, ..sample() });
+        let zero = svgs(&CardData { today: Some(dec!(0)), ..sample() });
+        let [poster_u, harvest_u, report_u] = [&unknown[0], &unknown[1], &unknown[2]];
+        let [poster_z, harvest_z, report_z] = [&zero[0], &zero[1], &zero[2]];
+        assert_ne!(unknown, zero);
+
+        let black_bars = |s: &str| s.matches("fill=\"#06080c\"/>").count();
+        assert_eq!(black_bars(poster_u), 30, "the 30 paid days stay");
+        assert_eq!(black_bars(poster_z), 30);
+        assert!(poster_z.contains("today so far") && poster_z.contains("fill=\"#ffffff\"/>"));
+        assert!(!poster_u.contains("today so far") && !poster_u.contains("fill=\"#ffffff\"/>"), "{poster_u}");
+        assert!(poster_u.contains("Daily rewards, last 30 days"), "the history keeps its legend");
+
+        let stalks = |s: &str| s.matches("stroke-linecap=\"round\"").count();
+        assert_eq!((stalks(harvest_u), stalks(harvest_z)), (30, 31));
+        assert!(harvest_z.contains(">Today<") && harvest_z.contains("<circle"));
+        assert!(!harvest_u.contains(">Today<") && !harvest_u.contains("<circle"), "{harvest_u}");
+
+        let green = |s: &str| s.matches("fill=\"#2ebd73\"/>").count();
+        assert_eq!(green(report_z), green(report_u) + 1, "today's green bar");
+        assert!(report_z.contains(">Today<") && !report_u.contains(">Today<"));
+        assert!(report_u.contains(">Nov 3<"), "the axis still dates the history");
+    }
+
+    /// A card captures one instant: built at 23:59:59, it stays on that day
+    /// even when the cache already holds the next day's numbers.
+    #[tokio::test]
+    async fn a_card_just_before_midnight_stays_on_its_day() {
+        let (_env, state) = state();
+        let wallet = "0x00000000000000000000000000000000000000de";
+        state.set_wallet_address(Some(wallet.into()));
+        let now = DateTime::parse_from_rfc3339("2026-12-03T23:59:59Z").unwrap().with_timezone(&Utc);
+        // Today (Dec 3) so far, and the next day's, already refreshed.
+        state.caches.reward_markets.put("2026-12-03", Arc::new(vec![earning("1.25")]));
+        state.caches.reward_markets.put("2026-12-04", Arc::new(vec![earning("9.99")]));
+        // Each payout lands just after the midnight that ends its day: Dec 2's
+        // on Dec 3, and Dec 3's on Dec 4, after the card's instant.
+        let payout = |day: &str, amount: &str| {
+            let at = DateTime::parse_from_rfc3339(&format!("{day}T00:00:10Z")).unwrap().timestamp();
+            serde_json::from_value(serde_json::json!({ "timestamp": at, "type": "REWARD", "usdc_size": amount }))
+                .unwrap()
+        };
+        state.caches.reward_payouts.put(wallet, vec![payout("2026-12-04", "7.77"), payout("2026-12-03", "2.50")]);
+
+        let card = Card::new(&card_data_at(&state, now).await);
+        assert_eq!((card.date.as_str(), card.time.as_str()), ("Dec 3, 2026", "23:59 UTC"));
+        assert_eq!(card.hero, "1.25", "Dec 3's earnings, not Dec 4's");
+        assert_eq!((card.yesterday.as_str(), card.last_7.as_str()), ("$2.50", "$2.50"), "Dec 3 isn't paid yet");
+        assert_eq!(card.first_day, "Nov 3", "30 days ending Dec 2");
+    }
+
+    fn earning(amount: &str) -> polymarket_client_sdk_v2::clob::types::response::UserRewardsEarningResponse {
+        let zero = format!("0x{}", "0".repeat(40));
+        serde_json::from_value(serde_json::json!({
+            "condition_id": format!("0x{:064x}", 1), "question": "Q", "market_slug": "m", "event_slug": "e",
+            "image": "", "rewards_max_spread": "3", "rewards_min_size": "50", "market_competitiveness": "1",
+            "maker_address": zero, "earning_percentage": "1.5",
+            "earnings": [{ "asset_address": zero, "earnings": amount, "asset_rate": "1" }],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn guide_labels_are_compact_and_stay_on_the_card() {
+        let cases = [(0.25, "$0.25"), (0.5, "$0.50"), (5.0, "$5"), (10.0, "$10"), (2.5, "$2.5"), (250.0, "$250")];
+        let more = [(1200.0, "$1.2k"), (2500.0, "$2.5k"), (10000.0, "$10k"), (100_000.0, "$100k"), (2.5e6, "$2.5M")];
+        for (v, want) in cases.into_iter().chain(more) {
+            assert_eq!(guide_label(v), want, "{v}");
+        }
+        for top in [dec!(9.5), dec!(1234.56), dec!(123456.78), dec!(9876543.21)] {
+            let mut days = vec![top / dec!(3); 30];
+            days[10] = top;
+            let card = Card::new(&CardData { paid: Some(paid(&days)), ..sample() });
+            let h = harvest(&card);
+            assert!(!h.guides.is_empty(), "{top}");
+            for g in &h.guides {
+                assert!(g.x.0 + text_width(&g.label, 15.0, 400.0) <= 1196.0, "{} clips at {top}", g.label);
+            }
+        }
+    }
+
+    #[test]
+    fn a_sub_cent_chart_has_no_guides() {
+        let mut days = vec![dec!(0.001); 30];
+        days[29] = dec!(0.004);
+        let d = CardData { today: Some(dec!(0.002)), paid: Some(paid(&days)), ..sample() };
+        assert!(harvest(&Card::new(&d)).guides.is_empty());
+        assert!(!svgs(&d)[1].contains("fill=\"#4d5664\">$0"), "no guide label under a cent");
+    }
+
+    /// The judge's case: highest day $10 and today $4.00 put the $5 guide's
+    /// label (y 360) on the "Today" label (y 361); that guide is left out.
+    #[test]
+    fn a_guide_beside_the_today_label_is_left_out() {
+        let mut days = vec![dec!(3); 30];
+        days[5] = dec!(10);
+        let card = Card::new(&CardData { today: Some(dec!(4)), paid: Some(paid(&days)), ..sample() });
+        let labels: Vec<String> = harvest(&card).guides.into_iter().map(|g| g.label).collect();
+        assert_eq!(labels, vec!["$10"]);
+        let svg = render_svg(Style::Harvest, &card).unwrap();
+        assert!(!svg.contains(">$5<") && svg.matches("stroke-dasharray").count() == 1, "{svg}");
+    }
+
+    #[test]
+    fn counts_have_thousands_separators() {
+        let d = CardData { resting: resting(dec!(1234567), 1234, 1567), ..sample() };
+        let s = svgs(&d);
+        let (_, poster) = s[0].split_once("</style>").unwrap();
+        assert!(poster.contains("1,234") && poster.contains("1,567") && !poster.contains("1234"), "{poster}");
+        assert!(s[1].contains(">1,234 bids, 1,567 markets<"));
+        assert!(s[2].contains(" resting in 1,234 bids across 1,567 markets<"));
+    }
+
+    /// Log in through the real router: the session cookie.
+    async fn login(app: &axum::Router, password: &str) -> String {
+        let res = app.clone().oneshot(Request::builder().uri("/login").body(Body::empty()).unwrap()).await.unwrap();
+        let cookie = res.headers()[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string();
+        let html = String::from_utf8(axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap();
+        let (_, after) = html.split_once("name=\"csrf\" value=\"").unwrap();
+        let csrf = after.split_once('"').unwrap().0;
+        let req = Request::builder()
+            .method("POST")
+            .uri("/login")
+            .header(header::COOKIE, &cookie)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!("csrf={csrf}&password={password}")))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert!(res.status().is_redirection(), "login: {}", res.status());
+        res.headers()
+            .get(header::SET_COOKIE)
+            .map_or(cookie, |c| c.to_str().unwrap().split(';').next().unwrap().to_string())
+    }
+
+    #[tokio::test]
+    async fn the_router_serves_cards_with_a_cache_buster_and_nothing_else() {
+        let (_env, state) = state();
+        state.store.set_password("test-password-123").unwrap();
+        let app = super::super::router(state);
+        let cookie = login(&app, "test-password-123").await;
+        let get = |uri: &str| {
+            let req = Request::builder().uri(uri).header(header::COOKIE, &cookie).body(Body::empty()).unwrap();
+            app.clone().oneshot(req)
+        };
+        let res = get("/rewards/share/poster.svg?t=123").await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()[header::CONTENT_TYPE], "image/svg+xml");
+        assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
+        let body = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        assert!(body.starts_with(b"<svg xmlns=\"http://www.w3.org/2000/svg\""));
+        for uri in ["/rewards/share/Poster.svg", "/rewards/share/..%2Fposter.svg", "/rewards/share/poster.svg%2F"] {
+            assert_eq!(get(uri).await.unwrap().status(), StatusCode::NOT_FOUND, "{uri}");
         }
     }
 

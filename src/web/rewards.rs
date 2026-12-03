@@ -36,11 +36,15 @@ const MARKETS_CONFIG_TIMEOUT: Duration = Duration::from_secs(20);
 /// The last `days` UTC days (oldest first, ending yesterday — today isn't
 /// paid until after midnight UTC), with 0 for days without a payout.
 pub(super) fn history_series(payouts: &[DailyPayout], days: i64) -> Vec<(NaiveDate, Decimal)> {
-    let yesterday = Utc::now().date_naive() - chrono::Duration::days(1);
+    history_series_to(payouts, days, Utc::now().date_naive() - chrono::Duration::days(1))
+}
+
+/// [`history_series`] ending on `last` rather than on yesterday.
+pub(super) fn history_series_to(payouts: &[DailyPayout], days: i64, last: NaiveDate) -> Vec<(NaiveDate, Decimal)> {
     (0..days)
         .rev()
         .map(|i| {
-            let d = yesterday - chrono::Duration::days(i);
+            let d = last - chrono::Duration::days(i);
             let v = payouts.iter().find(|p| p.earned_day == d).map(|p| p.amount).unwrap_or_default();
             (d, v)
         })
@@ -88,8 +92,15 @@ pub(super) fn rewards_chart_svg(series: &[(NaiveDate, Decimal)]) -> String {
 /// Fetch today's per-market reward entries. `'static`, so Overview can run it
 /// as a background refresh (`get_swr`) without holding up its other numbers.
 pub(super) async fn fetch_today_entries(executor: Arc<Executor>) -> eyre::Result<Arc<Vec<UserRewardsEarningResponse>>> {
-    let today = Utc::now().date_naive();
-    let entries = tokio::time::timeout(MARKETS_CONFIG_TIMEOUT, executor.user_earnings_and_markets_config(today))
+    fetch_entries_on(executor, Utc::now().date_naive()).await
+}
+
+/// [`fetch_today_entries`] for the UTC day `day`.
+async fn fetch_entries_on(
+    executor: Arc<Executor>,
+    day: NaiveDate,
+) -> eyre::Result<Arc<Vec<UserRewardsEarningResponse>>> {
+    let entries = tokio::time::timeout(MARKETS_CONFIG_TIMEOUT, executor.user_earnings_and_markets_config(day))
         .await
         .map_err(|_| eyre::eyre!("Polymarket took too long to answer — it retries on the next refresh."))??;
     Ok(Arc::new(entries))
@@ -114,9 +125,17 @@ pub(super) async fn today_entries(state: &WebState) -> Option<eyre::Result<Arc<V
 /// Today's per-market entries without waiting: the cached list, refreshed in
 /// the background when stale (for pages that refresh every few seconds).
 pub(super) async fn today_entries_cached(state: &WebState) -> Option<Arc<Vec<UserRewardsEarningResponse>>> {
-    let key = today_key();
+    entries_cached_on(state, Utc::now().date_naive()).await
+}
+
+/// [`today_entries_cached`] for the UTC day `day` (its cache key and fetch).
+pub(super) async fn entries_cached_on(
+    state: &WebState,
+    day: NaiveDate,
+) -> Option<Arc<Vec<UserRewardsEarningResponse>>> {
+    let key = day.to_string();
     match state.engine_handle.get().await {
-        Some((executor, _)) => state.caches.reward_markets.get_swr(&key, move || fetch_today_entries(executor)),
+        Some((executor, _)) => state.caches.reward_markets.get_swr(&key, move || fetch_entries_on(executor, day)),
         None => state.caches.reward_markets.peek(&key).map(|(v, _)| v),
     }
 }
@@ -157,8 +176,12 @@ pub(super) async fn load_payouts(state: &WebState) -> Result<Vec<DailyPayout>, S
 
 /// Yesterday's payout (0 if none has landed yet).
 pub(super) fn yesterday_amount(days: &[DailyPayout]) -> Decimal {
-    let yesterday = Utc::now().date_naive() - chrono::Duration::days(1);
-    days.iter().find(|d| d.earned_day == yesterday).map(|d| d.amount).unwrap_or_default()
+    amount_earned_on(days, Utc::now().date_naive() - chrono::Duration::days(1))
+}
+
+/// The payout for rewards earned on `day` (0 if none has landed yet).
+pub(super) fn amount_earned_on(days: &[DailyPayout], day: NaiveDate) -> Decimal {
+    days.iter().find(|d| d.earned_day == day).map(|d| d.amount).unwrap_or_default()
 }
 
 /// Yesterday's payout from the cache, refreshed in the background, so a caller
