@@ -416,7 +416,7 @@ pub(super) fn discord_text(url: &str, earned_today: Option<&str>, legs: &[LegRow
         text.push_str(&discord_leg(leg));
     }
     if let (false, Some(earned)) = (legs.is_empty(), earned_today) {
-        text.push_str("\nRewards: **`");
+        text.push_str("\n> Rewards: **`");
         text.push_str(earned);
         text.push_str("`**");
     }
@@ -447,7 +447,7 @@ fn discord_leg(leg: &LegRow) -> String {
         _ => format!("expires <t:{}:R>", leg.expires_at.timestamp()),
     };
     format!(
-        "**`{}`{shares} {}** {state}\nDepth **`{depth}`** · **`{sign}{vol}`** · {expiry}",
+        "**`{}`{shares} {}** {state}\n> Depth **`{depth}`** · **`{sign}{vol}`** · {expiry}",
         leg.size,
         discord_escape(&leg.side_label)
     )
@@ -1700,10 +1700,10 @@ mod tests {
             format!(
                 "```https://polymarket.com/event/e/m```\n\
                  **`$150.00` ~ `333` Yes** @`45¢`\n\
-                 Depth **`$250.00`** · **`±5¢`** · expires <t:{ts}:R>\n\n\
+                 > Depth **`$250.00`** · **`±5¢`** · expires <t:{ts}:R>\n\n\
                  **`$150.00` No** _paused_\n\
-                 Depth **`off`** · **`vol off`** · expires <t:{ts}:R>\n\
-                 Rewards: **`$1.83`**"
+                 > Depth **`off`** · **`vol off`** · expires <t:{ts}:R>\n\
+                 > Rewards: **`$1.83`**"
             )
         );
     }
@@ -1718,9 +1718,9 @@ mod tests {
             discord_text(DISCORD_URL, None, &legs),
             "```https://polymarket.com/event/e/m```\n\
              **`$150.00` ~ `330` Yes** @`45.4¢`\n\
-             Depth **`$250.00`** · **`±5.0¢`** · no expiry\n\n\
+             > Depth **`$250.00`** · **`±5.0¢`** · no expiry\n\n\
              **`$150.00` ~ `300` No** _2.0¢ below bid_\n\
-             Depth **`off`** · **`vol off`** · no expiry"
+             > Depth **`off`** · **`vol off`** · no expiry"
         );
     }
 
@@ -1752,12 +1752,12 @@ mod tests {
         for (leg, status) in cases {
             assert_eq!(
                 discord_leg(&leg),
-                format!("**`$100.00` Yes** _{status}_\nDepth **`off`** · **`±5¢`** · expires <t:{ts}:R>")
+                format!("**`$100.00` Yes** _{status}_\n> Depth **`off`** · **`±5¢`** · expires <t:{ts}:R>")
             );
         }
         assert_eq!(
             discord_leg(&row(&expired, None)),
-            "**`$100.00` Yes** _expired_\nDepth **`off`** · **`±5¢`** · expired <t:0:R>"
+            "**`$100.00` Yes** _expired_\n> Depth **`off`** · **`±5¢`** · expired <t:0:R>"
         );
     }
 
@@ -1777,7 +1777,7 @@ mod tests {
             leg_row(&MarketConfig { token_label: label.into(), ..base.clone() }, 0, None, None, None, &HashMap::new())
         };
         let ts = base.expires_at.timestamp();
-        let second_line = format!("\nDepth **`off`** · **`±5¢`** · expires <t:{ts}:R>");
+        let second_line = format!("\n> Depth **`off`** · **`±5¢`** · expires <t:{ts}:R>");
         assert_eq!(
             discord_leg(&row("North** (home)_x")),
             format!(r"**`$100.00` North\*\* (home)\_x** _paused_{second_line}")
