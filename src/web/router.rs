@@ -12,7 +12,9 @@ use super::auth::ANONYMOUS_TIMEOUT;
 use super::security::harden;
 use super::session_store::SWEEP_INTERVAL;
 use super::state::WebState;
-use super::{activity, assets, auth, dashboard, defaults, events, markets, positions, rewards, setup, shell};
+use super::{
+    activity, assets, auth, dashboard, defaults, events, markets, positions, rewards, setup, share_card, shell,
+};
 
 /// Build the dashboard router with shared [`WebState`].
 pub fn router(state: WebState) -> Router {
@@ -72,6 +74,7 @@ pub fn router(state: WebState) -> Router {
         .route("/rewards/kpis", get(rewards::kpis))
         .route("/rewards/table", get(rewards::table))
         .route("/rewards/history", get(rewards::history))
+        .route("/rewards/share/{file}", get(share_card::card))
         .route("/setup", get(setup::page))
         .route("/setup/password", post(setup::set_password))
         .route("/setup/wallet", post(setup::set_wallet))

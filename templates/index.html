@@ -40,7 +40,10 @@
       <section class="panel">
         <div class="panel-head">
           <h2>Rewards · last 30 days</h2>
-          <a class="meta" href="/rewards">Details →</a>
+          <div class="actions">
+            <button type="button" class="btn sm" data-action="share" aria-label="Share your rewards as an image"><svg class="i sm"><use href="#i-share"/></svg>Share</button>
+            <a class="meta" href="/rewards">Details →</a>
+          </div>
         </div>
         <div class="panel-body ov-rewards" hx-get="/overview/rewards" hx-trigger="load" hx-swap="innerHTML">
           <div class="skel-rows"><span class="skel"></span><span class="skel"></span></div>

@@ -1242,6 +1242,115 @@
     }, true);
   }
 
+  // ── rewards share card ──────────────────────────────────────────────────
+  // One dialog for every Share button (found by the click router, as htmx may
+  // re-render them). The server draws each style as a self-contained SVG;
+  // Copy image draws the preview, as loaded, at 2x on a canvas and copies it
+  // as a PNG, so what is copied is what is shown. It always opens on the
+  // first style: nothing is remembered.
+  var SHARE_STYLES = ["poster", "harvest", "report"];
+  var SHARE_NAMES = ["Poster", "Harvest", "Report"];
+  var SHARE_FAILED = "Couldn't copy here. Right-click the preview to copy or save it.";
+  // loaded: the current preview is in. copying: a copy is in flight. gen:
+  // bumped for every preview shown and on close, so a late load, error or
+  // copy result from an earlier one is ignored.
+  var share = { at: 0, stamp: 0, gen: 0, noteTimer: 0, opener: null, loaded: false, copying: false };
+  function shareUrl() { return "/rewards/share/" + SHARE_STYLES[share.at] + ".svg?t=" + share.stamp; }
+  function shareNote(text, tone) {
+    var note = $("#pf-share-note");
+    clearTimeout(share.noteTimer);
+    note.textContent = text; note.className = "share-note" + (tone ? " " + tone : "");
+    if (tone === "ok") share.noteTimer = setTimeout(function () { shareNote(""); }, 2000);
+  }
+  // aria-disabled, not disabled: a disabled button drops focus to <body>,
+  // where the dialog's arrow keys no longer reach. shareCopy checks the state.
+  function shareSyncCopy() { $("#pf-share-copy").setAttribute("aria-disabled", String(!share.loaded || share.copying)); }
+  function shareShow() {
+    var gen = ++share.gen;
+    share.loaded = false; shareSyncCopy();
+    // A fresh image per preview: events from the one it replaces can't reach it.
+    var old = $("#pf-share-img"), img = old.cloneNode(false);
+    img.removeAttribute("src");
+    img.style.visibility = "";   // the page hides images that failed once
+    img.alt = "Rewards card, " + SHARE_NAMES[share.at] + " style";
+    img.addEventListener("load", function () {
+      if (gen === share.gen) { share.loaded = true; shareSyncCopy(); }
+    });
+    img.addEventListener("error", function () {
+      if (gen === share.gen) shareNote("Couldn't load the card. Try again in a moment.", "err");
+    });
+    img.src = shareUrl();
+    old.replaceWith(img);
+    $$("#pf-share .share-dot").forEach(function (d, i) { d.setAttribute("aria-current", String(i === share.at)); });
+    shareNote("");
+  }
+  function shareStep(by) { share.at = (share.at + by + SHARE_STYLES.length) % SHARE_STYLES.length; shareShow(); }
+  function shareOpen(opener) {
+    var d = $("#pf-share"); if (!d || d.open) return;
+    share.at = 0; share.stamp = Date.now();   // fresh numbers on every open
+    share.opener = opener;
+    shareShow();
+    d.showModal();
+    $("#pf-share-copy").focus();
+  }
+  // The loaded preview as a 2400x1350 PNG. Same origin, so the canvas isn't
+  // tainted. Every failure rejects, so the caller always hears back.
+  function shareImage(img) {
+    return new Promise(function (resolve, reject) {
+      try {
+        var c = document.createElement("canvas");
+        c.width = 2400; c.height = 1350;
+        var ctx = c.getContext("2d");
+        if (!ctx) throw new Error("no canvas");
+        ctx.drawImage(img, 0, 0, c.width, c.height);
+        c.toBlob(function (b) { if (b) resolve(b); else reject(new Error("no image")); }, "image/png");
+      } catch (err) { reject(err); }
+    });
+  }
+  function shareCopy() {
+    if (!share.loaded || share.copying) return;
+    if (!navigator.clipboard || !navigator.clipboard.write || typeof ClipboardItem === "undefined") { shareNote(SHARE_FAILED, "err"); return; }
+    var btn = $("#pf-share-copy"), dlg = $("#pf-share"), gen = share.gen;
+    share.copying = true; shareSyncCopy();
+    // Report only on the card still shown; otherwise just re-enable.
+    var done = function (text, tone) {
+      share.copying = false; shareSyncCopy();
+      if (!dlg.open || share.gen !== gen) return;
+      shareNote(text, tone);
+      if (!dlg.contains(document.activeElement) || document.activeElement === dlg) btn.focus();
+    };
+    try {
+      // The PNG goes in as a promise, inside the click: Safari refuses a
+      // clipboard write that starts after the click has been handled.
+      var png = shareImage($("#pf-share-img"));
+      png.catch(function () {});   // the write below reports it; not an unhandled rejection
+      navigator.clipboard.write([new ClipboardItem({ "image/png": png })]).then(
+        function () { done("Copied", "ok"); },
+        function () { done(SHARE_FAILED, "err"); });
+    } catch (err) { done(SHARE_FAILED, "err"); }
+  }
+  function initShare() {
+    var d = $("#pf-share"); if (!d) return;
+    $("#pf-share-copy").addEventListener("click", shareCopy);
+    d.addEventListener("click", function (e) {
+      if (e.target === d) { d.close(); return; }   // the backdrop
+      var t = e.target.closest("[data-share-step], [data-share-style], [data-share-close]"); if (!t) return;
+      if (t.hasAttribute("data-share-close")) d.close();
+      else if (t.hasAttribute("data-share-step")) shareStep(parseInt(t.getAttribute("data-share-step"), 10));
+      else { share.at = parseInt(t.getAttribute("data-share-style"), 10); shareShow(); }
+    });
+    d.addEventListener("keydown", function (e) {
+      if (e.key === "ArrowLeft" || e.key === "ArrowRight") { e.preventDefault(); shareStep(e.key === "ArrowLeft" ? -1 : 1); }
+    });
+    d.addEventListener("close", function () {
+      clearTimeout(share.noteTimer);
+      share.gen++; share.loaded = false; shareSyncCopy();
+      $("#pf-share-img").removeAttribute("src");
+      // Back to the Share button that opened it, if a refresh hasn't replaced it.
+      if (share.opener && share.opener.isConnected) share.opener.focus();
+      share.opener = null;
+    });
+  }
 
   // ── click router (data-action) ──────────────────────────────────────────
   document.addEventListener("click", function (e) {
@@ -1252,6 +1361,7 @@
       case "pref-theme": setTheme(el.dataset.value); break;
       case "pref-toasts": setPref("pf-toasts", el.dataset.value); syncPrefSegs(); break;
       case "drawer-close": drawerClose(); break;
+      case "share": shareOpen(el); break;
       case "reveal": {
         var k = $("#private_key"), show = k.type === "password";
         k.type = show ? "text" : "password"; el.setAttribute("aria-pressed", show); el.setAttribute("aria-label", show ? "Hide private key" : "Show private key");
@@ -1471,8 +1581,8 @@
     });
     document.addEventListener("keydown", function (e) {
       if (e.key !== "/" || e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return;
-      var modal = $("#pf-modal");
-      if ((modal && !modal.hidden) || drawerIsOpen()) return;
+      var modal = $("#pf-modal"), shareDlg = $("#pf-share");
+      if ((modal && !modal.hidden) || drawerIsOpen() || (shareDlg && shareDlg.open)) return;
       var t = e.target;
       if (t.closest && t.closest("input, textarea, select, [contenteditable]:not([contenteditable=false])")) return;
       e.preventDefault();
@@ -1619,6 +1729,7 @@
     initTips();
     initModal();
     initDrawer();
+    initShare();
     initWindow();
     mvInit();
     initStreams();

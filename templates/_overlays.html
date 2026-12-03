@@ -19,5 +19,28 @@
   </div>
 </div>
 
+{#- One dialog for every Share button (data-action="share"); app.js fills it. #}
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><symbol id="i-share" viewBox="0 0 24 24"><path d="M12 15V3M7 8l5-5 5 5M5 13v6a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6"/></symbol></svg>
+<dialog id="pf-share" class="share-dlg" aria-labelledby="pf-share-title">
+  <div class="share-head">
+    <h2 id="pf-share-title">Share your rewards</h2>
+    <button type="button" class="btn ghost icon" data-share-close aria-label="Close"><svg class="i sm"><use href="#i-x"/></svg></button>
+  </div>
+  <div class="share-stage">
+    <button type="button" class="btn icon share-nav" data-share-step="-1" aria-label="Previous card style"><svg class="i sm"><use href="#i-back"/></svg></button>
+    <img id="pf-share-img" class="share-img" width="1200" height="675" alt="" />
+    <button type="button" class="btn icon share-nav" data-share-step="1" aria-label="Next card style"><svg class="i sm"><use href="#i-chev"/></svg></button>
+  </div>
+  <div class="share-foot">
+    <div class="share-dots" role="group" aria-label="Card style">
+      <button type="button" class="share-dot" data-share-style="0" aria-label="Poster style"></button>
+      <button type="button" class="share-dot" data-share-style="1" aria-label="Harvest style"></button>
+      <button type="button" class="share-dot" data-share-style="2" aria-label="Report style"></button>
+    </div>
+    <p class="share-note" id="pf-share-note" role="status" aria-live="polite"></p>
+    <button type="button" class="btn primary" id="pf-share-copy" aria-label="Copy image to the clipboard"><svg class="i sm"><use href="#i-copy"/></svg>Copy image</button>
+  </div>
+</dialog>
+
 <div id="pf-drawer-scrim" class="drawer-scrim" hidden></div>
 <aside id="pf-drawer" class="drawer" aria-hidden="true" inert></aside>

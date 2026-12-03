@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="675" viewBox="0 0 1200 675" role="img" aria-label="Polyfarmer rewards card">
+<style>@font-face{font-family:Geist;src:url(data:font/woff2;base64,{{ font|safe }}) format("woff2");font-weight:100 900}text{font-family:Geist,sans-serif;font-feature-settings:"tnum" 1}</style>
+<rect width="1200" height="675" fill="#0a0c10"/>
+<rect width="768" height="675" fill="#2ebd73"/>
+<svg x="52" y="44" width="44" height="44" viewBox="0 0 64 64">{{ logo|safe }}</svg>
+<text x="110" y="77" font-size="30" font-weight="700" letter-spacing="-0.6" fill="#06080c">Polyfarmer</text>
+<text x="52" y="167" font-size="28" font-weight="500" letter-spacing="-0.28" fill="#06080c">Liquidity rewards earned today</text>
+{% if c.hero_known -%}
+<text x="{{ hero_x }}" y="{{ hero_y }}" font-size="{{ hero_size }}" font-weight="800" fill="#06080c"><tspan font-size="{{ cur_size }}" font-weight="700" dy="-{{ cur_rise }}">$</tspan><tspan dx="{{ cur_gap }}" dy="{{ cur_rise }}" letter-spacing="{{ hero_ls }}">{{ c.hero }}</tspan></text>
+{%- else -%}
+<text x="{{ hero_x }}" y="{{ hero_y }}" font-size="{{ hero_size }}" font-weight="800" fill="#06080c">{{ c.hero }}</text>
+{%- endif %}
+{% if !bars.is_empty() -%}
+<text x="52" y="503" font-size="17" font-weight="500" fill="#06080c">Daily rewards, last 30 days</text>
+{% if c.hero_known -%}
+<rect x="275" y="491" width="12" height="12" fill="#ffffff"/>
+<text x="297" y="503" font-size="17" font-weight="500" fill="#06080c">today so far</text>
+{% endif -%}
+{% for b in bars -%}
+<rect x="{{ b.x }}" y="{{ b.y }}" width="{{ b.w }}" height="{{ b.h }}" fill="{% if b.today %}#ffffff{% else %}#06080c{% endif %}"/>
+{% endfor -%}
+{%- endif %}
+<text x="812" y="61" font-size="17" font-weight="500" fill="#8791a0">{{ c.date }}, {{ c.time }}</text>
+<text x="812" y="134" font-size="20" font-weight="500" fill="#8791a0">PolyRewards rank</text>
+{% if let Some(r) = c.rank -%}
+<text x="812" y="{{ rank_y }}" font-size="{{ rank_size }}" font-weight="800" letter-spacing="{{ Px(rank_size.0 * -0.05) }}" fill="#e6e9ee"><tspan font-size="{{ Px(rank_size.0 * 0.6) }}" font-weight="600" fill="#8791a0" letter-spacing="{{ Px(rank_size.0 * -0.012) }}" dy="-{{ Px(rank_size.0 * 0.18) }}">#</tspan><tspan dx="{{ Px(rank_size.0 * 0.03) }}" dy="{{ Px(rank_size.0 * 0.18) }}">{{ r.number }}</tspan></text>
+<text x="812" y="{{ tier_y }}">{% if let Some(t) = r.tier %}<tspan font-size="30" font-weight="800" letter-spacing="-0.6" fill="#2ebd73">{{ t }}</tspan><tspan dx="14" font-size="17" fill="#8791a0">{{ r.of }}</tspan>{% else %}<tspan font-size="17" fill="#8791a0">{{ r.of }}</tspan>{% endif %}</text>
+{%- else -%}
+<text x="812" y="206" font-size="40" font-weight="800" letter-spacing="-1.2" fill="#8791a0">{{ c.no_rank }}</text>
+{%- endif %}
+<rect x="812" y="{{ rows_top }}" width="340" height="2" fill="#e6e9ee"/>
+{% for r in rows -%}
+<text x="812" y="{{ r.y }}" font-size="20" fill="#8791a0">{{ r.label }}</text>
+<text x="1152" y="{{ r.y }}" text-anchor="end" font-size="26" font-weight="700" letter-spacing="-0.52" fill="#e6e9ee">{{ r.value }}</text>
+<rect x="812" y="{{ r.rule }}" width="340" height="1" fill="#232a35"/>
+{% endfor -%}
+{% for (y, line) in foot -%}
+<text x="812" y="{{ y }}" font-size="16" fill="#8791a0">{% for s in line %}{% if s.bold %}<tspan font-weight="600" fill="#e6e9ee">{{ s.text }}</tspan>{% else %}<tspan>{{ s.text }}</tspan>{% endif %}{% endfor %}</text>
+{% endfor -%}
+</svg>

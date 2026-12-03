@@ -6,6 +6,9 @@
     <h1>Rewards</h1>
     <div class="sub">Polymarket pays each UTC day's liquidity rewards shortly after <time class="pf-local" datetime="{{ midnight.iso }}">{{ midnight.utc }}</time>.</div>
   </div>
+  <div class="actions">
+    <button type="button" class="btn" data-action="share" aria-label="Share your rewards as an image"><svg class="i sm"><use href="#i-share"/></svg>Share</button>
+  </div>
 </div>
 <div class="stack-lg">
   <div id="rewards-kpis" hx-get="/rewards/kpis" hx-trigger="load, every 30s" hx-swap="innerHTML">
