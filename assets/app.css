@@ -275,6 +275,23 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
 #markets-panel td.mkt > * { max-width: 240px; }
 #markets-panel .tbl :is(th, td) { padding-left: 8px; padding-right: 8px; }
 #overview-book td.mkt > * { max-width: 200px; }
+/* Farms and "Your book" have fixed column widths, so a status pill, a scoring
+   mark or a number changing never shifts the columns. The market column takes
+   what is left; a long word wraps inside its cell instead of widening it. */
+.tbl.fixed { table-layout: fixed; }
+.tbl.fixed td:not(.mkt) { overflow-wrap: anywhere; }
+.tbl.fixed .c-side { width: 72px; }
+.tbl.fixed .c-bid { width: 68px; }
+.tbl.fixed .c-dmid { width: 88px; }
+.tbl.fixed .c-score { width: 76px; }
+#markets-panel .tbl.fixed { min-width: 1120px; }
+#markets-panel .c-status { width: 156px; }
+#markets-panel .c-dist { width: 132px; }
+#markets-panel .c-size, #markets-panel .c-depth { width: 92px; }
+#markets-panel .c-exp { width: 72px; }
+#markets-panel .c-act { width: 100px; }
+#overview-book .tbl.fixed { min-width: 520px; }
+#overview-book .c-status { width: 132px; }
 /* Pause / Edit / Remove stay in reach when the table is wider than its panel. */
 #markets-panel .actions-col { position: sticky; right: 0; z-index: 1; background: var(--panel); box-shadow: inset 1px 0 0 var(--line); }
 #markets-panel .tbl tbody tr:hover td.actions-col { background: color-mix(in srgb, var(--hover) 55%, var(--panel)); }

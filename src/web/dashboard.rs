@@ -194,9 +194,13 @@ pub struct LegRow {
 }
 
 impl LegRow {
-    /// Use the book detail when it doesn't supersede a recorded reason.
-    pub(super) fn quote_tooltip(&self) -> &str {
-        self.quote_detail.as_deref().unwrap_or(self.status_title)
+    /// The status pill's hover text: the book detail (why the leg waits, or how
+    /// its bid differs from its target) first, then what the status means.
+    pub(super) fn quote_tooltip(&self) -> String {
+        match &self.quote_detail {
+            Some(detail) => format!("{detail}\n{}", self.status_title),
+            None => self.status_title.to_string(),
+        }
     }
 
     /// The outcome token this leg bids on.
@@ -1774,6 +1778,52 @@ mod tests {
         };
         let row = leg_row(&c, 0, None, None, None, &HashMap::new());
         assert_eq!((row.status_label, row.expires.as_str()), ("Waiting", "expired"));
+    }
+
+    fn status_row(detail: Option<&str>) -> MarketRow {
+        let c = crate::engine::test_support::leg("a", dec!(0.01));
+        let mut leg = leg_row(&c, 0, None, None, None, &HashMap::new());
+        leg.quote_detail = detail.map(str::to_owned);
+        MarketRow {
+            condition_id: c.condition_id.clone(),
+            label: c.label.clone(),
+            url: c.url.clone(),
+            slug: "x".into(),
+            max_spread: None,
+            all_paused: false,
+            zone_on: false,
+            discord: String::new(),
+            legs: vec![leg],
+        }
+    }
+
+    #[test]
+    fn the_status_pill_title_gives_the_reason_and_what_the_status_means() {
+        let reason = "Only $73.00 ahead at 15¢, needs $250.00";
+        let meaning = "No order right now: waiting until your depth and price conditions are met.";
+        let farms = MarketsTableTemplate { csrf_token: "t".into(), rows: vec![status_row(Some(reason))], flash: None }
+            .render()
+            .unwrap();
+        let book = OverviewBookTemplate { rows: vec![status_row(Some(reason))] }.render().unwrap();
+        for html in [&farms, &book] {
+            assert!(html.contains(&format!("class=\"pill idle\" title=\"{reason}\n{meaning}\">Waiting<")), "{html}");
+        }
+        let plain = OverviewBookTemplate { rows: vec![status_row(None)] }.render().unwrap();
+        assert!(plain.contains(&format!("class=\"pill idle\" title=\"{meaning}\">Waiting<")), "{plain}");
+    }
+
+    #[test]
+    fn farms_and_book_tables_have_a_fixed_width_for_every_column() {
+        let farms = MarketsTableTemplate { csrf_token: "t".into(), rows: vec![status_row(None)], flash: None }
+            .render()
+            .unwrap();
+        let book = OverviewBookTemplate { rows: vec![status_row(None)] }.render().unwrap();
+        for (html, columns) in [(&farms, 11), (&book, 6)] {
+            assert!(html.contains("<table class=\"tbl fixed\">"));
+            let head = html.split_once("<thead>").unwrap().1.split_once("</thead>").unwrap().0;
+            assert_eq!(head.matches("<th").count(), columns);
+            assert_eq!(html.matches("<col class=\"c-").count(), columns);
+        }
     }
 
     type Calls = Arc<std::sync::Mutex<Vec<Vec<String>>>>;
