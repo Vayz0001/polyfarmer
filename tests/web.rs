@@ -83,6 +83,35 @@ async fn reward_fragments_without_a_wallet_say_so_and_skip_the_network() {
 }
 
 #[tokio::test]
+async fn rewards_skeleton_counts_distinct_markets_with_a_floor_and_cap() {
+    let (app, pw, engine, _) = app_with_leg(polyfarmer::types::OrderStatus::Idle);
+    let cookie = login(&app, &pw).await;
+    let leg = engine.read().await.configs[0].clone();
+    for (markets, expected) in [(0, 1), (1, 1), (5, 5), (15, 12)] {
+        let mut state = engine.write().await;
+        state.configs.clear();
+        for market in 0..markets {
+            for side in 0..2 {
+                let mut config = leg.clone();
+                config.id = format!("leg-{market}-{side}");
+                let prefix = if side == 0 { "0x" } else { "0X" };
+                config.condition_id = format!("{prefix}{market:064x}");
+                state.configs.push(config);
+            }
+        }
+        drop(state);
+
+        let (status, page, _) = get_authed(&app, &cookie, "/rewards").await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, panel) = page.split_once("id=\"rewards-today\"").expect("today's rewards panel");
+        let (today, _) = panel.split_once("</section>").expect("end of today's rewards panel");
+        let rows = today.split_once("<tbody>").and_then(|(_, rest)| rest.split_once("</tbody>"));
+        let actual = rows.map_or(0, |(body, _)| body.matches("<tr>").count());
+        assert_eq!(actual, expected, "{markets} farmed markets");
+    }
+}
+
+#[tokio::test]
 async fn login_page_renders_with_csrf() {
     let (app, _) = test_app();
     let res = app.oneshot(Request::builder().uri("/login").body(Body::empty()).unwrap()).await.unwrap();

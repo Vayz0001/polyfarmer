@@ -237,11 +237,38 @@ impl LocalTime {
 struct RewardsTemplate {
     shell: Shell,
     midnight: LocalTime,
+    skeleton_rows: usize,
 }
 
 /// GET /rewards — the shell; every panel loads as its own fragment.
-pub async fn page(session: Session) -> Html<String> {
-    render(&RewardsTemplate { shell: shell(&session, "rewards").await, midnight: LocalTime::utc_midnight() })
+pub async fn page(State(state): State<WebState>, session: Session) -> Html<String> {
+    let skeleton_rows = {
+        let engine = state.engine.read().await;
+        today_skeleton_rows(&engine.configs)
+    };
+    render(&RewardsTemplate {
+        shell: shell(&session, "rewards").await,
+        midnight: LocalTime::utc_midnight(),
+        skeleton_rows,
+    })
+}
+
+fn today_skeleton_rows(configs: &[MarketConfig]) -> usize {
+    // Both sides of a condition share one rewards row.
+    let mut conditions = [""; 12];
+    let mut count = 0;
+    for config in configs {
+        let condition = config.condition_id.as_str();
+        if conditions[..count].iter().any(|id| id.eq_ignore_ascii_case(condition)) {
+            continue;
+        }
+        conditions[count] = condition;
+        count += 1;
+        if count == conditions.len() {
+            break;
+        }
+    }
+    count.max(1)
 }
 
 // ── KPI row ──────────────────────────────────────────────────────────────────

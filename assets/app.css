@@ -367,9 +367,6 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
 /* Placeholders as tall as what replaces them, so the page doesn't jump when
    the fragments load (the charts have a fixed height). */
 :is(#kpis, #rewards-kpis) .kpis:has(.skel) .kpi { min-height: 95px; }
-/* Six market rows plus the header and total fit without moving the history. */
-#rewards-today { height: 284px; overflow: auto; }
-#rewards-today th { top: 0; }
 .ov-rewards:has(> .skel-rows) { min-height: 228px; }
 .rw-history:has(> .skel-rows) { min-height: 261px; }
 @keyframes pf-shimmer { to { background-position: -200% 0; } }
