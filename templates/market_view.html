@@ -201,10 +201,10 @@
             {% when AlertsSection::Boxes with (b) %}
             <input type="hidden" name="alerts_shown" value="{{ b.shown_value() }}" />
             <div class="field">
-              <label><input type="checkbox" name="alert_fills" value="true" id="alert-fills"{% if b.ticked.fills %} checked{% endif %} /> Fills</label>
-              <label><input type="checkbox" name="alert_pauses" value="true" id="alert-pauses"{% if b.ticked.pauses %} checked{% endif %} /> Pauses &amp; expiry</label>
-              <label><input type="checkbox" name="alert_orders" value="true" id="alert-orders"{% if b.ticked.orders %} checked{% endif %} /> Orders</label>
-              <label><input type="checkbox" name="alert_errors" value="true" id="alert-errors"{% if b.ticked.errors %} checked{% endif %} /> Errors</label>
+              <label><input type="checkbox" name="alert_fills" value="true" id="alert-fills" data-alert-label="Fills"{% if b.ticked.fills %} checked{% endif %} /> Fills</label>
+              <label><input type="checkbox" name="alert_pauses" value="true" id="alert-pauses" data-alert-label="Pauses &amp; expiry"{% if b.ticked.pauses %} checked{% endif %} /> Pauses &amp; expiry</label>
+              <label><input type="checkbox" name="alert_orders" value="true" id="alert-orders" data-alert-label="Orders"{% if b.ticked.orders %} checked{% endif %} /> Orders</label>
+              <label><input type="checkbox" name="alert_errors" value="true" id="alert-errors" data-alert-label="Errors"{% if b.ticked.errors %} checked{% endif %} /> Errors</label>
               <p class="help">Sent to your Discord for this market. Saved when you press Start farming.</p>
             </div>
             {% when AlertsSection::NoWebhook %}
