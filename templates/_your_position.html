@@ -1,7 +1,12 @@
 {% if let Some(row) = row %}
 <section class="panel" id="position-panel" data-farmed="{{ farmed_tokens }}"{% if let Some(d) = discord %} data-copy-discord="{{ d }}"{% endif %}>
   <div class="panel-head">
-    <h2>You're farming this</h2>
+    <h2>You're farming this
+      {% let alerts_title = row.alerts_title() %}
+      <button type="button" class="market-alerts{% if row.alerts_on() %} on{% endif %}" id="pos-{{ row.condition_id }}-alerts" title="{{ alerts_title }}" aria-label="{{ alerts_title }}" hx-get="/markets/group/{{ row.condition_id }}/alerts" hx-target="#pf-drawer">
+        <svg class="i sm" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-bell"/>{% if row.alerts_on() %}<circle cx="20" cy="5" r="4"/>{% endif %}</svg>
+      </button>
+    </h2>
     {% match scoring %}{% when Some(true) %}<span class="pill ok">Scoring</span>{% when Some(false) %}<span class="pill warn">Not scoring</span>{% when None %}{% endmatch %}
   </div>
   <div class="panel-body kv">

@@ -6,8 +6,8 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use axum::{
-    extract::State,
-    http::{HeaderMap, StatusCode},
+    extract::{Path, State},
+    http::{HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Redirect, Response},
     Form,
 };
@@ -72,6 +72,61 @@ pub struct WebhookForm {
 #[derive(Deserialize)]
 pub struct CsrfForm {
     csrf: String,
+}
+
+/// The four checkboxes and session token for one market.
+#[derive(Deserialize)]
+pub struct MarketAlertsForm {
+    csrf: String,
+    #[serde(default)]
+    fills: bool,
+    #[serde(default)]
+    pauses: bool,
+    #[serde(default)]
+    orders: bool,
+    #[serde(default)]
+    errors: bool,
+}
+
+#[derive(askama::Template)]
+#[template(path = "_notify_drawer.html")]
+struct MarketAlertsDrawer {
+    cid: String,
+    label: Option<String>,
+    csrf_token: String,
+    t: MarketToggles,
+    has_webhook: bool,
+    error: Option<String>,
+}
+
+impl MarketAlertsDrawer {
+    async fn load(state: &WebState, session: &Session, cid: String) -> Option<Self> {
+        let label = state
+            .engine
+            .read()
+            .await
+            .configs
+            .iter()
+            .find(|c| c.condition_id.eq_ignore_ascii_case(&cid))
+            .map(|c| c.label.clone());
+        let settings = state.notify.settings();
+        let saved = settings.markets.get(&cid).copied();
+        if label.is_none() && saved.is_none() {
+            return None;
+        }
+        Some(Self {
+            cid,
+            label,
+            csrf_token: csrf_token(session).await,
+            t: saved.unwrap_or_default(),
+            has_webhook: settings.webhook.is_some(),
+            error: state.notify.unreadable(),
+        })
+    }
+
+    fn render(&self) -> Response {
+        render_tpl(self).into_response()
+    }
 }
 
 /// The panel for the Settings page and for every htmx answer.
@@ -216,6 +271,70 @@ fn test_outcome(result: Result<PostResult, TestRefused>) -> Result<String, Strin
     }
 }
 
+/// Open the Discord alerts drawer for a farmed or previously saved market.
+pub async fn market_alerts(
+    State(state): State<WebState>,
+    session: Session,
+    headers: HeaderMap,
+    Path(cid): Path<String>,
+) -> Response {
+    if !is_htmx(&headers) {
+        return Redirect::to("/markets").into_response();
+    }
+    match MarketAlertsDrawer::load(&state, &session, cid.to_lowercase()).await {
+        Some(drawer) => drawer.render(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// Save only this market's Discord alerts, without changing whole-bot settings.
+pub async fn save_market_alerts(
+    State(state): State<WebState>,
+    session: Session,
+    headers: HeaderMap,
+    Path(cid): Path<String>,
+    Form(form): Form<MarketAlertsForm>,
+) -> Response {
+    if !is_htmx(&headers) {
+        return Redirect::to("/markets").into_response();
+    }
+    let Some(mut drawer) = MarketAlertsDrawer::load(&state, &session, cid.to_lowercase()).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !verify_csrf(&session, &form.csrf).await {
+        drawer.error = Some("Invalid session — reload the page.".into());
+        return drawer.render();
+    }
+    if !drawer.has_webhook {
+        return drawer.render();
+    }
+
+    let t = MarketToggles { fills: form.fills, pauses: form.pauses, orders: form.orders, errors: form.errors };
+    let farmed = drawer.label.is_some();
+    let id = drawer.cid.clone();
+    let saved = state
+        .notify
+        .update(move |s| s.webhook.is_some() && (farmed || s.markets.contains_key(&id)) && s.put_market(&id, t));
+    match saved.await {
+        Ok(true) => {}
+        Ok(false) => {
+            // A stale drawer may have lost its webhook or its saved-only market while waiting to write.
+            let Some(current) = MarketAlertsDrawer::load(&state, &session, drawer.cid).await else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            if !current.has_webhook {
+                return current.render();
+            }
+        }
+        Err(error) => {
+            drawer.t = t;
+            drawer.error = Some(error);
+            return drawer.render();
+        }
+    }
+    ([("HX-Trigger", HeaderValue::from_static(r#"{"pf-saved":"Discord alerts saved"}"#))], "").into_response()
+}
+
 /// POST /setup/notify: the global and per-market toggles, all at once. An
 /// unchecked box isn't sent, so each table row `i` carries a hidden `m:<i>`
 /// with its condition id; its boxes are `fills:<i>` and so on, keeping a form
@@ -295,11 +414,7 @@ impl Toggles {
             if !farmed.contains(id) && !settings.markets.contains_key(id) {
                 continue;
             }
-            if *t == MarketToggles::default() {
-                settings.markets.remove(id);
-            } else {
-                settings.set_market(id, *t);
-            }
+            settings.put_market(id, *t);
         }
     }
 }
