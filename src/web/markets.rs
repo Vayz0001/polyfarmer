@@ -30,6 +30,7 @@ use crate::engine::executor::Executor;
 use crate::engine::placer::{Fate, OrderApi};
 use crate::engine::ws_manager::AppState;
 use crate::engine::{pairing, zone_data};
+use crate::notify::{MarketToggles, Notifications, NotifySettings};
 use crate::rewards::gamma_resolve::{self, MarketRef};
 use crate::rewards::{market_data, market_flow, markets_browse};
 use crate::types::{EnginePhase, MarketConfig, OrderStatus, WsCommand};
@@ -426,6 +427,8 @@ struct MarketViewTemplate {
     zone_on: bool,
     zone_revision: u64,
     zone_both: bool,
+    /// Start farming's Discord alerts section.
+    alerts: AlertsSection,
     ladder: market_data::Ladder,
     default_size: String,
     /// The safeguards the form starts with (Settings → Defaults for new markets).
@@ -463,6 +466,101 @@ struct PasteView {
     bid_cents: String,
     bid_warning: Option<String>,
     zone_checked: bool,
+}
+
+/// Start farming's Discord alerts section.
+#[derive(Debug, PartialEq)]
+enum AlertsSection {
+    /// No webhook saved: a link to set one up, and no alert fields.
+    NoWebhook,
+    /// notify.json can't be read: why, and no alert fields.
+    Unreadable(String),
+    Boxes(AlertBoxes),
+}
+
+#[derive(Debug, PartialEq)]
+struct AlertBoxes {
+    /// The market's saved alerts, sent back as `alerts_shown`; all off
+    /// without an entry.
+    shown: MarketToggles,
+    /// The boxes ticked when the page opens.
+    ticked: MarketToggles,
+}
+
+impl AlertsSection {
+    /// The folded section's summary: the alerts ticked, or "off".
+    fn summary(&self) -> String {
+        match self {
+            Self::Boxes(b) => alerts_summary(b.ticked),
+            Self::NoWebhook | Self::Unreadable(_) => "off".into(),
+        }
+    }
+}
+
+impl AlertBoxes {
+    fn shown_value(&self) -> String {
+        alerts_value(self.shown)
+    }
+}
+
+/// The alerts section of market `cid`'s Start form. A market with legs shows
+/// its saved alerts; only one with none yet starts from `default`.
+fn alerts_section(notify: &Notifications, cid: &str, farming: bool, default: MarketToggles) -> AlertsSection {
+    if let Some(e) = notify.unreadable() {
+        return AlertsSection::Unreadable(e);
+    }
+    let settings = notify.settings();
+    if settings.webhook.is_none() {
+        return AlertsSection::NoWebhook;
+    }
+    let shown = saved_alerts(&settings, cid);
+    AlertsSection::Boxes(AlertBoxes { shown, ticked: if farming { shown } else { default } })
+}
+
+/// Market `cid`'s saved alerts: no entry means all off.
+fn saved_alerts(settings: &NotifySettings, cid: &str) -> MarketToggles {
+    settings.markets.get(&cid.to_lowercase()).copied().unwrap_or_default()
+}
+
+/// Each alert type: its name in `alerts_shown`, its word in the summary, and
+/// whether `t` has it on.
+fn alert_types(t: MarketToggles) -> [(&'static str, &'static str, bool); 4] {
+    [
+        ("fills", "Fills", t.fills),
+        ("pauses", "Pauses", t.pauses),
+        ("orders", "Orders", t.orders),
+        ("errors", "Errors", t.errors),
+    ]
+}
+
+/// "Fills, Errors", or "off".
+fn alerts_summary(t: MarketToggles) -> String {
+    let on: Vec<&str> = alert_types(t).into_iter().filter(|a| a.2).map(|a| a.1).collect();
+    if on.is_empty() {
+        "off".into()
+    } else {
+        on.join(", ")
+    }
+}
+
+/// `t` as `alerts_shown` carries it: "fills,errors", "" for all off.
+fn alerts_value(t: MarketToggles) -> String {
+    alert_types(t).into_iter().filter(|a| a.2).map(|a| a.0).collect::<Vec<_>>().join(",")
+}
+
+/// Reads [`alerts_value`] back.
+fn parse_alerts(value: &str) -> Result<MarketToggles, String> {
+    let mut t = MarketToggles::default();
+    for name in value.split(',').filter(|n| !n.is_empty()) {
+        match name {
+            "fills" => t.fills = true,
+            "pauses" => t.pauses = true,
+            "orders" => t.orders = true,
+            "errors" => t.errors = true,
+            _ => return Err("the form's alerts couldn't be read. Reload the market page".into()),
+        }
+    }
+    Ok(t)
 }
 
 #[derive(Template)]
@@ -597,6 +695,8 @@ async fn view_template(state: &WebState, session: &Session, mr: &MarketRef, inpu
         let s = state.engine.read().await;
         (market_view_zone(&s, mr, side, sides_both), state.zone_revision.load(Relaxed))
     };
+    // Before a paste replaces the defaults: pasted text carries no alerts.
+    let alerts = alerts_section(&state.notify, &mr.condition_id, farming, defaults.alerts);
     // A paste's values replace the owner's defaults; Start validates them again.
     let defaults = fill.as_ref().map_or(defaults, |f| f.form.clone());
     let paste = fill.map(|mut f| PasteView {
@@ -655,6 +755,7 @@ async fn view_template(state: &WebState, session: &Session, mr: &MarketRef, inpu
         zone_on,
         zone_revision,
         zone_both,
+        alerts,
         sides,
         selected_idx: side,
         ladder,
@@ -1453,6 +1554,28 @@ pub struct StartFarmingForm {
     zone_revision: Option<u64>,
     #[serde(default)]
     zone_on: bool,
+    /// The market's saved alerts as the form showed them ([`alerts_value`]);
+    /// absent, with the boxes, when no webhook is set.
+    alerts_shown: Option<String>,
+    #[serde(default)]
+    alert_fills: bool,
+    #[serde(default)]
+    alert_pauses: bool,
+    #[serde(default)]
+    alert_orders: bool,
+    #[serde(default)]
+    alert_errors: bool,
+}
+
+impl StartFarmingForm {
+    fn ticked_alerts(&self) -> MarketToggles {
+        MarketToggles {
+            fills: self.alert_fills,
+            pauses: self.alert_pauses,
+            orders: self.alert_orders,
+            errors: self.alert_errors,
+        }
+    }
 }
 
 #[derive(Template)]
@@ -1656,12 +1779,25 @@ pub async fn start_farming(
         Err(e) => return render_start_error(&e),
     };
 
-    let choice = zone_choice(form.zone_shown, form.zone_on, form.zone_revision);
-    let (newly_subscribed, zone) = match save_start(&state.engine, &new_configs, choice, &state.zone_revision).await {
+    let zone = zone_choice(form.zone_shown, form.zone_on, form.zone_revision);
+    let alerts = alerts_choice(form.alerts_shown.as_deref(), form.ticked_alerts());
+    commit_start(&state, &new_configs, zone, alerts).await
+}
+
+/// Save a Start's legs and subscribe to their books, then its zone switch
+/// and Discord alerts: those two only warn when they fail, as the farm has
+/// already started.
+async fn commit_start(
+    state: &WebState,
+    new_configs: &[MarketConfig],
+    zone: ZoneChoice,
+    alerts: AlertsChoice,
+) -> Response {
+    let (newly_subscribed, zone) = match save_start(&state.engine, new_configs, zone, &state.zone_revision).await {
         Ok(saved) => saved,
         Err(e) => return render_start_error(&e),
     };
-    let zone = notify_zone_save(&state, zone);
+    let zone = notify_zone_save(state, zone);
 
     if !newly_subscribed.is_empty() {
         if let Some((_, ws_cmd_tx)) = state.engine_handle.get().await {
@@ -1670,12 +1806,21 @@ pub async fn start_farming(
         // Engine not running yet: ws_manager derives its subscriptions from
         // AppState.configs on its first connect.
     }
-    start_saved_response(zone)
+    match save_alerts(&state.notify, &new_configs[0].condition_id, alerts).await {
+        Ok(()) => start_saved_response(zone),
+        Err(e) => {
+            let alerts = format!(
+                "Farm started, but its Discord alerts weren't saved: {}. Set them on the farm's alerts button.",
+                e.trim_end_matches('.')
+            );
+            render(&StartSavedWarning { zone: zone.err(), alerts: Some(alerts) }).into_response()
+        }
+    }
 }
 
 fn start_saved_response(zone: Result<bool, String>) -> Response {
     if let Err(e) = zone {
-        return render(&StartSavedWarning { error: &e }).into_response();
+        return render(&StartSavedWarning { zone: Some(e), alerts: None }).into_response();
     }
 
     let mut resp = Html(String::new()).into_response();
@@ -1685,11 +1830,39 @@ fn start_saved_response(zone: Result<bool, String>) -> Response {
 
 #[derive(Template)]
 #[template(
-    source = r#"<div class="alert err">{{ error }} To retry the switch, use Edit in Farms.</div><a class="btn primary block" href="/markets">Go to Farms</a>"#,
+    source = r#"{% if let Some(e) = zone %}<div class="alert err">{{ e }} To retry the switch, use Edit in Farms.</div>{% endif %}{% if let Some(a) = alerts %}<div class="alert warn">{{ a }}</div>{% endif %}<a class="btn primary block" href="/markets">Go to Farms</a>"#,
     ext = "html"
 )]
-struct StartSavedWarning<'a> {
-    error: &'a str,
+struct StartSavedWarning {
+    zone: Option<String>,
+    alerts: Option<String>,
+}
+
+/// The alerts a Start saves, if any; an error when it can't tell.
+type AlertsChoice = Result<Option<MarketToggles>, String>;
+
+/// The ticked alerts, when they differ from the saved ones the form showed
+/// (`shown`, see [`alerts_value`]). Nothing when they don't, or when the form
+/// had no alert boxes (no webhook).
+fn alerts_choice(shown: Option<&str>, ticked: MarketToggles) -> AlertsChoice {
+    let Some(shown) = shown else { return Ok(None) };
+    Ok((parse_alerts(shown)? != ticked).then_some(ticked))
+}
+
+/// Save a started market's alerts to notify.json, by its lowercase id; all
+/// off removes its entry. `cid` is the market Start loaded, not the browser's.
+async fn save_alerts(notify: &Notifications, cid: &str, choice: AlertsChoice) -> Result<(), String> {
+    let Some(t) = choice? else { return Ok(()) };
+    let id = cid.to_lowercase();
+    let saved = notify.update(move |s| {
+        if t == MarketToggles::default() {
+            s.markets.remove(&id).is_some()
+        } else {
+            s.set_market(&id, t);
+            true
+        }
+    });
+    saved.await.map(|_| ())
 }
 
 type ZoneSave = Result<Option<Arc<Notify>>, String>;
@@ -2612,7 +2785,7 @@ pub async fn remove_market(
     // Set once at boot and never cleared, so one read serves the whole remove.
     let (handle, alerter) = (state.engine_handle.get().await, state.engine_handle.alerter().await);
     let api = handle.as_ref().zip(alerter.as_deref()).map(|((executor, _), alerter)| (executor.as_ref(), alerter));
-    let (unsubscribe, flash) = match remove_leg(&state.engine, api, &id, &state.zone_revision).await {
+    let (unsubscribe, flash) = match remove_leg(&state.engine, api, &id, &state.zone_revision, &state.notify).await {
         Removal::Missing => return reply(&state, &session, &form, None).await,
         Removal::Kept(flash) => return reply(&state, &session, &form, Some(flash)).await,
         Removal::Removed { unsubscribe } => (unsubscribe, None),
@@ -2661,7 +2834,8 @@ enum Removal {
     Missing,
     /// Removed. `unsubscribe` lists its tokens that no other leg farms.
     Removed { unsubscribe: Vec<String> },
-    /// The leg is gone, but forgetting its reward-zone switch failed.
+    /// The leg is gone, but forgetting its reward-zone switch or Discord
+    /// alerts failed.
     RemovedWithWarning { unsubscribe: Vec<String>, flash: String },
     /// Kept; the flash says why.
     Kept(String),
@@ -2675,6 +2849,7 @@ async fn remove_leg<A: OrderApi>(
     api: Option<(&A, &Alerter)>,
     id: &str,
     revision: &AtomicU64,
+    notify: &Notifications,
 ) -> Removal {
     // 1. Pause in memory and take the leg's order, if any.
     let order_id = {
@@ -2751,12 +2926,19 @@ async fn remove_leg<A: OrderApi>(
         if zones != s.zone_fallback.len() {
             revision.fetch_add(1, Relaxed);
         }
+        let market = leg.as_ref().map(|(_, market)| market.clone());
         let fill = match (order_id.as_deref().filter(|_| filled), &removal, leg) {
             (Some(order_id), Removal::Removed { .. } | Removal::RemovedWithWarning { .. }, Some((label, market))) => {
                 crate::engine::placer::removed_leg_fill(&mut s, &label, &market, order_id)
             }
             (Some(order_id), ..) => crate::engine::placer::stop_for_fill(&mut s, id, order_id),
             (None, ..) => None,
+        };
+        // Under the lock: a Start farming the market again can't save its
+        // alerts until this is done.
+        let removal = match market {
+            Some(market) => forget_alerts(&s, notify, &market, removal).await,
+            None => removal,
         };
         (removal, fill)
     };
@@ -2819,6 +3001,26 @@ fn finish_remove(s: &mut AppState, id: &str, order_id: Option<&str>) -> Removal 
         return Removal::RemovedWithWarning { unsubscribe, flash };
     }
     Removal::Removed { unsubscribe }
+}
+
+/// Once a remove took the last leg on market `cid`, delete its Discord alerts
+/// from notify.json, as its zone switch is forgotten. A failure only adds to
+/// the flash.
+async fn forget_alerts(s: &AppState, notify: &Notifications, cid: &str, removal: Removal) -> Removal {
+    let removed = matches!(removal, Removal::Removed { .. } | Removal::RemovedWithWarning { .. });
+    if !removed || s.configs.iter().any(|c| c.condition_id.eq_ignore_ascii_case(cid)) {
+        return removal;
+    }
+    let key = cid.to_lowercase();
+    let Err(e) = notify.update(move |n| n.markets.remove(&key).is_some()).await else { return removal };
+    let warning = format!("Leg removed, but forgetting its Discord alerts in notify.json failed: {e}");
+    match removal {
+        Removal::Removed { unsubscribe } => Removal::RemovedWithWarning { unsubscribe, flash: warning },
+        Removal::RemovedWithWarning { unsubscribe, flash } => {
+            Removal::RemovedWithWarning { unsubscribe, flash: format!("{flash} {warning}") }
+        }
+        other => other,
+    }
 }
 
 /// Keeps leg `id` (already paused in memory), saved, when it is the last leg
@@ -3111,7 +3313,9 @@ mod tests {
     }
 
     async fn remove_leg<A: OrderApi>(engine: &RwLock<AppState>, api: Option<(&A, &Alerter)>, id: &str) -> Removal {
-        super::remove_leg(engine, api, id, &AtomicU64::new(0)).await
+        // A folder that doesn't exist: no alerts saved, and none to forget.
+        let notify = Notifications::load(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()), None);
+        super::remove_leg(engine, api, id, &AtomicU64::new(0), &notify).await
     }
 
     async fn add_legs(engine: &RwLock<AppState>, configs: &[MarketConfig]) -> Result<Vec<String>, String> {
@@ -3568,6 +3772,7 @@ mod tests {
             zone_on: false,
             zone_both: false,
             zone_revision: 0,
+            alerts: AlertsSection::NoWebhook,
             ladder: empty_ladder(dec!(0.9)),
             default_size: "100".into(),
             d: super::super::defaults::FormDefaults::default(),
@@ -5558,6 +5763,308 @@ mod tests {
         async fn a_leg_with_an_auto_pause_limit_too_large_to_show_opens_with_it_empty() {
             let html = drawer(MarketConfig { max_volatility: Some(big(27)), ..leg("a", dec!(0.001)) }).await;
             assert_eq!((value(&html, "e-dist").as_str(), value(&html, "e-vol").as_str()), ("2.3", ""));
+        }
+    }
+
+    /// Discord alerts: Start farming's section, saving it after Start, and
+    /// forgetting it with the market's last leg.
+    mod alerts {
+        use std::path::Path;
+        use std::sync::Arc;
+
+        use axum::extract::FromRequest;
+        use rust_decimal_macros::dec;
+        use tower_sessions::Session;
+
+        use super::super::{
+            alerts_choice, alerts_section, alerts_summary, alerts_value, commit_start, parse_alerts, pasted_choice,
+            remove_leg, setup_paste, view_template, AlertBoxes, AlertsSection, Removal, StartFarmingForm, ViewChoice,
+            ViewInputs,
+        };
+        use super::{two_outcome_market, PASTED_BOTH};
+        use crate::creds::CredentialStore;
+        use crate::engine::alerts::Alerter;
+        use crate::engine::test_support::{env, leg, Env, Fake};
+        use crate::notify::{MarketToggles, Notifications, NotifySettings};
+        use crate::types::MarketConfig;
+        use crate::web::defaults::FormDefaults;
+        use crate::web::WebState;
+
+        const WEBHOOK: &str = "https://discord.com/api/webhooks/123456789/stub";
+        const OFF: MarketToggles = MarketToggles { fills: false, pauses: false, orders: false, errors: false };
+        const FILLS: MarketToggles = MarketToggles { fills: true, ..OFF };
+        const ERRORS: MarketToggles = MarketToggles { errors: true, ..OFF };
+
+        /// The fixture market's condition id (lowercase).
+        fn cid() -> String {
+            two_outcome_market().condition_id
+        }
+
+        /// Writes notify.json in `dir`: a webhook if `webhook`, and `entries`.
+        fn write_notify(dir: &Path, webhook: bool, entries: &[(&str, MarketToggles)]) {
+            let mut s = NotifySettings { webhook: webhook.then(|| WEBHOOK.parse().unwrap()), ..Default::default() };
+            for (id, t) in entries {
+                s.set_market(id, *t);
+            }
+            s.save(dir).unwrap();
+        }
+
+        /// What `dir`'s notify.json holds.
+        fn saved(dir: &Path) -> NotifySettings {
+            NotifySettings::load(dir).unwrap()
+        }
+
+        /// A web state over `e` that can't send, its notify.json first set
+        /// up by `setup`.
+        fn web(e: &Env, setup: impl FnOnce(&Path)) -> WebState {
+            let store = CredentialStore::open(e.dir.join("data")).unwrap();
+            setup(store.dir());
+            WebState::new(Arc::new(store), Arc::clone(&e.state))
+        }
+
+        /// A leg on the fixture market, its id in upper case as a hand-edited
+        /// file may have it.
+        fn market_leg(id: &str) -> MarketConfig {
+            MarketConfig { condition_id: format!("0x{}", "AB".repeat(32)), ..leg(id, dec!(0.01)) }
+        }
+
+        /// The fixture market's page: `legs` farmed, notify.json set up by
+        /// `setup`, `default` the saved default alerts, `paste` pasted.
+        async fn page(
+            legs: Vec<MarketConfig>,
+            setup: impl FnOnce(&Path),
+            default: MarketToggles,
+            paste: Option<&str>,
+        ) -> String {
+            let e = env(legs);
+            let state = web(&e, setup);
+            let session = Session::new(None, Arc::new(state.sessions.clone()), None);
+            let mr = two_outcome_market();
+            let defaults = FormDefaults { alerts: default, ..FormDefaults::default() };
+            let fill = paste.map(|text| {
+                setup_paste::prefill(&setup_paste::parse(text).unwrap(), &mr, &defaults, chrono::Utc::now())
+            });
+            let choice = pasted_choice(ViewChoice { slug: "q".into(), side: 0, both: false }, fill.as_ref());
+            let inputs = ViewInputs { choice, defaults, book: None, mid: dec!(0.5), fill };
+            askama::Template::render(&view_template(&state, &session, &mr, inputs).await).unwrap()
+        }
+
+        /// The `<input>` tag named `name`, or "" when there is none.
+        fn input<'a>(html: &'a str, name: &str) -> &'a str {
+            let Some(at) = html.find(&format!("name=\"{name}\"")) else { return "" };
+            let start = html[..at].rfind('<').unwrap();
+            &html[start..at + html[at..].find('>').unwrap()]
+        }
+
+        #[test]
+        fn shown_alerts_read_back_and_summarise() {
+            for bits in 0..16u8 {
+                let t = MarketToggles {
+                    fills: bits & 1 != 0,
+                    pauses: bits & 2 != 0,
+                    orders: bits & 4 != 0,
+                    errors: bits & 8 != 0,
+                };
+                assert_eq!(parse_alerts(&alerts_value(t)), Ok(t), "{t:?}");
+            }
+            assert_eq!(alerts_value(OFF), "");
+            assert_eq!(alerts_value(MarketToggles { errors: true, ..FILLS }), "fills,errors");
+            assert_eq!(alerts_summary(OFF), "off");
+            assert_eq!(alerts_summary(MarketToggles { errors: true, ..FILLS }), "Fills, Errors");
+            assert!(parse_alerts("fills,trades").is_err());
+        }
+
+        /// Like the zone switch, only a change from what the form showed is
+        /// saved: an untouched section writes nothing.
+        #[test]
+        fn alerts_choice_saves_only_a_change_from_what_was_shown() {
+            assert_eq!(alerts_choice(None, FILLS), Ok(None), "no boxes on the form (no webhook)");
+            assert_eq!(alerts_choice(Some(""), OFF), Ok(None));
+            assert_eq!(alerts_choice(Some("fills"), FILLS), Ok(None));
+            assert_eq!(alerts_choice(Some(""), FILLS), Ok(Some(FILLS)));
+            assert_eq!(alerts_choice(Some("fills"), ERRORS), Ok(Some(ERRORS)));
+            assert_eq!(alerts_choice(Some("fills"), OFF), Ok(Some(OFF)), "turned off is a change");
+            assert!(alerts_choice(Some("bogus"), FILLS).is_err());
+        }
+
+        #[tokio::test]
+        async fn the_section_shows_saved_alerts_and_the_default_only_for_a_market_with_no_legs() {
+            let e = env(vec![]);
+            let dir = e.dir.join("n");
+            std::fs::create_dir_all(&dir).unwrap();
+            let section =
+                |farming: bool| alerts_section(&Notifications::load(dir.clone(), None), &cid(), farming, FILLS);
+            let boxes = |shown, ticked| AlertsSection::Boxes(AlertBoxes { shown, ticked });
+
+            write_notify(&dir, true, &[]);
+            assert_eq!(section(false), boxes(OFF, FILLS), "a new market starts from the default");
+            assert_eq!(section(true), boxes(OFF, OFF), "an already farmed market with no entry is all off");
+
+            write_notify(&dir, true, &[(&cid().to_uppercase(), ERRORS)]);
+            assert_eq!(section(true), boxes(ERRORS, ERRORS));
+            assert_eq!(section(false), boxes(ERRORS, FILLS), "shown is still the saved entry");
+
+            write_notify(&dir, false, &[(&cid(), ERRORS)]);
+            assert_eq!(section(false), AlertsSection::NoWebhook);
+
+            std::fs::remove_file(dir.join("notify.json")).unwrap();
+            std::fs::create_dir(dir.join("notify.json")).unwrap();
+            assert!(matches!(section(false), AlertsSection::Unreadable(m) if m.contains("notify.json")));
+        }
+
+        #[tokio::test]
+        async fn a_new_market_opens_with_the_default_alerts_ticked_and_folded() {
+            let html =
+                page(vec![], |d| write_notify(d, true, &[]), MarketToggles { errors: true, ..FILLS }, None).await;
+            assert!(html.contains("Discord alerts · Fills, Errors"), "{html}");
+            assert!(input(&html, "alert_fills").contains("checked"), "{html}");
+            assert!(input(&html, "alert_errors").contains("checked"), "{html}");
+            assert!(!input(&html, "alert_pauses").contains("checked"), "{html}");
+            assert!(input(&html, "alerts_shown").contains(r#"value="""#), "the saved value, not the default: {html}");
+            let head = html.split_once(r#" id="alerts-section""#).unwrap().0;
+            assert!(head.ends_with(r#"<details class="adv""#), "folded: {head}");
+        }
+
+        #[tokio::test]
+        async fn an_already_farmed_market_with_no_entry_opens_all_off() {
+            let html = page(vec![market_leg("a")], |d| write_notify(d, true, &[]), FILLS, None).await;
+            assert!(html.contains("Discord alerts · off"), "{html}");
+            for name in ["alert_fills", "alert_pauses", "alert_orders", "alert_errors"] {
+                let tag = input(&html, name);
+                assert!(!tag.is_empty() && !tag.contains("checked"), "{name}: {html}");
+            }
+        }
+
+        #[tokio::test]
+        async fn without_a_webhook_the_section_links_to_setup_and_sends_no_alert_fields() {
+            let html = page(vec![], |d| write_notify(d, false, &[]), FILLS, None).await;
+            assert!(html.contains("Set up Discord first:"), "{html}");
+            assert!(html.contains(r#"href="/setup#notify-panel""#), "{html}");
+            assert!(html.contains("Discord alerts · off"), "{html}");
+            assert!(!html.contains("name=\"alert_") && !html.contains("name=\"alerts_shown\""), "{html}");
+        }
+
+        /// What Start reads from the form: without the alert fields (no
+        /// webhook), nothing to save.
+        #[tokio::test]
+        async fn a_start_form_without_alert_fields_saves_no_alerts() {
+            let form = |body: &'static str| async move {
+                let req = axum::http::Request::post("/markets/start")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(axum::body::Body::from(body))
+                    .unwrap();
+                axum::Form::<StartFarmingForm>::from_request(req, &()).await.unwrap().0
+            };
+            let f = form("csrf=t&slug=q&price_cents=40&order_size=100").await;
+            assert_eq!(alerts_choice(f.alerts_shown.as_deref(), f.ticked_alerts()), Ok(None));
+            let f = form("csrf=t&slug=q&price_cents=40&order_size=100&alerts_shown=&alert_fills=true").await;
+            assert_eq!(alerts_choice(f.alerts_shown.as_deref(), f.ticked_alerts()), Ok(Some(FILLS)));
+        }
+
+        /// A paste fills the order but carries no alerts: the section keeps
+        /// the saved or default values.
+        #[tokio::test]
+        async fn a_pasted_setup_leaves_the_alerts_at_saved_or_default_values() {
+            let html = page(vec![], |d| write_notify(d, true, &[]), ERRORS, Some(PASTED_BOTH)).await;
+            assert!(html.contains("paste-note"), "the paste applied: {html}");
+            assert!(input(&html, "alert_errors").contains("checked"), "{html}");
+            assert!(!input(&html, "alert_fills").contains("checked"), "{html}");
+
+            let saved_fills = |d: &Path| write_notify(d, true, &[(&cid(), FILLS)]);
+            let html = page(vec![market_leg("a")], saved_fills, ERRORS, Some(PASTED_BOTH)).await;
+            assert!(input(&html, "alert_fills").contains("checked"), "{html}");
+            assert!(!input(&html, "alert_errors").contains("checked"), "{html}");
+        }
+
+        /// Whether `resp` sends the page to Farms, and its body.
+        async fn outcome(resp: axum::response::Response) -> (bool, String) {
+            let redirect = resp.headers().contains_key("HX-Redirect");
+            let bytes = axum::body::to_bytes(resp.into_body(), 8192).await.unwrap();
+            (redirect, String::from_utf8(bytes.to_vec()).unwrap())
+        }
+
+        #[tokio::test]
+        async fn start_saves_changed_alerts_after_the_legs() {
+            let e = env(vec![]);
+            let state = web(&e, |d| write_notify(d, true, &[]));
+            let (redirect, html) = outcome(commit_start(&state, &[market_leg("a")], None, Ok(Some(FILLS))).await).await;
+            assert!(redirect, "{html}");
+            assert_eq!(e.state.read().await.configs.len(), 1);
+            assert_eq!(saved(state.store.dir()).markets.get(&cid()), Some(&FILLS), "by its lowercase id");
+            assert_eq!(state.notify.settings().markets.get(&cid()), Some(&FILLS), "in effect at once");
+
+            // Turned all off on a later Start: the entry goes.
+            let (redirect, _) = outcome(commit_start(&state, &[market_leg("b")], None, Ok(Some(OFF))).await).await;
+            assert!(redirect);
+            assert!(saved(state.store.dir()).markets.is_empty());
+        }
+
+        #[tokio::test]
+        async fn start_with_unchanged_alerts_writes_nothing() {
+            let e = env(vec![]);
+            let state = web(&e, |_| ());
+            let (redirect, _) = outcome(commit_start(&state, &[market_leg("a")], None, Ok(None)).await).await;
+            assert!(redirect);
+            assert_eq!(e.state.read().await.configs.len(), 1);
+            assert!(!state.store.dir().join("notify.json").exists(), "no write");
+        }
+
+        /// The alerts are saved after the legs, and a failure there only
+        /// warns: the farm has started.
+        #[tokio::test]
+        async fn an_alerts_save_failure_still_starts_and_warns() {
+            let e = env(vec![]);
+            let state = web(&e, |d| std::fs::create_dir(d.join("notify.json")).unwrap());
+            let (redirect, html) = outcome(commit_start(&state, &[market_leg("a")], None, Ok(Some(FILLS))).await).await;
+            assert!(!redirect, "{html}");
+            assert_eq!(e.state.read().await.configs.len(), 1, "started");
+            assert!(html.contains("Farm started, but its Discord alerts weren&#39;t saved: "), "{html}");
+            assert!(html.contains("Set them on the farm&#39;s alerts button."), "{html}");
+            assert!(html.contains(r#"href="/markets""#) && !html.contains(r#"type="submit""#), "{html}");
+
+            let unread = Err("the form's alerts couldn't be read".to_string());
+            let (redirect, html) = outcome(commit_start(&state, &[market_leg("b")], None, unread).await).await;
+            assert!(!redirect && html.contains("Discord alerts weren&#39;t saved: the form"), "{html}");
+            assert_eq!(e.state.read().await.configs.len(), 2);
+        }
+
+        async fn remove(e: &Env, notify: &Notifications, id: &str) -> Removal {
+            let revision = std::sync::atomic::AtomicU64::new(0);
+            remove_leg(&e.state, None::<(&Fake, &Alerter)>, id, &revision, notify).await
+        }
+
+        #[tokio::test]
+        async fn removing_the_last_leg_forgets_its_alerts_and_one_of_two_keeps_them() {
+            let e = env(vec![market_leg("a"), market_leg("b")]);
+            let dir = e.dir.join("n");
+            std::fs::create_dir_all(&dir).unwrap();
+            write_notify(&dir, true, &[(&cid(), FILLS), ("0xother", ERRORS)]);
+            let notify = Notifications::load(dir.clone(), None);
+
+            let removed = remove(&e, &notify, "a").await;
+            assert!(matches!(removed, Removal::Removed { .. }), "{removed:?}");
+            assert_eq!(saved(&dir).markets.get(&cid()), Some(&FILLS), "leg b still farms it");
+
+            let removed = remove(&e, &notify, "b").await;
+            assert!(matches!(removed, Removal::Removed { .. }), "{removed:?}");
+            assert!(!saved(&dir).markets.contains_key(&cid()));
+            assert!(!notify.settings().markets.contains_key(&cid()));
+            assert_eq!(saved(&dir).markets.get("0xother"), Some(&ERRORS), "other markets keep theirs");
+        }
+
+        #[tokio::test]
+        async fn a_failure_to_forget_the_alerts_still_removes_the_leg_and_warns() {
+            let e = env(vec![market_leg("a")]);
+            let dir = e.dir.join("n");
+            std::fs::create_dir_all(dir.join("notify.json")).unwrap();
+            let notify = Notifications::load(dir, None);
+            match remove(&e, &notify, "a").await {
+                Removal::RemovedWithWarning { flash, .. } => {
+                    assert!(flash.contains("forgetting its Discord alerts in notify.json failed"), "{flash}")
+                }
+                other => panic!("{other:?}"),
+            }
+            assert!(e.state.read().await.configs.is_empty());
         }
     }
 }
