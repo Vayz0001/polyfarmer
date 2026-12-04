@@ -1,7 +1,7 @@
 use crate::notify::Notifications;
 use crate::storage::append_alert;
 use crate::sync_ext::LockExt;
-use crate::types::{Alert, AlertKind, AlertLevel};
+use crate::types::{Alert, AlertKind, AlertLevel, LegInfo, MarketConfig};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -35,6 +35,74 @@ pub struct Alerter {
 }
 
 type DedupKey = (AlertKind, Option<String>, String);
+
+/// A leg's alert context, captured before releasing the engine state lock.
+#[derive(Clone)]
+pub(crate) struct LegAlert {
+    pub label: String,
+    pub market: Option<String>,
+    outcome: Option<(String, String)>,
+}
+
+impl From<&MarketConfig> for LegAlert {
+    fn from(cfg: &MarketConfig) -> Self {
+        Self {
+            label: cfg.label.clone(),
+            market: Some(cfg.condition_id.clone()),
+            outcome: Some((cfg.token_label.clone(), cfg.slug())),
+        }
+    }
+}
+
+impl LegAlert {
+    /// Keep the legacy label and market for alerts with no remaining config.
+    pub fn unavailable(label: impl Into<String>, market: Option<String>) -> Self {
+        Self { label: label.into(), market, outcome: None }
+    }
+
+    pub fn find(configs: &[MarketConfig], id: &str, fallback_label: &str) -> Self {
+        configs.iter().find(|cfg| cfg.id == id).map_or_else(|| Self::unavailable(fallback_label, None), Self::from)
+    }
+
+    pub fn side(&self) -> &str {
+        self.outcome.as_ref().map_or("?", |(side, _)| side)
+    }
+
+    /// Emit the usual Activity shape while supplying separate embed parts.
+    pub fn headed(self, alerter: &Alerter, level: AlertLevel, kind: AlertKind, title: &str, detail: impl Into<String>) {
+        let detail = detail.into();
+        let message = format!("{title} · {}\n{detail}", self.label);
+        self.emit(alerter, level, kind, title, detail, message);
+    }
+
+    /// Emit an alert with an Activity message that uses a different shape.
+    pub fn emit(
+        self,
+        alerter: &Alerter,
+        level: AlertLevel,
+        kind: AlertKind,
+        title: &str,
+        detail: impl Into<String>,
+        message: impl Into<String>,
+    ) {
+        let mut alert = Alert::new(level, kind, self.market.as_deref(), message);
+        alert.leg = self.outcome.map(|(side, slug)| LegInfo {
+            label: self.label,
+            side,
+            slug,
+            title: title.into(),
+            detail: detail.into(),
+        });
+        alerter.send(alert);
+    }
+
+    /// Report the common persistence failure without changing the Activity wording.
+    pub fn unsaved_pause(self, alerter: &Alerter, error: &eyre::Report) {
+        let detail = format!("{error}\nIt would resume after a restart.");
+        let message = format!("'{}' is paused but the pause could not be saved: {detail}", self.label);
+        self.emit(alerter, AlertLevel::Error, AlertKind::Paused, "Pause could not be saved", detail, message);
+    }
+}
 
 impl Alerter {
     pub fn new(path: &Path, tx: broadcast::Sender<Alert>) -> Self {
@@ -211,5 +279,87 @@ mod tests {
         assert_eq!(content.matches("Paused · A").count(), 1, "{content}");
         assert_eq!(content.matches("Order filled · A").count(), 1, "{content}");
         assert!(!content.contains("· B") && !content.contains("placed") && !content.contains("Hourly"), "{content}");
+    }
+
+    #[tokio::test]
+    async fn engine_fill_auto_pause_pause_and_cancel_carry_leg_info() {
+        use crate::engine::{
+            pairing::Decision,
+            placer,
+            quoter::{CancelReason, DeactivateReason, QuoteAction},
+            runner,
+            test_support::{env, leg, Fake, TOKEN},
+        };
+        use crate::types::OrderStatus;
+        use rust_decimal_macros::dec;
+        use std::sync::Arc;
+
+        let (alerter, mut rx, _dir) = alerter();
+        let alerter = Arc::new(alerter);
+        let mut configs = ["fill", "auto", "manual", "cancel"].map(|id| leg(id, dec!(0.01)));
+        configs[1].paused = true; // The volatility decision has already paused this leg.
+        configs[2].paused = true;
+        configs[3].token_label = "No".into();
+        let e = env(configs.into());
+        e.state
+            .write()
+            .await
+            .order_status
+            .insert("cancel".into(), OrderStatus::Live { order_id: "o2".into(), price: dec!(0.20) });
+        placer::pause_for_fill(&e.state, &alerter, "fill", "o1").await;
+        let decisions = [
+            ("auto", QuoteAction::Deactivate { order_id: None, reason: DeactivateReason::Volatility }),
+            ("manual", QuoteAction::Deactivate { order_id: None, reason: DeactivateReason::Paused }),
+            ("cancel", QuoteAction::Cancel { order_id: "o2".into(), reason: CancelReason::DepthDropped }),
+        ]
+        .into_iter()
+        .map(|(id, action)| Decision { config_id: id.into(), action, token_id: TOKEN.into(), tick_size: dec!(0.01) })
+        .collect();
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        runner::execute(decisions, &api, &e.state, &alerter, &Arc::new(tokio::sync::Notify::new())).await;
+
+        for (kind, label, side, title, detail) in [
+            (
+                AlertKind::Fill,
+                "leg fill",
+                "Yes",
+                "Order filled",
+                "BUY filled. The leg is paused: resume it when ready.",
+            ),
+            (
+                AlertKind::Paused,
+                "leg auto",
+                "Yes",
+                "Auto-paused",
+                "Best bid moved past your auto-pause limit — resume from Markets to restart from the current price",
+            ),
+            (AlertKind::Paused, "leg manual", "Yes", "Paused", "Order cancelled — resume from Markets"),
+            (
+                AlertKind::OrderCancelled,
+                "leg cancel",
+                "No",
+                "Order cancelled",
+                "$150 of No — depth ahead fell below your minimum",
+            ),
+        ] {
+            let alert = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+            assert_eq!((alert.kind, alert.market.as_deref()), (kind, Some("0xabc")));
+            let message = if kind == AlertKind::Fill {
+                format!("{title} · {label}: {detail}")
+            } else {
+                format!("{title} · {label}\n{detail}")
+            };
+            assert_eq!(alert.message, message);
+            assert_eq!(
+                alert.leg,
+                Some(LegInfo {
+                    label: label.into(),
+                    side: side.into(),
+                    slug: "x".into(),
+                    title: title.into(),
+                    detail: detail.into(),
+                })
+            );
+        }
     }
 }
