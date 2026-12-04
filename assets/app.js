@@ -1482,6 +1482,18 @@
     if (sel.value === "custom") { var n = $(".exp-custom input", f); if (n) n.focus(); }
   });
 
+  function initAlertsSummary() {
+    var alertBox = 'input[type="checkbox"][data-alert-label]';
+    document.addEventListener("change", function (e) {
+      if (!e.target.matches(alertBox)) return;
+      var summary = $("#alerts-summary");
+      if (!summary) return;
+      var labels = [];
+      document.querySelectorAll(alertBox + ":checked").forEach(function (box) { labels.push(box.dataset.alertLabel); });
+      summary.textContent = "Discord alerts · " + (labels.join(", ") || "off");
+    });
+  }
+
   // ── top-strip market box ────────────────────────────────────────────────
   // The server decides what the text opens (/markets/resolve); this only
   // previews it, with no request per keystroke. Mirrors read_pasted in
@@ -1782,6 +1794,7 @@
     mvInit();
     initStreams();
     syncExpiry();
+    initAlertsSummary();
     initPicker();
     initSearch();
     initPasteSetup();

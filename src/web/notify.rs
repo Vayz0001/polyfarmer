@@ -93,6 +93,7 @@ pub struct MarketAlertsForm {
 struct MarketAlertsDrawer {
     cid: String,
     label: Option<String>,
+    both_sides: bool,
     csrf_token: String,
     t: MarketToggles,
     has_webhook: bool,
@@ -101,14 +102,12 @@ struct MarketAlertsDrawer {
 
 impl MarketAlertsDrawer {
     async fn load(state: &WebState, session: &Session, cid: String) -> Option<Self> {
-        let label = state
-            .engine
-            .read()
-            .await
-            .configs
-            .iter()
-            .find(|c| c.condition_id.eq_ignore_ascii_case(&cid))
-            .map(|c| c.label.clone());
+        let (label, both_sides) = {
+            let s = state.engine.read().await;
+            let mut legs = s.configs.iter().filter(|c| c.condition_id.eq_ignore_ascii_case(&cid));
+            let label = legs.next().map(|c| c.label.clone());
+            (label, legs.count() == 1)
+        };
         let settings = state.notify.settings();
         let saved = settings.markets.get(&cid).copied();
         if label.is_none() && saved.is_none() {
@@ -117,6 +116,7 @@ impl MarketAlertsDrawer {
         Some(Self {
             cid,
             label,
+            both_sides,
             csrf_token: csrf_token(session).await,
             t: saved.unwrap_or_default(),
             has_webhook: settings.webhook.is_some(),

@@ -4235,6 +4235,96 @@ mod market_alerts_drawer {
     }
 
     #[tokio::test]
+    async fn polish_drawer_uses_the_settings_labels() {
+        let (app, pw, _) = app_with_alerts(&with_webhook());
+        let cookie = login(&app, &pw).await;
+        let drawer = body_string(htmx_request(&app, "GET", ALERTS, Some(&cookie)).await).await;
+        for label in ["Fills", "Pauses &amp; expiry", "Orders placed &amp; cancelled", "Errors &amp; rejections"] {
+            assert!(drawer.contains(&format!(" /> {label}</label>")), "missing drawer label: {label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn polish_drawer_explains_both_sides_only_for_two_legs() {
+        let (_, pw, engine, path, state) = app_state_with_leg(OrderStatus::Idle);
+        let dir = path.parent().unwrap().to_path_buf();
+        let mut settings = with_webhook();
+        settings.set_market("0xdead", MarketToggles { fills: true, ..MarketToggles::default() });
+        settings.save(&dir).unwrap();
+        let app = router(state.with_notifications(Notifications::load(dir, None)));
+        let cookie = login(&app, &pw).await;
+        let help = "Applies to both sides.";
+        for uri in [ALERTS, "/markets/group/0xdead/alerts"] {
+            let res = htmx_request(&app, "GET", uri, Some(&cookie)).await;
+            assert_eq!(res.status(), StatusCode::OK);
+            assert!(!body_string(res).await.contains(help), "{uri} has fewer than two legs");
+        }
+
+        {
+            let mut s = engine.write().await;
+            let mut leg = s.configs[0].clone();
+            leg.id = "mar_leg_no".into();
+            leg.condition_id = "0xABC".into();
+            leg.token_id = "456".into();
+            leg.token_label = "No".into();
+            leg.paused = true;
+            s.configs.push(leg);
+        }
+        let res = htmx_request(&app, "GET", ALERTS, Some(&cookie)).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(body_string(res).await.matches(help).count(), 1, "two legs share the alert settings");
+    }
+
+    #[tokio::test]
+    async fn polish_drawer_links_to_notification_settings() {
+        for settings in [with_webhook(), NotifySettings::default()] {
+            let (app, pw, _) = app_with_alerts(&settings);
+            let cookie = login(&app, &pw).await;
+            let drawer = body_string(htmx_request(&app, "GET", ALERTS, Some(&cookie)).await).await;
+            assert!(
+                drawer.contains(r#"Webhook and whole-bot alerts: <a href="/setup#notify-panel">Settings</a>"#),
+                "missing Settings footer"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn polish_bell_uses_the_active_class_only_when_alerts_are_enabled() {
+        let mut settings = with_webhook();
+        settings.set_market("0xabc", MarketToggles { fills: true, ..MarketToggles::default() });
+        let (_, pw, engine, path, state) = app_state_with_leg(OrderStatus::Idle);
+        let dir = path.parent().unwrap().to_path_buf();
+        settings.save(&dir).unwrap();
+        {
+            let mut s = engine.write().await;
+            let mut leg = s.configs[0].clone();
+            leg.id = "mar_leg_off".into();
+            leg.condition_id = "0xdef".into();
+            leg.token_id = "456".into();
+            s.configs.push(leg);
+        }
+        let app = router(state.with_notifications(Notifications::load(dir, None)));
+        let cookie = login(&app, &pw).await;
+
+        // Render without yielding to the background Gamma cache refresh.
+        tokio::task::unconstrained(async {
+            let (status, farms, _) = get_authed(&app, &cookie, "/markets/table").await;
+            assert_eq!(status, StatusCode::OK);
+            for (cid, classes) in [("0xabc", "market-alerts is-on"), ("0xdef", "market-alerts")] {
+                let uri = format!("/markets/view/position?cid={cid}");
+                let (status, position, _) = get_authed(&app, &cookie, &uri).await;
+                assert_eq!(status, StatusCode::OK);
+                for (html, prefix) in [(&farms, "mkt"), (&position, "pos")] {
+                    let id = format!(r#"id="{prefix}-{cid}-alerts""#);
+                    let button = html.split('<').find(|tag| tag.starts_with("button ") && tag.contains(&id)).unwrap();
+                    assert!(button.contains(&format!(r#"class="{classes}""#)), "{button}");
+                }
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn shows_saved_boxes_and_writes_only_the_chosen_market() {
         let mut settings = with_webhook();
         settings.global = GlobalToggles { connection: true, engine: true, daily_summary: true };

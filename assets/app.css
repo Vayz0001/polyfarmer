@@ -331,8 +331,9 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
 .mkt-title .ext:hover { color: var(--fg); }
 .market-alerts { display: inline-grid; place-items: center; flex: none; width: 19px; height: 22px; padding: 0; border: 0; border-radius: var(--r-sm); background: none; color: var(--muted); cursor: pointer; }
 .market-alerts:hover { background: var(--hover); }
-.market-alerts.on { color: var(--accent-2); }
-.market-alerts circle { fill: currentColor; stroke: var(--panel); stroke-width: 1.5; }
+.market-alerts.is-on { background: var(--accent-bg); color: var(--accent); }
+.market-alerts.is-on .i { stroke-width: 2.4; }
+.market-alerts circle { fill: currentColor; stroke: none; }
 .mkt-sub { color: var(--faint); font-size: 11.5px; margin-top: 2px; }
 .thumb { width: 26px; height: 26px; border-radius: 5px; object-fit: cover; flex: none; background: var(--panel-2); }
 .empty { padding: 40px 20px; text-align: center; color: var(--muted); }
@@ -474,6 +475,8 @@ body:has(#pf-drawer.open) .toasts { right: 436px; }
 .drawer-head h3 { font-size: 14px; font-weight: 600; line-height: 1.35; }
 .drawer-body { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 14px; }
 .drawer-foot { display: flex; gap: 8px; justify-content: space-between; padding: 12px 16px; border-top: 1px solid var(--line); }
+.notify-drawer-foot { flex-wrap: wrap; }
+.notify-drawer-foot .help { flex-basis: 100%; }
 
 /* tooltips (CSS-only, keyboard accessible) */
 .tip { position: relative; display: inline-grid; place-items: center; width: 14px; height: 14px; border-radius: 50%; border: 1px solid var(--line-2); color: var(--faint); font: 600 9px/1 var(--sans); cursor: help; vertical-align: middle; }
