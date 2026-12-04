@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -82,6 +82,14 @@ impl NotifySettings {
         self.markets.insert(condition_id.to_lowercase(), toggles);
     }
 
+    /// Keep only the alerts of markets `farmed` names (lowercase ids).
+    /// Returns whether any were forgotten.
+    pub fn keep_markets(&mut self, farmed: &HashSet<String>) -> bool {
+        let before = self.markets.len();
+        self.markets.retain(|id, _| farmed.contains(id));
+        self.markets.len() != before
+    }
+
     /// Set a market's alerts, omitting all-off entries. Returns whether the map changed.
     pub fn put_market(&mut self, condition_id: &str, toggles: MarketToggles) -> bool {
         let id = condition_id.to_lowercase();
@@ -127,6 +135,20 @@ mod tests {
         assert!(settings.webhook.is_none());
         assert!(settings.markets.is_empty());
         assert!(settings.daily_summary_sent.is_none());
+    }
+
+    #[test]
+    fn keep_markets_forgets_only_markets_not_farmed() {
+        let mut settings = NotifySettings::default();
+        let fills = MarketToggles { fills: true, ..MarketToggles::default() };
+        settings.set_market("0xAAA", fills);
+        settings.set_market("0xbbb", fills);
+        let farmed: HashSet<String> = ["0xaaa".to_string()].into();
+        assert!(settings.keep_markets(&farmed));
+        assert_eq!(settings.markets, BTreeMap::from([("0xaaa".into(), fills)]));
+        assert!(!settings.keep_markets(&farmed), "nothing left to forget");
+        assert!(settings.keep_markets(&HashSet::new()), "no legs at all");
+        assert!(settings.markets.is_empty());
     }
 
     #[test]

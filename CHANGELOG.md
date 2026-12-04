@@ -91,6 +91,9 @@ anything may change between releases.
 
 ### Fixed
 
+- **Leftover Discord alerts are cleared at start.** Alerts kept for a market you no longer farm (removed before
+  removing a market forgot its alerts) are forgotten when the bot starts, so Settings > Notifications no longer lists
+  them as "not farmed".
 - **The dashboard stays steady while it refreshes.**
   - A click on a bid in the live order book is no longer lost when the book updates mid-click: updates wait until the
     mouse or finger is released, and rows change in place.
