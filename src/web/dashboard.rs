@@ -1039,6 +1039,12 @@ pub(super) fn with_error_toast(resp: Response, msg: Option<&str>) -> Response {
     }
 }
 
+/// Show `msg` as a notice toast (HX-Trigger: {"pf-notice": …}), one that
+/// closes on its own: what a bulk action did, when nothing went wrong.
+pub(super) fn with_notice_toast(resp: Response, msg: &str) -> Response {
+    with_toast(resp, "pf-notice", msg)
+}
+
 /// `msg` as the client-side `event` (HX-Trigger: {event: msg}).
 fn with_toast(mut resp: Response, event: &str, msg: &str) -> Response {
     let toast = format!(r#"{{"{event}":{}}}"#, ascii_json_string(msg));
