@@ -21,7 +21,7 @@ use super::rewards::{amount_earned_on, cached_rank, load_payouts};
 use super::shell::{balance_swr, render as render_tpl};
 use super::state::WebState;
 use crate::notify::{GlobalToggles, MarketToggles, NotifierStatus, Outgoing, PostResult, TestRefused, WebhookUrl};
-use crate::types::AlertLevel;
+use crate::types::{AlertKind, AlertLevel};
 
 /// How often the daily summary task looks for yesterday's payout.
 const SUMMARY_EVERY: Duration = Duration::from_secs(600);
@@ -477,7 +477,7 @@ pub(super) async fn daily_summary_tick(
             return None;
         }
     }
-    state.notify.push(Outgoing { ts: now, level: AlertLevel::Info, text: text.clone() });
+    state.notify.push(Outgoing::from_text(now, AlertLevel::Info, AlertKind::Summary, &text));
     Some(text)
 }
 

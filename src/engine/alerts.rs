@@ -199,7 +199,15 @@ mod tests {
         alerter.info(AlertKind::Summary, None, "Hourly summary");
 
         let body = tokio::time::timeout(Duration::from_secs(60), posted.recv()).await.unwrap().unwrap();
-        let content = serde_json::from_str::<serde_json::Value>(&body).unwrap()["content"].as_str().unwrap().to_owned();
+        // Each embed as "title · market", one per line.
+        let embeds = serde_json::from_str::<serde_json::Value>(&body).unwrap()["embeds"].clone();
+        let lines: Vec<String> = embeds
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| format!("{} · {}", e["title"].as_str().unwrap(), e["description"].as_str().unwrap_or_default()))
+            .collect();
+        let content = lines.join("\n");
         assert_eq!(content.matches("Paused · A").count(), 1, "{content}");
         assert_eq!(content.matches("Order filled · A").count(), 1, "{content}");
         assert!(!content.contains("· B") && !content.contains("placed") && !content.contains("Hourly"), "{content}");
