@@ -2960,16 +2960,17 @@ async fn remove_leg<A: OrderApi>(
     //    an order check) is stopped for it like any fill.
     let removal = {
         let mut s = engine.write().await;
-        let leg = s.configs.iter().find(|c| c.id == id).map(|c| (c.label.clone(), c.condition_id.clone()));
+        // Taken before the leg goes: a fill found by the cancel is told with it.
+        let leg = s.configs.iter().find(|c| c.id == id).map(crate::engine::alerts::LegAlert::from);
         let zones = s.zone_fallback.len();
         let removal = finish_remove(&mut s, id, order_id.as_deref());
         if zones != s.zone_fallback.len() {
             revision.fetch_add(1, Relaxed);
         }
-        let market = leg.as_ref().map(|(_, market)| market.clone());
+        let market = leg.as_ref().and_then(|leg| leg.market.clone());
         let fill = match (order_id.as_deref().filter(|_| filled), &removal, leg) {
-            (Some(order_id), Removal::Removed { .. } | Removal::RemovedWithWarning { .. }, Some((label, market))) => {
-                crate::engine::placer::removed_leg_fill(&mut s, &label, &market, order_id)
+            (Some(order_id), Removal::Removed { .. } | Removal::RemovedWithWarning { .. }, Some(leg)) => {
+                crate::engine::placer::removed_leg_fill(&mut s, leg, order_id)
             }
             (Some(order_id), ..) => crate::engine::placer::stop_for_fill(&mut s, id, order_id),
             (None, ..) => None,
@@ -5072,6 +5073,28 @@ mod tests {
             assert!(matches!(outcome, Removal::Removed { .. }), "{outcome:?}");
             let (kind, market) = crate::engine::test_support::kind_of(&e, "Order filled · leg a");
             assert_eq!((kind, market.as_deref()), (crate::types::AlertKind::Fill, Some("0xabc")));
+        }
+
+        /// The removed leg's side and market link are taken before it is
+        /// deleted, so its fill's Discord embed shows them. The Activity
+        /// text is unchanged.
+        #[tokio::test(start_paused = true)]
+        async fn a_removed_legs_fill_embed_shows_its_side_and_link() {
+            use crate::engine::test_support::{discord_alerter, next_embed};
+            let e = env(vec![crate::types::MarketConfig { token_label: "No".into(), ..leg("a", dec!(0.01)) }]);
+            e.state.write().await.order_status.insert("a".into(), live("old"));
+            let (alerter, mut posted) = discord_alerter(&e);
+            let fake = Fake::new(dec!(0.01), dec!(0.01));
+            fake.fill("old");
+            let outcome = remove_leg(&e.state, Some((fake.as_ref(), &alerter)), "a").await;
+            assert!(matches!(outcome, Removal::Removed { .. }), "{outcome:?}");
+            let said = alerts(&e);
+            assert_eq!(said.matches("\"message\":\"Order filled · leg a: BUY filled.\"").count(), 1, "{said}");
+
+            let embed = next_embed(&mut posted).await;
+            assert_eq!(embed["title"], "Order filled");
+            assert_eq!(embed["description"], "[leg a](https://bot.example.com/markets/view?slug=x)\nBUY filled.");
+            assert_eq!(embed["footer"]["text"], "No · Polyfarmer");
         }
 
         /// Resumed in another tab while Remove's cancel ran, and the order

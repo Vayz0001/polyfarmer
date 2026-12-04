@@ -308,12 +308,6 @@ impl AppState {
             })
             .collect()
     }
-
-    /// Leg `config_id`'s market (condition id), for its alerts; `None` once
-    /// the leg was removed.
-    pub fn market_of(&self, config_id: &str) -> Option<String> {
-        self.configs.iter().find(|c| c.id == config_id).map(|c| c.condition_id.clone())
-    }
 }
 
 /// Spawn the WS manager.

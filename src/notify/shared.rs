@@ -134,22 +134,13 @@ impl Notifications {
     /// short read and the queue drops what it can't hold.
     pub fn offer(&self, alert: &Alert) {
         let Some(sender) = &self.inner.sender else { return };
-        let routing = {
+        let saved_link = {
             let state = self.inner.state.read_or_recover();
-            if state.unreadable.is_some() {
+            if state.unreadable.is_some() || !route::wants(&state.settings, alert) {
                 return;
             }
-            // Routing only uses the global toggles and the alert's own market.
-            let markets = alert.market.as_ref().and_then(|id| state.settings.markets.get(id).map(|t| (id.clone(), *t)));
-            NotifySettings {
-                global: state.settings.global,
-                markets: markets.into_iter().collect(),
-                ..Default::default()
-            }
+            state.settings.dashboard_url.clone()
         };
-        if !route::wants(&routing, alert) {
-            return;
-        }
         let outgoing = match &alert.leg {
             Some(leg) => Outgoing {
                 ts: alert.ts,
@@ -160,7 +151,7 @@ impl Notifications {
                 market: Some(MarketRef {
                     label: leg.label.clone(),
                     side: Some(leg.side.clone()),
-                    url: self.link_base().map(|base| base.market_link(&leg.slug)),
+                    url: saved_link.or_else(|| self.local_link()).map(|base| base.market_link(&leg.slug)),
                 }),
                 fields: Vec::new(),
             },

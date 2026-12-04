@@ -195,7 +195,7 @@ async fn reconcile_inner<A: OrderApi>(
     };
     // Decide under the lock, after listing: an order that became tracked
     // meanwhile is excluded; a placement started meanwhile defers the check.
-    let (stray, unlisted, label, market) = {
+    let (stray, unlisted, leg) = {
         let mut s = state.write().await;
         if placing(&s) {
             return (0, Vec::new());
@@ -229,16 +229,13 @@ async fn reconcile_inner<A: OrderApi>(
         if stray.is_empty() {
             checked_clean(&mut s, token);
         }
-        let leg = s.configs.iter().find(|c| c.token_id == token);
-        let label = leg.map(|c| c.label.clone());
-        let label = label.unwrap_or_else(|| format!("token {}…", token.get(..8).unwrap_or(token)));
-        (stray, unlisted, label, leg.map(|c| c.condition_id.clone()))
+        let leg = s.configs.iter().find(|c| c.token_id == token).map_or_else(
+            || LegAlert::unavailable(format!("token {}…", token.get(..8).unwrap_or(token)), None),
+            LegAlert::from,
+        );
+        (stray, unlisted, leg)
     };
-    let cancelled = if stray.is_empty() {
-        0
-    } else {
-        cancel_strays(api, state, alerter, token, &stray, &label, market.as_deref()).await
-    };
+    let cancelled = if stray.is_empty() { 0 } else { cancel_strays(api, state, alerter, token, &stray, leg).await };
     (cancelled, unlisted)
 }
 
@@ -462,7 +459,9 @@ pub fn report_fill(alerter: &Alerter, order_id: &str, stop: FillStop) {
     let filled = if again { "filled again" } else { "filled" };
     let Some(saved) = saved else {
         warn!("Order {order_id} of removed leg {label} {filled}");
-        alerter.warn(AlertKind::Fill, leg.market.as_deref(), format!("Order filled · {label}: BUY{at} {filled}."));
+        let detail = format!("BUY{at} {filled}.");
+        let message = format!("Order filled · {label}: {detail}");
+        leg.emit(alerter, AlertLevel::Warn, AlertKind::Fill, "Order filled", detail, message);
         return;
     };
     warn!("Order {order_id} of '{label}' {filled} — leg paused");
@@ -475,14 +474,14 @@ pub fn report_fill(alerter: &Alerter, order_id: &str, stop: FillStop) {
     leg.emit(alerter, AlertLevel::Warn, AlertKind::Fill, "Order filled", detail, message);
 }
 
-/// The dashboard removed leg `label` of market `market` (condition id) while
-/// its order `order_id` filled: no leg is left to pause. The fill is noted
+/// The dashboard removed `leg`, taken from the leg before it went, while its
+/// order `order_id` filled: no leg is left to pause. The fill is noted
 /// (`AppState::fills_seen`), so it is reported once ([`report_fill`]); `None`
 /// if it already was.
-pub fn removed_leg_fill(s: &mut AppState, label: &str, market: &str, order_id: &str) -> Option<FillStop> {
+pub(crate) fn removed_leg_fill(s: &mut AppState, leg: LegAlert, order_id: &str) -> Option<FillStop> {
     let price = s.placed_orders.get(order_id).map(|o| o.price);
     let (new, again) = record_fill(s, order_id, &Fill::Whole);
-    new.then(|| FillStop { leg: LegAlert::unavailable(label, Some(market.into())), price, saved: None, again })
+    new.then_some(FillStop { leg, price, saved: None, again })
 }
 
 /// Leg `config_id`'s order `order_id` filled: stop the leg
@@ -547,19 +546,18 @@ pub async fn pause_for_fills(
     }
 }
 
-/// Cancel `stray`, the orders on `token`'s market (`label` in messages,
-/// condition id `market` when a leg names it) that no leg tracks, and clear
-/// the market's mark once they are all confirmed gone (`checked_clean`).
-/// Returns how many it cancelled.
+/// Cancel `stray`, the orders on `token`'s market (named by `leg`, a leg on
+/// it, in alerts) that no leg tracks, and clear the market's mark once they
+/// are all confirmed gone (`checked_clean`). Returns how many it cancelled.
 async fn cancel_strays<A: OrderApi>(
     api: &A,
     state: &RwLock<AppState>,
     alerter: &Alerter,
     token: &str,
     stray: &[String],
-    label: &str,
-    market: Option<&str>,
+    leg: LegAlert,
 ) -> usize {
+    let label = leg.label.clone();
     match api.cancel_many(stray).await {
         Ok(Bulk { open: still_open, filled }) => {
             if !filled.is_empty() {
@@ -568,16 +566,16 @@ async fn cancel_strays<A: OrderApi>(
             }
             let n = stray.len() - still_open.len();
             if n > 0 {
-                let cancelled = format!(
-                    "Cancelled {n} order(s) on '{label}' that no leg was tracking (from a placement that timed out, \
-                     a failed cancel, or placed by hand)."
-                );
+                let why =
+                    "that no leg was tracking (from a placement that timed out, a failed cancel, or placed by hand).";
                 // A fill among them is real money: it is told as a fill.
-                let (kind, message) = match filled.len() {
-                    0 => (AlertKind::OrderCancelled, cancelled),
-                    k => (AlertKind::Fill, format!("{cancelled} {k} of them had already filled.")),
+                let (kind, title, counts) = match filled.len() {
+                    0 => (AlertKind::OrderCancelled, "Untracked orders cancelled", String::new()),
+                    k => (AlertKind::Fill, "Order filled", format!(" {k} of them had already filled.")),
                 };
-                alerter.warn(kind, market, message);
+                let message = format!("Cancelled {n} order(s) on '{label}' {why}{counts}");
+                let detail = format!("Cancelled {n} order(s) {why}{counts}");
+                leg.emit(alerter, AlertLevel::Warn, kind, title, detail, message);
             }
             if still_open.is_empty() {
                 checked_clean(&mut *state.write().await, token);
@@ -1838,6 +1836,44 @@ mod tests {
             assert_eq!((kind, market.as_deref()), (expected, Some("0xabc")), "filled: {filled}");
             assert_eq!(alerts(&e).contains(" 1 of them had already filled."), filled);
         }
+    }
+
+    /// A long market question can't push the counts out of the Discord embed:
+    /// its title is short, the counts are in the detail, and the leg's side
+    /// and link are shown. The Activity text stays as it was.
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_stray_embed_keeps_its_counts_under_a_long_question() {
+        let question = format!("Will {}?", "x".repeat(194));
+        assert_eq!(question.len(), 200);
+        let e = env(vec![MarketConfig { label: question.clone(), token_label: "No".into(), ..leg("a", dec!(0.01)) }]);
+        let (alerter, mut posted) = discord_alerter(&e);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        api.open.lock().unwrap().insert(TOKEN.into(), vec!["stray".into()]);
+        api.filled.lock().unwrap().push("stray".into());
+        assert_eq!(reconcile(&*api, &e.state, &alerter, TOKEN).await, 1);
+
+        let message = format!(
+            "Cancelled 1 order(s) on '{question}' that no leg was tracking (from a placement that timed out, a \
+             failed cancel, or placed by hand). 1 of them had already filled."
+        );
+        let said: Vec<crate::types::Alert> =
+            alerts(&e).lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(
+            said.iter().map(|a| (a.kind, a.message.as_str())).collect::<Vec<_>>(),
+            [(AlertKind::Fill, &*message)]
+        );
+
+        let embed = next_embed(&mut posted).await;
+        assert_eq!(embed["title"], "Order filled");
+        assert_eq!(
+            embed["description"],
+            format!(
+                "[{question}](https://bot.example.com/markets/view?slug=x)\nCancelled 1 order\\(s\\) that no leg was \
+                 tracking \\(from a placement that timed out, a failed cancel, or placed by hand\\). 1 of them had \
+                 already filled."
+            )
+        );
+        assert_eq!(embed["footer"]["text"], "No · Polyfarmer");
     }
 
     /// An order the order check finds gone (cancelled, or not found) pauses

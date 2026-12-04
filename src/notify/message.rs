@@ -61,6 +61,10 @@ impl Outgoing {
     /// SELL, which only our own text puts there. The daily summary is not
     /// about a market, so its first line stays whole. Otherwise the first line
     /// is the title and the other lines are the detail.
+    ///
+    /// A title too long for the embed would lose its end, which is often the
+    /// point (an exchange error, a count): it stays the title, cut there, and
+    /// is also shown whole as the first line of the detail.
     pub fn from_text(ts: DateTime<Utc>, level: AlertLevel, kind: AlertKind, text: &str) -> Self {
         let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
         let head_and_label = match kind {
@@ -79,6 +83,11 @@ impl Outgoing {
                 (head, Some(market), detail)
             }
             None => (first, None, rest.to_owned()),
+        };
+        let detail = match (escape_markdown(title).encode_utf16().count() > MAX_TITLE, detail.is_empty()) {
+            (false, _) => detail,
+            (true, true) => title.to_owned(),
+            (true, false) => format!("{title}\n{detail}"),
         };
         Self { ts, level, kind, title: title.to_owned(), detail, market, fields: Vec::new() }
     }
@@ -165,8 +174,9 @@ pub(super) fn batch(items: &[Outgoing], dropped: u32) -> Vec<String> {
 fn embed(item: &Outgoing) -> (Value, usize) {
     let mut left = MAX_TOTAL;
     let side = item.market.as_ref().and_then(|market| market.side.as_deref());
+    // Discord shows footer text as it is, without Markdown: an escape would show.
     let footer = match side {
-        Some(side) => format!("{} · Polyfarmer", escape_markdown(side)),
+        Some(side) => format!("{side} · Polyfarmer"),
         None => "Polyfarmer".to_owned(),
     };
     let (footer, units) = clip(&footer, MAX_FOOTER.min(left));
@@ -257,8 +267,9 @@ fn link_safe(url: &str) -> String {
     out
 }
 
+/// Discord counts a field part of only whitespace as empty, and rejects it.
 fn escape_or_blank(text: &str) -> String {
-    if text.is_empty() {
+    if text.trim().is_empty() {
         BLANK.to_owned()
     } else {
         escape_markdown(text)
@@ -417,6 +428,8 @@ mod tests {
         assert_eq!(first[0]["description"], exact);
         assert_eq!(first[1]["title"], "between");
         let second = embeds(&messages[1]);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0]["title"], "unicode");
         let kept = (MAX_DESCRIPTION - 1) / 2;
         assert_eq!(second[0]["description"], format!("{}…", "𐐀".repeat(kept)));
         assert!(messages.iter().all(|body| message_units(body) <= MAX_TOTAL));
@@ -605,6 +618,11 @@ mod tests {
         let item = Outgoing { fields: vec![(String::new(), String::new())], ..alert("Daily rewards") };
         let embed = &embeds(&batch(&[item], 0)[0])[0];
         assert_eq!(embed["fields"], json!([{"name": BLANK, "value": BLANK, "inline": true}]));
+
+        // Whitespace alone is empty to Discord too.
+        let item = Outgoing { fields: vec![(" ".into(), "\n\t ".into())], ..alert("Daily rewards") };
+        let embed = &embeds(&batch(&[item], 0)[0])[0];
+        assert_eq!(embed["fields"], json!([{"name": BLANK, "value": BLANK, "inline": true}]));
     }
 
     #[test]
@@ -629,7 +647,8 @@ mod tests {
             "[\\[x\\]\\(https://evil\\) @everyone](http://localhost:8080/markets/view?slug=a%29%20b%28c%C2%A0)\n\
              \\`d\\` <@123>"
         );
-        assert_eq!(embed["footer"]["text"], "\\_Yes\\_ · Polyfarmer");
+        // Discord shows footers as plain text: an escape there would show.
+        assert_eq!(embed["footer"]["text"], "_Yes_ · Polyfarmer");
         assert_eq!(embed["fields"], json!([{"name": "\\*\\*n\\*\\*", "value": "\\|v\\|", "inline": true}]));
         assert_eq!(body["allowed_mentions"], json!({"parse": []}));
     }
@@ -676,6 +695,32 @@ mod tests {
         }
         let item = Outgoing::from_text(ts(), Info, Summary, "Daily rewards");
         assert_eq!(embeds(&batch(&[item], 0)[0])[0]["color"], BLUE);
+    }
+
+    /// A first line too long for the title is cut there, and shown whole at
+    /// the top of the detail, before the other lines: nothing is lost.
+    #[test]
+    fn a_first_line_too_long_for_the_title_is_kept_whole_in_the_detail() {
+        let error: String = (0..500).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+        let first = format!("Order placement failed: {error}");
+        let item = Outgoing::from_text(ts(), AlertLevel::Error, AlertKind::Rejected, &first);
+        assert_eq!((item.title.as_str(), item.detail.as_str()), (first.as_str(), first.as_str()));
+        let embed = &embeds(&batch(&[item], 0)[0])[0];
+        let title = embed["title"].as_str().unwrap();
+        assert_eq!(units(title), MAX_TITLE);
+        assert!(first.starts_with(title.trim_end_matches('…')), "{title}");
+        assert_eq!(embed["description"], first);
+
+        let text = format!("{first}\nIt would resume after a restart.");
+        let item = Outgoing::from_text(ts(), AlertLevel::Error, AlertKind::Paused, &text);
+        assert_eq!(item.detail, text);
+        assert_eq!(embeds(&batch(&[item], 0)[0])[0]["description"], text);
+
+        // Escaping counts: what the embed would cut is what moves.
+        let fits = "x".repeat(MAX_TITLE);
+        assert_eq!(Outgoing::from_text(ts(), AlertLevel::Info, AlertKind::Engine, &fits).detail, "");
+        let escaped = "*".repeat(MAX_TITLE / 2 + 1);
+        assert_eq!(Outgoing::from_text(ts(), AlertLevel::Info, AlertKind::Engine, &escaped).detail, escaped);
     }
 
     fn split(kind: AlertKind, text: &str) -> (String, Option<String>, String) {
