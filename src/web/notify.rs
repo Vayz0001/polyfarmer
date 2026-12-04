@@ -20,11 +20,17 @@ use super::auth::{csrf_token, verify_csrf};
 use super::rewards::{amount_earned_on, cached_rank, load_payouts};
 use super::shell::{balance_swr, render as render_tpl};
 use super::state::WebState;
-use crate::notify::{GlobalToggles, MarketToggles, NotifierStatus, Outgoing, PostResult, TestRefused, WebhookUrl};
+use crate::notify::{
+    DashboardUrl, GlobalToggles, MarketToggles, NotifierStatus, Outgoing, PostResult, TestRefused, WebhookUrl,
+};
 use crate::types::{AlertKind, AlertLevel};
 
 /// How often the daily summary task looks for yesterday's payout.
 const SUMMARY_EVERY: Duration = Duration::from_secs(600);
+
+/// The dashboard address field's placeholder when this computer's own
+/// dashboard address is unknown.
+const EXAMPLE_DASHBOARD_URL: &str = "https://bot.example.com";
 
 /// The panel's contents.
 pub struct NotifyView {
@@ -35,6 +41,10 @@ pub struct NotifyView {
     pub unreadable: Option<String>,
     pub global: GlobalToggles,
     pub rows: Vec<MarketRow>,
+    /// The saved dashboard address for alert links, or empty.
+    pub dashboard_url: String,
+    /// The address links open while none is saved: this computer's dashboard.
+    pub dashboard_placeholder: String,
     pub notice: Option<String>,
     pub error: Option<String>,
 }
@@ -155,12 +165,16 @@ pub(super) async fn view(state: &WebState, notice: Option<String>, error: Option
         .collect();
     rows.extend(not_farmed);
     let status = settings.webhook.as_ref().map(|_| status_line(notify.status()));
+    // With nothing saved, the links' base is the local default.
+    let local = if settings.dashboard_url.is_none() { notify.link_base() } else { None };
     NotifyView {
         webhook: settings.webhook.as_ref().map(WebhookUrl::masked),
         status,
         unreadable: notify.unreadable(),
         global: settings.global,
         rows,
+        dashboard_url: settings.dashboard_url.as_ref().map(|url| url.as_str().to_owned()).unwrap_or_default(),
+        dashboard_placeholder: local.as_ref().map_or(EXAMPLE_DASHBOARD_URL, DashboardUrl::as_str).to_owned(),
         notice,
         error,
     }
@@ -340,7 +354,8 @@ pub async fn save_market_alerts(
 /// POST /setup/notify: the global and per-market toggles, all at once. An
 /// unchecked box isn't sent, so each table row `i` carries a hidden `m:<i>`
 /// with its condition id; its boxes are `fills:<i>` and so on, keeping a form
-/// of many markets small.
+/// of many markets small. The same form carries the dashboard address for
+/// alert links; a bad one saves nothing.
 pub async fn save_toggles(
     State(state): State<WebState>,
     session: Session,
@@ -357,14 +372,37 @@ pub async fn save_toggles(
     let Some(toggles) = Toggles::parse(&form) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    let dashboard_url = match form.get(DASHBOARD_URL_FIELD).map(|raw| raw.trim()) {
+        None => LinkBase::Keep,
+        Some("") => LinkBase::Set(None),
+        Some(raw) => match DashboardUrl::parse(raw) {
+            Ok(url) => LinkBase::Set(Some(url)),
+            // Not echoed back: it may carry a user name and password.
+            Err(why) => return answer(&state, &session, Err(format!("{why}."))).await,
+        },
+    };
     let farmed: HashSet<String> =
         state.engine.read().await.configs.iter().map(|c| c.condition_id.to_lowercase()).collect();
     let saved = state.notify.update(move |s| {
         toggles.apply(s, &farmed);
+        if let LinkBase::Set(url) = dashboard_url {
+            s.dashboard_url = url;
+        }
         true
     });
     let outcome = saved.await.map(|_| "Notifications saved.".to_string());
     answer(&state, &session, outcome).await
+}
+
+/// The notifications form's field for the address alert links open.
+const DASHBOARD_URL_FIELD: &str = "dashboard_url";
+
+/// What a save does to the saved dashboard address.
+enum LinkBase {
+    /// The form has no address field (a page from before it existed).
+    Keep,
+    /// `None`: an empty field, back to this computer's dashboard address.
+    Set(Option<DashboardUrl>),
 }
 
 /// The toggles form, read strictly.
@@ -384,7 +422,7 @@ impl Toggles {
         let mut global = GlobalToggles { connection: false, engine: false, daily_summary: false };
         for (key, value) in form {
             match key.as_str() {
-                "csrf" => {}
+                "csrf" | DASHBOARD_URL_FIELD => {}
                 "connection" => global.connection = true,
                 "engine" => global.engine = true,
                 "daily_summary" => global.daily_summary = true,
@@ -438,7 +476,8 @@ pub fn spawn_daily_summary(state: WebState) {
     });
 }
 
-/// One check of the daily summary as of `now`; the text it queued, if any.
+/// One check of the daily summary as of `now`; the text of what it queued, if
+/// any (the embed carries the same numbers as fields).
 /// Once the day is paid, a balance or rank not cached yet is looked up in
 /// the background and the summary waits one tick for it (`waited` holds the
 /// day it waited for), then goes out without what is still unknown.
@@ -465,6 +504,7 @@ pub(super) async fn daily_summary_tick(
     let balance = balance_swr(state).await;
     let rank = state.wallet_address().and_then(|user| cached_rank(state, &user));
     let text = super::share_card::daily_summary(&payouts, day, balance, rank.as_ref())?;
+    let (title, fields) = super::share_card::daily_summary_fields(&payouts, day, balance, rank.as_ref())?;
     if (balance.is_none() || rank.is_none()) && *waited != Some(day) {
         *waited = Some(day);
         return None;
@@ -477,7 +517,15 @@ pub(super) async fn daily_summary_tick(
             return None;
         }
     }
-    state.notify.push(Outgoing::from_text(now, AlertLevel::Info, AlertKind::Summary, &text));
+    state.notify.push(Outgoing {
+        ts: now,
+        level: AlertLevel::Info,
+        kind: AlertKind::Summary,
+        title,
+        detail: String::new(),
+        market: None,
+        fields,
+    });
     Some(text)
 }
 
@@ -578,6 +626,44 @@ mod tests {
         let next = daily_summary_tick(&state, at(4), &mut waited).await.unwrap();
         assert!(next.starts_with("Daily rewards · Dec 3: $1.00 ·"), "{next}");
         assert_eq!(sent_on(&state), NaiveDate::from_ymd_opt(2026, 12, 3));
+    }
+
+    /// The summary goes to Discord as one embed: its title and a field per
+    /// number, the same numbers as the text the tick returns.
+    #[tokio::test]
+    async fn the_daily_summary_is_sent_as_fields() {
+        let (_env, state, mut rx) = state(&on(), WALLET);
+        paid(&state, WALLET, &[(1, "9"), (2, "14.79")]);
+        let text = daily_summary_tick(&state, at(3), &mut None).await.unwrap();
+        assert!(text.starts_with("Daily rewards · Dec 2: $14.79 · "), "{text}");
+
+        tokio::time::pause();
+        let body = tokio::time::timeout(Duration::from_secs(60), rx.recv()).await.unwrap().unwrap();
+        tokio::time::resume();
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let embeds = body["embeds"].as_array().unwrap();
+        assert_eq!(embeds.len(), 1, "{body}");
+        let embed = &embeds[0];
+        assert_eq!(embed["title"], "Daily rewards · Dec 2");
+        assert_eq!(embed["timestamp"], "2026-12-03T08:20:00Z");
+        assert!(embed.get("description").is_none(), "no detail: {embed}");
+        let fields: Vec<(&str, &str)> = embed["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| (f["name"].as_str().unwrap(), f["value"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                ("Yesterday", "$14.79"),
+                ("Last 7 days", "$23.79"),
+                ("Last 30 days", "$23.79"),
+                ("Daily return", r"0.33% \(121% APR\)"),
+                ("Balance", "$4,460.00"),
+                ("Rank", r"\#5,893 \(Top 4%\)"),
+            ]
+        );
     }
 
     #[tokio::test]
