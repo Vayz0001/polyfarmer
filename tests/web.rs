@@ -4712,3 +4712,539 @@ async fn find_markets_has_a_paste_setup_box() {
     assert!(page.contains(r#"id="paste-setup-form""#) && page.contains(r#"action="/markets/paste""#), "{page}");
     assert!(page.contains(r#"name="text""#) && !page.contains(r#"id="paste-error""#), "{page}");
 }
+
+// ── Bulk pause / resume / delete on Farms ──────────────────────────────────────
+
+/// Market `i`'s legs for a bulk test, running: "Yes" on token 1000+i, and
+/// "No" on token 5000+i too when `both`. Its condition id is `0xb{i:03}`
+/// and its label "Market {i}".
+fn bulk_market(i: usize, both: bool) -> Vec<polyfarmer::types::MarketConfig> {
+    use rust_decimal_macros::dec;
+    let yes = polyfarmer::types::MarketConfig {
+        id: format!("m{i}-yes"),
+        url: format!("https://polymarket.com/event/e{i}/m{i}"),
+        label: format!("Market {i}"),
+        condition_id: format!("0xb{i:03}"),
+        token_id: (1000 + i).to_string(),
+        token_label: "Yes".into(),
+        tick_size: dec!(0.01),
+        distance: dec!(0.02),
+        min_depth_between: dec!(500),
+        order_size: dec!(100),
+        expires_at: chrono::Utc::now() + chrono::Duration::days(7),
+        paused: false,
+        benchmark_bid: None,
+        max_volatility: None,
+    };
+    let no = polyfarmer::types::MarketConfig {
+        id: format!("m{i}-no"),
+        token_id: (5000 + i).to_string(),
+        token_label: "No".into(),
+        ..yes.clone()
+    };
+    if both {
+        vec![yes, no]
+    } else {
+        vec![yes]
+    }
+}
+
+/// An app whose engine holds `legs`, each Idle, with its markets.json (not
+/// written yet) in a temp dir; the last value counts that file's writes.
+fn app_with_legs(
+    legs: Vec<polyfarmer::types::MarketConfig>,
+) -> (Router, String, Engine, std::path::PathBuf, WebState, Arc<std::sync::atomic::AtomicUsize>) {
+    let (app, pw, engine, markets_file, state) = app_state_with_leg(polyfarmer::types::OrderStatus::Idle);
+    let saves = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    {
+        let mut s = engine.try_write().unwrap();
+        s.order_status.clear();
+        for leg in &legs {
+            s.order_status.insert(leg.id.clone(), polyfarmer::types::OrderStatus::Idle);
+        }
+        s.configs = legs;
+        let count = Arc::clone(&saves);
+        s.markets_writer = Arc::new(move |path, configs| {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            polyfarmer::storage::save_markets(path, configs)
+        });
+    }
+    (app, pw, engine, markets_file, state, saves)
+}
+
+/// The form a bulk action posts.
+fn bulk_body(csrf: &str, action: &str, cids: &[&str]) -> String {
+    cids.iter().fold(format!("csrf={csrf}&action={action}"), |body, cid| format!("{body}&cid={}", enc(cid)))
+}
+
+/// What POST /markets/bulk answered: its status, `HX-Trigger`, `Location`
+/// and body.
+struct BulkReply {
+    status: StatusCode,
+    trigger: Option<String>,
+    location: Option<String>,
+    body: String,
+}
+
+/// POST /markets/bulk, sent by htmx when `htmx`.
+async fn post_bulk(app: &Router, cookie: &str, body: String, htmx: bool) -> BulkReply {
+    post_bulk_with(app, cookie, body, htmx.then_some("true")).await
+}
+
+/// POST /markets/bulk with `HX-Request: <hx_request>`, or without it.
+async fn post_bulk_with(app: &Router, cookie: &str, body: String, hx_request: Option<&str>) -> BulkReply {
+    let mut req = Request::builder()
+        .method("POST")
+        .uri("/markets/bulk")
+        .header(header::COOKIE, cookie)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+    if let Some(value) = hx_request {
+        req = req.header("HX-Request", value);
+    }
+    let res = app.clone().oneshot(req.body(Body::from(body)).unwrap()).await.unwrap();
+    BulkReply {
+        status: res.status(),
+        trigger: header_str(&res, "HX-Trigger"),
+        location: header_str(&res, "location"),
+        body: body_string(res).await,
+    }
+}
+
+impl BulkReply {
+    /// The one toast it raised: its event ("pf-notice" or "pf-error") and text.
+    fn toast(&self) -> (String, String) {
+        assert_eq!(self.status, StatusCode::OK, "{}", self.body);
+        let trigger = self.trigger.as_deref().expect("HX-Trigger header");
+        let event: serde_json::Map<String, serde_json::Value> = serde_json::from_str(trigger).unwrap();
+        assert_eq!(event.len(), 1, "{trigger}");
+        let (name, text) = event.into_iter().next().unwrap();
+        (name, text.as_str().unwrap().to_string())
+    }
+}
+
+fn notice(text: &str) -> (String, String) {
+    ("pf-notice".into(), text.into())
+}
+
+fn problem(text: &str) -> (String, String) {
+    ("pf-error".into(), text.into())
+}
+
+fn partly(text: &str) -> (String, String) {
+    ("pf-warn".into(), text.into())
+}
+
+fn saves_of(saves: &std::sync::atomic::AtomicUsize) -> usize {
+    saves.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Pause on Farms takes every leg of each picked market, with one save, and
+/// says so in a toast that closes on its own. Other markets keep running.
+#[tokio::test]
+async fn bulk_pause_pauses_every_leg_of_the_picked_markets_in_one_save() {
+    let legs = [bulk_market(0, true), bulk_market(1, false), bulk_market(2, false)].concat();
+    let (app, pw, engine, markets_file, _, saves) = app_with_legs(legs);
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    let reply = post_bulk(&app, &cookie, bulk_body(&csrf, "pause", &["0xb000", "0xb001"]), true).await;
+    assert_eq!(reply.toast(), notice("Paused 3 legs in 2 markets."));
+    assert!(reply.body.contains("Tracked markets") && !reply.body.contains("alert err"), "{}", reply.body);
+    assert_eq!(saves_of(&saves), 1, "one save");
+    let s = engine.read().await;
+    for (id, paused) in [("m0-yes", true), ("m0-no", true), ("m1-yes", true), ("m2-yes", false)] {
+        assert_eq!(leg_of(&s, id).paused, paused, "{id}");
+    }
+    let saved = polyfarmer::storage::load_markets(&markets_file).unwrap();
+    assert_eq!(saved.iter().filter(|c| c.paused).count(), 3, "{saved:?}");
+}
+
+/// Resume on Farms resumes every leg of each picked market with one save and
+/// pokes the quoter. An auto-pause limit restarts from today's best bid, as
+/// a Resume of one market does.
+#[tokio::test]
+async fn bulk_resume_resumes_the_picked_markets_in_one_save() {
+    use rust_decimal_macros::dec;
+    let mut legs = [bulk_market(0, true), bulk_market(1, false), bulk_market(2, false)].concat();
+    for leg in &mut legs {
+        leg.paused = true;
+    }
+    legs[0].max_volatility = Some(dec!(0.05));
+    legs[0].benchmark_bid = Some(dec!(0.20));
+    let (app, pw, engine, markets_file, state, saves) = app_with_legs(legs);
+    let book = polyfarmer::engine::orderbook::TokenBook { best_bid: Some(dec!(0.40)), ..Default::default() };
+    engine.write().await.books.insert("1000".into(), book);
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    let reply = post_bulk(&app, &cookie, bulk_body(&csrf, "resume", &["0xb000", "0xb001"]), true).await;
+    assert_eq!(reply.toast(), notice("Resumed 2 markets."));
+    assert_eq!(saves_of(&saves), 1, "one save");
+    let nudged = tokio::time::timeout(std::time::Duration::from_secs(1), state.quote_nudge.notified()).await;
+    assert!(nudged.is_ok(), "the quoter was poked");
+    let s = engine.read().await;
+    for (id, paused) in [("m0-yes", false), ("m0-no", false), ("m1-yes", false), ("m2-yes", true)] {
+        assert_eq!(leg_of(&s, id).paused, paused, "{id}");
+    }
+    assert_eq!(leg_of(&s, "m0-yes").benchmark_bid, Some(dec!(0.40)), "restarted from the best bid");
+    let saved = polyfarmer::storage::load_markets(&markets_file).unwrap();
+    assert_eq!(saved.iter().filter(|c| c.paused).map(|c| c.id.as_str()).collect::<Vec<_>>(), ["m2-yes"]);
+}
+
+/// Delete on Farms removes every leg of each picked market, from memory and
+/// markets.json; other markets stay.
+#[tokio::test]
+async fn bulk_delete_removes_every_leg_of_the_picked_markets() {
+    let legs = [bulk_market(0, true), bulk_market(1, false), bulk_market(2, false)].concat();
+    let (app, pw, engine, markets_file, _, _) = app_with_legs(legs);
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    let reply = post_bulk(&app, &cookie, bulk_body(&csrf, "delete", &["0xb000", "0xb001"]), true).await;
+    assert_eq!(reply.toast(), notice("Deleted 2 markets."));
+    assert!(!reply.body.contains("Market 0") && !reply.body.contains("Market 1"), "{}", reply.body);
+    assert!(reply.body.contains("Market 2"), "{}", reply.body);
+    let s = engine.read().await;
+    assert_eq!(s.configs.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["m2-yes"]);
+    assert_eq!(s.order_status.keys().collect::<Vec<_>>(), ["m2-yes"]);
+    let saved = polyfarmer::storage::load_markets(&markets_file).unwrap();
+    assert_eq!(saved.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["m2-yes"]);
+}
+
+/// Only the Farms page's bulk bar sends a bulk action, with htmx and the
+/// session's token: a plain post goes back to Farms, a wrong or missing
+/// token is refused, and nothing changes either way.
+#[tokio::test]
+async fn bulk_actions_need_htmx_and_the_csrf_token() {
+    let (app, pw, engine, markets_file, _, saves) = app_with_legs(bulk_market(0, false));
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    for action in ["pause", "resume", "delete"] {
+        let reply = post_bulk(&app, &cookie, bulk_body(&csrf, action, &["0xb000"]), false).await;
+        assert_eq!((reply.status, reply.location.as_deref()), (StatusCode::SEE_OTHER, Some("/markets")), "{action}");
+        assert_eq!(reply.trigger, None, "{action}");
+        for body in [bulk_body("wrong", action, &["0xb000"]), format!("action={action}&cid=0xb000")] {
+            let reply = post_bulk(&app, &cookie, body, true).await;
+            assert_eq!(reply.toast(), problem("Invalid session — reload the page."), "{action}");
+            assert!(reply.body.contains("Invalid session") && reply.body.contains("Market 0"), "{}", reply.body);
+        }
+    }
+    let s = engine.read().await;
+    assert!(s.configs.len() == 1 && !s.configs[0].paused, "nothing changed");
+    assert_eq!(saves_of(&saves), 0);
+    assert!(!markets_file.exists());
+}
+
+/// A selection over 100 legs is refused before anything changes, whether it
+/// is 101 one-leg markets or 51 markets of which 50 have two legs.
+#[tokio::test]
+async fn bulk_actions_refuse_more_than_100_legs_and_change_nothing() {
+    for (markets, both) in [(101, 0), (51, 50)] {
+        let legs: Vec<_> = (0..markets).flat_map(|i| bulk_market(i, i < both)).collect();
+        assert_eq!(legs.len(), 101);
+        let (app, pw, engine, markets_file, _, saves) = app_with_legs(legs);
+        let cids: Vec<String> = (0..markets).map(|i| format!("0xb{i:03}")).collect();
+        let cids: Vec<&str> = cids.iter().map(String::as_str).collect();
+        let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+        for action in ["pause", "resume", "delete"] {
+            engine.write().await.configs[0].paused = action == "resume";
+            let reply = post_bulk(&app, &cookie, bulk_body(&csrf, action, &cids), true).await;
+            assert_eq!(
+                reply.toast(),
+                problem(
+                    "That's 101 legs, and one action takes at most 100. Nothing was changed: select fewer markets."
+                ),
+                "{action}"
+            );
+            let s = engine.read().await;
+            assert_eq!(s.configs.len(), 101, "{action}: nothing deleted");
+            assert_eq!(s.configs.iter().filter(|c| c.paused).count(), usize::from(action == "resume"), "{action}");
+        }
+        assert_eq!(saves_of(&saves), 0, "nothing saved");
+        assert!(!markets_file.exists());
+    }
+}
+
+/// Condition ids match in any case, each market is taken once however often
+/// it is sent, and one no leg farms (removed meanwhile) counts as already
+/// gone: said, but not a problem.
+#[tokio::test]
+async fn bulk_matches_condition_ids_in_any_case_once_and_counts_unknown_ones_as_gone() {
+    let legs = [bulk_market(0, true), bulk_market(1, false), bulk_market(2, false)].concat();
+    let (app, pw, engine, _, _, saves) = app_with_legs(legs);
+    engine.write().await.configs[2].condition_id = "0XB001".into(); // a hand-edited file
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    let cids = ["0XB000", "0xb000", "0xB000", "0xb001", "0xdead"];
+    let reply = post_bulk(&app, &cookie, bulk_body(&csrf, "pause", &cids), true).await;
+    assert_eq!(reply.toast(), notice("Paused 3 legs in 2 markets. 1 market was already gone."));
+    assert_eq!(saves_of(&saves), 1);
+    let s = engine.read().await;
+    assert!(leg_of(&s, "m0-yes").paused && leg_of(&s, "m0-no").paused && leg_of(&s, "m1-yes").paused);
+    assert!(!leg_of(&s, "m2-yes").paused);
+    drop(s);
+
+    let reply = post_bulk(&app, &cookie, bulk_body(&csrf, "delete", &["0xdead", "0xbeef"]), true).await;
+    assert_eq!(reply.toast(), notice("The selected markets are already gone."));
+    assert_eq!((saves_of(&saves), engine.read().await.configs.len()), (1, 4), "nothing changed");
+}
+
+/// A request the bulk bar would never send (no market picked, an action we
+/// don't know, a field sent twice) changes nothing and says so.
+#[tokio::test]
+async fn bulk_requests_that_cannot_be_read_change_nothing() {
+    let (app, pw, engine, _, _, saves) = app_with_legs(bulk_market(0, false));
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    let reply = post_bulk(&app, &cookie, bulk_body(&csrf, "pause", &[]), true).await;
+    assert_eq!(reply.toast(), problem("Select at least one market first."));
+    for body in [
+        bulk_body(&csrf, "archive", &["0xb000"]),
+        format!("csrf={csrf}&cid=0xb000"),
+        format!("{}&action=delete", bulk_body(&csrf, "pause", &["0xb000"])),
+        format!("{}&csrf={csrf}", bulk_body(&csrf, "pause", &["0xb000"])),
+    ] {
+        let reply = post_bulk(&app, &cookie, body.clone(), true).await;
+        assert_eq!(reply.toast(), problem("The selection couldn't be read — reload the page."), "{body}");
+    }
+    assert!(!engine.read().await.configs[0].paused);
+    assert_eq!(saves_of(&saves), 0);
+}
+
+/// A bulk Resume checks each market as a Resume of one market does. One that
+/// fails (here, a leg loaded paused with an invalid value) is skipped, stays
+/// paused and is named with why; the others resume in one save.
+#[tokio::test]
+async fn bulk_resume_skips_a_market_that_fails_its_check_and_names_it() {
+    use rust_decimal_macros::dec;
+    let mut legs = [bulk_market(0, false), bulk_market(1, true), bulk_market(2, false)].concat();
+    for leg in &mut legs {
+        leg.paused = true;
+    }
+    legs[0].distance = dec!(0);
+    let (app, pw, engine, markets_file, _, saves) = app_with_legs(legs);
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    let reply = post_bulk(&app, &cookie, bulk_body(&csrf, "resume", &["0xb000", "0xb001"]), true).await;
+    let skipped = "Market 0 (Yes): distance must be > 0, got 0. Fix it in Edit, or remove it";
+    assert_eq!(reply.toast(), partly(&format!("Resumed 1 market. Skipped 1, not resumed: {skipped}.")));
+    assert!(reply.body.contains("Skipped 1, not resumed: Market 0 (Yes)"), "the banner too: {}", reply.body);
+    assert_eq!(saves_of(&saves), 1);
+    let s = engine.read().await;
+    for (id, paused) in [("m0-yes", true), ("m1-yes", false), ("m1-no", false), ("m2-yes", true)] {
+        assert_eq!(leg_of(&s, id).paused, paused, "{id}");
+    }
+    drop(s);
+    let saved = polyfarmer::storage::load_markets(&markets_file).unwrap();
+    assert!(saved.iter().any(|c| c.id == "m0-yes" && c.paused), "saved paused");
+
+    // Every market skipped: nothing resumes, nothing is saved.
+    let reply = post_bulk(&app, &cookie, bulk_body(&csrf, "resume", &["0xb000"]), true).await;
+    assert_eq!(reply.toast(), problem(&format!("Resumed 0 markets. Skipped 1, not resumed: {skipped}.")));
+    assert_eq!(saves_of(&saves), 1);
+}
+
+/// A bulk Pause claims each live order for cancelling under the lock that
+/// saves the pause. One it can't confirm cancelled (here, no running engine
+/// to cancel with) stays tracked as being cancelled, for the engine's timer
+/// to retry, and the summary says so.
+#[tokio::test]
+async fn bulk_pause_reports_a_cancel_it_could_not_confirm() {
+    use polyfarmer::types::OrderStatus;
+    use rust_decimal_macros::dec;
+    let legs = [bulk_market(0, false), bulk_market(1, false)].concat();
+    let (app, pw, engine, _, _, saves) = app_with_legs(legs);
+    let live = OrderStatus::Live { order_id: "0xorder".into(), price: dec!(0.4) };
+    engine.write().await.order_status.insert("m0-yes".into(), live);
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    let reply = post_bulk(&app, &cookie, bulk_body(&csrf, "pause", &["0xb000", "0xb001"]), true).await;
+    assert_eq!(
+        reply.toast(),
+        partly("Paused 2 legs in 2 markets; 1 cancel still being confirmed (retried automatically).")
+    );
+    assert_eq!(saves_of(&saves), 1);
+    let s = engine.read().await;
+    assert!(leg_of(&s, "m0-yes").paused && leg_of(&s, "m1-yes").paused);
+    let held = s.order_status.get("m0-yes");
+    assert!(matches!(held, Some(OrderStatus::Cancelling { order_id, .. }) if order_id == "0xorder"), "{held:?}");
+}
+
+/// A bulk Delete removes each leg the way Remove does: a leg whose order
+/// can't be confirmed cancelled is kept, paused and saved, so the order stays
+/// tracked, and is named with why. The other markets go.
+#[tokio::test]
+async fn bulk_delete_keeps_a_leg_whose_cancel_is_unconfirmed_paused_and_tracked() {
+    use polyfarmer::types::OrderStatus;
+    use rust_decimal_macros::dec;
+    let legs = [bulk_market(0, false), bulk_market(1, true)].concat();
+    let (app, pw, engine, markets_file, _, _) = app_with_legs(legs);
+    let live = OrderStatus::Live { order_id: "0xorder".into(), price: dec!(0.4) };
+    engine.write().await.order_status.insert("m0-yes".into(), live);
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    let reply = post_bulk(&app, &cookie, bulk_body(&csrf, "delete", &["0xb000", "0xb001"]), true).await;
+    let kept = "Market 0 (Yes): Couldn't cancel its order on Polymarket (the engine is not running). The market is \
+                paused and kept so the order stays tracked — try removing it again";
+    assert_eq!(reply.toast(), partly(&format!("Deleted 1 market. Kept 1: {kept}.")));
+    let s = engine.read().await;
+    assert_eq!(s.configs.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["m0-yes"]);
+    assert!(leg_of(&s, "m0-yes").paused, "kept, paused");
+    let held = s.order_status.get("m0-yes");
+    assert!(matches!(held, Some(OrderStatus::Cancelling { order_id, .. }) if order_id == "0xorder"), "{held:?}");
+    drop(s);
+    let saved = polyfarmer::storage::load_markets(&markets_file).unwrap();
+    assert!(saved.len() == 1 && saved[0].id == "m0-yes" && saved[0].paused, "{saved:?}");
+}
+
+/// While the startup check for orders left by the last run hasn't run, a bulk
+/// Delete is refused whole, as Remove is, and nothing changes. Pause is not
+/// held up by it.
+#[tokio::test]
+async fn bulk_delete_waits_for_the_startup_order_check() {
+    let legs = [bulk_market(0, false), bulk_market(1, false)].concat();
+    let (app, pw, engine, markets_file, state, saves) = app_with_legs(legs);
+    state.store.set_wallet(&format!("0x{}", "11".repeat(32)), "0x0000000000000000000000000000000000000001").unwrap();
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    let reply = post_bulk(&app, &cookie, bulk_body(&csrf, "delete", &["0xb000", "0xb001"]), true).await;
+    assert_eq!(
+        reply.toast(),
+        problem("The bot is still checking for orders left from its last run — try again in a moment.")
+    );
+    {
+        let s = engine.read().await;
+        assert!(s.configs.len() == 2 && s.configs.iter().all(|c| !c.paused), "nothing paused or deleted");
+    }
+    assert_eq!(saves_of(&saves), 0);
+    assert!(!markets_file.exists());
+
+    let reply = post_bulk(&app, &cookie, bulk_body(&csrf, "pause", &["0xb000", "0xb001"]), true).await;
+    assert_eq!(reply.toast(), notice("Paused 2 legs in 2 markets."));
+}
+
+/// At the cap: 100 one-leg markets are paused, resumed and deleted in one
+/// action each, pause and resume with one save each, and each summary counts
+/// all 100. (With no engine running; the same at 100 against a stand-in for
+/// Polymarket is in `web::markets`' tests.)
+#[tokio::test]
+async fn bulk_actions_on_100_markets() {
+    let legs: Vec<_> = (0..100).flat_map(|i| bulk_market(i, false)).collect();
+    let (app, pw, engine, markets_file, _, saves) = app_with_legs(legs);
+    let cids: Vec<String> = (0..100).map(|i| format!("0xb{i:03}")).collect();
+    let cids: Vec<&str> = cids.iter().map(String::as_str).collect();
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    for (action, said, saved, left) in [
+        ("pause", "Paused 100 legs in 100 markets.", 1, (100, 100)),
+        ("resume", "Resumed 100 markets.", 2, (100, 0)),
+        // One save for the pause, then one per leg deleted, as Remove does.
+        ("delete", "Deleted 100 markets.", 103, (0, 0)),
+    ] {
+        let started = std::time::Instant::now();
+        let reply = post_bulk(&app, &cookie, bulk_body(&csrf, action, &cids), true).await;
+        let took = started.elapsed();
+        eprintln!("bulk {action} of 100 markets over HTTP: {took:?}");
+        assert!(took < std::time::Duration::from_secs(10), "{action} took {took:?}");
+        assert_eq!(reply.toast(), notice(said), "{action}");
+        assert_eq!(saves_of(&saves), saved, "{action}");
+        let s = engine.read().await;
+        assert_eq!((s.configs.len(), s.configs.iter().filter(|c| c.paused).count()), left, "{action}");
+    }
+    assert!(engine.read().await.order_status.is_empty());
+    assert!(polyfarmer::storage::load_markets(&markets_file).unwrap().is_empty());
+}
+
+/// The bulk bar's htmx sends `HX-Request: true`. Any other value is treated
+/// as no header at all, as the login check reads it: a plain post, sent back
+/// to Farms, and nothing changes.
+#[tokio::test]
+async fn bulk_actions_refuse_an_htmx_header_that_is_not_true() {
+    let (app, pw, engine, markets_file, _, saves) = app_with_legs(bulk_market(0, false));
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    for value in ["false", "1", ""] {
+        let reply = post_bulk_with(&app, &cookie, bulk_body(&csrf, "pause", &["0xb000"]), Some(value)).await;
+        assert_eq!((reply.status, reply.location.as_deref()), (StatusCode::SEE_OTHER, Some("/markets")), "{value:?}");
+        assert_eq!(reply.trigger, None, "{value:?}");
+    }
+    assert!(!engine.read().await.configs[0].paused, "nothing changed");
+    assert_eq!(saves_of(&saves), 0);
+    assert!(!markets_file.exists());
+}
+
+/// A bulk action that did part of what was asked says so with a `pf-warn`
+/// toast ("Partly done", it stays): here a Pause whose cancel isn't
+/// confirmed yet. One that changed nothing keeps `pf-error` ("Couldn't do
+/// that"): here a Pause whose save failed.
+#[tokio::test]
+async fn bulk_actions_tell_a_partial_result_apart_from_a_refusal() {
+    use polyfarmer::types::OrderStatus;
+    use rust_decimal_macros::dec;
+    let legs = [bulk_market(0, false), bulk_market(1, false)].concat();
+    let (app, pw, engine, markets_file, _, _) = app_with_legs(legs);
+    let live = OrderStatus::Live { order_id: "0xorder".into(), price: dec!(0.4) };
+    engine.write().await.order_status.insert("m0-yes".into(), live);
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+
+    // markets.json can't be written: the Pause is refused whole.
+    std::fs::create_dir(&markets_file).unwrap();
+    let reply = post_bulk(&app, &cookie, bulk_body(&csrf, "pause", &["0xb000", "0xb001"]), true).await;
+    let (event, text) = reply.toast();
+    assert_eq!(event, "pf-error", "{text}");
+    assert!(text.starts_with("Failed to save: "), "{text}");
+    assert!(reply.body.contains("Failed to save"), "the banner too: {}", reply.body);
+    assert!(engine.read().await.configs.iter().all(|c| !c.paused), "nothing paused");
+    std::fs::remove_dir(&markets_file).unwrap();
+
+    // Both paused, but the cancel isn't confirmed (no running engine): done in part.
+    let reply = post_bulk(&app, &cookie, bulk_body(&csrf, "pause", &["0xb000", "0xb001"]), true).await;
+    let said = "Paused 2 legs in 2 markets; 1 cancel still being confirmed (retried automatically).";
+    assert_eq!(reply.toast(), partly(said));
+    assert!(reply.body.contains(said), "the banner too: {}", reply.body);
+    assert!(engine.read().await.configs.iter().all(|c| c.paused));
+}
+
+/// A market a bulk Resume skips is "not resumed", not "still paused": its
+/// other leg may be running. That leg is left running with its order, and
+/// nothing is paused for the skip. With nothing resumed, the Resume is told
+/// as a refusal.
+#[tokio::test]
+async fn bulk_resume_skip_leaves_a_running_sibling_running() {
+    use polyfarmer::types::OrderStatus;
+    use rust_decimal_macros::dec;
+    let mut legs = bulk_market(0, true);
+    legs[0].paused = true; // Yes: loaded paused with an invalid value
+    legs[0].distance = dec!(0);
+    let (app, pw, engine, markets_file, _, saves) = app_with_legs(legs);
+    let live = OrderStatus::Live { order_id: "0xorder".into(), price: dec!(0.4) };
+    engine.write().await.order_status.insert("m0-no".into(), live.clone());
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    let reply = post_bulk(&app, &cookie, bulk_body(&csrf, "resume", &["0xb000"]), true).await;
+    let skipped = "Market 0 (Yes): distance must be > 0, got 0. Fix it in Edit, or remove it";
+    assert_eq!(reply.toast(), problem(&format!("Resumed 0 markets. Skipped 1, not resumed: {skipped}.")));
+    let s = engine.read().await;
+    assert!(leg_of(&s, "m0-yes").paused && !leg_of(&s, "m0-no").paused);
+    assert_eq!(s.order_status.get("m0-no"), Some(&live), "its order untouched");
+    drop(s);
+    assert_eq!(saves_of(&saves), 0, "nothing saved");
+    assert!(!markets_file.exists());
+}
+
+/// A bulk Resume skips a market whose auto-pause can't restart because its
+/// restart price can't be read (no book loaded, and the read from
+/// Polymarket fails), names it and its side with why, and leaves it paused
+/// with its old reference. The market beside it resumes.
+#[tokio::test]
+async fn bulk_resume_skips_a_market_whose_restart_price_cannot_be_read() {
+    use rust_decimal_macros::dec;
+    let mut legs = [bulk_market(0, false), bulk_market(1, false)].concat();
+    for leg in &mut legs {
+        leg.paused = true;
+    }
+    // Auto-paused at a 5¢ limit from 20¢, on a token id Polymarket's client
+    // refuses before sending anything: with no book loaded, the read fails
+    // offline.
+    legs[0].max_volatility = Some(dec!(0.05));
+    legs[0].benchmark_bid = Some(dec!(0.20));
+    legs[0].token_id = "not-a-token".into();
+    let (app, pw, engine, markets_file, _, saves) = app_with_legs(legs);
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    let reply = post_bulk(&app, &cookie, bulk_body(&csrf, "resume", &["0xb000", "0xb001"]), true).await;
+    let why = "Couldn't read the current best bid, so auto-pause can't restart. Try again, or turn auto-pause off in \
+               Edit";
+    assert_eq!(reply.toast(), partly(&format!("Resumed 1 market. Skipped 1, not resumed: Market 0 (Yes): {why}.")));
+    assert_eq!(saves_of(&saves), 1);
+    let s = engine.read().await;
+    assert!(leg_of(&s, "m0-yes").paused && !leg_of(&s, "m1-yes").paused);
+    assert_eq!(leg_of(&s, "m0-yes").benchmark_bid, Some(dec!(0.20)), "its reference kept");
+    drop(s);
+    let saved = polyfarmer::storage::load_markets(&markets_file).unwrap();
+    let paused: Vec<_> = saved.iter().filter(|c| c.paused).map(|c| c.id.as_str()).collect();
+    assert_eq!(paused, ["m0-yes"]);
+}

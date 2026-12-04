@@ -11,6 +11,7 @@
 //!     their live books, fake "live" orders, sample alerts and 30 days of
 //!     reward history. Nothing is traded. Uses `data-demo/` (password: demo-password).
 //!     Optional: DEMO_WALLET=0x… to show that wallet's public positions/fills.
+//!     Optional: DEMO_MARKETS=N to add N synthetic one-leg farms.
 
 #![expect(
     clippy::print_stdout,
@@ -120,6 +121,12 @@ async fn seed_demo(state: &WebState, dir: &str) -> eyre::Result<()> {
     state.set_wallet_address(Some(wallet.unwrap_or_else(|| DEMO_ADDRESS.into())));
     println!("\n  DEMO mode — password: demo-password\n");
 
+    let extra_markets = match std::env::var("DEMO_MARKETS") {
+        Ok(value) => value.parse::<usize>().wrap_err("DEMO_MARKETS must be a non-negative integer")?,
+        Err(std::env::VarError::NotPresent) => 0,
+        Err(err) => return Err(err).wrap_err("read DEMO_MARKETS"),
+    };
+
     // Top reward markets by daily pool → one both-sides and up to four one-side farms.
     let query = markets_browse::BrowseQuery {
         order_by: Some("rate_per_day".into()),
@@ -177,6 +184,24 @@ async fn seed_demo(state: &WebState, dir: &str) -> eyre::Result<()> {
             books.push((token, to_token_book(&book)));
         }
     }
+
+    let expires_at = Utc::now() + Duration::days(6);
+    configs.extend((1..=extra_markets).map(|n| MarketConfig {
+        id: format!("mar_demo_extra_{n}"),
+        url: format!("https://polymarket.com/event/demo-market-{n}"),
+        label: format!("Demo market {n:03}"),
+        condition_id: format!("0x{n:064x}"),
+        token_id: n.to_string(),
+        token_label: "Yes".into(),
+        tick_size: dec!(0.01),
+        distance: dec!(0.02),
+        min_depth_between: dec!(250),
+        order_size: dec!(100),
+        expires_at,
+        paused: false,
+        benchmark_bid: None,
+        max_volatility: None,
+    }));
 
     {
         let mut s = state.engine.write().await;
