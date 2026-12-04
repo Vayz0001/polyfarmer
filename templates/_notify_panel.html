@@ -49,15 +49,16 @@
         {% else %}
         <div class="tbl-wrap">
           <table class="tbl" id="notify-markets">
-            <thead><tr><th>Market</th><th>Fills</th><th>Pauses &amp; expiry</th><th>Orders</th><th>Errors</th></tr></thead>
+            <thead><tr><th>Market</th><th><input type="checkbox" data-bulk="all" aria-label="Every alert on every market" /> All</th><th><input type="checkbox" data-bulk="fills" aria-label="Fills on every market" /> Fills</th><th><input type="checkbox" data-bulk="pauses" aria-label="Pauses and expiry on every market" /> Pauses &amp; expiry</th><th><input type="checkbox" data-bulk="orders" aria-label="Orders on every market" /> Orders</th><th><input type="checkbox" data-bulk="errors" aria-label="Errors on every market" /> Errors</th></tr></thead>
             <tbody>
               {% for row in n.rows %}
               <tr{% if !row.farmed %} class="dim"{% endif %}>
                 <td class="mkt"><input type="hidden" name="m:{{ loop.index0 }}" value="{{ row.id }}" />{{ row.title }}{% if !row.farmed %} <span class="tag">not farmed</span>{% endif %}</td>
-                <td><input type="checkbox" name="fills:{{ loop.index0 }}" value="on" aria-label="Fills: {{ row.title }}"{% if row.t.fills %} checked{% endif %} /></td>
-                <td><input type="checkbox" name="pauses:{{ loop.index0 }}" value="on" aria-label="Pauses and expiry: {{ row.title }}"{% if row.t.pauses %} checked{% endif %} /></td>
-                <td><input type="checkbox" name="orders:{{ loop.index0 }}" value="on" aria-label="Orders placed and cancelled: {{ row.title }}"{% if row.t.orders %} checked{% endif %} /></td>
-                <td><input type="checkbox" name="errors:{{ loop.index0 }}" value="on" aria-label="Errors and rejections: {{ row.title }}"{% if row.t.errors %} checked{% endif %} /></td>
+                <td><input type="checkbox" data-bulk="row" aria-label="Every alert: {{ row.title }}" /></td>
+                <td><input type="checkbox" name="fills:{{ loop.index0 }}" value="on" aria-label="Fills: {{ row.title }}"{% if row.t.fills %} checked{% endif %} data-col="fills" /></td>
+                <td><input type="checkbox" name="pauses:{{ loop.index0 }}" value="on" aria-label="Pauses and expiry: {{ row.title }}"{% if row.t.pauses %} checked{% endif %} data-col="pauses" /></td>
+                <td><input type="checkbox" name="orders:{{ loop.index0 }}" value="on" aria-label="Orders placed and cancelled: {{ row.title }}"{% if row.t.orders %} checked{% endif %} data-col="orders" /></td>
+                <td><input type="checkbox" name="errors:{{ loop.index0 }}" value="on" aria-label="Errors and rejections: {{ row.title }}"{% if row.t.errors %} checked{% endif %} data-col="errors" /></td>
               </tr>
               {% endfor %}
             </tbody>

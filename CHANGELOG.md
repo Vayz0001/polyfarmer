@@ -9,6 +9,9 @@ anything may change between releases.
 
 ### Added
 
+- **Tick many alerts at once in Settings.** The per-market table of Settings > Notifications has a box at the top of
+  each column (every market's Fills, Pauses, Orders or Errors), a box on each row (all four alerts of that market) and
+  one for the whole table. They show half-ticked when only some are on. Nothing is saved until you press Save.
 - **Discord alerts where you farm.** Each market on Farms and in the market page's "You're farming this" panel has a
   small bell that opens a drawer with that market's Discord alerts (Fills, Pauses & expiry, Orders placed & cancelled,
   Errors & rejections); the bell is highlighted when any are on. Start farming has a folded "Discord alerts" section,
