@@ -6329,7 +6329,9 @@ mod tests {
             assert!(!saved(&dir).markets.contains_key(&cid()), "then forgotten");
             assert!(notify.flush(std::time::Duration::from_secs(5)).await);
             let body = posted.try_recv().expect("the fill was offered to Discord");
-            assert!(body.contains("Order filled · leg a"), "{body}");
+            let embed = serde_json::from_str::<serde_json::Value>(&body).unwrap()["embeds"][0].clone();
+            assert_eq!(embed["title"], "Order filled", "{body}");
+            assert!(embed["description"].as_str().unwrap().starts_with("leg a"), "{body}");
         }
     }
 }

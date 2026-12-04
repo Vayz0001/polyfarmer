@@ -7,7 +7,7 @@ use crate::engine::executor::{cancel_orders_for_tokens, shutdown_sweep, Executor
 use crate::engine::placer::{Bulk, OrderApi};
 use crate::engine::ws_manager::AppState;
 use crate::engine::{heartbeat, pairing, placer, runner, user_feed, ws_manager, zone_data};
-use crate::notify::{HttpTransport, Notifications, Transport};
+use crate::notify::{DashboardUrl, HttpTransport, Notifications, Transport};
 use crate::storage::load_markets;
 use crate::types::{AlertKind, EnginePhase, MarketConfig, OrderStatus, WsCommand};
 
@@ -127,7 +127,7 @@ pub async fn run() -> Result<()> {
     // Live alert fan-out: engine publishes here, the Activity feed's SSE
     // endpoint subscribes. Buffered so a briefly-slow client doesn't block.
     let (alert_tx, _) = tokio::sync::broadcast::channel::<crate::types::Alert>(256);
-    let notifications = start_notifications(config.data_dir.clone());
+    let notifications = start_notifications(config.data_dir.clone(), &config.dashboard_bind);
     let alerter =
         Arc::new(Alerter::new(&config.alerts_file, alert_tx.clone()).with_notifications(notifications.clone()));
     if let Some(problem) = notifications.unreadable() {
@@ -388,7 +388,7 @@ pub async fn run() -> Result<()> {
 
 /// Discord notifications from `<data_dir>/notify.json`, sending over HTTPS.
 /// Without an HTTP client nothing is sent, and the bot runs on.
-fn start_notifications(data_dir: PathBuf) -> Notifications {
+fn start_notifications(data_dir: PathBuf, dashboard_bind: &str) -> Notifications {
     let transport: Option<Arc<dyn Transport>> = match HttpTransport::new() {
         Ok(http) => Some(Arc::new(http)),
         Err(e) => {
@@ -396,7 +396,11 @@ fn start_notifications(data_dir: PathBuf) -> Notifications {
             None
         }
     };
-    Notifications::load(data_dir, transport)
+    let notifications = Notifications::load(data_dir, transport);
+    match DashboardUrl::from_bind(dashboard_bind) {
+        Some(local) => notifications.with_local_link(local),
+        None => notifications,
+    }
 }
 
 /// Forget the Discord alerts of markets no leg farms, left from before a

@@ -10,8 +10,8 @@ use crate::sync_ext::{LockExt, RwLockExt};
 use crate::types::Alert;
 
 use super::{
-    route, send_test, Notifier, NotifierHandle, NotifierStatus, NotifySettings, Outgoing, PostResult, Transport,
-    WebhookUrl,
+    route, send_test, DashboardUrl, Notifier, NotifierHandle, NotifierStatus, NotifySettings, Outgoing, PostResult,
+    Transport, WebhookUrl,
 };
 
 /// A test message waits at least this long after the last one.
@@ -36,6 +36,8 @@ struct Inner {
     /// `None` where nothing may be sent (previews, tests).
     sender: Option<Sender>,
     last_test: Mutex<Option<Instant>>,
+    /// This computer's dashboard, for alert links when none is saved.
+    local_link: RwLock<Option<DashboardUrl>>,
 }
 
 struct Sender {
@@ -85,8 +87,22 @@ impl Notifications {
                 saving: tokio::sync::Mutex::new(()),
                 sender,
                 last_test: Mutex::new(None),
+                local_link: RwLock::new(None),
             }),
         }
+    }
+
+    /// Use `url`, this computer's dashboard, for alert links while the owner
+    /// has saved no address of his own.
+    pub fn with_local_link(self, url: DashboardUrl) -> Self {
+        *self.inner.local_link.write_or_recover() = Some(url);
+        self
+    }
+
+    /// Where alert links open: the saved dashboard address, else the local one.
+    pub fn link_base(&self) -> Option<DashboardUrl> {
+        let saved = self.inner.state.read_or_recover().settings.dashboard_url.clone();
+        saved.or_else(|| self.inner.local_link.read_or_recover().clone())
     }
 
     /// The owner-facing reason notifications are off, if notify.json couldn't be read.
@@ -118,7 +134,7 @@ impl Notifications {
             state.unreadable.is_none() && route::wants(&state.settings, alert)
         };
         if wanted {
-            sender.handle.push(Outgoing { ts: alert.ts, level: alert.level, text: alert.message.clone() });
+            sender.handle.push(Outgoing::from_text(alert.ts, alert.level, alert.kind, &alert.message));
         }
     }
 
@@ -410,8 +426,57 @@ mod tests {
         n.inner.state.write_or_recover().unreadable = None;
         n.offer(&Alert::new(AlertLevel::Error, AlertKind::Engine, None, "delivered"));
         let body = tokio::time::timeout(Duration::from_secs(60), rx.recv()).await.unwrap().unwrap();
-        assert!(body.contains("[ERR ") && body.contains("delivered"), "{body}");
+        let embeds = serde_json::from_str::<serde_json::Value>(&body).unwrap()["embeds"].clone();
+        assert_eq!(embeds.as_array().map(Vec::len), Some(1), "{body}");
+        assert_eq!(embeds[0]["title"], "delivered", "{body}");
+        assert_eq!(embeds[0]["color"], 0xF23F43, "red, for an error: {body}");
         assert!(!body.contains("skipped"), "{body}");
+    }
+
+    /// An alert's text becomes its embed: "Head · Label" gives the title and the market.
+    #[tokio::test(start_paused = true)]
+    async fn an_offered_alert_is_split_into_title_market_and_detail() {
+        let dir = TempDir::new();
+        let mut settings = NotifySettings { webhook: Some(URL.parse().unwrap()), ..NotifySettings::default() };
+        settings.set_market("0xabc", MarketToggles { fills: true, ..MarketToggles::default() });
+        settings.save(&dir.0).unwrap();
+        let (n, mut rx) = with_fake(&dir.0);
+        let text = "Order filled · Will it rain: today?: BUY @ 21¢ filled. The leg is paused: resume it when ready.";
+        n.offer(&Alert::new(AlertLevel::Warn, AlertKind::Fill, Some("0xabc"), text));
+        let body = tokio::time::timeout(Duration::from_secs(60), rx.recv()).await.unwrap().unwrap();
+        let embed = serde_json::from_str::<serde_json::Value>(&body).unwrap()["embeds"][0].clone();
+        assert_eq!(embed["title"], "Order filled");
+        assert_eq!(
+            embed["description"],
+            "Will it rain: today?\nBUY @ 21¢ filled. The leg is paused: resume it when ready."
+        );
+        assert_eq!(embed["color"], 0x23A55A, "green, for a fill");
+    }
+
+    #[tokio::test]
+    async fn links_use_the_saved_dashboard_address_else_the_local_one() {
+        let dir = TempDir::new();
+        let n = Notifications::load(dir.0.clone(), None);
+        assert_eq!(n.link_base(), None, "neither is known");
+        let local = DashboardUrl::from_bind("0.0.0.0:8080").unwrap();
+        let n = n.with_local_link(local.clone());
+        assert_eq!(n.link_base(), Some(local.clone()));
+        let saved = DashboardUrl::parse("https://bot.example.com").unwrap();
+        let chosen = saved.clone();
+        n.update(move |s| {
+            s.dashboard_url = Some(chosen);
+            true
+        })
+        .await
+        .unwrap();
+        assert_eq!(n.link_base(), Some(saved));
+        n.update(|s| {
+            s.dashboard_url = None;
+            true
+        })
+        .await
+        .unwrap();
+        assert_eq!(n.link_base(), Some(local), "cleared: back to the local dashboard");
     }
 
     fn engine_on(dir: &Path) {
@@ -423,9 +488,13 @@ mod tests {
         settings.save(dir).unwrap();
     }
 
+    /// The titles of the next body's embeds, one per line.
     async fn content(rx: &mut mpsc::UnboundedReceiver<String>) -> String {
         let body = tokio::time::timeout(Duration::from_secs(60), rx.recv()).await.unwrap().unwrap();
-        serde_json::from_str::<serde_json::Value>(&body).unwrap()["content"].as_str().unwrap().to_owned()
+        let embeds = serde_json::from_str::<serde_json::Value>(&body).unwrap()["embeds"].clone();
+        let titles: Vec<_> =
+            embeds.as_array().unwrap().iter().map(|e| e["title"].as_str().unwrap().to_owned()).collect();
+        titles.join("\n")
     }
 
     /// Discord said 404; the owner saves the same URL again (recreated in

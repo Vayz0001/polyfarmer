@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use reqwest::header::{CONTENT_TYPE, RETRY_AFTER};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::message::payload;
+use super::message;
 
 const HOSTS: [&str; 4] = ["discord.com", "discordapp.com", "canary.discord.com", "ptb.discord.com"];
 const SCHEME: &str = "https://";
@@ -176,7 +176,7 @@ fn retry_after(body: Option<RateLimitBody>, header: Option<Duration>) -> Duratio
 
 /// Send a single test message immediately, without batching or retries.
 pub async fn send_test(transport: &impl Transport, url: &WebhookUrl) -> PostResult {
-    transport.post(url, payload("Polyfarmer test message: notifications are working.")).await
+    transport.post(url, message::test_message(Utc::now())).await
 }
 
 #[cfg(test)]
@@ -258,7 +258,12 @@ mod tests {
             ) -> Pin<Box<dyn Future<Output = PostResult> + Send + 'a>> {
                 Box::pin(async move {
                     let body: serde_json::Value = serde_json::from_str(&body).unwrap();
-                    assert_eq!(body["content"], "Polyfarmer test message: notifications are working.");
+                    assert_eq!(body.get("content"), None);
+                    let embeds = body["embeds"].as_array().unwrap();
+                    assert_eq!(embeds.len(), 1);
+                    assert_eq!(embeds[0]["title"], "Polyfarmer test message");
+                    assert_eq!(embeds[0]["description"], "Notifications are working.");
+                    assert_eq!(embeds[0]["color"], 0x5865F2);
                     assert_eq!(body["allowed_mentions"]["parse"], serde_json::json!([]));
                     PostResult::Rejected(400)
                 })
