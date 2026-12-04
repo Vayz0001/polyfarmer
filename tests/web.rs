@@ -4275,6 +4275,26 @@ mod market_alerts_drawer {
         assert_eq!(body_string(res).await.matches(help).count(), 1, "two legs share the alert settings");
     }
 
+    /// Start can add a second leg on the same token; that is one side.
+    #[tokio::test]
+    async fn two_legs_on_one_side_are_not_both_sides() {
+        let (_, pw, engine, path, state) = app_state_with_leg(OrderStatus::Idle);
+        let dir = path.parent().unwrap().to_path_buf();
+        with_webhook().save(&dir).unwrap();
+        let app = router(state.with_notifications(Notifications::load(dir, None)));
+        let cookie = login(&app, &pw).await;
+        {
+            let mut s = engine.write().await;
+            let mut leg = s.configs[0].clone();
+            leg.id = "mar_leg_yes_2".into();
+            leg.paused = true;
+            s.configs.push(leg);
+        }
+        let res = htmx_request(&app, "GET", ALERTS, Some(&cookie)).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(!body_string(res).await.contains("Applies to both sides."), "both legs are on one token");
+    }
+
     #[tokio::test]
     async fn polish_drawer_links_to_notification_settings() {
         // Without a webhook the drawer's own setup line is the one link

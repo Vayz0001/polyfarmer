@@ -6164,7 +6164,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn start_with_unchanged_alerts_writes_nothing() {
+        async fn start_without_an_alerts_section_writes_nothing() {
             let e = env(vec![]);
             let state = web(&e, |_| ());
             let (redirect, _) = outcome(commit_start(&state, &[market_leg("a")], None, Ok(None)).await).await;

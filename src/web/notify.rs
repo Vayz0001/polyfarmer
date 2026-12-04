@@ -105,8 +105,10 @@ impl MarketAlertsDrawer {
         let (label, both_sides) = {
             let s = state.engine.read().await;
             let mut legs = s.configs.iter().filter(|c| c.condition_id.eq_ignore_ascii_case(&cid));
-            let label = legs.next().map(|c| c.label.clone());
-            (label, legs.count() == 1)
+            match legs.next() {
+                Some(first) => (Some(first.label.clone()), legs.any(|other| other.token_id != first.token_id)),
+                None => (None, false),
+            }
         };
         let settings = state.notify.settings();
         let saved = settings.markets.get(&cid).copied();
