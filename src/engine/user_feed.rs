@@ -31,11 +31,11 @@ use tokio::time::Instant;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tracing::{debug, info, warn};
 
-use crate::engine::alerts::Alerter;
+use crate::engine::alerts::{Alerter, LegAlert};
 use crate::engine::executor::Executor;
 use crate::engine::placer::{self, OrderApi};
 use crate::engine::ws_manager::AppState;
-use crate::types::AlertKind;
+use crate::types::{AlertKind, AlertLevel};
 
 const USER_WS_URL: &str = "wss://ws-subscriptions-clob.polymarket.com/ws/user";
 /// Polymarket expects a PING about every 10 s and answers PONG.
@@ -345,19 +345,14 @@ impl<A: OrderApi + FillLookup> Feed<A> {
             let s = self.state.read().await;
             let told = s.fills_seen.get(order_id).is_some_and(|f| f.has_trade(trade));
             let leg = owner(&s, order_id).filter(|_| told);
-            leg.and_then(|leg| {
-                s.configs.iter().find(|c| c.id == leg).map(|c| (c.label.clone(), c.condition_id.clone()))
-            })
+            leg.and_then(|leg| s.configs.iter().find(|c| c.id == leg).map(LegAlert::from))
         };
-        if let Some((label, market)) = leg {
-            self.alerter.info(
-                AlertKind::Fill,
-                Some(&market),
-                format!(
-                    "Trade failed · {label}\nA fill told for order {order_id} failed on Polymarket and bought nothing. \
-                     The leg stays paused: resume it when ready."
-                ),
+        if let Some(leg) = leg {
+            let detail = format!(
+                "A fill told for order {order_id} failed on Polymarket and bought nothing. \
+                 The leg stays paused: resume it when ready."
             );
+            leg.headed(&self.alerter, AlertLevel::Info, AlertKind::Fill, "Trade failed", detail);
         }
     }
 

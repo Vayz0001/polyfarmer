@@ -2,12 +2,12 @@
 //! then waits for shutdown and cancels open orders.
 
 use crate::config::Config;
-use crate::engine::alerts::Alerter;
+use crate::engine::alerts::{Alerter, LegAlert};
 use crate::engine::executor::{cancel_orders_for_tokens, shutdown_sweep, Executor, PLACE_LIMIT};
 use crate::engine::placer::{Bulk, OrderApi};
 use crate::engine::ws_manager::AppState;
 use crate::engine::{heartbeat, pairing, placer, runner, user_feed, ws_manager, zone_data};
-use crate::notify::{HttpTransport, Notifications, Transport};
+use crate::notify::{DashboardUrl, HttpTransport, Notifications, Transport};
 use crate::storage::load_markets;
 use crate::types::{AlertKind, EnginePhase, MarketConfig, OrderStatus, WsCommand};
 
@@ -109,9 +109,9 @@ pub async fn run() -> Result<()> {
     // reward-zone switches than the owner's, nor saves over a file it can't read.
     let zone_on = load_zone_switches(&config.markets_file, &config.alerts_file, &initial_configs)?;
     // One leg at a time, to pair each alert with its leg's market.
-    let load_alerts: Vec<(String, String)> = initial_configs
+    let load_alerts: Vec<_> = initial_configs
         .iter()
-        .flat_map(|c| paused_on_load(std::slice::from_ref(c)).into_iter().map(|msg| (c.condition_id.clone(), msg)))
+        .flat_map(|c| paused_on_load(std::slice::from_ref(c)).into_iter().map(move |msg| (LegAlert::from(c), msg)))
         .collect();
     let farmed_markets: HashSet<String> = initial_configs.iter().map(|c| c.condition_id.to_lowercase()).collect();
     let state = Arc::new(RwLock::new({
@@ -127,7 +127,7 @@ pub async fn run() -> Result<()> {
     // Live alert fan-out: engine publishes here, the Activity feed's SSE
     // endpoint subscribes. Buffered so a briefly-slow client doesn't block.
     let (alert_tx, _) = tokio::sync::broadcast::channel::<crate::types::Alert>(256);
-    let notifications = start_notifications(config.data_dir.clone());
+    let notifications = start_notifications(config.data_dir.clone(), &config.dashboard_bind);
     let alerter =
         Arc::new(Alerter::new(&config.alerts_file, alert_tx.clone()).with_notifications(notifications.clone()));
     if let Some(problem) = notifications.unreadable() {
@@ -135,8 +135,10 @@ pub async fn run() -> Result<()> {
         error!("{problem}");
         alerter.error(AlertKind::Engine, None, problem);
     }
-    for (market, message) in load_alerts {
-        alerter.warn(AlertKind::Paused, Some(&market), message);
+    for (leg, message) in load_alerts {
+        let prefix = format!("Paused on load: {} ({}): ", leg.label, leg.side());
+        let detail = message.strip_prefix(&prefix).unwrap_or(&message).to_owned();
+        leg.emit(&alerter, crate::types::AlertLevel::Warn, AlertKind::Paused, "Paused on load", detail, message);
     }
     match forget_unfarmed_alerts(&notifications, farmed_markets).await {
         Ok(0) => {}
@@ -388,7 +390,7 @@ pub async fn run() -> Result<()> {
 
 /// Discord notifications from `<data_dir>/notify.json`, sending over HTTPS.
 /// Without an HTTP client nothing is sent, and the bot runs on.
-fn start_notifications(data_dir: PathBuf) -> Notifications {
+fn start_notifications(data_dir: PathBuf, dashboard_bind: &str) -> Notifications {
     let transport: Option<Arc<dyn Transport>> = match HttpTransport::new() {
         Ok(http) => Some(Arc::new(http)),
         Err(e) => {
@@ -396,7 +398,11 @@ fn start_notifications(data_dir: PathBuf) -> Notifications {
             None
         }
     };
-    Notifications::load(data_dir, transport)
+    let notifications = Notifications::load(data_dir, transport);
+    match DashboardUrl::from_bind(dashboard_bind) {
+        Some(local) => notifications.with_local_link(local),
+        None => notifications,
+    }
 }
 
 /// Forget the Discord alerts of markets no leg farms, left from before a

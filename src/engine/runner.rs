@@ -19,12 +19,12 @@ use std::sync::Arc;
 use tokio::sync::{Notify, RwLock};
 use tracing::{error, info, warn};
 
-use crate::engine::alerts::Alerter;
+use crate::engine::alerts::{Alerter, LegAlert};
 use crate::engine::pairing::{self, Decision};
 use crate::engine::placer::{self, Fate, OrderApi};
 use crate::engine::quoter::{CancelReason, DeactivateReason, QuoteAction};
 use crate::engine::ws_manager::AppState;
-use crate::types::{AlertKind, OrderStatus};
+use crate::types::{AlertKind, AlertLevel, OrderStatus};
 
 /// Run one batch of decisions. Placements and cancels are spawned; the
 /// function returns once each decision has claimed (or skipped) its leg.
@@ -99,11 +99,6 @@ async fn claim_place(
     }
 }
 
-/// The leg's label and outcome, for alerts (`None` once it was removed).
-fn names(s: &AppState, config_id: &str) -> Option<(String, String, rust_decimal::Decimal)> {
-    s.configs.iter().find(|c| c.id == config_id).map(|c| (c.label.clone(), c.token_label.clone(), c.order_size))
-}
-
 /// Cancel the leg's order (only if it still holds it) and free the leg once
 /// Polymarket confirms it gone. Unconfirmed cancels stay `Cancelling`; the
 /// timer retries them (`placer::confirm_stuck_cancel`). A leg freed after a
@@ -122,24 +117,20 @@ async fn cancel<A: OrderApi>(
     order_id: String,
     reason: CancelReason,
 ) {
-    let (leg, market) = {
+    let leg = {
         let mut s = state.write().await;
         if !placer::begin_cancel(&mut s, &config_id, &order_id) {
             return;
         }
-        (names(&s, &config_id), s.market_of(&config_id))
+        s.configs.iter().find(|c| c.id == config_id).map(|c| (LegAlert::from(c), c.order_size))
     };
     let (api, state, alerter, nudge) = (Arc::clone(api), Arc::clone(state), Arc::clone(alerter), Arc::clone(nudge));
     tokio::spawn(async move {
         match api.cancel_verified(&order_id).await {
             Ok(Fate::Gone) => {
-                if let Some((label, token_label, size)) = leg {
-                    let why = reason.describe();
-                    alerter.info(
-                        AlertKind::OrderCancelled,
-                        market.as_deref(),
-                        format!("Order cancelled · {label}\n${size} of {token_label} — {why}"),
-                    );
+                if let Some((leg, size)) = leg {
+                    let detail = format!("${size} of {} — {}", leg.side(), reason.describe());
+                    leg.headed(&alerter, AlertLevel::Info, AlertKind::OrderCancelled, "Order cancelled", detail);
                 }
                 let freed = placer::free_if_cancelling(&mut *state.write().await, &config_id, &order_id);
                 if freed && matches!(reason, CancelReason::DepthDropped | CancelReason::OutOfZone) {
@@ -149,10 +140,15 @@ async fn cancel<A: OrderApi>(
             Ok(Fate::Filled) => placer::pause_for_fill(&state, &alerter, &config_id, &order_id).await,
             Ok(Fate::Open) => {
                 warn!("Order {order_id} still on the book after a verified cancel — the timer retries it");
-                alerter.warn(
+                let message = format!("Order {order_id} cancel unconfirmed (still live) — will retry via 30s timer");
+                let leg = leg.map_or_else(|| LegAlert::unavailable("", None), |(leg, _)| leg);
+                leg.emit(
+                    &alerter,
+                    AlertLevel::Warn,
                     AlertKind::Rejected,
-                    market.as_deref(),
-                    format!("Order {order_id} cancel unconfirmed (still live) — will retry via 30s timer"),
+                    "Cancel unconfirmed",
+                    format!("Order {order_id} is still live — will retry via 30s timer"),
+                    message,
                 );
             }
             Err(e) => error!("Cancel order {order_id} failed (the timer retries it): {e}"),
@@ -273,12 +269,8 @@ async fn deactivate<A: OrderApi>(
     order_id: Option<String>,
     reason: DeactivateReason,
 ) {
-    let (label, market) = {
-        let s = state.read().await;
-        let label = s.configs.iter().find(|c| c.id == config_id).map(|c| c.label.clone());
-        (label.unwrap_or_else(|| config_id.clone()), s.market_of(&config_id))
-    };
-    let market = market.as_deref();
+    let leg = LegAlert::find(&state.read().await.configs, &config_id, &config_id);
+    let label = &leg.label;
     // Auto-pause so the bot doesn't re-place while the market is swinging.
     let saved = match reason {
         DeactivateReason::Volatility => placer::auto_pause(state, &config_id).await,
@@ -314,32 +306,35 @@ async fn deactivate<A: OrderApi>(
         DeactivateReason::Volatility => {
             if let Some((_, Err(e))) = saved {
                 error!("Failed to save markets after volatility pause of '{label}': {e}");
-                alerter.error(
+                let detail = "It is paused now but would resume after a restart.";
+                let message = format!("Auto-pause of '{label}' could not be saved: {e}\n{detail}");
+                leg.clone().emit(
+                    alerter,
+                    AlertLevel::Error,
                     AlertKind::Paused,
-                    market,
-                    format!(
-                        "Auto-pause of '{label}' could not be saved: {e}\nIt is paused now but would resume after a \
-                         restart."
-                    ),
+                    "Auto-pause could not be saved",
+                    format!("{e}\n{detail}"),
+                    message,
                 );
             }
-            alerter.warn(
+            leg.headed(
+                alerter,
+                AlertLevel::Warn,
                 AlertKind::Paused,
-                market,
-                format!(
-                    "Auto-paused · {label}\nBest bid moved past your auto-pause limit — resume from Markets to restart \
-                     from the current price"
-                ),
+                "Auto-paused",
+                "Best bid moved past your auto-pause limit — resume from Markets to restart from the current price",
             );
         }
         DeactivateReason::Paused => {
-            alerter.info(AlertKind::Paused, market, format!("Paused · {label}\nOrder cancelled — resume from Markets"))
+            leg.headed(alerter, AlertLevel::Info, AlertKind::Paused, "Paused", "Order cancelled — resume from Markets");
         }
         DeactivateReason::Expired => {
-            alerter.info(
+            leg.headed(
+                alerter,
+                AlertLevel::Info,
                 AlertKind::Expired,
-                market,
-                format!("Expired · {label}\nOrder cancelled — edit the leg to extend it"),
+                "Expired",
+                "Order cancelled — edit the leg to extend it",
             );
         }
     }

@@ -4,7 +4,7 @@ use std::pin::Pin;
 use std::sync::Mutex;
 
 use super::*;
-use crate::types::AlertLevel;
+use crate::types::{AlertKind, AlertLevel};
 
 const PRIMARY: &str = "https://discord.com/api/webhooks/123456789/stub";
 const REPLACEMENT: &str = "https://canary.discord.com/api/webhooks/987654321/stub";
@@ -16,8 +16,12 @@ struct Posted {
 }
 
 impl Posted {
+    /// The drop note, if any, then each embed's title, one per line.
     fn content(&self) -> String {
-        serde_json::from_str::<serde_json::Value>(&self.body).unwrap()["content"].as_str().unwrap().to_owned()
+        let body = serde_json::from_str::<serde_json::Value>(&self.body).unwrap();
+        let note = body["content"].as_str().map(str::to_owned);
+        let titles = body["embeds"].as_array().unwrap().iter().map(|e| e["title"].as_str().unwrap().to_owned());
+        note.into_iter().chain(titles).collect::<Vec<_>>().join("\n")
     }
 }
 
@@ -51,7 +55,14 @@ fn start(
 }
 
 fn alert(text: impl Into<String>) -> Outgoing {
-    Outgoing { ts: DateTime::from_timestamp(0, 0).unwrap(), level: AlertLevel::Info, text: text.into() }
+    Outgoing::from_text(DateTime::from_timestamp(0, 0).unwrap(), AlertLevel::Info, AlertKind::Engine, &text.into())
+}
+
+/// Enough alerts to fill one message, so the next one goes in a second body.
+fn fill_one_body(handle: &NotifierHandle) {
+    for _ in 0..10 {
+        handle.push(alert("first body"));
+    }
 }
 
 async fn next_post(posted: &mut mpsc::UnboundedReceiver<Posted>) -> Posted {
@@ -70,7 +81,7 @@ async fn alerts_share_the_first_items_ten_second_window() {
 
     let first = next_post(&mut posted).await;
     assert_eq!(first.at - start, WINDOW);
-    assert_eq!(first.content(), "[INFO 00:00:00 UTC] first\n[INFO 00:00:00 UTC] second");
+    assert_eq!(first.content(), "first\nsecond");
     handle.push(alert("next batch"));
     let next = next_post(&mut posted).await;
     assert_eq!(next.at - first.at, WINDOW);
@@ -101,7 +112,7 @@ async fn full_queue_reports_drops_at_the_start_of_the_next_batch() {
     assert_eq!(retained, CAPACITY);
 
     handle.push(alert("after overflow"));
-    assert_eq!(next_post(&mut posted).await.content(), "[INFO 00:00:00 UTC] after overflow");
+    assert_eq!(next_post(&mut posted).await.content(), "after overflow");
 }
 
 #[tokio::test(start_paused = true)]
@@ -138,7 +149,7 @@ async fn server_failure_backs_off_and_gives_up_on_the_fifth_attempt() {
 async fn http_401_403_and_404_stop_delivery_until_the_webhook_changes() {
     for code in [401, 403, 404] {
         let (handle, mut posted) = start([PostResult::Rejected(code)], false);
-        handle.push(alert("x".repeat(2000)));
+        fill_one_body(&handle);
         handle.push(alert("unsent second part"));
         next_post(&mut posted).await;
         assert_eq!(handle.status(), NotifierStatus::WebhookRejected(code));
@@ -154,7 +165,7 @@ async fn http_401_403_and_404_stop_delivery_until_the_webhook_changes() {
         handle.push(alert("new webhook"));
         let sent = next_post(&mut posted).await;
         assert_eq!(sent.url, REPLACEMENT.parse().unwrap());
-        assert_eq!(sent.content(), "[INFO 00:00:00 UTC] new webhook");
+        assert_eq!(sent.content(), "new webhook");
     }
 }
 
@@ -171,7 +182,7 @@ async fn clearing_discards_the_in_progress_batch_and_queue_even_if_immediately_r
 
     let sent = next_post(&mut posted).await;
     assert_eq!(sent.url, REPLACEMENT.parse().unwrap());
-    assert_eq!(sent.content(), "[INFO 00:00:00 UTC] new alert");
+    assert_eq!(sent.content(), "new alert");
 }
 
 #[tokio::test(start_paused = true)]
@@ -196,7 +207,7 @@ async fn push_does_not_block_when_post_hangs() {
     handle.set_webhook(Some(REPLACEMENT.parse().unwrap()));
     handle.push(alert("after cancelling hung post"));
     let sent = next_post(&mut posted).await;
-    assert_eq!(sent.content(), "[INFO 00:00:00 UTC] after cancelling hung post");
+    assert_eq!(sent.content(), "after cancelling hung post");
 }
 
 /// The first body of a batch runs out of retries on 429s: the second isn't
@@ -205,7 +216,7 @@ async fn push_does_not_block_when_post_hangs() {
 async fn the_next_body_waits_out_the_last_rate_limit() {
     let retry_after = Duration::from_secs(10);
     let (handle, mut posted) = start((0..ATTEMPTS).map(|_| PostResult::RateLimited { retry_after }), false);
-    handle.push(alert("x".repeat(1990)));
+    fill_one_body(&handle);
     handle.push(alert("second body"));
     let mut last_try = None;
     for _ in 0..ATTEMPTS {
@@ -229,7 +240,7 @@ async fn flush_sends_what_is_queued_now_without_waiting_for_the_window() {
     assert!(handle.flush(FLUSH_LIMIT).await, "everything handed over");
     let sent = posted.try_recv().expect("posted before flush returned");
     assert_eq!(sent.at, start, "no batch window");
-    assert_eq!(sent.content(), "[INFO 00:00:00 UTC] first\n[INFO 00:00:00 UTC] second");
+    assert_eq!(sent.content(), "first\nsecond");
     assert!(posted.try_recv().is_err());
 
     // Batching goes on as before afterwards.

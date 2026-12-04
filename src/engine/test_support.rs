@@ -397,6 +397,31 @@ pub(crate) fn kind_of(e: &Env, title: &str) -> (AlertKind, Option<String>) {
     (found[0].kind, found[0].market.clone())
 }
 
+/// An alerter that writes `e`'s alerts.json and also sends market 0xabc's
+/// fills to Discord, with links to https://bot.example.com. Nothing leaves
+/// the test: each request body it would post comes out of the receiver.
+pub(crate) fn discord_alerter(e: &Env) -> (Alerter, tokio::sync::mpsc::UnboundedReceiver<String>) {
+    use crate::notify::{fake_transport, DashboardUrl, MarketToggles, Notifications, NotifySettings};
+    let mut settings = NotifySettings {
+        webhook: Some("https://discord.com/api/webhooks/1/fake".parse().unwrap()),
+        dashboard_url: Some(DashboardUrl::parse("https://bot.example.com").unwrap()),
+        ..NotifySettings::default()
+    };
+    settings.set_market("0xabc", MarketToggles { fills: true, ..MarketToggles::default() });
+    settings.save(&e.dir).unwrap();
+    let (transport, posted) = fake_transport();
+    let (tx, _rx) = tokio::sync::broadcast::channel(64);
+    let alerter = Alerter::new(&e.dir.join("alerts.json"), tx)
+        .with_notifications(Notifications::load(e.dir.clone(), Some(transport)));
+    (alerter, posted)
+}
+
+/// The first embed of the next request body [`discord_alerter`] posts.
+pub(crate) async fn next_embed(posted: &mut tokio::sync::mpsc::UnboundedReceiver<String>) -> serde_json::Value {
+    let body = tokio::time::timeout(std::time::Duration::from_secs(60), posted.recv()).await.unwrap().unwrap();
+    serde_json::from_str::<serde_json::Value>(&body).unwrap()["embeds"][0].clone()
+}
+
 /// Polymarket answering every market's reward terms with the same ones.
 struct Program(RewardTerms);
 

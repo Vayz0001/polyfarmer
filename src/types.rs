@@ -82,6 +82,11 @@ pub struct MarketConfig {
 }
 
 impl MarketConfig {
+    /// The market's dashboard slug, from the last segment of its stored URL.
+    pub fn slug(&self) -> String {
+        market_slug(&self.url)
+    }
+
     /// Validate that numeric fields are in sensible ranges.
     /// Called after deserializing from markets.json.
     pub fn validate(&self) -> Result<(), String> {
@@ -178,6 +183,11 @@ impl MarketConfig {
     }
 }
 
+/// Market slug = last path segment of the stored event URL.
+pub(crate) fn market_slug(url: &str) -> String {
+    url.trim_end_matches('/').rsplit('/').next().unwrap_or_default().to_string()
+}
+
 /// The valid range of an auto-pause starting bid, in price units: the forms' bid prices.
 fn benchmark_bounds() -> (Decimal, Decimal) {
     ((MIN_PRICE_CENTS / dec!(100)).normalize(), (MAX_PRICE_CENTS / dec!(100)).normalize())
@@ -267,13 +277,26 @@ pub struct Alert {
     /// when it concerns no single market.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub market: Option<String>,
+    /// Live notification metadata; not part of the Activity record.
+    #[serde(skip)]
+    pub leg: Option<LegInfo>,
+}
+
+/// The market, outcome and embed text for a per-leg alert.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegInfo {
+    pub label: String,
+    pub side: String,
+    pub slug: String,
+    pub title: String,
+    pub detail: String,
 }
 
 impl Alert {
     /// An alert stamped now. `market` is the condition id of the one market it
     /// concerns, if any, in any case: it is stored lowercased.
     pub fn new(level: AlertLevel, kind: AlertKind, market: Option<&str>, msg: impl Into<String>) -> Self {
-        Self { ts: Utc::now(), level, message: msg.into(), kind, market: market.map(str::to_lowercase) }
+        Self { ts: Utc::now(), level, message: msg.into(), kind, market: market.map(str::to_lowercase), leg: None }
     }
 }
 
@@ -352,5 +375,34 @@ mod alert_tests {
         assert!(!line.contains("market"), "{line}");
         let back: Alert = serde_json::from_str(&line).unwrap();
         assert_eq!((back.kind, back.market), (AlertKind::Connection, None));
+    }
+
+    #[test]
+    fn a_leg_alert_keeps_the_legacy_json_line() {
+        let line = r#"{"ts":"2026-11-30T10:00:00Z","level":"warn","message":"Paused · Rain\nResume from Markets","kind":"paused","market":"0xabc"}"#;
+        let mut alert: Alert = serde_json::from_str(line).unwrap();
+        alert.leg = Some(LegInfo {
+            label: "Rain".into(),
+            side: "Yes".into(),
+            slug: "rain".into(),
+            title: "Paused".into(),
+            detail: "Resume from Markets".into(),
+        });
+        assert_eq!(serde_json::to_string(&alert).unwrap(), line);
+        assert!(serde_json::from_str::<Alert>(line).unwrap().leg.is_none());
+    }
+
+    #[test]
+    fn a_market_config_uses_the_last_non_trailing_segment_as_its_slug() {
+        let mut cfg = crate::engine::test_support::leg("rain", dec!(0.01));
+        for (url, slug) in [
+            ("https://polymarket.com/event/weather/rain", "rain"),
+            ("https://polymarket.com/event/rain///", "rain"),
+            ("rain", "rain"),
+            ("", ""),
+        ] {
+            cfg.url = url.into();
+            assert_eq!(cfg.slug(), slug, "{url:?}");
+        }
     }
 }

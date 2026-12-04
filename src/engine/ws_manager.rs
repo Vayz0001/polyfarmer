@@ -1,11 +1,11 @@
-use crate::engine::alerts::Alerter;
+use crate::engine::alerts::{Alerter, LegAlert};
 use crate::engine::executor::Executor;
 use crate::engine::orderbook::TokenBook;
 use crate::engine::pairing;
 use crate::engine::placer::{self, Bulk, OrderApi};
 use crate::engine::quoter::QuoteAction;
 use crate::engine::runner;
-use crate::types::{AlertKind, MarketConfig, OrderStatus, WsCommand, WsPriceChangeEvent};
+use crate::types::{AlertKind, AlertLevel, MarketConfig, OrderStatus, WsCommand, WsPriceChangeEvent};
 use futures_util::{Sink, SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -307,12 +307,6 @@ impl AppState {
                 _ => None,
             })
             .collect()
-    }
-
-    /// Leg `config_id`'s market (condition id), for its alerts; `None` once
-    /// the leg was removed.
-    pub fn market_of(&self, config_id: &str) -> Option<String> {
-        self.configs.iter().find(|c| c.id == config_id).map(|c| c.condition_id.clone())
     }
 }
 
@@ -620,19 +614,20 @@ async fn cancel_after_disconnect<A: OrderApi>(
 
     placer::pause_for_fills(state, alerter, &filled, owners).await;
     if answered {
-        let resolved: Vec<(String, Option<String>)> = {
+        let resolved: Vec<_> = {
             let mut s = state.write().await;
             let resolved = reset_after_bulk_cancel(&mut s, requested, &remaining);
             s.snapshotted.clear();
             s.books.clear();
-            let label = |id: &str| s.configs.iter().find(|c| c.id == id).map(|c| c.label.clone());
-            resolved.into_iter().map(|id| (label(&id).unwrap_or_else(|| id.clone()), s.market_of(&id))).collect()
+            resolved.iter().map(|id| LegAlert::find(&s.configs, id, id)).collect()
         };
-        for (label, market) in resolved {
-            alerter.info(
+        for leg in resolved {
+            leg.headed(
+                alerter,
+                AlertLevel::Info,
                 AlertKind::OrderCancelled,
-                market.as_deref(),
-                format!("Cancel confirmed · {label}\nConfirmed by the reconnect's cancel."),
+                "Cancel confirmed",
+                "Confirmed by the reconnect's cancel.",
             );
         }
         if !remaining.is_empty() {

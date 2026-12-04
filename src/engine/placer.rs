@@ -34,12 +34,12 @@ use tokio::sync::RwLock;
 use tokio::time::Instant;
 use tracing::{error, info, warn};
 
-use crate::engine::alerts::Alerter;
+use crate::engine::alerts::{Alerter, LegAlert};
 use crate::engine::executor::Executor;
 use crate::engine::user_feed;
 use crate::engine::ws_manager::{AppState, PlacedOrder, MAX_PLACE_FAILURES};
 use crate::storage::save_markets;
-use crate::types::{AlertKind, MarketConfig, OrderStatus};
+use crate::types::{AlertKind, AlertLevel, MarketConfig, OrderStatus};
 
 /// First retry delay after a failed placement; doubles per failure.
 const RETRY_BASE: Duration = Duration::from_secs(2);
@@ -195,7 +195,7 @@ async fn reconcile_inner<A: OrderApi>(
     };
     // Decide under the lock, after listing: an order that became tracked
     // meanwhile is excluded; a placement started meanwhile defers the check.
-    let (stray, unlisted, label, market) = {
+    let (stray, unlisted, leg) = {
         let mut s = state.write().await;
         if placing(&s) {
             return (0, Vec::new());
@@ -229,16 +229,13 @@ async fn reconcile_inner<A: OrderApi>(
         if stray.is_empty() {
             checked_clean(&mut s, token);
         }
-        let leg = s.configs.iter().find(|c| c.token_id == token);
-        let label = leg.map(|c| c.label.clone());
-        let label = label.unwrap_or_else(|| format!("token {}…", token.get(..8).unwrap_or(token)));
-        (stray, unlisted, label, leg.map(|c| c.condition_id.clone()))
+        let leg = s.configs.iter().find(|c| c.token_id == token).map_or_else(
+            || LegAlert::unavailable(format!("token {}…", token.get(..8).unwrap_or(token)), None),
+            LegAlert::from,
+        );
+        (stray, unlisted, leg)
     };
-    let cancelled = if stray.is_empty() {
-        0
-    } else {
-        cancel_strays(api, state, alerter, token, &stray, &label, market.as_deref()).await
-    };
+    let cancelled = if stray.is_empty() { 0 } else { cancel_strays(api, state, alerter, token, &stray, leg).await };
     (cancelled, unlisted)
 }
 
@@ -289,39 +286,29 @@ async fn pause_gone<A: OrderApi>(
         s.order_status.insert(config_id.clone(), OrderStatus::Idle);
         let Some(cfg) = s.configs.iter_mut().find(|c| c.id == config_id) else { continue }; // removed: nothing to pause
         cfg.paused = true;
-        let (label, market) = (cfg.label.clone(), cfg.condition_id.clone());
+        let leg = LegAlert::from(&*cfg);
         let saved = save_markets(&s.markets_file, &s.configs);
         drop(s);
         warn!("Order {order_id} of leg {config_id} is gone from Polymarket (filled or cancelled) — leg paused");
         if let Err(e) = &saved {
-            error!("Could not save the pause of '{label}' after its order {order_id} was found gone: {e}");
-            alerter.error(
-                AlertKind::Paused,
-                Some(&market),
-                format!("'{label}' is paused but the pause could not be saved: {e}\nIt would resume after a restart."),
-            );
+            error!("Could not save the pause of '{}' after its order {order_id} was found gone: {e}", leg.label);
+            leg.clone().unsaved_pause(alerter, e);
         }
         // Gone is cancelled or not found: a fill confirmed as one takes
         // `pause_for_fill` above. What is sure is the pause.
-        alerter.warn(
-            AlertKind::Paused,
-            Some(&market),
-            format!(
-                "Order gone · {label}\nOrder {order_id} (BUY @ {}) is no longer on Polymarket: it filled, or was \
-                 cancelled outside Polyfarmer. A fill shows in Positions. The leg is paused: resume it from Markets \
-                 when ready.",
-                cents(price)
-            ),
+        let detail = format!(
+            "Order {order_id} (BUY @ {}) is no longer on Polymarket: it filled, or was \
+             cancelled outside Polyfarmer. A fill shows in Positions. The leg is paused: resume it from Markets \
+             when ready.",
+            cents(price)
         );
+        leg.headed(alerter, AlertLevel::Warn, AlertKind::Paused, "Order gone", detail);
     }
 }
 
 /// What [`stop_for_fill`] did, for its alert ([`report_fill`]).
 pub struct FillStop {
-    label: String,
-    /// The leg's market (condition id), also for a leg the dashboard removed
-    /// ([`removed_leg_fill`]); `None` only when no leg by that id is known.
-    market: Option<String>,
+    leg: LegAlert,
     /// The order's price, while `AppState::placed_orders` still has it.
     price: Option<Decimal>,
     /// The save of the pause; `None` when the leg was removed (nothing to pause).
@@ -429,17 +416,17 @@ fn pause_leg(s: &mut AppState, config_id: &str, order_id: &str, fill: &Fill) -> 
     }
     let price = s.placed_orders.get(order_id).map(|o| o.price);
     let Some(cfg) = s.configs.iter_mut().find(|c| c.id == config_id) else {
-        return Some(FillStop { label: config_id.to_string(), market: None, price, saved: None, again });
+        return Some(FillStop { leg: LegAlert::unavailable(config_id, None), price, saved: None, again });
     };
     cfg.paused = true;
-    let (label, market) = (cfg.label.clone(), Some(cfg.condition_id.clone()));
+    let leg = LegAlert::from(&*cfg);
     let saved = (s.markets_writer)(&s.markets_file, &s.configs);
     if saved.is_ok() {
         s.fill_pause_unsaved.remove(config_id);
     } else {
         s.fill_pause_unsaved.insert(config_id.to_string());
     }
-    Some(FillStop { label, market, price, saved: Some(saved), again })
+    Some(FillStop { leg, price, saved: Some(saved), again })
 }
 
 /// A fill is learned again for leg `config_id`, whose pause for a fill
@@ -465,40 +452,36 @@ fn save_unsaved_fill_pause(s: &mut AppState, config_id: &str) {
 
 /// Tell the owner about the fill [`stop_for_fill`] stopped a leg for.
 pub fn report_fill(alerter: &Alerter, order_id: &str, stop: FillStop) {
-    let FillStop { label, market, price, saved, again } = stop;
-    let market = market.as_deref();
+    let FillStop { leg, price, saved, again } = stop;
+    let label = &leg.label;
     let at = price.map(|p| format!(" @ {}", cents(p))).unwrap_or_default();
     // A second fill of an order says so: the alert is not the same one twice.
     let filled = if again { "filled again" } else { "filled" };
     let Some(saved) = saved else {
         warn!("Order {order_id} of removed leg {label} {filled}");
-        alerter.warn(AlertKind::Fill, market, format!("Order filled · {label}: BUY{at} {filled}."));
+        let detail = format!("BUY{at} {filled}.");
+        let message = format!("Order filled · {label}: {detail}");
+        leg.emit(alerter, AlertLevel::Warn, AlertKind::Fill, "Order filled", detail, message);
         return;
     };
     warn!("Order {order_id} of '{label}' {filled} — leg paused");
     if let Err(e) = &saved {
         error!("Could not save the pause of '{label}' after its order {order_id} filled: {e}");
-        alerter.error(
-            AlertKind::Paused,
-            market,
-            format!("'{label}' is paused but the pause could not be saved: {e}\nIt would resume after a restart."),
-        );
+        leg.clone().unsaved_pause(alerter, e);
     }
-    alerter.warn(
-        AlertKind::Fill,
-        market,
-        format!("Order filled · {label}: BUY{at} {filled}. The leg is paused: resume it when ready."),
-    );
+    let detail = format!("BUY{at} {filled}. The leg is paused: resume it when ready.");
+    let message = format!("Order filled · {label}: {detail}");
+    leg.emit(alerter, AlertLevel::Warn, AlertKind::Fill, "Order filled", detail, message);
 }
 
-/// The dashboard removed leg `label` of market `market` (condition id) while
-/// its order `order_id` filled: no leg is left to pause. The fill is noted
+/// The dashboard removed `leg`, taken from the leg before it went, while its
+/// order `order_id` filled: no leg is left to pause. The fill is noted
 /// (`AppState::fills_seen`), so it is reported once ([`report_fill`]); `None`
 /// if it already was.
-pub fn removed_leg_fill(s: &mut AppState, label: &str, market: &str, order_id: &str) -> Option<FillStop> {
+pub(crate) fn removed_leg_fill(s: &mut AppState, leg: LegAlert, order_id: &str) -> Option<FillStop> {
     let price = s.placed_orders.get(order_id).map(|o| o.price);
     let (new, again) = record_fill(s, order_id, &Fill::Whole);
-    new.then(|| FillStop { label: label.to_string(), market: Some(market.to_string()), price, saved: None, again })
+    new.then_some(FillStop { leg, price, saved: None, again })
 }
 
 /// Leg `config_id`'s order `order_id` filled: stop the leg
@@ -563,19 +546,18 @@ pub async fn pause_for_fills(
     }
 }
 
-/// Cancel `stray`, the orders on `token`'s market (`label` in messages,
-/// condition id `market` when a leg names it) that no leg tracks, and clear
-/// the market's mark once they are all confirmed gone (`checked_clean`).
-/// Returns how many it cancelled.
+/// Cancel `stray`, the orders on `token`'s market (named by `leg`, a leg on
+/// it, in alerts) that no leg tracks, and clear the market's mark once they
+/// are all confirmed gone (`checked_clean`). Returns how many it cancelled.
 async fn cancel_strays<A: OrderApi>(
     api: &A,
     state: &RwLock<AppState>,
     alerter: &Alerter,
     token: &str,
     stray: &[String],
-    label: &str,
-    market: Option<&str>,
+    leg: LegAlert,
 ) -> usize {
+    let label = leg.label.clone();
     match api.cancel_many(stray).await {
         Ok(Bulk { open: still_open, filled }) => {
             if !filled.is_empty() {
@@ -584,16 +566,16 @@ async fn cancel_strays<A: OrderApi>(
             }
             let n = stray.len() - still_open.len();
             if n > 0 {
-                let cancelled = format!(
-                    "Cancelled {n} order(s) on '{label}' that no leg was tracking (from a placement that timed out, \
-                     a failed cancel, or placed by hand)."
-                );
+                let why =
+                    "that no leg was tracking (from a placement that timed out, a failed cancel, or placed by hand).";
                 // A fill among them is real money: it is told as a fill.
-                let (kind, message) = match filled.len() {
-                    0 => (AlertKind::OrderCancelled, cancelled),
-                    k => (AlertKind::Fill, format!("{cancelled} {k} of them had already filled.")),
+                let (kind, title, counts) = match filled.len() {
+                    0 => (AlertKind::OrderCancelled, "Untracked orders cancelled", String::new()),
+                    k => (AlertKind::Fill, "Order filled", format!(" {k} of them had already filled.")),
                 };
-                alerter.warn(kind, market, message);
+                let message = format!("Cancelled {n} order(s) on '{label}' {why}{counts}");
+                let detail = format!("Cancelled {n} order(s) {why}{counts}");
+                leg.emit(alerter, AlertLevel::Warn, kind, title, detail, message);
             }
             if still_open.is_empty() {
                 checked_clean(&mut *state.write().await, token);
@@ -666,22 +648,18 @@ pub async fn low_balance(state: &RwLock<AppState>, alerter: &Alerter, config_id:
     s.place_retry_at.remove(config_id);
     let Some(cfg) = s.configs.iter_mut().find(|c| c.id == config_id) else { return Outcome::Superseded };
     cfg.paused = true;
-    let (label, market) = (cfg.label.clone(), cfg.condition_id.clone());
+    let leg = LegAlert::from(&*cfg);
     s.low_balance_paused.insert(config_id.to_string());
     let saved = save_markets(&s.markets_file, &s.configs);
     drop(s);
     if let Err(e) = &saved {
-        error!("Could not save the pause of '{label}' after not enough balance: {e}");
+        error!("Could not save the pause of '{}' after not enough balance: {e}", leg.label);
     }
-    alerter.warn(
-        AlertKind::Paused,
-        Some(&market),
-        format!(
-            "Paused · {label}\nNot enough balance on Polymarket for this order (about ${}). Add funds or lower the size, \
-             then Resume.",
-            cost.round_dp(2)
-        ),
+    let detail = format!(
+        "Not enough balance on Polymarket for this order (about ${}). Add funds or lower the size, then Resume.",
+        cost.round_dp(2)
     );
+    leg.headed(alerter, AlertLevel::Warn, AlertKind::Paused, "Paused", detail);
     Outcome::PausedNoBalance
 }
 
@@ -764,8 +742,6 @@ pub async fn retry_stuck_cancel<A: OrderApi>(
     }
     let gone = fate == Fate::Gone;
     let mut s = state.write().await;
-    let label = s.configs.iter().find(|c| c.id == config_id).map(|c| c.label.clone());
-    let market = s.market_of(config_id);
     let alerted_before = matches!(s.cancel_failures.get(config_id),
         Some((o, n)) if o == order_id && *n >= CANCEL_ALERT_AFTER);
     if gone {
@@ -778,17 +754,16 @@ pub async fn retry_stuck_cancel<A: OrderApi>(
             s.order_status.insert(config_id.to_string(), OrderStatus::Idle);
         }
         let freed = free_if_cancelling(&mut s, config_id, order_id) || restored_live;
+        let leg = (freed && alerted_before).then(|| LegAlert::find(&s.configs, config_id, ""));
         drop(s);
         info!("Cancel of order {order_id} confirmed on retry");
-        if freed && alerted_before {
-            alerter.info(
+        if let Some(leg) = leg {
+            leg.headed(
+                alerter,
+                AlertLevel::Info,
                 AlertKind::OrderCancelled,
-                market.as_deref(),
-                format!(
-                    "Cancel confirmed · {}
-The leg can quote again.",
-                    label.unwrap_or_default()
-                ),
+                "Cancel confirmed",
+                "The leg can quote again.",
             );
         }
         return if freed { StuckCancel::Freed } else { StuckCancel::Settled };
@@ -813,19 +788,15 @@ The leg can quote again.",
             1
         }
     };
+    let leg = (tries == CANCEL_ALERT_AFTER).then(|| LegAlert::find(&s.configs, config_id, ""));
     drop(s);
     warn!("Cancel of order {order_id} still unconfirmed (try {tries}) — leg held until it is");
-    if tries == CANCEL_ALERT_AFTER {
-        alerter.error(
-            AlertKind::Rejected,
-            market.as_deref(),
-            format!(
-                "Can't confirm a cancel · {}\nOrder {order_id} may still be resting on Polymarket. Polyfarmer keeps \
-                 retrying and won't place a new order for this leg until the old one is confirmed gone — check it on \
-                 Polymarket.",
-                label.unwrap_or_default()
-            ),
+    if let Some(leg) = leg {
+        let detail = format!(
+            "Order {order_id} may still be resting on Polymarket. Polyfarmer keeps retrying and won't place a \
+             new order for this leg until the old one is confirmed gone — check it on Polymarket."
         );
+        leg.headed(alerter, AlertLevel::Error, AlertKind::Rejected, "Can't confirm a cancel", detail);
     }
     StuckCancel::Unconfirmed
 }
@@ -871,14 +842,15 @@ pub async fn cancel_orphan<A: OrderApi>(
         Fate::Filled => pause_for_fill(state, alerter, config_id, order_id).await,
         Fate::Open => {
             error!("Could not confirm cancel of orphan order {order_id}");
-            let market = state.read().await.market_of(config_id);
-            alerter.error(
-                AlertKind::Rejected,
-                market.as_deref(),
-                format!(
-                    "An order placed while the market was being changed ({order_id}) could not be confirmed cancelled. \
-                     Check your open orders on Polymarket."
-                ),
+            let leg = LegAlert::find(&state.read().await.configs, config_id, "");
+            let message = format!(
+                "An order placed while the market was being changed ({order_id}) could not be confirmed cancelled. \
+                 Check your open orders on Polymarket."
+            );
+            leg.emit(
+                alerter, AlertLevel::Error, AlertKind::Rejected, "Can't confirm a cancel",
+                format!("Order {order_id} was placed while the market was being changed. Check your open orders on Polymarket."),
+                message,
             );
         }
     }
@@ -1062,16 +1034,20 @@ pub async fn apply_tick_change(
     token_id: &str,
     new_tick: Decimal,
 ) -> Vec<String> {
-    let (changed, market) = {
+    let changed = {
         let mut s = state.write().await;
         let market = s.configs.iter().find(|c| c.token_id == token_id).map(|c| c.condition_id.clone());
         let mut changed = Vec::new();
         for c in s.configs.iter_mut().filter(|c| c.token_id == token_id && c.tick_size != new_tick) {
-            changed.push(format!("{} ({} → {})", c.label, cents(c.tick_size), cents(new_tick)));
+            let mut leg = LegAlert::from(&*c);
+            if leg.market != market {
+                leg.market.clone_from(&market);
+            }
+            changed.push((format!("{} ({} → {})", c.label, cents(c.tick_size), cents(new_tick)), leg));
             c.tick_size = new_tick;
         }
         if changed.is_empty() {
-            return changed;
+            return Vec::new();
         }
         // Save while still holding the lock, so this snapshot can never be
         // written after a newer change (e.g. a removal) and undo it. Tick
@@ -1079,17 +1055,19 @@ pub async fn apply_tick_change(
         if let Err(e) = save_markets(&s.markets_file, &s.configs) {
             error!("Tick size updated in memory but saving markets failed: {e}");
         }
-        (changed, market)
+        changed
     };
-    for c in &changed {
-        info!("Tick size changed · {c}");
-        alerter.info(
-            AlertKind::Other,
-            market.as_deref(),
-            format!("Tick size changed · {c}. Prices now follow the new tick."),
-        );
-    }
     changed
+        .into_iter()
+        .map(|(c, leg)| {
+            info!("Tick size changed · {c}");
+            let message = format!("Tick size changed · {c}. Prices now follow the new tick.");
+            let detail =
+                format!("{} — prices now follow the new tick.", c.strip_prefix(&leg.label).unwrap_or(&c).trim());
+            leg.emit(alerter, AlertLevel::Info, AlertKind::Other, "Tick size changed", detail, message);
+            c
+        })
+        .collect()
 }
 
 fn cents(tick: Decimal) -> String {
@@ -1099,15 +1077,6 @@ fn cents(tick: Decimal) -> String {
 fn mentions_tick(err: &str) -> bool {
     let e = err.to_ascii_lowercase();
     e.contains("tick size") || e.contains("tick_size")
-}
-
-/// Leg identity for messages.
-fn names(s: &AppState, config_id: &str) -> (String, String) {
-    s.configs
-        .iter()
-        .find(|c| c.id == config_id)
-        .map(|c| (c.label.clone(), c.token_label.clone()))
-        .unwrap_or_else(|| (config_id.to_string(), "?".to_string()))
 }
 
 /// What one attempt ended in (returned for tests and logs).
@@ -1297,22 +1266,21 @@ pub async fn run_place<A: OrderApi>(
             s.place_outage.remove(&config_id);
             let replaced = s.repegging.remove(&config_id);
             if pull {
-                let (label, _) = names(&s, &config_id);
-                let market = s.market_of(&config_id);
+                let leg = feed_lost.then(|| LegAlert::find(&s.configs, &config_id, &config_id));
                 drop(s);
                 if let Some(stop) = stop {
                     report_fill(&alerter, &order_id, stop);
                 }
-                if feed_lost {
+                if let Some(leg) = leg {
                     warn!("Order {order_id} landed while the feed or the heartbeat was down — cancelling it");
                     // Its cancel isn't confirmed yet: an order event, not a cancel.
-                    alerter.warn(
+                    leg.headed(
+                        &alerter,
+                        AlertLevel::Warn,
                         AlertKind::OrderPlaced,
-                        market.as_deref(),
-                        format!(
-                            "Order pulled · {label}\nIt reached Polymarket after the market feed dropped or the \
-                             heartbeat was lost, while every order is being taken down. Cancelling it."
-                        ),
+                        "Order pulled",
+                        "It reached Polymarket after the market feed dropped or the heartbeat was lost, while every \
+                         order is being taken down. Cancelling it.",
                     );
                 } else if called_off {
                     info!("Order {order_id} landed after its placement was called off — cancelling it");
@@ -1320,18 +1288,12 @@ pub async fn run_place<A: OrderApi>(
                 cancel_deactivated(&*api, &state, &alerter, &config_id, &order_id).await;
                 return Outcome::Superseded;
             }
-            let (label, token_label) = names(&s, &config_id);
-            let market = s.market_of(&config_id);
+            let leg = LegAlert::find(&s.configs, &config_id, &config_id);
             drop(s);
-            alerter.info(
-                AlertKind::OrderPlaced,
-                market.as_deref(),
-                format!(
-                    "Order {} · {label}\nBUY {shares} {token_label} shares @ {}¢ (${order_size})",
-                    if replaced { "replaced" } else { "placed" },
-                    price * Decimal::ONE_HUNDRED
-                ),
-            );
+            let title = if replaced { "Order replaced" } else { "Order placed" };
+            let detail =
+                format!("BUY {shares} {} shares @ {}¢ (${order_size})", leg.side(), price * Decimal::ONE_HUNDRED);
+            leg.headed(&alerter, AlertLevel::Info, AlertKind::OrderPlaced, title, detail);
             Outcome::Placed
         }
         Err(e) => {
@@ -1430,7 +1392,7 @@ pub fn is_transient(msg: &str) -> bool {
 /// to a minute), never counted as a failure, so it can't pause the leg. One
 /// alert if it keeps happening.
 async fn outage(state: &Arc<RwLock<AppState>>, alerter: &Alerter, config_id: &str, attempt: u64, msg: &str) -> Outcome {
-    let (n, label, market) = {
+    let (n, leg) = {
         let mut s = state.write().await;
         if !release(&mut s, config_id, attempt) {
             return Outcome::Superseded;
@@ -1442,16 +1404,16 @@ async fn outage(state: &Arc<RwLock<AppState>>, alerter: &Alerter, config_id: &st
             *n
         };
         s.place_retry_at.insert(config_id.to_string(), Instant::now() + retry_delay(n));
-        (n, names(&s, config_id).0, s.market_of(config_id))
+        (n, LegAlert::find(&s.configs, config_id, config_id))
     };
-    warn!("Placement for '{label}' failed for a network/Polymarket reason ({n} in a row) — retrying: {msg}");
+    warn!("Placement for '{}' failed for a network/Polymarket reason ({n} in a row) — retrying: {msg}", leg.label);
     if n == OUTAGE_ALERT_AFTER {
-        alerter.warn(
+        leg.headed(
+            alerter,
+            AlertLevel::Warn,
             AlertKind::Connection,
-            market.as_deref(),
-            format!(
-                "Can't place · {label}\nPolymarket or the network keeps failing ({msg}). Still retrying every minute."
-            ),
+            "Can't place",
+            format!("Polymarket or the network keeps failing ({msg}). Still retrying every minute."),
         );
     }
     Outcome::Outage { tries: n }
@@ -1474,8 +1436,9 @@ async fn fail(
         return outage(state, alerter, config_id, attempt, &msg).await;
     }
     error!("Place order failed: {msg}");
-    let market = state.read().await.market_of(config_id);
-    alerter.error(AlertKind::Rejected, market.as_deref(), format!("Order placement failed: {msg}"));
+    let leg = LegAlert::find(&state.read().await.configs, config_id, "");
+    let message = format!("Order placement failed: {msg}");
+    leg.emit(alerter, AlertLevel::Error, AlertKind::Rejected, "Order placement failed", &msg, message);
     let mut s = state.write().await;
     if !release(&mut s, config_id, attempt) {
         return Outcome::Superseded;
@@ -1492,20 +1455,16 @@ async fn fail(
     }
     let Some(cfg) = s.configs.iter_mut().find(|c| c.id == config_id) else { return Outcome::Superseded };
     cfg.paused = true;
-    let (label, market) = (cfg.label.clone(), cfg.condition_id.clone());
+    let leg = LegAlert::from(&*cfg);
     s.place_failures.remove(config_id);
     s.place_retry_at.remove(config_id);
     let saved = save_markets(&s.markets_file, &s.configs);
     drop(s);
     if let Err(e) = &saved {
-        error!("Could not save the pause of '{label}' after {MAX_PLACE_FAILURES} rejected placements: {e}");
-        alerter.error(
-            AlertKind::Paused,
-            Some(&market),
-            format!("'{label}' is paused but the pause could not be saved: {e}\nIt would resume after a restart."),
-        );
+        error!("Could not save the pause of '{}' after {MAX_PLACE_FAILURES} rejected placements: {e}", leg.label);
+        leg.clone().unsaved_pause(alerter, e);
     }
-    alerter.error(AlertKind::Paused, Some(&market), format!("Paused · {label}\n{}", pause_reason(&msg, shares)));
+    leg.headed(alerter, AlertLevel::Error, AlertKind::Paused, "Paused", pause_reason(&msg, shares));
     Outcome::PausedAfterRejections
 }
 
@@ -1877,6 +1836,44 @@ mod tests {
             assert_eq!((kind, market.as_deref()), (expected, Some("0xabc")), "filled: {filled}");
             assert_eq!(alerts(&e).contains(" 1 of them had already filled."), filled);
         }
+    }
+
+    /// A long market question can't push the counts out of the Discord embed:
+    /// its title is short, the counts are in the detail, and the leg's side
+    /// and link are shown. The Activity text stays as it was.
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_stray_embed_keeps_its_counts_under_a_long_question() {
+        let question = format!("Will {}?", "x".repeat(194));
+        assert_eq!(question.len(), 200);
+        let e = env(vec![MarketConfig { label: question.clone(), token_label: "No".into(), ..leg("a", dec!(0.01)) }]);
+        let (alerter, mut posted) = discord_alerter(&e);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        api.open.lock().unwrap().insert(TOKEN.into(), vec!["stray".into()]);
+        api.filled.lock().unwrap().push("stray".into());
+        assert_eq!(reconcile(&*api, &e.state, &alerter, TOKEN).await, 1);
+
+        let message = format!(
+            "Cancelled 1 order(s) on '{question}' that no leg was tracking (from a placement that timed out, a \
+             failed cancel, or placed by hand). 1 of them had already filled."
+        );
+        let said: Vec<crate::types::Alert> =
+            alerts(&e).lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(
+            said.iter().map(|a| (a.kind, a.message.as_str())).collect::<Vec<_>>(),
+            [(AlertKind::Fill, &*message)]
+        );
+
+        let embed = next_embed(&mut posted).await;
+        assert_eq!(embed["title"], "Order filled");
+        assert_eq!(
+            embed["description"],
+            format!(
+                "[{question}](https://bot.example.com/markets/view?slug=x)\nCancelled 1 order\\(s\\) that no leg was \
+                 tracking \\(from a placement that timed out, a failed cancel, or placed by hand\\). 1 of them had \
+                 already filled."
+            )
+        );
+        assert_eq!(embed["footer"]["text"], "No · Polyfarmer");
     }
 
     /// An order the order check finds gone (cancelled, or not found) pauses

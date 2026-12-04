@@ -9,6 +9,13 @@ anything may change between releases.
 
 ### Added
 
+- **Discord alerts as embeds.** Each alert is a small card instead of a "[WARN 05:19:41 UTC]" line: a coloured stripe
+  (green for a fill, yellow for a pause, red for a problem, grey for the bot and orders, blue for the daily rewards), a
+  short title, the market with a link to its page on your dashboard, one line of detail, the side (Yes/No) and Discord's
+  own time, shown in each reader's timezone. Alerts that arrive together still come as one message. The daily rewards
+  summary is a small table. Settings > Notifications has a "Dashboard address for links" box: empty uses this
+  computer's dashboard address; enter your own (a domain or a Tailscale link) to open the links from elsewhere. The
+  Activity page and the alert log keep their text as before.
 - **Tick many alerts at once in Settings.** The per-market table of Settings > Notifications has a box at the top of
   each column (every market's Fills, Pauses, Orders or Errors), a box on each row (all four alerts of that market) and
   one for the whole table. They show half-ticked when only some are on. Nothing is saved until you press Save.
