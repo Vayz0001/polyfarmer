@@ -221,6 +221,45 @@ fn apr(pct: Decimal) -> Option<String> {
     })
 }
 
+/// The numbers of a daily rewards summary, formatted as the cards format them.
+struct DailySummary {
+    /// "Daily rewards · Dec 2".
+    title: String,
+    yesterday: String,
+    last_7: String,
+    last_30: String,
+    /// Left out for an unknown or empty balance.
+    returns: Option<Returns>,
+    /// Left out when unknown.
+    balance: Option<String>,
+    /// "#5,893 (Top 4%)"; left out for an unknown or missing rank.
+    rank: Option<String>,
+}
+
+impl DailySummary {
+    /// `None` until `day`'s payout has landed.
+    fn new(payouts: &[DailyPayout], day: NaiveDate, balance: Option<Decimal>, rank: Option<&LpRank>) -> Option<Self> {
+        let paid = Paid::from_payouts(payouts, day);
+        let amount = paid.yesterday?;
+        let rank = match rank {
+            Some(r @ (LpRank::Ranked { rank, .. } | LpRank::Outdated { rank, .. })) => {
+                let tier = r.tier().map(|t| format!(" ({t})")).unwrap_or_default();
+                Some(format!("#{}{tier}", thousands(*rank)))
+            }
+            Some(LpRank::NotRanked { .. } | LpRank::Unavailable) | None => None,
+        };
+        Some(Self {
+            title: format!("Daily rewards · {}", day.format("%b %-d")),
+            yesterday: dollars(amount),
+            last_7: dollars(paid.last_7),
+            last_30: dollars(paid.last_30),
+            returns: balance.and_then(|balance| Returns::new(amount, balance)),
+            balance: balance.map(dollars),
+            rank,
+        })
+    }
+}
+
 /// The daily rewards summary sent to Discord, with the cards' numbers and
 /// formats: "Daily rewards · Dec 2: $14.79 · last 7 days $257.07 · last 30
 /// days $386.74 · 0.33% return on capital (121% APR) · rank #5,893 (Top 4%)".
@@ -232,21 +271,47 @@ pub(super) fn daily_summary(
     balance: Option<Decimal>,
     rank: Option<&LpRank>,
 ) -> Option<String> {
-    let paid = Paid::from_payouts(payouts, day);
-    let amount = paid.yesterday?;
+    let s = DailySummary::new(payouts, day, balance, rank)?;
     let mut parts = vec![
-        format!("Daily rewards · {}: {}", day.format("%b %-d"), dollars(amount)),
-        format!("last 7 days {}", dollars(paid.last_7)),
-        format!("last 30 days {}", dollars(paid.last_30)),
+        format!("{}: {}", s.title, s.yesterday),
+        format!("last 7 days {}", s.last_7),
+        format!("last 30 days {}", s.last_30),
     ];
-    if let Some(r) = balance.and_then(|balance| Returns::new(amount, balance)) {
+    if let Some(r) = s.returns {
         parts.push(format!("{} return on capital ({} APR)", r.day, r.apr));
     }
-    if let Some(r @ (LpRank::Ranked { rank, .. } | LpRank::Outdated { rank, .. })) = rank {
-        let tier = r.tier().map(|t| format!(" ({t})")).unwrap_or_default();
-        parts.push(format!("rank #{}{tier}", thousands(*rank)));
+    if let Some(rank) = s.rank {
+        parts.push(format!("rank {rank}"));
     }
     Some(parts.join(" · "))
+}
+
+/// The daily rewards summary as an embed: its title ("Daily rewards · Dec 2")
+/// and fields with the same numbers as [`daily_summary`]: Yesterday, Last 7
+/// days and Last 30 days, then Daily return, Balance and Rank when known.
+/// `None` until `day`'s payout has landed.
+pub(super) fn daily_summary_fields(
+    payouts: &[DailyPayout],
+    day: NaiveDate,
+    balance: Option<Decimal>,
+    rank: Option<&LpRank>,
+) -> Option<(String, Vec<(String, String)>)> {
+    let s = DailySummary::new(payouts, day, balance, rank)?;
+    let mut fields = vec![
+        ("Yesterday".to_string(), s.yesterday),
+        ("Last 7 days".to_string(), s.last_7),
+        ("Last 30 days".to_string(), s.last_30),
+    ];
+    if let Some(r) = s.returns {
+        fields.push(("Daily return".to_string(), format!("{} ({} APR)", r.day, r.apr)));
+    }
+    if let Some(balance) = s.balance {
+        fields.push(("Balance".to_string(), balance));
+    }
+    if let Some(rank) = s.rank {
+        fields.push(("Rank".to_string(), rank));
+    }
+    Some((s.title, fields))
 }
 
 impl Card {
@@ -1560,6 +1625,41 @@ mod tests {
         }
         let outdated = LpRank::Outdated { rank: 900, total: 150_000 };
         assert!(daily_summary(&payouts, dec2, None, Some(&outdated)).unwrap().ends_with(" · rank #900 (Top 1000)"));
+    }
+
+    #[test]
+    fn the_daily_summary_fields_have_the_texts_numbers() {
+        let dec2 = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        let days_ago = |n| dec2 - chrono::Duration::days(n);
+        let payouts =
+            [payout(dec2, dec!(14.79)), payout(days_ago(2), dec!(242.28)), payout(days_ago(22), dec!(129.67))];
+        let rank = LpRank::Ranked { rank: 5_893, total: 150_000 };
+        let field = |name: &str, value: &str| (name.to_string(), value.to_string());
+        let three =
+            vec![field("Yesterday", "$14.79"), field("Last 7 days", "$257.07"), field("Last 30 days", "$386.74")];
+
+        let (title, fields) = daily_summary_fields(&payouts, dec2, Some(dec!(4460)), Some(&rank)).unwrap();
+        assert_eq!(title, "Daily rewards · Dec 2");
+        let mut six = three.clone();
+        six.extend([
+            field("Daily return", "0.33% (121% APR)"),
+            field("Balance", "$4,460.00"),
+            field("Rank", "#5,893 (Top 4%)"),
+        ]);
+        assert_eq!(fields, six);
+
+        for rank in [None, Some(LpRank::NotRanked { total: 150_000 }), Some(LpRank::Unavailable)] {
+            let (title, fields) = daily_summary_fields(&payouts, dec2, None, rank.as_ref()).unwrap();
+            assert_eq!((title.as_str(), &fields), ("Daily rewards · Dec 2", &three), "{rank:?}");
+        }
+        // An empty balance is known, but makes no return.
+        let (_, fields) = daily_summary_fields(&payouts, dec2, Some(Decimal::ZERO), None).unwrap();
+        assert_eq!(fields.len(), 4);
+        assert_eq!(fields.last(), Some(&field("Balance", "$0.00")));
+        let outdated = LpRank::Outdated { rank: 900, total: 150_000 };
+        let (_, fields) = daily_summary_fields(&payouts, dec2, None, Some(&outdated)).unwrap();
+        assert_eq!(fields.last(), Some(&field("Rank", "#900 (Top 1000)")));
+        assert_eq!(daily_summary_fields(&[], dec2, Some(dec!(100)), Some(&rank)), None, "not paid yet");
     }
 
     #[test]

@@ -4226,6 +4226,97 @@ async fn an_unreadable_notify_file_is_shown_and_left_alone() {
     assert_eq!(std::fs::read_to_string(dir.join("notify.json")).unwrap(), "{ broken");
 }
 
+/// Settings > Notifications: the dashboard address for alert links is saved
+/// with the toggles. Empty goes back to this computer's address, shown as the
+/// placeholder; a bad one saves nothing at all; a form from before the field
+/// existed leaves it alone.
+#[tokio::test]
+async fn the_dashboard_address_for_links_saves_with_the_notifications() {
+    use polyfarmer::notify::{DashboardUrl, GlobalToggles, Notifications, NotifySettings};
+
+    let dir = unique_dir();
+    let store = CredentialStore::open(&dir).unwrap();
+    let pw = "test-password-123".to_string();
+    store.set_password(&pw).unwrap();
+    let notify =
+        Notifications::load(dir.clone(), None).with_local_link(DashboardUrl::from_bind("0.0.0.0:18004").unwrap());
+    let app = router(WebState::new(Arc::new(store), empty_engine()).with_notifications(notify));
+    let (cookie, csrf) = authed_on_settings(&app, &pw).await;
+    let post = |body: String| {
+        let app = app.clone();
+        let cookie = cookie.clone();
+        async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/setup/notify")
+                .header(header::COOKIE, cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header("HX-Request", "true")
+                .body(Body::from(body))
+                .unwrap();
+            let res = app.oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            body_string(res).await
+        }
+    };
+    let file = || NotifySettings::load(&dir).unwrap();
+    let field = |value: &str, placeholder: &str| {
+        format!(
+            r#"<input class="input mono" type="url" name="dashboard_url" value="{value}" id="notify-dashboard-url" placeholder="{placeholder}""#
+        )
+    };
+    let local = "http://localhost:18004";
+
+    // Nothing saved: empty, with this computer's address as the placeholder.
+    let (_, page, _) = get_authed(&app, &cookie, "/setup").await;
+    assert!(page.contains(&field("", local)), "{page}");
+    assert!(page.contains(r#"<label class="label" for="notify-dashboard-url">Dashboard address for links</label>"#));
+    assert!(page.contains(
+        "Discord alert links open this address. Empty uses this computer's dashboard address; enter your own \
+         (a domain or a Tailscale link) to open it from elsewhere."
+    ));
+    let form = &page[page.find(r#"action="/setup/notify""#).unwrap()..];
+    assert!(form[..form.find("</form>").unwrap()].contains(r#"name="dashboard_url""#), "inside the toggles form");
+
+    // A good address: saved with the toggles, path and query dropped.
+    let good = enc("https://Bot.Example.com:8443/markets?x=1#top");
+    let panel = post(format!("csrf={csrf}&engine=on&dashboard_url={good}")).await;
+    assert!(panel.contains("Notifications saved."), "{panel}");
+    assert!(panel.contains(&field("https://bot.example.com:8443", "https://bot.example.com")), "{panel}");
+    let saved = file();
+    assert_eq!(saved.dashboard_url.as_ref().map(DashboardUrl::as_str), Some("https://bot.example.com:8443"));
+    assert!(saved.global.engine);
+    let (_, page, _) = get_authed(&app, &cookie, "/setup").await;
+    assert!(page.contains(r#"value="https://bot.example.com:8443""#), "{page}");
+
+    // Bad addresses: the reason, the saved address still shown (what was
+    // typed may hold a password), and nothing saved, not even the toggles.
+    for (bad, why) in [
+        ("ftp://x", "The address must start with http:// or https://."),
+        ("not a url", "The address must start with http:// or https://."),
+        ("https://user:secret@bot.example.com", "The address can&#39;t contain a user name or password."),
+    ] {
+        let panel = post(format!("csrf={csrf}&connection=on&dashboard_url={}", enc(bad))).await;
+        assert!(panel.contains(&format!(r#"<div class="alert err" role="alert">{why}</div>"#)), "{bad}: {panel}");
+        assert!(panel.contains(&field("https://bot.example.com:8443", "https://bot.example.com")), "{panel}");
+        assert!(!panel.contains("secret"), "a refused address is not echoed: {panel}");
+        assert!(panel.contains("alert err") && !panel.contains("Notifications saved."), "{panel}");
+        assert_eq!(file(), saved, "{bad}");
+    }
+
+    // A form without the field (a page loaded before it existed) keeps it.
+    let panel = post(format!("csrf={csrf}&connection=on")).await;
+    assert!(panel.contains("Notifications saved."), "{panel}");
+    let kept = file();
+    assert_eq!(kept.dashboard_url, saved.dashboard_url);
+    assert_eq!(kept.global, GlobalToggles { connection: true, engine: false, daily_summary: false });
+
+    // Empty: cleared, back to this computer's address.
+    let panel = post(format!("csrf={csrf}&connection=on&dashboard_url=+")).await;
+    assert!(panel.contains("Notifications saved.") && panel.contains(&field("", local)), "{panel}");
+    assert_eq!(file().dashboard_url, None);
+}
+
 mod market_alerts_drawer {
     use super::*;
     use polyfarmer::notify::{GlobalToggles, MarketToggles, Notifications, NotifySettings};
