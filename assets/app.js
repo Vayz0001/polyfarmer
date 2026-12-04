@@ -422,6 +422,11 @@
     document.body.addEventListener("pf-notice", function (e) {
       toast(e.detail.value, "", "info");
     });
+    // A bulk action done only in part (HX-Trigger: {"pf-warn": "…"}): stays
+    // until dismissed, like an error, as it names what still needs a look.
+    document.body.addEventListener("pf-warn", function (e) {
+      toast("Partly done", (e.detail && e.detail.value) || "", "caution", -1);
+    });
     document.body.addEventListener("pf-saved", function (e) {
       drawerClose();
       toast((e.detail && e.detail.value) || "Saved", "", "info", 3000);

@@ -14,10 +14,11 @@ anything may change between releases.
   up to 100 legs, and a bigger selection is refused before anything changes. Pause goes at once; Resume and Delete ask
   first, naming the markets. Each market goes through the same steps as its own buttons: Pause saves every pick at
   once and cancels their orders, Resume checks each market first and skips (and names) one it can't restart, leaving
-  it paused, and Delete removes leg by leg, keeping, paused, any whose order can't be confirmed cancelled. Delete
-  waits while the bot is still checking for orders left from its last run. A message says what was done, and stays
-  when something was skipped, kept or still being cancelled. The Activity page gets one line per action; nothing goes
-  to Discord for it, while fills and errors are sent as before.
+  it as it was, and Delete removes leg by leg, keeping, paused, any whose order can't be confirmed cancelled. Resume
+  only restarts legs that were paused when you picked them: a leg already running keeps its retry back-off. Delete
+  waits while the bot is still checking for orders left from its last run. A message says what was done; it stays,
+  titled "Partly done", when something was skipped, kept or still being cancelled. The Activity page gets one line
+  per action; nothing goes to Discord for it, while fills and errors are sent as before.
 - **Discord alerts as embeds.** Each alert is a small card instead of a "[WARN 05:19:41 UTC]" line: a coloured stripe
   (green for a fill, yellow for a pause, red for a problem, grey for the bot and orders, blue for the daily rewards), a
   short title, the market with a link to its page on your dashboard, one line of detail, the side (Yes/No) and Discord's

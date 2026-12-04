@@ -4788,13 +4788,18 @@ struct BulkReply {
 
 /// POST /markets/bulk, sent by htmx when `htmx`.
 async fn post_bulk(app: &Router, cookie: &str, body: String, htmx: bool) -> BulkReply {
+    post_bulk_with(app, cookie, body, htmx.then_some("true")).await
+}
+
+/// POST /markets/bulk with `HX-Request: <hx_request>`, or without it.
+async fn post_bulk_with(app: &Router, cookie: &str, body: String, hx_request: Option<&str>) -> BulkReply {
     let mut req = Request::builder()
         .method("POST")
         .uri("/markets/bulk")
         .header(header::COOKIE, cookie)
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
-    if htmx {
-        req = req.header("HX-Request", "true");
+    if let Some(value) = hx_request {
+        req = req.header("HX-Request", value);
     }
     let res = app.clone().oneshot(req.body(Body::from(body)).unwrap()).await.unwrap();
     BulkReply {
@@ -4823,6 +4828,10 @@ fn notice(text: &str) -> (String, String) {
 
 fn problem(text: &str) -> (String, String) {
     ("pf-error".into(), text.into())
+}
+
+fn partly(text: &str) -> (String, String) {
+    ("pf-warn".into(), text.into())
 }
 
 fn saves_of(saves: &std::sync::atomic::AtomicUsize) -> usize {
@@ -5008,8 +5017,8 @@ async fn bulk_resume_skips_a_market_that_fails_its_check_and_names_it() {
     let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
     let reply = post_bulk(&app, &cookie, bulk_body(&csrf, "resume", &["0xb000", "0xb001"]), true).await;
     let skipped = "Market 0 (Yes): distance must be > 0, got 0. Fix it in Edit, or remove it";
-    assert_eq!(reply.toast(), problem(&format!("Resumed 1 market. Skipped 1, still paused: {skipped}.")));
-    assert!(reply.body.contains("Skipped 1, still paused: Market 0 (Yes)"), "the banner too: {}", reply.body);
+    assert_eq!(reply.toast(), partly(&format!("Resumed 1 market. Skipped 1, not resumed: {skipped}.")));
+    assert!(reply.body.contains("Skipped 1, not resumed: Market 0 (Yes)"), "the banner too: {}", reply.body);
     assert_eq!(saves_of(&saves), 1);
     let s = engine.read().await;
     for (id, paused) in [("m0-yes", true), ("m1-yes", false), ("m1-no", false), ("m2-yes", true)] {
@@ -5021,7 +5030,7 @@ async fn bulk_resume_skips_a_market_that_fails_its_check_and_names_it() {
 
     // Every market skipped: nothing resumes, nothing is saved.
     let reply = post_bulk(&app, &cookie, bulk_body(&csrf, "resume", &["0xb000"]), true).await;
-    assert_eq!(reply.toast(), problem(&format!("Resumed 0 markets. Skipped 1, still paused: {skipped}.")));
+    assert_eq!(reply.toast(), problem(&format!("Resumed 0 markets. Skipped 1, not resumed: {skipped}.")));
     assert_eq!(saves_of(&saves), 1);
 }
 
@@ -5041,7 +5050,7 @@ async fn bulk_pause_reports_a_cancel_it_could_not_confirm() {
     let reply = post_bulk(&app, &cookie, bulk_body(&csrf, "pause", &["0xb000", "0xb001"]), true).await;
     assert_eq!(
         reply.toast(),
-        problem("Paused 2 legs in 2 markets; 1 cancel still being confirmed (retried automatically).")
+        partly("Paused 2 legs in 2 markets; 1 cancel still being confirmed (retried automatically).")
     );
     assert_eq!(saves_of(&saves), 1);
     let s = engine.read().await;
@@ -5065,7 +5074,7 @@ async fn bulk_delete_keeps_a_leg_whose_cancel_is_unconfirmed_paused_and_tracked(
     let reply = post_bulk(&app, &cookie, bulk_body(&csrf, "delete", &["0xb000", "0xb001"]), true).await;
     let kept = "Market 0 (Yes): Couldn't cancel its order on Polymarket (the engine is not running). The market is \
                 paused and kept so the order stays tracked — try removing it again";
-    assert_eq!(reply.toast(), problem(&format!("Deleted 1 market. Kept 1: {kept}.")));
+    assert_eq!(reply.toast(), partly(&format!("Deleted 1 market. Kept 1: {kept}.")));
     let s = engine.read().await;
     assert_eq!(s.configs.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["m0-yes"]);
     assert!(leg_of(&s, "m0-yes").paused, "kept, paused");
@@ -5130,4 +5139,112 @@ async fn bulk_actions_on_100_markets() {
     }
     assert!(engine.read().await.order_status.is_empty());
     assert!(polyfarmer::storage::load_markets(&markets_file).unwrap().is_empty());
+}
+
+/// The bulk bar's htmx sends `HX-Request: true`. Any other value is treated
+/// as no header at all, as the login check reads it: a plain post, sent back
+/// to Farms, and nothing changes.
+#[tokio::test]
+async fn bulk_actions_refuse_an_htmx_header_that_is_not_true() {
+    let (app, pw, engine, markets_file, _, saves) = app_with_legs(bulk_market(0, false));
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    for value in ["false", "1", ""] {
+        let reply = post_bulk_with(&app, &cookie, bulk_body(&csrf, "pause", &["0xb000"]), Some(value)).await;
+        assert_eq!((reply.status, reply.location.as_deref()), (StatusCode::SEE_OTHER, Some("/markets")), "{value:?}");
+        assert_eq!(reply.trigger, None, "{value:?}");
+    }
+    assert!(!engine.read().await.configs[0].paused, "nothing changed");
+    assert_eq!(saves_of(&saves), 0);
+    assert!(!markets_file.exists());
+}
+
+/// A bulk action that did part of what was asked says so with a `pf-warn`
+/// toast ("Partly done", it stays): here a Pause whose cancel isn't
+/// confirmed yet. One that changed nothing keeps `pf-error` ("Couldn't do
+/// that"): here a Pause whose save failed.
+#[tokio::test]
+async fn bulk_actions_tell_a_partial_result_apart_from_a_refusal() {
+    use polyfarmer::types::OrderStatus;
+    use rust_decimal_macros::dec;
+    let legs = [bulk_market(0, false), bulk_market(1, false)].concat();
+    let (app, pw, engine, markets_file, _, _) = app_with_legs(legs);
+    let live = OrderStatus::Live { order_id: "0xorder".into(), price: dec!(0.4) };
+    engine.write().await.order_status.insert("m0-yes".into(), live);
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+
+    // markets.json can't be written: the Pause is refused whole.
+    std::fs::create_dir(&markets_file).unwrap();
+    let reply = post_bulk(&app, &cookie, bulk_body(&csrf, "pause", &["0xb000", "0xb001"]), true).await;
+    let (event, text) = reply.toast();
+    assert_eq!(event, "pf-error", "{text}");
+    assert!(text.starts_with("Failed to save: "), "{text}");
+    assert!(reply.body.contains("Failed to save"), "the banner too: {}", reply.body);
+    assert!(engine.read().await.configs.iter().all(|c| !c.paused), "nothing paused");
+    std::fs::remove_dir(&markets_file).unwrap();
+
+    // Both paused, but the cancel isn't confirmed (no running engine): done in part.
+    let reply = post_bulk(&app, &cookie, bulk_body(&csrf, "pause", &["0xb000", "0xb001"]), true).await;
+    let said = "Paused 2 legs in 2 markets; 1 cancel still being confirmed (retried automatically).";
+    assert_eq!(reply.toast(), partly(said));
+    assert!(reply.body.contains(said), "the banner too: {}", reply.body);
+    assert!(engine.read().await.configs.iter().all(|c| c.paused));
+}
+
+/// A market a bulk Resume skips is "not resumed", not "still paused": its
+/// other leg may be running. That leg is left running with its order, and
+/// nothing is paused for the skip. With nothing resumed, the Resume is told
+/// as a refusal.
+#[tokio::test]
+async fn bulk_resume_skip_leaves_a_running_sibling_running() {
+    use polyfarmer::types::OrderStatus;
+    use rust_decimal_macros::dec;
+    let mut legs = bulk_market(0, true);
+    legs[0].paused = true; // Yes: loaded paused with an invalid value
+    legs[0].distance = dec!(0);
+    let (app, pw, engine, markets_file, _, saves) = app_with_legs(legs);
+    let live = OrderStatus::Live { order_id: "0xorder".into(), price: dec!(0.4) };
+    engine.write().await.order_status.insert("m0-no".into(), live.clone());
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    let reply = post_bulk(&app, &cookie, bulk_body(&csrf, "resume", &["0xb000"]), true).await;
+    let skipped = "Market 0 (Yes): distance must be > 0, got 0. Fix it in Edit, or remove it";
+    assert_eq!(reply.toast(), problem(&format!("Resumed 0 markets. Skipped 1, not resumed: {skipped}.")));
+    let s = engine.read().await;
+    assert!(leg_of(&s, "m0-yes").paused && !leg_of(&s, "m0-no").paused);
+    assert_eq!(s.order_status.get("m0-no"), Some(&live), "its order untouched");
+    drop(s);
+    assert_eq!(saves_of(&saves), 0, "nothing saved");
+    assert!(!markets_file.exists());
+}
+
+/// A bulk Resume skips a market whose auto-pause can't restart because its
+/// restart price can't be read (no book loaded, and the read from
+/// Polymarket fails), names it and its side with why, and leaves it paused
+/// with its old reference. The market beside it resumes.
+#[tokio::test]
+async fn bulk_resume_skips_a_market_whose_restart_price_cannot_be_read() {
+    use rust_decimal_macros::dec;
+    let mut legs = [bulk_market(0, false), bulk_market(1, false)].concat();
+    for leg in &mut legs {
+        leg.paused = true;
+    }
+    // Auto-paused at a 5¢ limit from 20¢, on a token id Polymarket's client
+    // refuses before sending anything: with no book loaded, the read fails
+    // offline.
+    legs[0].max_volatility = Some(dec!(0.05));
+    legs[0].benchmark_bid = Some(dec!(0.20));
+    legs[0].token_id = "not-a-token".into();
+    let (app, pw, engine, markets_file, _, saves) = app_with_legs(legs);
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    let reply = post_bulk(&app, &cookie, bulk_body(&csrf, "resume", &["0xb000", "0xb001"]), true).await;
+    let why = "Couldn't read the current best bid, so auto-pause can't restart. Try again, or turn auto-pause off in \
+               Edit";
+    assert_eq!(reply.toast(), partly(&format!("Resumed 1 market. Skipped 1, not resumed: Market 0 (Yes): {why}.")));
+    assert_eq!(saves_of(&saves), 1);
+    let s = engine.read().await;
+    assert!(leg_of(&s, "m0-yes").paused && !leg_of(&s, "m1-yes").paused);
+    assert_eq!(leg_of(&s, "m0-yes").benchmark_bid, Some(dec!(0.20)), "its reference kept");
+    drop(s);
+    let saved = polyfarmer::storage::load_markets(&markets_file).unwrap();
+    let paused: Vec<_> = saved.iter().filter(|c| c.paused).map(|c| c.id.as_str()).collect();
+    assert_eq!(paused, ["m0-yes"]);
 }

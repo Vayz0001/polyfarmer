@@ -6,6 +6,7 @@
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
@@ -41,12 +42,12 @@ use crate::rewards::{market_data, market_flow, markets_browse};
 use crate::types::{AlertKind, EnginePhase, MarketConfig, OrderStatus, WsCommand};
 
 use super::auth::{csrf_token, verify_csrf};
-use super::dashboard::{cents, render_markets_table, until, with_notice_toast};
+use super::dashboard::{cents, render_markets_table, render_markets_table_partly, until, with_notice_toast};
 use super::input;
 use super::rewards;
 use super::setup_paste;
 use super::shell::{render, shell, Shell};
-use super::state::WebState;
+use super::state::{EngineHandle, WebState};
 
 /// Hard upper bound on any handler-initiated network call — a request
 /// handler must not hang on a flaky upstream.
@@ -3230,12 +3231,39 @@ async fn restart_price(state: &WebState, id: &str) -> Result<Option<Decimal>, St
 /// quote again. Pausing claims every leg's order for cancelling under the same
 /// lock, so no leg is still quoting while another's cancel waits on Polymarket.
 async fn set_paused(state: &WebState, legs: &[(String, Option<Decimal>)], pausing: bool) -> Result<PausedLegs, String> {
-    // Set once at boot, before the engine places any order, and never
-    // cleared: read before the change, it is the one each cancel would read
-    // after it.
-    let (handle, alerter) = (state.engine_handle.get().await, state.engine_handle.alerter().await);
-    let api = handle.as_ref().zip(alerter.as_deref()).map(|((executor, _), alerter)| (executor.as_ref(), alerter));
-    set_paused_with(state, api, legs, pausing).await
+    let toggle = if pausing { Toggle::Pause } else { Toggle::Resume };
+    set_paused_with(state, &state.engine_handle, legs, toggle).await
+}
+
+/// Where a claimed order's cancel finds the running engine's executor and
+/// alerter: the web's [`EngineHandle`], or a stand-in in tests. Read only
+/// once the orders are claimed and the engine's lock is released: the
+/// handle is set at startup, and an order the engine placed as it came up,
+/// then claimed, must be cancelled with it, not left to the timer.
+trait EngineApi {
+    type Api: OrderApi;
+    /// The executor and alerter, or `None` while the engine isn't running.
+    fn running(&self) -> impl Future<Output = Option<(Arc<Self::Api>, Arc<Alerter>)>> + Send;
+}
+
+impl EngineApi for EngineHandle {
+    type Api = Executor;
+    async fn running(&self) -> Option<(Arc<Executor>, Arc<Alerter>)> {
+        let (handle, alerter) = (self.get().await, self.alerter().await);
+        handle.zip(alerter).map(|((executor, _), alerter)| (executor, alerter))
+    }
+}
+
+/// Which way a [`set_paused_with`] turns the legs it is given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Toggle {
+    /// Pause each, claiming its order for cancelling.
+    Pause,
+    /// Resume each, as a fresh start (a row's or a market's Resume).
+    Resume,
+    /// Resume each still paused, and leave one found running alone, its
+    /// back-off included (a bulk Resume: another tab may have resumed it).
+    ResumePaused,
 }
 
 /// What a [`set_paused`] changed: its legs, by id (a leg gone meanwhile is
@@ -3246,15 +3274,16 @@ struct PausedLegs {
     cancels: Vec<Settled>,
 }
 
-/// [`set_paused`] against any [`OrderApi`], so tests can stand in for
-/// Polymarket. `api` is `None` while the engine isn't running: a claimed
-/// order then stays `Cancelling`, unconfirmed.
-async fn set_paused_with<A: OrderApi>(
+/// [`set_paused`] with the engine's executor and alerter found through
+/// `engine`, so tests can stand in for Polymarket. A claimed order stays
+/// `Cancelling`, unconfirmed, while the engine isn't running.
+async fn set_paused_with<E: EngineApi>(
     state: &WebState,
-    api: Option<(&A, &Alerter)>,
+    engine: &E,
     legs: &[(String, Option<Decimal>)],
-    pausing: bool,
+    toggle: Toggle,
 ) -> Result<PausedLegs, String> {
+    let pausing = toggle == Toggle::Pause;
     let (ids, orders_to_cancel) = {
         let mut s = state.engine.write().await;
         // Per leg changed: its id, its old (paused, benchmark), and whether the benchmark was restarted.
@@ -3263,6 +3292,9 @@ async fn set_paused_with<A: OrderApi>(
             let Some(c) = s.configs.iter_mut().find(|c| c.id == *id) else {
                 continue; // already gone
             };
+            if toggle == Toggle::ResumePaused && !c.paused {
+                continue;
+            }
             let old = (c.paused, c.benchmark_bid);
             // Only a leg still paused with a limit now: a concurrent resume or edit may have got here first.
             let restarted = restart_from.filter(|_| !pausing && c.paused && c.max_volatility.is_some());
@@ -3321,6 +3353,9 @@ async fn set_paused_with<A: OrderApi>(
         (changed.iter().map(|(id, ..)| id.to_string()).collect(), orders)
     };
 
+    // Read only now, with the orders claimed and the lock released (see EngineApi).
+    let running = if orders_to_cancel.is_empty() { None } else { engine.running().await };
+    let api = running.as_ref().map(|(executor, alerter)| (&**executor, &**alerter));
     let cancels = futures_util::future::join_all(orders_to_cancel.iter().map(|(id, order_id)| async move {
         match api {
             Some(api) => settle_claimed(&state.engine, api, id, order_id).await,
@@ -3478,40 +3513,61 @@ impl BulkAction {
 /// What the owner is told of a bulk action.
 #[derive(Debug, PartialEq, Eq)]
 enum Told {
-    /// All went as asked: a toast that closes on its own.
+    /// All went as asked: a toast that closes on its own (`pf-notice`).
     Done(String),
-    /// Something was refused, skipped, kept or left unconfirmed: the table's
-    /// banner and a toast that stays.
-    Problem(String),
+    /// Some of it was done, but something was skipped, kept, warned of or
+    /// left unconfirmed: the table's banner and a "Partly done" toast that
+    /// stays (`pf-warn`).
+    Partly(String),
+    /// Nothing was changed: refused, or every market skipped. The table's
+    /// banner and a "Couldn't do that" toast that stays (`pf-error`).
+    Refused(String),
 }
 
-/// A market a bulk action picked: its label, and its legs as (id, side).
+impl Told {
+    fn summary_mut(&mut self) -> &mut String {
+        match self {
+            Self::Done(summary) | Self::Partly(summary) | Self::Refused(summary) => summary,
+        }
+    }
+}
+
+/// A market a bulk action picked: its label, and its legs as they were when
+/// picked.
 struct Picked {
     label: String,
-    legs: Vec<(String, String)>,
+    legs: Vec<PickedLeg>,
 }
 
-/// A bulk action that ran: its summary, whether anything went other than
-/// asked, and the tokens no leg farms any more.
+/// A leg of a [`Picked`] market.
+struct PickedLeg {
+    id: String,
+    side: String,
+    /// Paused when picked: what a bulk Resume resumes.
+    paused: bool,
+}
+
+/// A bulk action that ran: what to tell the owner, and the tokens no leg
+/// farms any more.
 struct Ran {
-    summary: String,
-    problem: bool,
+    told: Told,
     unsubscribe: Vec<String>,
 }
 
 /// POST /markets/bulk — Farms' bulk bar: pause, resume or delete every leg
 /// of the markets picked (`cid`, repeated, in any case), at most
 /// [`BULK_MAX_LEGS`] legs. Answers with the Markets table and the summary
-/// as a toast: `pf-notice` when all went as asked, else `pf-error` with the
-/// table's banner.
+/// as a toast: `pf-notice` when all went as asked, `pf-warn` with the
+/// table's banner when it was done in part, else `pf-error` with the banner.
 pub async fn bulk_markets(
     State(state): State<WebState>,
     session: Session,
     headers: HeaderMap,
     RawForm(body): RawForm,
 ) -> Response {
-    // Only the bulk bar sends this, with htmx: a plain post has no page to answer with.
-    if !headers.contains_key("HX-Request") {
+    // Only the bulk bar sends this, with htmx: a plain post has no page to
+    // answer with. Read as the login check reads it: only "true" is htmx.
+    if !headers.get("HX-Request").is_some_and(|v| v == "true") {
         return Redirect::to("/markets").into_response();
     }
     let fields = read_form::<Vec<(String, String)>>(&body).await.ok().and_then(bulk_fields);
@@ -3535,7 +3591,8 @@ pub async fn bulk_markets(
     });
     match task.await {
         Ok(Told::Done(summary)) => with_notice_toast(render_markets_table(&state, &session, None).await, &summary),
-        Ok(Told::Problem(summary)) => render_markets_table(&state, &session, Some(summary)).await,
+        Ok(Told::Partly(summary)) => render_markets_table_partly(&state, &session, summary).await,
+        Ok(Told::Refused(summary)) => render_markets_table(&state, &session, Some(summary)).await,
         Err(e) => {
             tracing::error!("Bulk {action:?} stopped: {e}");
             let flash = "The bulk action stopped before it finished. The table shows where it got to.";
@@ -3569,30 +3626,30 @@ fn bulk_fields(pairs: Vec<(String, String)>) -> Option<(String, String, Vec<Stri
     Some((csrf.unwrap_or_default(), action.unwrap_or_default(), cids))
 }
 
-/// [`bulk_action`] with the running engine's executor and alerter (none
-/// while it isn't running); then the tokens no leg farms any more leave the
-/// market feed, as after Remove.
+/// [`bulk_action`] with the running engine (none while it isn't running);
+/// then the tokens no leg farms any more leave the market feed, as after
+/// Remove.
 async fn run_bulk(state: &WebState, action: BulkAction, cids: &[String]) -> Told {
-    // Set once at boot and never cleared, so one read serves the whole action.
-    let (handle, alerter) = (state.engine_handle.get().await, state.engine_handle.alerter().await);
-    let api = handle.as_ref().zip(alerter.as_deref()).map(|((executor, _), alerter)| (executor.as_ref(), alerter));
-    let (told, unsubscribe) = bulk_action(state, api, action, cids).await;
-    if let (Some((_, ws_cmd_tx)), false) = (&handle, unsubscribe.is_empty()) {
-        let _ = ws_cmd_tx.send(WsCommand::Unsubscribe(unsubscribe)).await;
+    let (told, unsubscribe) = bulk_action(state, &state.engine_handle, action, cids).await;
+    if !unsubscribe.is_empty() {
+        if let Some((_, ws_cmd_tx)) = state.engine_handle.get().await {
+            let _ = ws_cmd_tx.send(WsCommand::Unsubscribe(unsubscribe)).await;
+        }
     }
     told
 }
 
-/// A bulk action on the markets `cids` (lowercase, each once), against any
-/// [`OrderApi`] so tests can stand in for Polymarket; `api` is `None` while
-/// the engine isn't running. Returns what to tell the owner and the tokens no
-/// leg farms any more. An action that ran is written to Activity once, as
-/// info or a warning about no single market, which never goes to Discord
-/// (`notify::route::wants`); fills and errors met on the way are told as
-/// always. One refused before any change is not written.
-async fn bulk_action<A: OrderApi>(
+/// A bulk action on the markets `cids` (lowercase, each once), with the
+/// engine's executor and alerter found through `engine`, so tests can stand
+/// in for Polymarket. Returns what to tell the owner and the tokens no leg
+/// farms any more. An action that ran is written to Activity once, as info
+/// when all went as asked and a warning otherwise, about no single market,
+/// which never goes to Discord (`notify::route::wants`); fills and errors met
+/// on the way are told as always. One refused before it ran (over the cap, a
+/// failed save, the startup order check) is not written.
+async fn bulk_action<E: EngineApi>(
     state: &WebState,
-    api: Option<(&A, &Alerter)>,
+    engine: &E,
     action: BulkAction,
     cids: &[String],
 ) -> (Told, Vec<String>) {
@@ -3606,38 +3663,41 @@ async fn bulk_action<A: OrderApi>(
             "That's {legs} legs, and one action takes at most {BULK_MAX_LEGS}. Nothing was changed: select fewer \
              markets."
         );
-        return (Told::Problem(refused), Vec::new());
+        return (Told::Refused(refused), Vec::new());
     }
     let ran = match action {
-        BulkAction::Pause => bulk_pause(state, api, &picked).await,
-        BulkAction::Resume => bulk_resume(state, api, &picked).await,
-        BulkAction::Delete => bulk_delete(state, api, &picked).await,
+        BulkAction::Pause => bulk_pause(state, engine, &picked).await,
+        BulkAction::Resume => bulk_resume(state, engine, &picked).await,
+        BulkAction::Delete => bulk_delete(state, engine, &picked).await,
     };
-    let Ran { mut summary, problem, unsubscribe } = match ran {
+    let Ran { mut told, unsubscribe } = match ran {
         Ok(ran) => ran,
-        Err(refused) => return (Told::Problem(refused), Vec::new()),
+        Err(refused) => return (Told::Refused(refused), Vec::new()),
     };
     if gone > 0 {
-        summary.push_str(&format!(" {} already gone.", count(gone, "market was", "markets were")));
+        told.summary_mut().push_str(&format!(" {} already gone.", count(gone, "market was", "markets were")));
     }
-    if let Some((_, alerter)) = api {
-        if problem {
-            alerter.warn(AlertKind::Other, None, summary.clone());
-        } else {
-            alerter.info(AlertKind::Other, None, summary.clone());
+    if let Some((_, alerter)) = engine.running().await {
+        match &told {
+            Told::Done(summary) => alerter.info(AlertKind::Other, None, summary.clone()),
+            Told::Partly(summary) | Told::Refused(summary) => alerter.warn(AlertKind::Other, None, summary.clone()),
         }
     }
-    (if problem { Told::Problem(summary) } else { Told::Done(summary) }, unsubscribe)
+    (told, unsubscribe)
 }
 
-/// The markets farmed under `cids` (lowercase), each with its legs: a
-/// condition id matches in any case. Also how many of `cids` no leg farms.
+/// The markets farmed under `cids` (lowercase), each with its legs as they
+/// are now: a condition id matches in any case. Also how many of `cids` no
+/// leg farms.
 fn pick_markets(s: &AppState, cids: &[String]) -> (Vec<Picked>, usize) {
     let mut picked = Vec::with_capacity(cids.len());
     for cid in cids {
         let legs: Vec<&MarketConfig> = s.configs.iter().filter(|c| c.condition_id.eq_ignore_ascii_case(cid)).collect();
         if let Some(first) = legs.first() {
-            let legs = legs.iter().map(|c| (c.id.clone(), c.token_label.clone())).collect();
+            let legs = legs
+                .iter()
+                .map(|c| PickedLeg { id: c.id.clone(), side: c.token_label.clone(), paused: c.paused })
+                .collect();
             picked.push(Picked { label: first.label.clone(), legs });
         }
     }
@@ -3647,47 +3707,55 @@ fn pick_markets(s: &AppState, cids: &[String]) -> (Vec<Picked>, usize) {
 
 /// Every leg of `picked`, as [`set_paused`] takes them (no restart price).
 fn picked_legs(picked: &[Picked]) -> Vec<(String, Option<Decimal>)> {
-    picked.iter().flat_map(|m| m.legs.iter().map(|(id, _)| (id.clone(), None))).collect()
+    picked.iter().flat_map(|m| m.legs.iter().map(|leg| (leg.id.clone(), None))).collect()
 }
 
 /// How many of `picked` have a leg among `ids`.
 fn markets_with(picked: &[Picked], ids: &[String]) -> usize {
     let ids: HashSet<&str> = ids.iter().map(String::as_str).collect();
-    picked.iter().filter(|m| m.legs.iter().any(|(id, _)| ids.contains(id.as_str()))).count()
+    picked.iter().filter(|m| m.legs.iter().any(|leg| ids.contains(leg.id.as_str()))).count()
 }
 
 /// Pause every leg picked in one step ([`set_paused`]): one lock and one
-/// save, every order claimed before any cancel goes out.
-async fn bulk_pause<A: OrderApi>(
-    state: &WebState,
-    api: Option<(&A, &Alerter)>,
-    picked: &[Picked],
-) -> Result<Ran, String> {
-    let paused = set_paused_with(state, api, &picked_legs(picked), true).await?;
-    let came = |fate| paused.cancels.iter().filter(|c| **c == fate).count();
-    let (unconfirmed, filled) = (came(Settled::Unconfirmed), came(Settled::Filled));
+/// save, every order claimed before any cancel goes out. A picked leg whose
+/// order is still being cancelled afterwards is counted, whether this Pause
+/// claimed it or an earlier action did (a Pause whose cancel wasn't
+/// confirmed, an Edit): that order may still rest. It isn't cancelled twice;
+/// the engine's timer retries it.
+async fn bulk_pause<E: EngineApi>(state: &WebState, engine: &E, picked: &[Picked]) -> Result<Ran, String> {
+    let paused = set_paused_with(state, engine, &picked_legs(picked), Toggle::Pause).await?;
+    let filled = paused.cancels.iter().filter(|c| **c == Settled::Filled).count();
+    let cancelling = still_cancelling(state, picked).await;
     let markets = markets_with(picked, &paused.ids);
     let mut summary =
         format!("Paused {} in {}", count(paused.ids.len(), "leg", "legs"), count(markets, "market", "markets"));
-    if unconfirmed > 0 {
-        let cancels = count(unconfirmed, "cancel", "cancels");
+    if cancelling > 0 {
+        let cancels = count(cancelling, "cancel", "cancels");
         summary.push_str(&format!("; {cancels} still being confirmed (retried automatically)"));
     }
     if filled > 0 {
         summary.push_str(&format!("; {} had already filled", count(filled, "order", "orders")));
     }
     summary.push('.');
-    Ok(Ran { summary, problem: unconfirmed > 0, unsubscribe: Vec::new() })
+    let told = if cancelling > 0 { Told::Partly(summary) } else { Told::Done(summary) };
+    Ok(Ran { told, unsubscribe: Vec::new() })
 }
 
-/// Resume each market picked whose legs pass a Resume's checks
-/// ([`resume_preflight`]); one that fails is skipped, stays as it was and is
-/// named with why. The rest resume in one step ([`set_paused`]).
-async fn bulk_resume<A: OrderApi>(
-    state: &WebState,
-    api: Option<(&A, &Alerter)>,
-    picked: &[Picked],
-) -> Result<Ran, String> {
+/// How many legs of `picked` hold an order still being cancelled.
+async fn still_cancelling(state: &WebState, picked: &[Picked]) -> usize {
+    let s = state.engine.read().await;
+    let cancelling = |id: &str| matches!(s.order_status.get(id), Some(OrderStatus::Cancelling { .. }));
+    picked.iter().flat_map(|m| &m.legs).filter(|leg| cancelling(&leg.id)).count()
+}
+
+/// Resume the legs of each market picked that were paused when it was
+/// picked, once they pass a Resume's checks ([`resume_preflight`]); a market
+/// that fails is skipped, left as it was and named with why. The rest resume
+/// in one step ([`set_paused`]), each leg only if it is still paused. A leg
+/// running when picked is left alone, its back-off included, and so is one
+/// stopped (say, for a fill) while the restart prices were read. A market
+/// with nothing to resume is counted as already running.
+async fn bulk_resume<E: EngineApi>(state: &WebState, engine: &E, picked: &[Picked]) -> Result<Ran, String> {
     let mut checked = Vec::with_capacity(picked.len());
     for batch in picked.chunks(BULK_READS_AT_ONCE) {
         checked.extend(futures_util::future::join_all(batch.iter().map(|m| market_preflight(state, m))).await);
@@ -3698,26 +3766,43 @@ async fn bulk_resume<A: OrderApi>(
             Ok(resumable) => legs.extend(resumable),
             Err(Unresumable::Invalid(problem)) => skipped.push(problem),
             Err(Unresumable::NoPrice { id, why }) => {
-                let side = m.legs.iter().find(|(leg, _)| *leg == id).map_or("?", |(_, side)| side.as_str());
+                let side = m.legs.iter().find(|leg| leg.id == id).map_or("?", |leg| leg.side.as_str());
                 skipped.push(format!("{} ({side}): {why}", m.label));
             }
         }
     }
-    let resumed =
-        if legs.is_empty() { PausedLegs::default() } else { set_paused_with(state, api, &legs, false).await? };
-    let mut summary = format!("Resumed {}.", count(markets_with(picked, &resumed.ids), "market", "markets"));
-    if !skipped.is_empty() {
-        summary.push_str(&format!(" Skipped {}, still paused: {}.", skipped.len(), named(&skipped)));
+    let resumed = if legs.is_empty() {
+        PausedLegs::default()
+    } else {
+        set_paused_with(state, engine, &legs, Toggle::ResumePaused).await?
+    };
+    let markets = markets_with(picked, &resumed.ids);
+    // A skipped market resumes nothing, so this counts each market once.
+    let running = picked.len() - markets - skipped.len();
+    let mut summary = format!("Resumed {}.", count(markets, "market", "markets"));
+    if running > 0 {
+        summary.push_str(&format!(" {} already running.", count(running, "was", "were")));
     }
-    Ok(Ran { summary, problem: !skipped.is_empty(), unsubscribe: Vec::new() })
+    if !skipped.is_empty() {
+        summary.push_str(&format!(" Skipped {}, not resumed: {}.", skipped.len(), named(&skipped)));
+    }
+    let told = match (skipped.is_empty(), markets) {
+        (true, _) => Told::Done(summary),
+        (false, 0) => Told::Refused(summary),
+        (false, _) => Told::Partly(summary),
+    };
+    Ok(Ran { told, unsubscribe: Vec::new() })
 }
 
-/// Market `m` with the outcome of a Resume's checks of its legs ([`resume_preflight`]).
+/// Market `m` with the outcome of a Resume's checks ([`resume_preflight`])
+/// of its legs paused when picked: none, and nothing to resume, if it had
+/// none.
 async fn market_preflight<'m>(
     state: &WebState,
     m: &'m Picked,
 ) -> (&'m Picked, Result<Vec<(String, Option<Decimal>)>, Unresumable>) {
-    (m, resume_preflight(state, m.legs.iter().map(|(id, _)| id.clone()).collect()).await)
+    let paused = m.legs.iter().filter(|leg| leg.paused).map(|leg| leg.id.clone()).collect();
+    (m, resume_preflight(state, paused).await)
 }
 
 /// Delete every leg picked, each as Remove does ([`remove_leg`]), one after
@@ -3725,22 +3810,21 @@ async fn market_preflight<'m>(
 /// while another's order is cancelled. Refused whole, before any change,
 /// while the startup order check is pending (see [`startup_check_pending`]).
 /// A market with a leg kept is named with why.
-async fn bulk_delete<A: OrderApi>(
-    state: &WebState,
-    api: Option<(&A, &Alerter)>,
-    picked: &[Picked],
-) -> Result<Ran, String> {
-    for (id, _) in picked.iter().flat_map(|m| &m.legs) {
-        if startup_check_pending(state, id).await {
+async fn bulk_delete<E: EngineApi>(state: &WebState, engine: &E, picked: &[Picked]) -> Result<Ran, String> {
+    for leg in picked.iter().flat_map(|m| &m.legs) {
+        if startup_check_pending(state, &leg.id).await {
             return Err(STARTUP_CHECK_PENDING.into());
         }
     }
-    set_paused_with(state, api, &picked_legs(picked), true).await?;
+    set_paused_with(state, engine, &picked_legs(picked), Toggle::Pause).await?;
+    // Read once the pause has claimed the orders, as its cancels read it.
+    let running = engine.running().await;
+    let api = running.as_ref().map(|(executor, alerter)| (&**executor, &**alerter));
     let (mut deleted, mut kept, mut warnings, mut unsubscribe) = (0, Vec::new(), Vec::<String>::new(), Vec::new());
     for m in picked {
         let mut why_kept = None;
-        for (id, side) in &m.legs {
-            match remove_leg(&state.engine, api, id, &state.zone_revision, &state.notify).await {
+        for leg in &m.legs {
+            match remove_leg(&state.engine, api, &leg.id, &state.zone_revision, &state.notify).await {
                 Removal::Missing => {}
                 Removal::Removed { unsubscribe: tokens } => unsubscribe.extend(tokens),
                 Removal::RemovedWithWarning { unsubscribe: tokens, flash } => {
@@ -3751,7 +3835,7 @@ async fn bulk_delete<A: OrderApi>(
                 }
                 Removal::Kept(flash) => {
                     if why_kept.is_none() {
-                        why_kept = Some(format!("{} ({side}): {flash}", m.label));
+                        why_kept = Some(format!("{} ({}): {flash}", m.label, leg.side));
                     }
                 }
             }
@@ -3768,7 +3852,8 @@ async fn bulk_delete<A: OrderApi>(
     if !warnings.is_empty() {
         summary.push_str(&format!(" {}.", named(&warnings)));
     }
-    Ok(Ran { summary, problem: !kept.is_empty() || !warnings.is_empty(), unsubscribe })
+    let told = if kept.is_empty() && warnings.is_empty() { Told::Done(summary) } else { Told::Partly(summary) };
+    Ok(Ran { told, unsubscribe })
 }
 
 /// `n` and its noun: "1 leg", "2 legs".
@@ -3790,6 +3875,15 @@ fn named(entries: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A running engine with this executor (here a stand-in for Polymarket)
+    /// and alerter, or none.
+    impl<A: OrderApi> EngineApi for Option<(Arc<A>, Arc<Alerter>)> {
+        type Api = A;
+        async fn running(&self) -> Option<(Arc<A>, Arc<Alerter>)> {
+            self.clone()
+        }
+    }
 
     async fn save_start(
         engine: &RwLock<AppState>,
@@ -5072,12 +5166,16 @@ mod tests {
 
         use rust_decimal_macros::dec;
 
-        use super::super::{commit_edit, save_configs, set_paused_with, settle_claimed, EditValues, Settled};
+        use tokio::sync::RwLock;
+
+        use super::super::{
+            commit_edit, save_configs, set_paused_with, settle_claimed, EditValues, EngineApi, Settled, Toggle,
+        };
         use crate::creds::CredentialStore;
         use crate::engine::alerts::Alerter;
         use crate::engine::placer::settle_unplaced;
         use crate::engine::test_support::{alerts, assert_paused_for_fill, env, leg, Env, Fake, TOKEN};
-        use crate::engine::ws_manager::PlacedOrder;
+        use crate::engine::ws_manager::{AppState, PlacedOrder};
         use crate::types::{MarketConfig, OrderStatus};
         use crate::web::WebState;
 
@@ -5251,15 +5349,56 @@ mod tests {
             let web = WebState::new(Arc::new(CredentialStore::open(e.dir.join("data")).unwrap()), Arc::clone(&e.state));
             api.verify.lock().unwrap().push_back(Ok(false));
             let legs = [("a".to_string(), None), ("b".to_string(), None), ("gone".to_string(), None)];
-            let paused = set_paused_with(&web, Some((&*api, &*e.alerter)), &legs, true).await.unwrap();
+            let running = Some((Arc::clone(&api), Arc::clone(&e.alerter)));
+            let paused = set_paused_with(&web, &running, &legs, Toggle::Pause).await.unwrap();
             assert_eq!(paused.ids, ["a", "b"]);
             let mut cancels = paused.cancels.clone();
             cancels.sort_by_key(|c| *c == Settled::Gone);
             assert_eq!(cancels, [Settled::Unconfirmed, Settled::Gone], "one confirmed, one not");
             assert!(saved(&e).iter().all(|c| c.paused));
 
-            let resumed = set_paused_with(&web, None::<(&Fake, &Alerter)>, &legs, false).await.unwrap();
+            let stopped = None::<(Arc<Fake>, Arc<Alerter>)>;
+            let resumed = set_paused_with(&web, &stopped, &legs, Toggle::Resume).await.unwrap();
             assert_eq!((resumed.ids, resumed.cancels), (vec!["a".to_string(), "b".to_string()], vec![]));
+        }
+
+        /// The engine as startup brings it up while a Pause runs: read
+        /// before leg a's order is claimed, there is no engine yet; read
+        /// after, it is running.
+        struct StartsDuringThePause {
+            engine: Arc<RwLock<AppState>>,
+            api: Arc<Fake>,
+            alerter: Arc<Alerter>,
+        }
+
+        impl EngineApi for StartsDuringThePause {
+            type Api = Fake;
+            async fn running(&self) -> Option<(Arc<Fake>, Arc<Alerter>)> {
+                let claimed =
+                    matches!(self.engine.read().await.order_status.get("a"), Some(OrderStatus::Cancelling { .. }));
+                claimed.then(|| (Arc::clone(&self.api), Arc::clone(&self.alerter)))
+            }
+        }
+
+        /// A Pause finds the engine's executor once it has claimed the
+        /// orders and let go of the engine's lock, as a row's Pause always
+        /// did: an engine that came up meanwhile, and may have placed the
+        /// order just claimed, cancels it now rather than leaving it to the
+        /// timer.
+        #[tokio::test]
+        async fn a_pause_finds_the_engine_after_claiming_the_orders() {
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            let e = live(&["a"]).await;
+            let web = WebState::new(Arc::new(CredentialStore::open(e.dir.join("data")).unwrap()), Arc::clone(&e.state));
+            let engine = StartsDuringThePause {
+                engine: Arc::clone(&e.state),
+                api: Arc::clone(&api),
+                alerter: Arc::clone(&e.alerter),
+            };
+            let paused = set_paused_with(&web, &engine, &[("a".to_string(), None)], Toggle::Pause).await.unwrap();
+            assert_eq!(*api.cancelled.lock().unwrap(), ["o-a"], "cancelled at once");
+            assert_eq!(paused.cancels, [Settled::Gone]);
+            assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
         }
     }
 
@@ -6837,12 +6976,12 @@ mod tests {
 
         use rust_decimal_macros::dec;
 
-        use super::super::{bulk_action, BulkAction, Told};
+        use super::super::{bulk_action, bulk_resume, pick_markets, BulkAction, Told};
         use crate::creds::CredentialStore;
         use crate::engine::alerts::Alerter;
         use crate::engine::orderbook::TokenBook;
         use crate::engine::test_support::{alerts, assert_paused_for_fill, env, leg, Env, Fake};
-        use crate::engine::ws_manager::PlacedOrder;
+        use crate::engine::ws_manager::{AppState, PlacedOrder};
         use crate::notify::{GlobalToggles, Notifications, NotifySettings};
         use crate::types::{Alert, AlertKind, AlertLevel, MarketConfig, OrderStatus};
         use crate::web::WebState;
@@ -6893,14 +7032,19 @@ mod tests {
         /// `action` on markets 0..n against `api`, timed (well under 10 s
         /// against the fake): what the owner is told, and the tokens to drop
         /// from the feed.
-        async fn run(e: &Env, web: &WebState, api: &Fake, action: BulkAction, n: usize) -> (Told, Vec<String>) {
+        async fn run(e: &Env, web: &WebState, api: &Arc<Fake>, action: BulkAction, n: usize) -> (Told, Vec<String>) {
             let cids: Vec<String> = (0..n).map(cid).collect();
             let started = Instant::now();
-            let out = bulk_action(web, Some((api, &*e.alerter)), action, &cids).await;
+            let out = bulk_action(web, &running(e, api), action, &cids).await;
             let took = started.elapsed();
             eprintln!("bulk {action:?} of {n} markets against the fake exchange: {took:?}");
             assert!(took < Duration::from_secs(10), "{action:?} took {took:?}");
             out
+        }
+
+        /// The engine running with `api` and `e`'s alerter.
+        fn running(e: &Env, api: &Arc<Fake>) -> Option<(Arc<Fake>, Arc<Alerter>)> {
+            Some((Arc::clone(api), Arc::clone(&e.alerter)))
         }
 
         /// How many legs are (Idle, Cancelling, Live), and none in another state.
@@ -6937,7 +7081,7 @@ mod tests {
             api.verify.lock().unwrap().extend([Ok(false), Ok(false), Err("Internal: error sending request".into())]);
             let (told, unsubscribe) = run(&e, &web, &api, BulkAction::Pause, 100).await;
             let said = "Paused 100 legs in 100 markets; 3 cancels still being confirmed (retried automatically).";
-            assert_eq!(told, Told::Problem(said.into()));
+            assert_eq!(told, Told::Partly(said.into()));
             assert!(unsubscribe.is_empty());
             assert_eq!(saves.load(SeqCst), 1, "one save");
             let mut cancelled = api.cancelled.lock().unwrap().clone();
@@ -7003,7 +7147,7 @@ mod tests {
             let replies = unconfirmed().chain(std::iter::repeat_n(Ok(true), 98)).chain(unconfirmed());
             api.verify.lock().unwrap().extend(replies);
             let (told, unsubscribe) = run(&e, &web, &api, BulkAction::Delete, 100).await;
-            let Told::Problem(said) = told else { panic!("{told:?}") };
+            let Told::Partly(said) = told else { panic!("{told:?}") };
             let why = "(Yes): Couldn't cancel its order on Polymarket (it is still live). The market is paused and \
                        kept so the order stays tracked — try removing it again";
             assert!(said.starts_with("Deleted 98 markets. Kept 2: Market "), "{said}");
@@ -7033,7 +7177,7 @@ mod tests {
                 let (told, unsubscribe) = run(&e, &web, &api, action, 101).await;
                 let said =
                     "That's 101 legs, and one action takes at most 100. Nothing was changed: select fewer markets.";
-                assert_eq!((told, unsubscribe), (Told::Problem(said.into()), vec![]), "{action:?}");
+                assert_eq!((told, unsubscribe), (Told::Refused(said.into()), vec![]), "{action:?}");
             }
             assert!(api.cancelled.lock().unwrap().is_empty());
             assert_eq!(saves.load(SeqCst), 0);
@@ -7071,12 +7215,13 @@ mod tests {
             let notify = Notifications::load(dir, Some(transport));
             let (tx, _rx) = tokio::sync::broadcast::channel(8);
             let log = e.dir.join("alerts-n.json");
-            let alerter = Alerter::new(&log, tx).with_notifications(notify.clone());
+            let alerter = Arc::new(Alerter::new(&log, tx).with_notifications(notify.clone()));
             let api = Fake::new(dec!(0.01), dec!(0.01));
             api.verify.lock().unwrap().push_back(Ok(false));
             let cids = [cid(0), cid(1)];
-            bulk_action(&web, Some((&*api, &alerter)), BulkAction::Pause, &cids).await;
-            bulk_action(&web, Some((&*api, &alerter)), BulkAction::Resume, &cids).await;
+            let running = Some((Arc::clone(&api), Arc::clone(&alerter)));
+            bulk_action(&web, &running, BulkAction::Pause, &cids).await;
+            bulk_action(&web, &running, BulkAction::Resume, &cids).await;
             let lines = activity(&log);
             let lines: Vec<_> =
                 lines.iter().map(|a| (a.level, a.kind, a.market.as_deref(), a.message.as_str())).collect();
@@ -7094,6 +7239,111 @@ mod tests {
             alerter.error(AlertKind::Engine, None, "Engine stopped");
             assert!(notify.flush(Duration::from_secs(5)).await);
             assert!(posted.try_recv().is_ok(), "the fake Discord gets what the owner asked for");
+        }
+
+        /// Leg `id`'s placement back-off: (retry at, failures in a row, of
+        /// which outages).
+        fn back_off(s: &AppState, id: &str) -> (Option<tokio::time::Instant>, Option<u32>, Option<u32>) {
+            (s.place_retry_at.get(id).copied(), s.place_failures.get(id).copied(), s.place_outage.get(id).copied())
+        }
+
+        /// Leg `id` backs off after three outages in a row, as `placer::outage` leaves it.
+        fn backing_off(s: &mut AppState, id: &str) -> (Option<tokio::time::Instant>, Option<u32>, Option<u32>) {
+            s.place_retry_at.insert(id.into(), tokio::time::Instant::now() + Duration::from_secs(60));
+            s.place_failures.insert(id.into(), 3);
+            s.place_outage.insert(id.into(), 3);
+            back_off(s, id)
+        }
+
+        /// A bulk Resume resumes only legs paused when the markets were
+        /// picked. A running leg is left alone, its back-off after an outage
+        /// included, so resuming many markets during an outage sends no
+        /// burst of retries. A market with nothing paused is counted as
+        /// already running.
+        #[tokio::test]
+        async fn a_bulk_resume_leaves_running_legs_and_their_back_off_alone() {
+            let (e, web, saves) = farming(2).await;
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            let (m0, m1) = {
+                let mut s = e.state.write().await;
+                // Market 0's other leg, paused: the one leg to resume.
+                let no = MarketConfig {
+                    id: "m0-no".into(),
+                    token_id: "5000".into(),
+                    token_label: "No".into(),
+                    paused: true,
+                    ..market(0)
+                };
+                s.configs.push(no);
+                s.order_status.insert("m0-no".into(), OrderStatus::Idle);
+                (backing_off(&mut s, "m0"), backing_off(&mut s, "m1"))
+            };
+            let (told, _) = run(&e, &web, &api, BulkAction::Resume, 2).await;
+            let s = e.state.read().await;
+            assert_eq!((back_off(&s, "m0"), back_off(&s, "m1")), (m0, m1), "running legs keep their back-off");
+            assert!(s.configs.iter().all(|c| !c.paused));
+            drop(s);
+            assert_eq!(held(&e).await, (1, 0, 2), "their orders untouched");
+            assert_eq!(saves.load(SeqCst), 1);
+            assert_eq!(told, Told::Done("Resumed 1 market. 1 was already running.".into()));
+        }
+
+        /// A leg running when the markets were picked, then stopped for a
+        /// fill before the Resume commits (while other markets' restart
+        /// prices are still being read), stays paused: the Resume never
+        /// covered it.
+        #[tokio::test]
+        async fn a_bulk_resume_leaves_a_leg_stopped_for_a_fill_after_the_pick_paused() {
+            let (e, web, _) = farming(2).await;
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            {
+                let mut s = e.state.write().await;
+                s.configs[0].paused = true;
+                s.order_status.insert("m0".into(), OrderStatus::Idle);
+            }
+            let (picked, _) = pick_markets(&*e.state.read().await, &[cid(0), cid(1)]);
+            crate::engine::placer::pause_for_fill(&e.state, &e.alerter, "m1", "o-1").await;
+            let ran = bulk_resume(&web, &running(&e, &api), &picked).await.unwrap();
+            assert_paused_for_fill(&e, "m1", OrderStatus::Idle, Some("40")).await;
+            assert!(!e.state.read().await.configs[0].paused, "m0 resumed");
+            assert_eq!(ran.told, Told::Done("Resumed 1 market. 1 was already running.".into()));
+        }
+
+        /// A leg paused when picked, but resumed in another tab before the
+        /// Resume commits and backing off since, is found running: left
+        /// alone, its back-off kept.
+        #[tokio::test]
+        async fn a_bulk_resume_leaves_a_leg_resumed_meanwhile_alone() {
+            let (e, web, saves) = farming(1).await;
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            e.state.write().await.configs[0].paused = true;
+            let (picked, _) = pick_markets(&*e.state.read().await, &[cid(0)]);
+            let was = {
+                let mut s = e.state.write().await;
+                s.configs[0].paused = false;
+                backing_off(&mut s, "m0")
+            };
+            let ran = bulk_resume(&web, &running(&e, &api), &picked).await.unwrap();
+            assert_eq!(back_off(&*e.state.read().await, "m0"), was);
+            assert_eq!(saves.load(SeqCst), 0, "nothing to save");
+            assert_eq!(ran.told, Told::Done("Resumed 0 markets. 1 was already running.".into()));
+        }
+
+        /// A second Pause while the first one's cancel is still unconfirmed
+        /// says so again (the order may still rest), without cancelling it
+        /// twice.
+        #[tokio::test]
+        async fn a_second_bulk_pause_reports_the_cancel_still_being_confirmed() {
+            let (e, web, _) = farming(1).await;
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            api.verify.lock().unwrap().push_back(Ok(false));
+            let said = "Paused 1 leg in 1 market; 1 cancel still being confirmed (retried automatically).";
+            for pause in ["first", "second"] {
+                let (told, _) = run(&e, &web, &api, BulkAction::Pause, 1).await;
+                assert_eq!(told, Told::Partly(said.into()), "{pause}");
+            }
+            assert_eq!(*api.cancelled.lock().unwrap(), ["o-0"], "cancelled once");
+            assert_eq!(held(&e).await, (0, 1, 0));
         }
     }
 }
