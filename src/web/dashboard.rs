@@ -153,7 +153,7 @@ fn until_from(t: DateTime<Utc>, now: DateTime<Utc>) -> String {
 
 /// Market slug = last path segment of the stored event URL.
 pub(super) fn slug_of(url: &str) -> String {
-    url.trim_end_matches('/').rsplit('/').next().unwrap_or_default().to_string()
+    crate::types::market_slug(url)
 }
 
 // ── Leg / market rows ────────────────────────────────────────────────────────

@@ -10,8 +10,8 @@ use crate::sync_ext::{LockExt, RwLockExt};
 use crate::types::Alert;
 
 use super::{
-    route, send_test, DashboardUrl, Notifier, NotifierHandle, NotifierStatus, NotifySettings, Outgoing, PostResult,
-    Transport, WebhookUrl,
+    route, send_test, DashboardUrl, MarketRef, Notifier, NotifierHandle, NotifierStatus, NotifySettings, Outgoing,
+    PostResult, Transport, WebhookUrl,
 };
 
 /// A test message waits at least this long after the last one.
@@ -129,13 +129,39 @@ impl Notifications {
     /// short read and the queue drops what it can't hold.
     pub fn offer(&self, alert: &Alert) {
         let Some(sender) = &self.inner.sender else { return };
-        let wanted = {
+        let routing = {
             let state = self.inner.state.read_or_recover();
-            state.unreadable.is_none() && route::wants(&state.settings, alert)
+            if state.unreadable.is_some() {
+                return;
+            }
+            // Routing only uses the global toggles and the alert's own market.
+            let markets = alert.market.as_ref().and_then(|id| state.settings.markets.get(id).map(|t| (id.clone(), *t)));
+            NotifySettings {
+                global: state.settings.global,
+                markets: markets.into_iter().collect(),
+                ..Default::default()
+            }
         };
-        if wanted {
-            sender.handle.push(Outgoing::from_text(alert.ts, alert.level, alert.kind, &alert.message));
+        if !route::wants(&routing, alert) {
+            return;
         }
+        let outgoing = match &alert.leg {
+            Some(leg) => Outgoing {
+                ts: alert.ts,
+                level: alert.level,
+                kind: alert.kind,
+                title: leg.title.clone(),
+                detail: leg.detail.clone(),
+                market: Some(MarketRef {
+                    label: leg.label.clone(),
+                    side: Some(leg.side.clone()),
+                    url: self.link_base().map(|base| base.market_link(&leg.slug)),
+                }),
+                fields: Vec::new(),
+            },
+            None => Outgoing::from_text(alert.ts, alert.level, alert.kind, &alert.message),
+        };
+        sender.handle.push(outgoing);
     }
 
     /// Send what is queued now and wait for it, for at most `limit`: see
@@ -451,6 +477,45 @@ mod tests {
             "Will it rain: today?\nBUY @ 21¢ filled. The leg is paused: resume it when ready."
         );
         assert_eq!(embed["color"], 0x23A55A, "green, for a fill");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_offered_leg_uses_saved_local_or_no_dashboard_link() {
+        for (saved, local, description) in [
+            (
+                Some("https://bot.example.com"),
+                true,
+                "[Rain](https://bot.example.com/markets/view?slug=will-it+rain)\nTrade confirmed",
+            ),
+            (None, true, "[Rain](http://localhost:18080/markets/view?slug=will-it+rain)\nTrade confirmed"),
+            (None, false, "Rain\nTrade confirmed"),
+        ] {
+            let dir = TempDir::new();
+            let mut settings = NotifySettings {
+                webhook: Some(URL.parse().unwrap()),
+                dashboard_url: saved.map(|url| DashboardUrl::parse(url).unwrap()),
+                ..Default::default()
+            };
+            settings.set_market("0xabc", MarketToggles { fills: true, ..Default::default() });
+            settings.save(&dir.0).unwrap();
+            let (n, mut rx) = with_fake(&dir.0);
+            let n = if local { n.with_local_link(DashboardUrl::from_bind("0.0.0.0:18080").unwrap()) } else { n };
+            let mut alert = Alert::new(AlertLevel::Warn, AlertKind::Fill, Some("0xabc"), "Legacy Activity text");
+            alert.leg = Some(crate::types::LegInfo {
+                label: "Rain".into(),
+                side: "No".into(),
+                slug: "will-it rain".into(),
+                title: "Order filled".into(),
+                detail: "Trade confirmed".into(),
+            });
+            n.offer(&alert);
+            let body = tokio::time::timeout(Duration::from_secs(60), rx.recv()).await.unwrap().unwrap();
+            let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let embed = &json["embeds"][0];
+            assert_eq!(embed["title"], "Order filled");
+            assert_eq!(embed["description"], description);
+            assert_eq!(embed["footer"]["text"], "No · Polyfarmer");
+        }
     }
 
     #[tokio::test]

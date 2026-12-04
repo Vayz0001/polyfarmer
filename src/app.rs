@@ -2,7 +2,7 @@
 //! then waits for shutdown and cancels open orders.
 
 use crate::config::Config;
-use crate::engine::alerts::Alerter;
+use crate::engine::alerts::{Alerter, LegAlert};
 use crate::engine::executor::{cancel_orders_for_tokens, shutdown_sweep, Executor, PLACE_LIMIT};
 use crate::engine::placer::{Bulk, OrderApi};
 use crate::engine::ws_manager::AppState;
@@ -109,9 +109,9 @@ pub async fn run() -> Result<()> {
     // reward-zone switches than the owner's, nor saves over a file it can't read.
     let zone_on = load_zone_switches(&config.markets_file, &config.alerts_file, &initial_configs)?;
     // One leg at a time, to pair each alert with its leg's market.
-    let load_alerts: Vec<(String, String)> = initial_configs
+    let load_alerts: Vec<_> = initial_configs
         .iter()
-        .flat_map(|c| paused_on_load(std::slice::from_ref(c)).into_iter().map(|msg| (c.condition_id.clone(), msg)))
+        .flat_map(|c| paused_on_load(std::slice::from_ref(c)).into_iter().map(move |msg| (LegAlert::from(c), msg)))
         .collect();
     let farmed_markets: HashSet<String> = initial_configs.iter().map(|c| c.condition_id.to_lowercase()).collect();
     let state = Arc::new(RwLock::new({
@@ -135,8 +135,10 @@ pub async fn run() -> Result<()> {
         error!("{problem}");
         alerter.error(AlertKind::Engine, None, problem);
     }
-    for (market, message) in load_alerts {
-        alerter.warn(AlertKind::Paused, Some(&market), message);
+    for (leg, message) in load_alerts {
+        let prefix = format!("Paused on load: {} ({}): ", leg.label, leg.side());
+        let detail = message.strip_prefix(&prefix).unwrap_or(&message).to_owned();
+        leg.emit(&alerter, crate::types::AlertLevel::Warn, AlertKind::Paused, "Paused on load", detail, message);
     }
     match forget_unfarmed_alerts(&notifications, farmed_markets).await {
         Ok(0) => {}
