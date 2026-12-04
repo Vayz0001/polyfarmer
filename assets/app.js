@@ -1494,6 +1494,38 @@
     });
   }
 
+  // ── Settings > Notifications: tick a whole column, row or table ─────────
+  // The bulk boxes have no name, so only the per-market boxes are saved.
+  // Each shows ticked when all its boxes are, and half-ticked when some are.
+  function bulkTargets(table, bulk) {
+    var kind = bulk.dataset.bulk;
+    if (kind === "row") return bulk.closest("tr").querySelectorAll("input[data-col]");
+    if (kind === "all") return table.querySelectorAll("tbody input[data-col]");
+    return table.querySelectorAll('tbody input[data-col="' + kind + '"]');
+  }
+  function syncBulk(table) {
+    table.querySelectorAll("input[data-bulk]").forEach(function (bulk) {
+      var boxes = Array.prototype.slice.call(bulkTargets(table, bulk));
+      var on = boxes.filter(function (b) { return b.checked; }).length;
+      bulk.checked = boxes.length > 0 && on === boxes.length;
+      bulk.indeterminate = on > 0 && on < boxes.length;
+    });
+  }
+  function initNotifyBulk() {
+    document.addEventListener("change", function (e) {
+      var table = e.target.closest && e.target.closest("#notify-markets");
+      if (!table) return;
+      if (e.target.matches("input[data-bulk]")) {
+        var on = e.target.checked;
+        bulkTargets(table, e.target).forEach(function (b) { b.checked = on; });
+      }
+      syncBulk(table);
+    });
+    var sync = function (root) { var t = root.querySelector && root.querySelector("#notify-markets"); if (t) syncBulk(t); };
+    sync(document);
+    document.body.addEventListener("htmx:afterSwap", function () { sync(document); });
+  }
+
   // ── top-strip market box ────────────────────────────────────────────────
   // The server decides what the text opens (/markets/resolve); this only
   // previews it, with no request per keystroke. Mirrors read_pasted in
@@ -1795,6 +1827,7 @@
     initStreams();
     syncExpiry();
     initAlertsSummary();
+    initNotifyBulk();
     initPicker();
     initSearch();
     initPasteSetup();

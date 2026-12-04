@@ -3972,6 +3972,32 @@ async fn authed_on_settings(app: &Router, pw: &str) -> (String, String) {
 /// Settings → Notifications (Discord): one row per farmed market plus saved
 /// ones no longer farmed; a refused webhook is never echoed back; a saved one
 /// shows masked; toggles and Remove save to notify.json at once.
+/// Settings' per-market table has a box to tick a whole column, a whole
+/// row and the whole table. They carry no name, so a save sends only the
+/// per-market boxes, as before.
+#[tokio::test]
+async fn discord_notifications_table_has_unsaved_bulk_boxes() {
+    use polyfarmer::notify::{MarketToggles, NotifySettings};
+
+    let dir = unique_dir();
+    let store = CredentialStore::open(&dir).unwrap();
+    let pw = "test-password-123".to_string();
+    store.set_password(&pw).unwrap();
+    let mut saved = NotifySettings::default();
+    saved.set_market("0xdead", MarketToggles { fills: true, ..MarketToggles::default() });
+    saved.save(&dir).unwrap();
+    let app = router(WebState::new(Arc::new(store), empty_engine()));
+    let (cookie, _) = authed_on_settings(&app, &pw).await;
+    let (_, page, _) = get_authed(&app, &cookie, "/setup").await;
+    for bulk in ["all", "fills", "pauses", "orders", "errors", "row"] {
+        let tag = format!(r#"<input type="checkbox" data-bulk="{bulk}" aria-label="#);
+        assert_eq!(page.matches(&tag).count(), 1, "{bulk}: {page}");
+    }
+    for col in ["fills", "pauses", "orders", "errors"] {
+        assert_eq!(page.matches(&format!(r#"data-col="{col}" />"#)).count(), 1, "{col}: {page}");
+    }
+}
+
 #[tokio::test]
 async fn discord_notifications_save_mask_and_remove() {
     use polyfarmer::notify::{MarketToggles, NotifySettings};
