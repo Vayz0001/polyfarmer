@@ -19,11 +19,11 @@
     {% else if error.is_none() %}
     <p class="help">Set up Discord first: <a href="/setup#notify-panel">Settings &gt; Notifications (Discord)</a></p>
     {% endif %}
-    {% if both_sides %}<p class="help">Applies to both sides.</p>{% endif %}
+    {% if has_webhook && both_sides %}<p class="help">Applies to both sides.</p>{% endif %}
   </div>
   <div class="drawer-foot notify-drawer-foot">
-    <p class="help">Webhook and whole-bot alerts: <a href="/setup#notify-panel">Settings</a></p>
     {% if has_webhook %}
+    <p class="help">Webhook and whole-bot alerts: <a href="/setup#notify-panel">Settings</a></p>
     <button type="button" class="btn" data-action="drawer-close">Cancel</button>
     <button type="submit" class="btn primary">Save</button>
     {% endif %}

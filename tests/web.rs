@@ -4277,7 +4277,9 @@ mod market_alerts_drawer {
 
     #[tokio::test]
     async fn polish_drawer_links_to_notification_settings() {
-        for settings in [with_webhook(), NotifySettings::default()] {
+        // Without a webhook the drawer's own setup line is the one link
+        // (`without_webhook_links_to_settings_once`).
+        for settings in [with_webhook()] {
             let (app, pw, _) = app_with_alerts(&settings);
             let cookie = login(&app, &pw).await;
             let drawer = body_string(htmx_request(&app, "GET", ALERTS, Some(&cookie)).await).await;
@@ -4403,6 +4405,17 @@ mod market_alerts_drawer {
             assert!(!drawer.contains("checkbox") && !drawer.contains(r#"type="submit""#));
         }
         assert_eq!(NotifySettings::load(&dir).unwrap(), settings);
+    }
+
+    /// Without a webhook the drawer has one pointer to Settings, not a
+    /// second footer link beside it.
+    #[tokio::test]
+    async fn without_webhook_links_to_settings_once() {
+        let (app, pw, _dir) = app_with_alerts(&NotifySettings::default());
+        let (cookie, _) = authed_on_settings(&app, &pw).await;
+        let drawer = body_string(htmx_request(&app, "GET", ALERTS, Some(&cookie)).await).await;
+        assert_eq!(drawer.matches("/setup#notify-panel").count(), 1, "{drawer}");
+        assert!(!drawer.contains("Webhook and whole-bot alerts"), "{drawer}");
     }
 
     #[tokio::test]

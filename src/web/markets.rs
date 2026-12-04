@@ -2974,19 +2974,29 @@ async fn remove_leg<A: OrderApi>(
             (Some(order_id), ..) => crate::engine::placer::stop_for_fill(&mut s, id, order_id),
             (None, ..) => None,
         };
-        // Before the market's alerts are forgotten, so its Fills alert still
-        // sends the fill to Discord. The alerter takes no engine lock.
-        if let (Some(stop), Some((_, alerter)), Some(order_id)) = (fill, api, order_id.as_deref()) {
-            crate::engine::placer::report_fill(alerter, order_id, stop);
-        }
-        // Under the lock: a Start farming the market again can't save its
-        // alerts until this is done.
-        match market {
-            Some(market) => forget_alerts(&s, notify, &market, removal).await,
-            None => removal,
+        match (fill, market) {
+            // The fill is reported after the lock is released (it writes the
+            // local alert log), and the market's alerts are forgotten only
+            // after that, so its Fills alert still sends it to Discord.
+            (Some(stop), market) => (removal, Some(stop), market),
+            // Under the lock: a Start farming the market again can't save its
+            // alerts until this is done.
+            (None, Some(market)) => (forget_alerts(&s, notify, &market, removal).await, None, None),
+            (None, None) => (removal, None, None),
         }
     };
-    removal
+    let (removal, fill, market) = removal;
+    let Some(stop) = fill else { return removal };
+    if let (Some((_, alerter)), Some(order_id)) = (api, order_id.as_deref()) {
+        crate::engine::placer::report_fill(alerter, order_id, stop);
+    }
+    match market {
+        // A short read lock: the market may have been farmed again meanwhile.
+        Some(market) if !engine.read().await.configs.iter().any(|c| c.condition_id.eq_ignore_ascii_case(&market)) => {
+            forget_entry(notify, &market, removal).await
+        }
+        _ => removal,
+    }
 }
 
 /// The last step of a remove, under the engine's write lock, once the leg's
@@ -3048,12 +3058,21 @@ fn finish_remove(s: &mut AppState, id: &str, order_id: Option<&str>) -> Removal 
 /// from notify.json, as its zone switch is forgotten. A failure only adds to
 /// the flash.
 async fn forget_alerts(s: &AppState, notify: &Notifications, cid: &str, removal: Removal) -> Removal {
-    let removed = matches!(removal, Removal::Removed { .. } | Removal::RemovedWithWarning { .. });
-    if !removed || s.configs.iter().any(|c| c.condition_id.eq_ignore_ascii_case(cid)) {
+    if s.configs.iter().any(|c| c.condition_id.eq_ignore_ascii_case(cid)) {
         return removal;
     }
-    // Most markets have no alerts saved: nothing to write, and no wait on
-    // another notify save while the engine lock is held.
+    forget_entry(notify, cid, removal).await
+}
+
+/// Delete market `cid`'s alerts after its last leg went (`removal`), adding a
+/// warning to it if notify.json can't be written.
+async fn forget_entry(notify: &Notifications, cid: &str, removal: Removal) -> Removal {
+    let removed = matches!(removal, Removal::Removed { .. } | Removal::RemovedWithWarning { .. });
+    if !removed {
+        return removal;
+    }
+    // Most markets have no alerts saved: nothing to write, and (when called
+    // under the engine lock) no wait on another notify save.
     if notify.unreadable().is_none() && !notify.settings().markets.contains_key(&cid.to_lowercase()) {
         return removal;
     }
@@ -5955,6 +5974,7 @@ mod tests {
             let both = read("alerts_shown=fills&alert_fills=true&alert_errors=on&csrf=t").await;
             assert_eq!(both, Ok(fields(FILLS, MarketToggles { errors: true, ..FILLS })));
             assert_eq!(read("alerts_shown=").await, Ok(fields(OFF, OFF)), "all unticked");
+            assert_eq!(read("alert_fills=true").await, Ok(None), "a box without its section");
             for odd in [
                 "alerts_shown=&alert_fills=yes",
                 "alerts_shown=&alert_fills=",
