@@ -4282,7 +4282,8 @@ async fn the_dashboard_address_for_links_saves_with_the_notifications() {
     let good = enc("https://Bot.Example.com:8443/markets?x=1#top");
     let panel = post(format!("csrf={csrf}&engine=on&dashboard_url={good}")).await;
     assert!(panel.contains("Notifications saved."), "{panel}");
-    assert!(panel.contains(&field("https://bot.example.com:8443", "https://bot.example.com")), "{panel}");
+    // The placeholder stays this computer's address: what clearing the field gives.
+    assert!(panel.contains(&field("https://bot.example.com:8443", local)), "{panel}");
     let saved = file();
     assert_eq!(saved.dashboard_url.as_ref().map(DashboardUrl::as_str), Some("https://bot.example.com:8443"));
     assert!(saved.global.engine);
@@ -4298,7 +4299,7 @@ async fn the_dashboard_address_for_links_saves_with_the_notifications() {
     ] {
         let panel = post(format!("csrf={csrf}&connection=on&dashboard_url={}", enc(bad))).await;
         assert!(panel.contains(&format!(r#"<div class="alert err" role="alert">{why}</div>"#)), "{bad}: {panel}");
-        assert!(panel.contains(&field("https://bot.example.com:8443", "https://bot.example.com")), "{panel}");
+        assert!(panel.contains(&field("https://bot.example.com:8443", local)), "{panel}");
         assert!(!panel.contains("secret"), "a refused address is not echoed: {panel}");
         assert!(panel.contains("alert err") && !panel.contains("Notifications saved."), "{panel}");
         assert_eq!(file(), saved, "{bad}");

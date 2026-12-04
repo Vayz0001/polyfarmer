@@ -165,8 +165,8 @@ pub(super) async fn view(state: &WebState, notice: Option<String>, error: Option
         .collect();
     rows.extend(not_farmed);
     let status = settings.webhook.as_ref().map(|_| status_line(notify.status()));
-    // With nothing saved, the links' base is the local default.
-    let local = if settings.dashboard_url.is_none() { notify.link_base() } else { None };
+    // What an empty field gives: this computer's dashboard address.
+    let local = notify.local_link();
     NotifyView {
         webhook: settings.webhook.as_ref().map(WebhookUrl::masked),
         status,

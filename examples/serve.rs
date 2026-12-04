@@ -64,6 +64,11 @@ async fn main() -> eyre::Result<()> {
     }
 
     let bind = std::env::var("DASHBOARD_BIND").unwrap_or_else(|_| default_bind().into());
+    // As the bot does: alert links default to this dashboard.
+    if let Some(local) = polyfarmer::notify::DashboardUrl::from_bind(&bind) {
+        let notify = state.notify.clone().with_local_link(local);
+        state = state.with_notifications(notify);
+    }
     if demo {
         seed_demo(&state, dir).await?;
     } else if !state.store.is_initialized() {

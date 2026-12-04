@@ -99,10 +99,15 @@ impl Notifications {
         self
     }
 
+    /// This computer's dashboard address, used when none is saved.
+    pub fn local_link(&self) -> Option<DashboardUrl> {
+        self.inner.local_link.read_or_recover().clone()
+    }
+
     /// Where alert links open: the saved dashboard address, else the local one.
     pub fn link_base(&self) -> Option<DashboardUrl> {
         let saved = self.inner.state.read_or_recover().settings.dashboard_url.clone();
-        saved.or_else(|| self.inner.local_link.read_or_recover().clone())
+        saved.or_else(|| self.local_link())
     }
 
     /// The owner-facing reason notifications are off, if notify.json couldn't be read.
