@@ -279,13 +279,15 @@ fn escape_or_blank(text: &str) -> String {
 /// Alert text can carry market titles and exchange errors, which aren't ours:
 /// show their Markdown literally so they can't add links or formatting.
 /// Quote, heading and list marks only act at the start of a line, so they are
-/// escaped only there.
+/// escaped only there. Discord links a bare or <bracketed> URL by itself, so
+/// the colon of each "://" is escaped too: the text shows the same, unlinked.
 fn escape_markdown(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut line_start = true;
-    for c in text.chars() {
+    for (at, c) in text.char_indices() {
         let block = line_start && matches!(c, '>' | '#' | '-');
-        if block || matches!(c, '\\' | '*' | '_' | '~' | '`' | '|' | '[' | ']' | '(' | ')') {
+        let scheme = c == ':' && text[at + 1..].starts_with("//");
+        if block || scheme || matches!(c, '\\' | '*' | '_' | '~' | '`' | '|' | '[' | ']' | '(' | ')') {
             out.push('\\');
         }
         out.push(c);
@@ -400,7 +402,7 @@ mod tests {
         let embed = &body["embeds"][0];
         assert_eq!(
             embed["title"],
-            "\\*\\*bold\\*\\* \\[click\\]\\(https://evil.example\\) \\_a\\_ \\~\\~b\\~\\~ \
+            "\\*\\*bold\\*\\* \\[click\\]\\(https\\://evil.example\\) \\_a\\_ \\~\\~b\\~\\~ \
              \\`c\\` \\|\\|d\\|\\| \\\\ h - i > j # k"
         );
         assert_eq!(embed["description"], "\\> e\n \\# f\n\\- g");
@@ -644,13 +646,37 @@ mod tests {
         assert_eq!(embed["title"], "\\*t\\*");
         assert_eq!(
             embed["description"],
-            "[\\[x\\]\\(https://evil\\) @everyone](http://localhost:8080/markets/view?slug=a%29%20b%28c%C2%A0)\n\
+            "[\\[x\\]\\(https\\://evil\\) @everyone](http://localhost:8080/markets/view?slug=a%29%20b%28c%C2%A0)\n\
              \\`d\\` <@123>"
         );
         // Discord shows footers as plain text: an escape there would show.
         assert_eq!(embed["footer"]["text"], "_Yes_ · Polyfarmer");
         assert_eq!(embed["fields"], json!([{"name": "\\*\\*n\\*\\*", "value": "\\|v\\|", "inline": true}]));
         assert_eq!(body["allowed_mentions"], json!({"parse": []}));
+    }
+
+    /// Discord links a bare or <bracketed> URL by itself: in text that isn't
+    /// ours its scheme separator is escaped, so it shows as text. Our own
+    /// market link, added after escaping, stays a link.
+    #[test]
+    fn urls_in_untrusted_text_show_unlinked_and_our_link_stays_a_link() {
+        let item = Outgoing {
+            title: "see https://evil.example".into(),
+            detail: "<https://evil.example/a> HTTP://x steam://run a: b // c :// d://".into(),
+            market: Some(MarketRef { label: "Visit http://evil?".into(), side: None, url: Some(LINK.into()) }),
+            fields: vec![("https://n".into(), "<https://v>".into())],
+            ..alert("")
+        };
+        let embed = &embeds(&batch(&[item], 0)[0])[0];
+        assert_eq!(embed["title"], "see https\\://evil.example");
+        assert_eq!(
+            embed["description"],
+            format!(
+                "[Visit http\\://evil?]({LINK})\n\
+                 <https\\://evil.example/a> HTTP\\://x steam\\://run a: b // c \\:// d\\://"
+            )
+        );
+        assert_eq!(embed["fields"], json!([{"name": "https\\://n", "value": "<https\\://v>", "inline": true}]));
     }
 
     #[test]
