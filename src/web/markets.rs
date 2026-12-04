@@ -3547,11 +3547,13 @@ struct PickedLeg {
     paused: bool,
 }
 
-/// A bulk action that ran: what to tell the owner, and the tokens no leg
-/// farms any more.
+/// A bulk action that ran: what to tell the owner, the tokens no leg farms
+/// any more, and how many picked markets were removed (say, in another tab)
+/// before it finished.
 struct Ran {
     told: Told,
     unsubscribe: Vec<String>,
+    gone: usize,
 }
 
 /// POST /markets/bulk — Farms' bulk bar: pause, resume or delete every leg
@@ -3670,10 +3672,11 @@ async fn bulk_action<E: EngineApi>(
         BulkAction::Resume => bulk_resume(state, engine, &picked).await,
         BulkAction::Delete => bulk_delete(state, engine, &picked).await,
     };
-    let Ran { mut told, unsubscribe } = match ran {
+    let Ran { mut told, unsubscribe, gone: gone_meanwhile } = match ran {
         Ok(ran) => ran,
         Err(refused) => return (Told::Refused(refused), Vec::new()),
     };
+    let gone = gone + gone_meanwhile;
     if gone > 0 {
         told.summary_mut().push_str(&format!(" {} already gone.", count(gone, "market was", "markets were")));
     }
@@ -3738,7 +3741,7 @@ async fn bulk_pause<E: EngineApi>(state: &WebState, engine: &E, picked: &[Picked
     }
     summary.push('.');
     let told = if cancelling > 0 { Told::Partly(summary) } else { Told::Done(summary) };
-    Ok(Ran { told, unsubscribe: Vec::new() })
+    Ok(Ran { told, unsubscribe: Vec::new(), gone: 0 })
 }
 
 /// How many legs of `picked` hold an order still being cancelled.
@@ -3760,10 +3763,13 @@ async fn bulk_resume<E: EngineApi>(state: &WebState, engine: &E, picked: &[Picke
     for batch in picked.chunks(BULK_READS_AT_ONCE) {
         checked.extend(futures_util::future::join_all(batch.iter().map(|m| market_preflight(state, m))).await);
     }
-    let (mut legs, mut skipped) = (Vec::new(), Vec::new());
+    let (mut legs, mut skipped, mut passed) = (Vec::new(), Vec::new(), Vec::new());
     for (m, checked) in checked {
         match checked {
-            Ok(resumable) => legs.extend(resumable),
+            Ok(resumable) => {
+                legs.extend(resumable);
+                passed.push(m);
+            }
             Err(Unresumable::Invalid(problem)) => skipped.push(problem),
             Err(Unresumable::NoPrice { id, why }) => {
                 let side = m.legs.iter().find(|leg| leg.id == id).map_or("?", |leg| leg.side.as_str());
@@ -3777,8 +3783,17 @@ async fn bulk_resume<E: EngineApi>(state: &WebState, engine: &E, picked: &[Picke
         set_paused_with(state, engine, &legs, Toggle::ResumePaused).await?
     };
     let markets = markets_with(picked, &resumed.ids);
-    // A skipped market resumes nothing, so this counts each market once.
-    let running = picked.len() - markets - skipped.len();
+    // A market that passed its checks but resumed nothing was running, unless
+    // none of its legs is left: then it was removed meanwhile.
+    let (gone, running) = {
+        let s = state.engine.read().await;
+        let exists = |id: &str| s.configs.iter().any(|c| c.id == id);
+        let resumed: HashSet<&str> = resumed.ids.iter().map(String::as_str).collect();
+        let idle = passed.iter().filter(|m| !m.legs.iter().any(|leg| resumed.contains(leg.id.as_str())));
+        let (gone, running): (Vec<&&Picked>, Vec<&&Picked>) =
+            idle.partition(|m| !m.legs.iter().any(|leg| exists(&leg.id)));
+        (gone.len(), running.len())
+    };
     let mut summary = format!("Resumed {}.", count(markets, "market", "markets"));
     if running > 0 {
         summary.push_str(&format!(" {} already running.", count(running, "was", "were")));
@@ -3791,7 +3806,7 @@ async fn bulk_resume<E: EngineApi>(state: &WebState, engine: &E, picked: &[Picke
         (false, 0) => Told::Refused(summary),
         (false, _) => Told::Partly(summary),
     };
-    Ok(Ran { told, unsubscribe: Vec::new() })
+    Ok(Ran { told, unsubscribe: Vec::new(), gone })
 }
 
 /// Market `m` with the outcome of a Resume's checks ([`resume_preflight`])
@@ -3853,7 +3868,7 @@ async fn bulk_delete<E: EngineApi>(state: &WebState, engine: &E, picked: &[Picke
         summary.push_str(&format!(" {}.", named(&warnings)));
     }
     let told = if kept.is_empty() && warnings.is_empty() { Told::Done(summary) } else { Told::Partly(summary) };
-    Ok(Ran { told, unsubscribe })
+    Ok(Ran { told, unsubscribe, gone: 0 })
 }
 
 /// `n` and its noun: "1 leg", "2 legs".
@@ -7327,6 +7342,26 @@ mod tests {
             assert_eq!(back_off(&*e.state.read().await, "m0"), was);
             assert_eq!(saves.load(SeqCst), 0, "nothing to save");
             assert_eq!(ran.told, Told::Done("Resumed 0 markets. 1 was already running.".into()));
+        }
+
+        /// A market removed in another tab while the restart prices were
+        /// read is counted as gone, not as running.
+        #[tokio::test]
+        async fn a_bulk_resume_counts_a_market_removed_meanwhile_as_gone() {
+            let (e, web, saves) = farming(2).await;
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            {
+                let mut s = e.state.write().await;
+                s.configs[0].paused = true;
+                s.configs[1].paused = true;
+            }
+            let (picked, _) = pick_markets(&*e.state.read().await, &[cid(0), cid(1)]);
+            e.state.write().await.configs.retain(|c| c.id != "m0");
+            let ran = bulk_resume(&web, &running(&e, &api), &picked).await.unwrap();
+            assert!(!e.state.read().await.configs[0].paused, "m1 resumed");
+            assert_eq!(saves.load(SeqCst), 1);
+            assert_eq!(ran.told, Told::Done("Resumed 1 market.".into()));
+            assert_eq!(ran.gone, 1, "told as already gone by bulk_action");
         }
 
         /// A second Pause while the first one's cancel is still unconfirmed

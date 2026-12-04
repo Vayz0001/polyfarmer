@@ -17,7 +17,8 @@ anything may change between releases.
   it as it was, and Delete removes leg by leg, keeping, paused, any whose order can't be confirmed cancelled. Resume
   only restarts legs that were paused when you picked them: a leg already running keeps its retry back-off. Delete
   waits while the bot is still checking for orders left from its last run. A message says what was done; it stays,
-  titled "Partly done", when something was skipped, kept or still being cancelled. The Activity page gets one line
+  titled "Partly done", when something was skipped, kept or still being cancelled, and reads "Couldn't do that"
+  when nothing changed. The Activity page gets one line
   per action; nothing goes to Discord for it, while fills and errors are sent as before.
 - **Discord alerts as embeds.** Each alert is a small card instead of a "[WARN 05:19:41 UTC]" line: a coloured stripe
   (green for a fill, yellow for a pause, red for a problem, grey for the bot and orders, blue for the daily rewards), a
