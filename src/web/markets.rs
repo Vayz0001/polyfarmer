@@ -5,6 +5,7 @@
 //! lock (rollback on save failure).
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
@@ -13,6 +14,7 @@ use askama::Template;
 use axum::body::Bytes;
 use axum::extract::rejection::FormRejection;
 use axum::extract::{FromRequest, Path, Query, RawForm, State};
+use axum::http::HeaderMap;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::Form;
@@ -36,10 +38,10 @@ use crate::engine::{pairing, zone_data};
 use crate::notify::{MarketToggles, Notifications, NotifySettings};
 use crate::rewards::gamma_resolve::{self, MarketRef};
 use crate::rewards::{market_data, market_flow, markets_browse};
-use crate::types::{EnginePhase, MarketConfig, OrderStatus, WsCommand};
+use crate::types::{AlertKind, EnginePhase, MarketConfig, OrderStatus, WsCommand};
 
 use super::auth::{csrf_token, verify_csrf};
-use super::dashboard::{cents, render_markets_table, until};
+use super::dashboard::{cents, render_markets_table, until, with_notice_toast};
 use super::input;
 use super::rewards;
 use super::setup_paste;
@@ -2773,6 +2775,18 @@ async fn cancel_claimed(state: &WebState, id: &str, order_id: &str) {
     settle_claimed(&state.engine, (&*executor, &alerter), id, order_id).await;
 }
 
+/// What came of a claimed order's cancel ([`settle_claimed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Settled {
+    /// Confirmed off the book.
+    Gone,
+    /// It had filled: the leg was stopped for the fill, and the owner told.
+    Filled,
+    /// Not confirmed (still open, no answer, or no engine to cancel with):
+    /// the leg stays `Cancelling` for the engine's timer to retry.
+    Unconfirmed,
+}
+
 /// The cancel of a claimed order (see [`cancel_claimed`]), against any
 /// [`OrderApi`] so tests can stand in for Polymarket: the leg returns to Idle
 /// once its order is confirmed off the book, if it still holds that cancel.
@@ -2785,7 +2799,7 @@ async fn settle_claimed<A: OrderApi>(
     (api, alerter): (&A, &Alerter),
     id: &str,
     order_id: &str,
-) {
+) -> Settled {
     match api.cancel_verified(order_id).await {
         Ok(Fate::Gone) => {
             let mut s = engine.write().await;
@@ -2793,9 +2807,13 @@ async fn settle_claimed<A: OrderApi>(
             {
                 s.order_status.insert(id.to_string(), OrderStatus::Idle);
             }
+            Settled::Gone
         }
-        Ok(Fate::Filled) => crate::engine::placer::pause_for_fill(engine, alerter, id, order_id).await,
-        Ok(Fate::Open) | Err(_) => {}
+        Ok(Fate::Filled) => {
+            crate::engine::placer::pause_for_fill(engine, alerter, id, order_id).await;
+            Settled::Filled
+        }
+        Ok(Fate::Open) | Err(_) => Settled::Unconfirmed,
     }
 }
 
@@ -2819,8 +2837,7 @@ pub async fn remove_market(
         return reply(&state, &session, &form, Some("Invalid session — reload the page.".into())).await;
     }
     if startup_check_pending(&state, &id).await {
-        let flash = "The bot is still checking for orders left from its last run — try again in a moment.";
-        return reply(&state, &session, &form, Some(flash.into())).await;
+        return reply(&state, &session, &form, Some(STARTUP_CHECK_PENDING.into())).await;
     }
     // Set once at boot and never cleared, so one read serves the whole remove.
     let (handle, alerter) = (state.engine_handle.get().await, state.engine_handle.alerter().await);
@@ -2838,6 +2855,10 @@ pub async fn remove_market(
     }
     reply(&state, &session, &form, flash).await
 }
+
+/// Why a remove waits ([`startup_check_pending`]).
+const STARTUP_CHECK_PENDING: &str =
+    "The bot is still checking for orders left from its last run — try again in a moment.";
 
 /// Whether removing leg `id` must wait: a wallet is saved but this run's
 /// startup check for orders left by the last run hasn't succeeded yet. Until
@@ -3208,8 +3229,33 @@ async fn restart_price(state: &WebState, id: &str) -> Result<Option<Decimal>, St
 /// this, a leg auto-paused after a move would stay over its limit and never
 /// quote again. Pausing claims every leg's order for cancelling under the same
 /// lock, so no leg is still quoting while another's cancel waits on Polymarket.
-async fn set_paused(state: &WebState, legs: &[(String, Option<Decimal>)], pausing: bool) -> Result<(), String> {
-    let orders_to_cancel = {
+async fn set_paused(state: &WebState, legs: &[(String, Option<Decimal>)], pausing: bool) -> Result<PausedLegs, String> {
+    // Set once at boot, before the engine places any order, and never
+    // cleared: read before the change, it is the one each cancel would read
+    // after it.
+    let (handle, alerter) = (state.engine_handle.get().await, state.engine_handle.alerter().await);
+    let api = handle.as_ref().zip(alerter.as_deref()).map(|((executor, _), alerter)| (executor.as_ref(), alerter));
+    set_paused_with(state, api, legs, pausing).await
+}
+
+/// What a [`set_paused`] changed: its legs, by id (a leg gone meanwhile is
+/// left out), and what came of each order a pause claimed.
+#[derive(Debug, Default)]
+struct PausedLegs {
+    ids: Vec<String>,
+    cancels: Vec<Settled>,
+}
+
+/// [`set_paused`] against any [`OrderApi`], so tests can stand in for
+/// Polymarket. `api` is `None` while the engine isn't running: a claimed
+/// order then stays `Cancelling`, unconfirmed.
+async fn set_paused_with<A: OrderApi>(
+    state: &WebState,
+    api: Option<(&A, &Alerter)>,
+    legs: &[(String, Option<Decimal>)],
+    pausing: bool,
+) -> Result<PausedLegs, String> {
+    let (ids, orders_to_cancel) = {
         let mut s = state.engine.write().await;
         // Per leg changed: its id, its old (paused, benchmark), and whether the benchmark was restarted.
         let mut changed = Vec::with_capacity(legs.len());
@@ -3227,7 +3273,7 @@ async fn set_paused(state: &WebState, legs: &[(String, Option<Decimal>)], pausin
             changed.push((id.as_str(), old, restarted.is_some()));
         }
         if changed.is_empty() {
-            return Ok(());
+            return Ok(PausedLegs::default());
         }
         if let Err(e) = save_configs(&mut s) {
             // Undo what this call changed to the legs (still under the lock, so
@@ -3272,16 +3318,21 @@ async fn set_paused(state: &WebState, legs: &[(String, Option<Decimal>)], pausin
                 }
             }
         }
-        orders
+        (changed.iter().map(|(id, ..)| id.to_string()).collect(), orders)
     };
 
-    futures_util::future::join_all(orders_to_cancel.iter().map(|(id, order_id)| cancel_claimed(state, id, order_id)))
-        .await;
+    let cancels = futures_util::future::join_all(orders_to_cancel.iter().map(|(id, order_id)| async move {
+        match api {
+            Some(api) => settle_claimed(&state.engine, api, id, order_id).await,
+            None => Settled::Unconfirmed,
+        }
+    }))
+    .await;
     // On resume, poke the quote loop so it re-quotes right away.
     if !pausing {
         state.quote_nudge.notify_one();
     }
-    Ok(())
+    Ok(PausedLegs { ids, cancels })
 }
 
 async fn pause_resume(
@@ -3294,26 +3345,49 @@ async fn pause_resume(
     if !verify_csrf(&session, &form.csrf).await {
         return reply(&state, &session, form, Some("Invalid session — reload the page.".into())).await;
     }
-    // A leg loaded paused for an invalid value stays paused until Edit fixes
-    // it. Checked before anything else, so nothing changes or is saved, and no
-    // best bid is looked up for a leg without a token.
-    if !pausing {
-        if let Some(problem) = invalid_leg(&state, &ids).await {
-            return reply(&state, &session, form, Some(format!("Can't resume {problem}"))).await;
+    let legs = if pausing {
+        ids.into_iter().map(|id| (id, None)).collect()
+    } else {
+        match resume_preflight(&state, ids).await {
+            Ok(legs) => legs,
+            Err(Unresumable::Invalid(problem)) => {
+                return reply(&state, &session, form, Some(format!("Can't resume {problem}"))).await
+            }
+            Err(Unresumable::NoPrice { why, .. }) => return reply(&state, &session, form, Some(why)).await,
         }
-    }
-    // Read every restart price before resuming anything, so a failed lookup
-    // resumes none of the group's legs (a lone leg would only wait on the
-    // two-sided rule).
-    let mut legs = Vec::with_capacity(ids.len());
-    for id in ids {
-        match if pausing { Ok(None) } else { restart_price(&state, &id).await } {
-            Ok(p) => legs.push((id, p)),
-            Err(e) => return reply(&state, &session, form, Some(e)).await,
-        }
-    }
+    };
     let flash = set_paused(&state, &legs, pausing).await.err();
     reply(&state, &session, form, flash).await
+}
+
+/// Why legs can't be resumed, found before anything changes ([`resume_preflight`]).
+#[derive(Debug)]
+enum Unresumable {
+    /// A leg loaded paused for an invalid value, as
+    /// `MarketConfig::describe_problem` tells it: "<label> (<side>): …".
+    Invalid(String),
+    /// Leg `id`'s auto-pause can't restart: its restart price couldn't be read.
+    NoPrice { id: String, why: String },
+}
+
+/// Legs `ids` as a resume restarts them, each with its restart price (see
+/// [`restart_price`]), read before anything changes. A leg loaded paused for
+/// an invalid value stays paused until Edit fixes it: checked first, so no
+/// best bid is looked up for a leg without a token. Every restart price is
+/// read before any leg resumes, so a failed lookup resumes none of them (a
+/// lone leg of a pair would only wait on the two-sided rule).
+async fn resume_preflight(state: &WebState, ids: Vec<String>) -> Result<Vec<(String, Option<Decimal>)>, Unresumable> {
+    if let Some(problem) = invalid_leg(state, &ids).await {
+        return Err(Unresumable::Invalid(problem));
+    }
+    let mut legs = Vec::with_capacity(ids.len());
+    for id in ids {
+        match restart_price(state, &id).await {
+            Ok(p) => legs.push((id, p)),
+            Err(why) => return Err(Unresumable::NoPrice { id, why }),
+        }
+    }
+    Ok(legs)
 }
 
 /// The first of `ids` whose values are invalid, described for the user.
@@ -3364,6 +3438,353 @@ pub async fn resume_group(
 ) -> Response {
     let ids = group_ids(&state, &cid).await;
     pause_resume(state, session, ids, &form, false).await
+}
+
+// ── Bulk pause / resume / delete (Farms) ────────────────────────────────────
+
+/// The most legs one bulk action takes. A bigger selection is refused before
+/// anything changes.
+const BULK_MAX_LEGS: usize = 100;
+
+/// The most markets a bulk summary names; the rest are counted.
+const BULK_NAMED: usize = 8;
+
+/// Markets a bulk Resume checks at once, a batch at a time. Most restart
+/// prices come from the engine's books; one not loaded yet is read from
+/// Polymarket, within its time limit.
+const BULK_READS_AT_ONCE: usize = 8;
+
+const BULK_UNREADABLE: &str = "The selection couldn't be read — reload the page.";
+
+/// What a bulk action does to every leg of each market picked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BulkAction {
+    Pause,
+    Resume,
+    Delete,
+}
+
+impl BulkAction {
+    fn parse(action: &str) -> Option<Self> {
+        match action {
+            "pause" => Some(Self::Pause),
+            "resume" => Some(Self::Resume),
+            "delete" => Some(Self::Delete),
+            _ => None,
+        }
+    }
+}
+
+/// What the owner is told of a bulk action.
+#[derive(Debug, PartialEq, Eq)]
+enum Told {
+    /// All went as asked: a toast that closes on its own.
+    Done(String),
+    /// Something was refused, skipped, kept or left unconfirmed: the table's
+    /// banner and a toast that stays.
+    Problem(String),
+}
+
+/// A market a bulk action picked: its label, and its legs as (id, side).
+struct Picked {
+    label: String,
+    legs: Vec<(String, String)>,
+}
+
+/// A bulk action that ran: its summary, whether anything went other than
+/// asked, and the tokens no leg farms any more.
+struct Ran {
+    summary: String,
+    problem: bool,
+    unsubscribe: Vec<String>,
+}
+
+/// POST /markets/bulk — Farms' bulk bar: pause, resume or delete every leg
+/// of the markets picked (`cid`, repeated, in any case), at most
+/// [`BULK_MAX_LEGS`] legs. Answers with the Markets table and the summary
+/// as a toast: `pf-notice` when all went as asked, else `pf-error` with the
+/// table's banner.
+pub async fn bulk_markets(
+    State(state): State<WebState>,
+    session: Session,
+    headers: HeaderMap,
+    RawForm(body): RawForm,
+) -> Response {
+    // Only the bulk bar sends this, with htmx: a plain post has no page to answer with.
+    if !headers.contains_key("HX-Request") {
+        return Redirect::to("/markets").into_response();
+    }
+    let fields = read_form::<Vec<(String, String)>>(&body).await.ok().and_then(bulk_fields);
+    let Some((csrf, action, cids)) = fields else {
+        return render_markets_table(&state, &session, Some(BULK_UNREADABLE.into())).await;
+    };
+    if !verify_csrf(&session, &csrf).await {
+        return render_markets_table(&state, &session, Some("Invalid session — reload the page.".into())).await;
+    }
+    let Some(action) = BulkAction::parse(&action) else {
+        return render_markets_table(&state, &session, Some(BULK_UNREADABLE.into())).await;
+    };
+    if cids.is_empty() {
+        return render_markets_table(&state, &session, Some("Select at least one market first.".into())).await;
+    }
+    // Its own task, so a tab closed while it runs can't stop it halfway, with
+    // some markets changed, the rest not, and no Activity line.
+    let task = tokio::spawn({
+        let state = state.clone();
+        async move { run_bulk(&state, action, &cids).await }
+    });
+    match task.await {
+        Ok(Told::Done(summary)) => with_notice_toast(render_markets_table(&state, &session, None).await, &summary),
+        Ok(Told::Problem(summary)) => render_markets_table(&state, &session, Some(summary)).await,
+        Err(e) => {
+            tracing::error!("Bulk {action:?} stopped: {e}");
+            let flash = "The bulk action stopped before it finished. The table shows where it got to.";
+            render_markets_table(&state, &session, Some(flash.into())).await
+        }
+    }
+}
+
+/// A bulk form's `csrf`, `action` and condition ids (each `cid`, lowercased,
+/// once each, in the order sent). `None` if `csrf` or `action` is sent twice.
+fn bulk_fields(pairs: Vec<(String, String)>) -> Option<(String, String, Vec<String>)> {
+    let (mut csrf, mut action) = (None, None);
+    let (mut cids, mut seen) = (Vec::new(), HashSet::new());
+    for (key, value) in pairs {
+        let field = match key.as_str() {
+            "csrf" => &mut csrf,
+            "action" => &mut action,
+            "cid" => {
+                let cid = value.to_lowercase();
+                if seen.insert(cid.clone()) {
+                    cids.push(cid);
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        if field.replace(value).is_some() {
+            return None;
+        }
+    }
+    Some((csrf.unwrap_or_default(), action.unwrap_or_default(), cids))
+}
+
+/// [`bulk_action`] with the running engine's executor and alerter (none
+/// while it isn't running); then the tokens no leg farms any more leave the
+/// market feed, as after Remove.
+async fn run_bulk(state: &WebState, action: BulkAction, cids: &[String]) -> Told {
+    // Set once at boot and never cleared, so one read serves the whole action.
+    let (handle, alerter) = (state.engine_handle.get().await, state.engine_handle.alerter().await);
+    let api = handle.as_ref().zip(alerter.as_deref()).map(|((executor, _), alerter)| (executor.as_ref(), alerter));
+    let (told, unsubscribe) = bulk_action(state, api, action, cids).await;
+    if let (Some((_, ws_cmd_tx)), false) = (&handle, unsubscribe.is_empty()) {
+        let _ = ws_cmd_tx.send(WsCommand::Unsubscribe(unsubscribe)).await;
+    }
+    told
+}
+
+/// A bulk action on the markets `cids` (lowercase, each once), against any
+/// [`OrderApi`] so tests can stand in for Polymarket; `api` is `None` while
+/// the engine isn't running. Returns what to tell the owner and the tokens no
+/// leg farms any more. An action that ran is written to Activity once, as
+/// info or a warning about no single market, which never goes to Discord
+/// (`notify::route::wants`); fills and errors met on the way are told as
+/// always. One refused before any change is not written.
+async fn bulk_action<A: OrderApi>(
+    state: &WebState,
+    api: Option<(&A, &Alerter)>,
+    action: BulkAction,
+    cids: &[String],
+) -> (Told, Vec<String>) {
+    let (picked, gone) = pick_markets(&*state.engine.read().await, cids);
+    if picked.is_empty() {
+        return (Told::Done("The selected markets are already gone.".into()), Vec::new());
+    }
+    let legs: usize = picked.iter().map(|m| m.legs.len()).sum();
+    if legs > BULK_MAX_LEGS {
+        let refused = format!(
+            "That's {legs} legs, and one action takes at most {BULK_MAX_LEGS}. Nothing was changed: select fewer \
+             markets."
+        );
+        return (Told::Problem(refused), Vec::new());
+    }
+    let ran = match action {
+        BulkAction::Pause => bulk_pause(state, api, &picked).await,
+        BulkAction::Resume => bulk_resume(state, api, &picked).await,
+        BulkAction::Delete => bulk_delete(state, api, &picked).await,
+    };
+    let Ran { mut summary, problem, unsubscribe } = match ran {
+        Ok(ran) => ran,
+        Err(refused) => return (Told::Problem(refused), Vec::new()),
+    };
+    if gone > 0 {
+        summary.push_str(&format!(" {} already gone.", count(gone, "market was", "markets were")));
+    }
+    if let Some((_, alerter)) = api {
+        if problem {
+            alerter.warn(AlertKind::Other, None, summary.clone());
+        } else {
+            alerter.info(AlertKind::Other, None, summary.clone());
+        }
+    }
+    (if problem { Told::Problem(summary) } else { Told::Done(summary) }, unsubscribe)
+}
+
+/// The markets farmed under `cids` (lowercase), each with its legs: a
+/// condition id matches in any case. Also how many of `cids` no leg farms.
+fn pick_markets(s: &AppState, cids: &[String]) -> (Vec<Picked>, usize) {
+    let mut picked = Vec::with_capacity(cids.len());
+    for cid in cids {
+        let legs: Vec<&MarketConfig> = s.configs.iter().filter(|c| c.condition_id.eq_ignore_ascii_case(cid)).collect();
+        if let Some(first) = legs.first() {
+            let legs = legs.iter().map(|c| (c.id.clone(), c.token_label.clone())).collect();
+            picked.push(Picked { label: first.label.clone(), legs });
+        }
+    }
+    let gone = cids.len() - picked.len();
+    (picked, gone)
+}
+
+/// Every leg of `picked`, as [`set_paused`] takes them (no restart price).
+fn picked_legs(picked: &[Picked]) -> Vec<(String, Option<Decimal>)> {
+    picked.iter().flat_map(|m| m.legs.iter().map(|(id, _)| (id.clone(), None))).collect()
+}
+
+/// How many of `picked` have a leg among `ids`.
+fn markets_with(picked: &[Picked], ids: &[String]) -> usize {
+    let ids: HashSet<&str> = ids.iter().map(String::as_str).collect();
+    picked.iter().filter(|m| m.legs.iter().any(|(id, _)| ids.contains(id.as_str()))).count()
+}
+
+/// Pause every leg picked in one step ([`set_paused`]): one lock and one
+/// save, every order claimed before any cancel goes out.
+async fn bulk_pause<A: OrderApi>(
+    state: &WebState,
+    api: Option<(&A, &Alerter)>,
+    picked: &[Picked],
+) -> Result<Ran, String> {
+    let paused = set_paused_with(state, api, &picked_legs(picked), true).await?;
+    let came = |fate| paused.cancels.iter().filter(|c| **c == fate).count();
+    let (unconfirmed, filled) = (came(Settled::Unconfirmed), came(Settled::Filled));
+    let markets = markets_with(picked, &paused.ids);
+    let mut summary =
+        format!("Paused {} in {}", count(paused.ids.len(), "leg", "legs"), count(markets, "market", "markets"));
+    if unconfirmed > 0 {
+        let cancels = count(unconfirmed, "cancel", "cancels");
+        summary.push_str(&format!("; {cancels} still being confirmed (retried automatically)"));
+    }
+    if filled > 0 {
+        summary.push_str(&format!("; {} had already filled", count(filled, "order", "orders")));
+    }
+    summary.push('.');
+    Ok(Ran { summary, problem: unconfirmed > 0, unsubscribe: Vec::new() })
+}
+
+/// Resume each market picked whose legs pass a Resume's checks
+/// ([`resume_preflight`]); one that fails is skipped, stays as it was and is
+/// named with why. The rest resume in one step ([`set_paused`]).
+async fn bulk_resume<A: OrderApi>(
+    state: &WebState,
+    api: Option<(&A, &Alerter)>,
+    picked: &[Picked],
+) -> Result<Ran, String> {
+    let mut checked = Vec::with_capacity(picked.len());
+    for batch in picked.chunks(BULK_READS_AT_ONCE) {
+        checked.extend(futures_util::future::join_all(batch.iter().map(|m| market_preflight(state, m))).await);
+    }
+    let (mut legs, mut skipped) = (Vec::new(), Vec::new());
+    for (m, checked) in checked {
+        match checked {
+            Ok(resumable) => legs.extend(resumable),
+            Err(Unresumable::Invalid(problem)) => skipped.push(problem),
+            Err(Unresumable::NoPrice { id, why }) => {
+                let side = m.legs.iter().find(|(leg, _)| *leg == id).map_or("?", |(_, side)| side.as_str());
+                skipped.push(format!("{} ({side}): {why}", m.label));
+            }
+        }
+    }
+    let resumed =
+        if legs.is_empty() { PausedLegs::default() } else { set_paused_with(state, api, &legs, false).await? };
+    let mut summary = format!("Resumed {}.", count(markets_with(picked, &resumed.ids), "market", "markets"));
+    if !skipped.is_empty() {
+        summary.push_str(&format!(" Skipped {}, still paused: {}.", skipped.len(), named(&skipped)));
+    }
+    Ok(Ran { summary, problem: !skipped.is_empty(), unsubscribe: Vec::new() })
+}
+
+/// Market `m` with the outcome of a Resume's checks of its legs ([`resume_preflight`]).
+async fn market_preflight<'m>(
+    state: &WebState,
+    m: &'m Picked,
+) -> (&'m Picked, Result<Vec<(String, Option<Decimal>)>, Unresumable>) {
+    (m, resume_preflight(state, m.legs.iter().map(|(id, _)| id.clone()).collect()).await)
+}
+
+/// Delete every leg picked, each as Remove does ([`remove_leg`]), one after
+/// another, once all are paused in one step ([`set_paused`]) so none quotes
+/// while another's order is cancelled. Refused whole, before any change,
+/// while the startup order check is pending (see [`startup_check_pending`]).
+/// A market with a leg kept is named with why.
+async fn bulk_delete<A: OrderApi>(
+    state: &WebState,
+    api: Option<(&A, &Alerter)>,
+    picked: &[Picked],
+) -> Result<Ran, String> {
+    for (id, _) in picked.iter().flat_map(|m| &m.legs) {
+        if startup_check_pending(state, id).await {
+            return Err(STARTUP_CHECK_PENDING.into());
+        }
+    }
+    set_paused_with(state, api, &picked_legs(picked), true).await?;
+    let (mut deleted, mut kept, mut warnings, mut unsubscribe) = (0, Vec::new(), Vec::<String>::new(), Vec::new());
+    for m in picked {
+        let mut why_kept = None;
+        for (id, side) in &m.legs {
+            match remove_leg(&state.engine, api, id, &state.zone_revision, &state.notify).await {
+                Removal::Missing => {}
+                Removal::Removed { unsubscribe: tokens } => unsubscribe.extend(tokens),
+                Removal::RemovedWithWarning { unsubscribe: tokens, flash } => {
+                    unsubscribe.extend(tokens);
+                    if !warnings.contains(&flash) {
+                        warnings.push(flash);
+                    }
+                }
+                Removal::Kept(flash) => {
+                    if why_kept.is_none() {
+                        why_kept = Some(format!("{} ({side}): {flash}", m.label));
+                    }
+                }
+            }
+        }
+        match why_kept {
+            Some(why) => kept.push(why),
+            None => deleted += 1,
+        }
+    }
+    let mut summary = format!("Deleted {}.", count(deleted, "market", "markets"));
+    if !kept.is_empty() {
+        summary.push_str(&format!(" Kept {}: {}.", kept.len(), named(&kept)));
+    }
+    if !warnings.is_empty() {
+        summary.push_str(&format!(" {}.", named(&warnings)));
+    }
+    Ok(Ran { summary, problem: !kept.is_empty() || !warnings.is_empty(), unsubscribe })
+}
+
+/// `n` and its noun: "1 leg", "2 legs".
+fn count(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// `entries` as a bulk summary lists them: the first [`BULK_NAMED`], then
+/// how many more. The summary's sentence ends each list.
+fn named(entries: &[String]) -> String {
+    let shown: Vec<&str> = entries.iter().take(BULK_NAMED).map(|e| e.trim_end_matches('.')).collect();
+    let mut list = shown.join("; ");
+    if entries.len() > BULK_NAMED {
+        list.push_str(&format!("; +{} more", entries.len() - BULK_NAMED));
+    }
+    list
 }
 
 #[cfg(test)]
@@ -4647,13 +5068,18 @@ mod tests {
     /// it under the lock that saves the change, then cancel it
     /// (`cancel_claimed`, here against the fake exchange).
     mod settle {
+        use std::sync::Arc;
+
         use rust_decimal_macros::dec;
 
-        use super::super::{commit_edit, save_configs, settle_claimed, EditValues};
+        use super::super::{commit_edit, save_configs, set_paused_with, settle_claimed, EditValues, Settled};
+        use crate::creds::CredentialStore;
+        use crate::engine::alerts::Alerter;
         use crate::engine::placer::settle_unplaced;
         use crate::engine::test_support::{alerts, assert_paused_for_fill, env, leg, Env, Fake, TOKEN};
         use crate::engine::ws_manager::PlacedOrder;
         use crate::types::{MarketConfig, OrderStatus};
+        use crate::web::WebState;
 
         /// Legs `ids`, each holding a live order "o-{id}" at 40¢ that the engine placed.
         async fn live(ids: &[&str]) -> Env {
@@ -4789,6 +5215,51 @@ mod tests {
             assert!(!alerts(&e).contains("Order filled · leg b"), "{}", alerts(&e));
             let s = e.state.read().await;
             assert_eq!((s.order_status.get("b"), s.configs[1].paused), (Some(&OrderStatus::Idle), true));
+        }
+
+        /// A claimed cancel says what came of it: confirmed gone, filled, or
+        /// not confirmed (still open, or no answer), with the leg as before.
+        #[tokio::test]
+        async fn a_settle_says_what_came_of_the_cancel() {
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            let e = live(&["a", "b", "c", "d"]).await;
+            assert_eq!(pause(&e, &["a", "b", "c", "d"]).await.len(), 4);
+            let (state, fake, alerter) = (&e.state, &*api, &*e.alerter);
+            let came =
+                |id: &'static str| async move { settle_claimed(state, (fake, alerter), id, &format!("o-{id}")).await };
+            assert_eq!(came("a").await, Settled::Gone);
+            api.fill("o-b");
+            assert_eq!(came("b").await, Settled::Filled);
+            api.verify.lock().unwrap().push_back(Ok(false));
+            assert_eq!(came("c").await, Settled::Unconfirmed);
+            api.verify.lock().unwrap().push_back(Err("Internal: error sending request".into()));
+            assert_eq!(came("d").await, Settled::Unconfirmed);
+            let s = e.state.read().await;
+            assert_eq!(s.order_status.get("a"), Some(&OrderStatus::Idle));
+            assert_eq!(s.order_status.get("b"), Some(&OrderStatus::Idle), "stopped for the fill");
+            for id in ["c", "d"] {
+                assert!(matches!(s.order_status.get(id), Some(OrderStatus::Cancelling { .. })), "{id}: retried later");
+            }
+        }
+
+        /// A pause says which legs it changed (one gone meanwhile left out)
+        /// and what came of each order it claimed; a resume claims none.
+        #[tokio::test]
+        async fn a_pause_says_which_legs_it_changed_and_what_came_of_their_cancels() {
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            let e = live(&["a", "b"]).await;
+            let web = WebState::new(Arc::new(CredentialStore::open(e.dir.join("data")).unwrap()), Arc::clone(&e.state));
+            api.verify.lock().unwrap().push_back(Ok(false));
+            let legs = [("a".to_string(), None), ("b".to_string(), None), ("gone".to_string(), None)];
+            let paused = set_paused_with(&web, Some((&*api, &*e.alerter)), &legs, true).await.unwrap();
+            assert_eq!(paused.ids, ["a", "b"]);
+            let mut cancels = paused.cancels.clone();
+            cancels.sort_by_key(|c| *c == Settled::Gone);
+            assert_eq!(cancels, [Settled::Unconfirmed, Settled::Gone], "one confirmed, one not");
+            assert!(saved(&e).iter().all(|c| c.paused));
+
+            let resumed = set_paused_with(&web, None::<(&Fake, &Alerter)>, &legs, false).await.unwrap();
+            assert_eq!((resumed.ids, resumed.cancels), (vec!["a".to_string(), "b".to_string()], vec![]));
         }
     }
 
@@ -6355,6 +6826,274 @@ mod tests {
             let embed = serde_json::from_str::<serde_json::Value>(&body).unwrap()["embeds"][0].clone();
             assert_eq!(embed["title"], "Order filled", "{body}");
             assert!(embed["description"].as_str().unwrap().starts_with("leg a"), "{body}");
+        }
+    }
+
+    /// Farms' bulk actions against the fake exchange, up to the 100-leg cap.
+    mod bulk {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        use rust_decimal_macros::dec;
+
+        use super::super::{bulk_action, BulkAction, Told};
+        use crate::creds::CredentialStore;
+        use crate::engine::alerts::Alerter;
+        use crate::engine::orderbook::TokenBook;
+        use crate::engine::test_support::{alerts, assert_paused_for_fill, env, leg, Env, Fake};
+        use crate::engine::ws_manager::PlacedOrder;
+        use crate::notify::{GlobalToggles, Notifications, NotifySettings};
+        use crate::types::{Alert, AlertKind, AlertLevel, MarketConfig, OrderStatus};
+        use crate::web::WebState;
+
+        /// Never contacted: the transport is a fake.
+        const WEBHOOK: &str = "https://discord.com/api/webhooks/123456789/stub";
+
+        fn cid(i: usize) -> String {
+            format!("0x{i:064x}")
+        }
+
+        /// Market `i`: one leg "m{i}", "Market {i}", on its own token.
+        fn market(i: usize) -> MarketConfig {
+            MarketConfig {
+                condition_id: cid(i),
+                token_id: (1000 + i).to_string(),
+                label: format!("Market {i}"),
+                ..leg(&format!("m{i}"), dec!(0.01))
+            }
+        }
+
+        /// Markets 0..n, running, each leg holding a live order "o-{i}" at
+        /// 40¢ that the engine placed, over a web state; the last value
+        /// counts markets.json's writes.
+        async fn farming(n: usize) -> (Env, WebState, Arc<AtomicUsize>) {
+            let e = env((0..n).map(market).collect());
+            let saves = Arc::new(AtomicUsize::new(0));
+            {
+                let mut s = e.state.write().await;
+                for i in 0..n {
+                    let order = format!("o-{i}");
+                    let live = OrderStatus::Live { order_id: order.clone(), price: dec!(0.4) };
+                    s.order_status.insert(format!("m{i}"), live);
+                    let token_id = (1000 + i).to_string();
+                    s.placed_orders
+                        .insert(order, PlacedOrder { token_id, price: dec!(0.4), usd: dec!(150), released_at: None });
+                }
+                let count = Arc::clone(&saves);
+                s.markets_writer = Arc::new(move |path, configs| {
+                    count.fetch_add(1, SeqCst);
+                    crate::storage::save_markets(path, configs)
+                });
+            }
+            let web = WebState::new(Arc::new(CredentialStore::open(e.dir.join("data")).unwrap()), Arc::clone(&e.state));
+            (e, web, saves)
+        }
+
+        /// `action` on markets 0..n against `api`, timed (well under 10 s
+        /// against the fake): what the owner is told, and the tokens to drop
+        /// from the feed.
+        async fn run(e: &Env, web: &WebState, api: &Fake, action: BulkAction, n: usize) -> (Told, Vec<String>) {
+            let cids: Vec<String> = (0..n).map(cid).collect();
+            let started = Instant::now();
+            let out = bulk_action(web, Some((api, &*e.alerter)), action, &cids).await;
+            let took = started.elapsed();
+            eprintln!("bulk {action:?} of {n} markets against the fake exchange: {took:?}");
+            assert!(took < Duration::from_secs(10), "{action:?} took {took:?}");
+            out
+        }
+
+        /// How many legs are (Idle, Cancelling, Live), and none in another state.
+        async fn held(e: &Env) -> (usize, usize, usize) {
+            let s = e.state.read().await;
+            let is = |f: fn(&OrderStatus) -> bool| s.order_status.values().filter(|st| f(st)).count();
+            let counts = (
+                is(|st| matches!(st, OrderStatus::Idle)),
+                is(|st| matches!(st, OrderStatus::Cancelling { .. })),
+                is(|st| matches!(st, OrderStatus::Live { .. })),
+            );
+            assert_eq!(counts.0 + counts.1 + counts.2, s.order_status.len(), "{:?}", s.order_status);
+            counts
+        }
+
+        fn saved(e: &Env) -> Vec<MarketConfig> {
+            crate::storage::load_markets(&e.dir.join("markets.json")).unwrap()
+        }
+
+        /// The Activity lines `alerter` wrote to `path`.
+        fn activity(path: &std::path::Path) -> Vec<Alert> {
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            text.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+        }
+
+        /// 100 markets paused in one action: one lock and one save, every
+        /// order claimed, each cancelled once. Three Polymarket doesn't
+        /// confirm stay tracked as being cancelled, for the engine's timer;
+        /// no leg is left Live. One Activity line says so, as a warning.
+        #[tokio::test]
+        async fn a_bulk_pause_of_100_markets_cancels_every_order_with_one_save() {
+            let (e, web, saves) = farming(100).await;
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            api.verify.lock().unwrap().extend([Ok(false), Ok(false), Err("Internal: error sending request".into())]);
+            let (told, unsubscribe) = run(&e, &web, &api, BulkAction::Pause, 100).await;
+            let said = "Paused 100 legs in 100 markets; 3 cancels still being confirmed (retried automatically).";
+            assert_eq!(told, Told::Problem(said.into()));
+            assert!(unsubscribe.is_empty());
+            assert_eq!(saves.load(SeqCst), 1, "one save");
+            let mut cancelled = api.cancelled.lock().unwrap().clone();
+            assert_eq!(cancelled.len(), 100);
+            cancelled.sort();
+            cancelled.dedup();
+            assert_eq!(cancelled.len(), 100, "each order cancelled once");
+            assert_eq!(held(&e).await, (97, 3, 0));
+            assert!(e.state.read().await.configs.iter().all(|c| c.paused));
+            assert!(saved(&e).iter().all(|c| c.paused), "saved paused");
+            let lines = activity(&e.dir.join("alerts.json"));
+            let line: Vec<_> =
+                lines.iter().map(|a| (a.level, a.kind, a.market.as_deref(), a.message.as_str())).collect();
+            assert_eq!(line, [(AlertLevel::Warn, AlertKind::Other, None, said)]);
+        }
+
+        /// 100 auto-paused markets resumed in one action: every limit
+        /// restarts from its book's best bid, with one save and a poke to
+        /// the quoter. Nothing is cancelled.
+        #[tokio::test]
+        async fn a_bulk_resume_of_100_markets_restarts_each_limit_with_one_save() {
+            let (e, web, saves) = farming(100).await;
+            {
+                let mut s = e.state.write().await;
+                for status in s.order_status.values_mut() {
+                    *status = OrderStatus::Idle;
+                }
+                for c in &mut s.configs {
+                    c.paused = true;
+                    c.max_volatility = Some(dec!(0.05));
+                    c.benchmark_bid = Some(dec!(0.20));
+                }
+                for i in 0..100 {
+                    let book = TokenBook { best_bid: Some(dec!(0.40)), ..Default::default() };
+                    s.books.insert((1000 + i).to_string(), book);
+                }
+            }
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            let (told, _) = run(&e, &web, &api, BulkAction::Resume, 100).await;
+            assert_eq!(told, Told::Done("Resumed 100 markets.".into()));
+            assert_eq!(saves.load(SeqCst), 1, "one save");
+            assert!(tokio::time::timeout(Duration::from_secs(1), web.quote_nudge.notified()).await.is_ok(), "poked");
+            assert!(api.cancelled.lock().unwrap().is_empty());
+            let s = e.state.read().await;
+            assert!(s.configs.iter().all(|c| !c.paused && c.benchmark_bid == Some(dec!(0.40))));
+            drop(s);
+            assert!(saved(&e).iter().all(|c| !c.paused), "saved");
+            assert!(alerts(&e).contains("Resumed 100 markets."));
+        }
+
+        /// 100 markets deleted in one action: all paused in one step, then
+        /// removed one by one as Remove does. Two legs whose orders
+        /// Polymarket doesn't confirm cancelled, at the pause and again at
+        /// the remove, are kept, paused and tracked, and named; the 98 others
+        /// go, and their tokens are dropped from the feed.
+        #[tokio::test]
+        async fn a_bulk_delete_of_100_markets_removes_all_but_the_unconfirmed() {
+            let (e, web, saves) = farming(100).await;
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            // Answered in call order: the pause's 100 cancels (two still
+            // open), then Remove's retry of those two (still open).
+            let unconfirmed = || std::iter::repeat_n(Ok(false), 2);
+            let replies = unconfirmed().chain(std::iter::repeat_n(Ok(true), 98)).chain(unconfirmed());
+            api.verify.lock().unwrap().extend(replies);
+            let (told, unsubscribe) = run(&e, &web, &api, BulkAction::Delete, 100).await;
+            let Told::Problem(said) = told else { panic!("{told:?}") };
+            let why = "(Yes): Couldn't cancel its order on Polymarket (it is still live). The market is paused and \
+                       kept so the order stays tracked — try removing it again";
+            assert!(said.starts_with("Deleted 98 markets. Kept 2: Market "), "{said}");
+            assert_eq!(said.matches(why).count(), 2, "{said}");
+            let mut tokens = unsubscribe.clone();
+            tokens.sort();
+            tokens.dedup();
+            assert_eq!((unsubscribe.len(), tokens.len()), (98, 98));
+            assert_eq!(held(&e).await, (0, 2, 0), "only the unconfirmed are left, still being cancelled");
+            let s = e.state.read().await;
+            assert!(s.configs.len() == 2 && s.configs.iter().all(|c| c.paused), "{:?}", s.configs);
+            drop(s);
+            let kept = saved(&e);
+            assert!(kept.len() == 2 && kept.iter().all(|c| c.paused), "{kept:?}");
+            // The pause, each leg deleted, and each leg kept.
+            assert_eq!(saves.load(SeqCst), 1 + 98 + 2);
+            assert!(alerts(&e).contains("Deleted 98 markets. Kept 2:"), "{}", alerts(&e));
+        }
+
+        /// One leg over the cap and nothing happens: no cancel, no save, no
+        /// Activity line, every leg running with its order.
+        #[tokio::test]
+        async fn a_bulk_action_over_100_legs_changes_nothing() {
+            let (e, web, saves) = farming(101).await;
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            for action in [BulkAction::Pause, BulkAction::Resume, BulkAction::Delete] {
+                let (told, unsubscribe) = run(&e, &web, &api, action, 101).await;
+                let said =
+                    "That's 101 legs, and one action takes at most 100. Nothing was changed: select fewer markets.";
+                assert_eq!((told, unsubscribe), (Told::Problem(said.into()), vec![]), "{action:?}");
+            }
+            assert!(api.cancelled.lock().unwrap().is_empty());
+            assert_eq!(saves.load(SeqCst), 0);
+            assert_eq!(held(&e).await, (0, 0, 101));
+            assert!(e.state.read().await.configs.iter().all(|c| !c.paused));
+            assert_eq!(alerts(&e), "");
+        }
+
+        /// A pause whose cancel finds the order filled says so, and the fill
+        /// is told once, as any pause's is.
+        #[tokio::test]
+        async fn a_bulk_pause_that_finds_a_fill_says_so_and_tells_it_once() {
+            let (e, web, _) = farming(2).await;
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            api.fill("o-1");
+            let (told, _) = run(&e, &web, &api, BulkAction::Pause, 2).await;
+            assert_eq!(told, Told::Done("Paused 2 legs in 2 markets; 1 order had already filled.".into()));
+            assert_paused_for_fill(&e, "m1", OrderStatus::Idle, Some("40")).await;
+            assert_eq!(held(&e).await, (2, 0, 0));
+        }
+
+        /// Each bulk action writes one Activity line about no single market:
+        /// Info when all went as asked, Warn when not. Neither goes to
+        /// Discord, even with every whole-bot alert on; an alert the owner
+        /// asked for still does.
+        #[tokio::test]
+        async fn a_bulk_action_writes_one_activity_line_and_nothing_to_discord() {
+            let (e, web, _) = farming(2).await;
+            let dir = e.dir.join("n");
+            std::fs::create_dir_all(&dir).unwrap();
+            let global = GlobalToggles { connection: true, engine: true, daily_summary: true };
+            let settings = NotifySettings { webhook: Some(WEBHOOK.parse().unwrap()), global, ..Default::default() };
+            settings.save(&dir).unwrap();
+            let (transport, mut posted) = crate::notify::fake_transport();
+            let notify = Notifications::load(dir, Some(transport));
+            let (tx, _rx) = tokio::sync::broadcast::channel(8);
+            let log = e.dir.join("alerts-n.json");
+            let alerter = Alerter::new(&log, tx).with_notifications(notify.clone());
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            api.verify.lock().unwrap().push_back(Ok(false));
+            let cids = [cid(0), cid(1)];
+            bulk_action(&web, Some((&*api, &alerter)), BulkAction::Pause, &cids).await;
+            bulk_action(&web, Some((&*api, &alerter)), BulkAction::Resume, &cids).await;
+            let lines = activity(&log);
+            let lines: Vec<_> =
+                lines.iter().map(|a| (a.level, a.kind, a.market.as_deref(), a.message.as_str())).collect();
+            let paused = "Paused 2 legs in 2 markets; 1 cancel still being confirmed (retried automatically).";
+            assert_eq!(
+                lines,
+                [
+                    (AlertLevel::Warn, AlertKind::Other, None, paused),
+                    (AlertLevel::Info, AlertKind::Other, None, "Resumed 2 markets."),
+                ]
+            );
+            assert!(notify.flush(Duration::from_secs(5)).await);
+            assert!(posted.try_recv().is_err(), "a bulk action went to Discord");
+
+            alerter.error(AlertKind::Engine, None, "Engine stopped");
+            assert!(notify.flush(Duration::from_secs(5)).await);
+            assert!(posted.try_recv().is_ok(), "the fake Discord gets what the owner asked for");
         }
     }
 }

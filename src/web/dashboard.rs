@@ -1032,9 +1032,23 @@ pub(super) async fn render_markets_table(state: &WebState, session: &Session, fl
 
 /// Show `msg` as an error toast (HX-Trigger: {"pf-error": …}): a row action's
 /// panel is replaced by the next refresh, so a banner alone would vanish.
-pub(super) fn with_error_toast(mut resp: Response, msg: Option<&str>) -> Response {
-    let toast = msg.map(|m| format!(r#"{{"pf-error":{}}}"#, ascii_json_string(m)));
-    if let Some(value) = toast.and_then(|t| HeaderValue::from_str(&t).ok()) {
+pub(super) fn with_error_toast(resp: Response, msg: Option<&str>) -> Response {
+    match msg {
+        Some(msg) => with_toast(resp, "pf-error", msg),
+        None => resp,
+    }
+}
+
+/// Show `msg` as a notice toast (HX-Trigger: {"pf-notice": …}), one that
+/// closes on its own: what a bulk action did, when nothing went wrong.
+pub(super) fn with_notice_toast(resp: Response, msg: &str) -> Response {
+    with_toast(resp, "pf-notice", msg)
+}
+
+/// `msg` as the client-side `event` (HX-Trigger: {event: msg}).
+fn with_toast(mut resp: Response, event: &str, msg: &str) -> Response {
+    let toast = format!(r#"{{"{event}":{}}}"#, ascii_json_string(msg));
+    if let Ok(value) = HeaderValue::from_str(&toast) {
         resp.headers_mut().insert("HX-Trigger", value);
     }
     resp
