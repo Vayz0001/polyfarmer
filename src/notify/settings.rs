@@ -81,6 +81,16 @@ impl NotifySettings {
     pub fn set_market(&mut self, condition_id: &str, toggles: MarketToggles) {
         self.markets.insert(condition_id.to_lowercase(), toggles);
     }
+
+    /// Set a market's alerts, omitting all-off entries. Returns whether the map changed.
+    pub fn put_market(&mut self, condition_id: &str, toggles: MarketToggles) -> bool {
+        let id = condition_id.to_lowercase();
+        if toggles == MarketToggles::default() {
+            self.markets.remove(&id).is_some()
+        } else {
+            self.markets.insert(id, toggles) != Some(toggles)
+        }
+    }
 }
 
 fn lowercase_markets<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<String, MarketToggles>, D::Error> {
@@ -117,6 +127,23 @@ mod tests {
         assert!(settings.webhook.is_none());
         assert!(settings.markets.is_empty());
         assert!(settings.daily_summary_sent.is_none());
+    }
+
+    #[test]
+    fn put_market_sets_or_removes_only_when_the_entry_changes() {
+        let mut settings = NotifySettings::default();
+        let off = MarketToggles::default();
+        let fills = MarketToggles { fills: true, ..off };
+        let orders = MarketToggles { orders: true, ..off };
+        assert!(!settings.put_market("0xABC", off));
+        assert!(settings.put_market("0xABC", fills));
+        assert_eq!(settings.markets, BTreeMap::from([("0xabc".into(), fills)]));
+        assert!(!settings.put_market("0xabc", fills));
+        assert!(settings.put_market("0xABC", orders));
+        assert_eq!(settings.markets, BTreeMap::from([("0xabc".into(), orders)]));
+        assert!(settings.put_market("0xABC", off));
+        assert!(settings.markets.is_empty());
+        assert!(!settings.put_market("0xabc", off));
     }
 
     #[test]

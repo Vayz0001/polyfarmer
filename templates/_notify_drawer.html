@@ -1,0 +1,29 @@
+<form class="drawer-form" hx-post="/markets/group/{{ cid }}/alerts" hx-target="#pf-drawer" style="display:contents">
+  <div class="drawer-head">
+    <div>
+      <div class="muted">Discord alerts</div>
+      <h3>{% if let Some(name) = label %}{{ name }}{% else %}{{ cid }}{% endif %}</h3>
+    </div>
+    <button type="button" class="btn ghost icon" data-action="drawer-close" aria-label="Close"{% if !has_webhook %} data-autofocus{% endif %}><svg class="i sm"><use href="#i-x"/></svg></button>
+  </div>
+  <div class="drawer-body">
+    {% if let Some(e) = error %}<div class="alert err" role="alert">{{ e }}</div>{% endif %}
+    {% if has_webhook %}
+    <input type="hidden" name="csrf" value="{{ csrf_token }}" />
+    <div class="field">
+      <label><input type="checkbox" name="fills" value="true"{% if t.fills %} checked{% endif %} /> Fills</label>
+      <label><input type="checkbox" name="pauses" value="true"{% if t.pauses %} checked{% endif %} /> Pauses</label>
+      <label><input type="checkbox" name="orders" value="true"{% if t.orders %} checked{% endif %} /> Orders</label>
+      <label><input type="checkbox" name="errors" value="true"{% if t.errors %} checked{% endif %} /> Errors</label>
+    </div>
+    {% else if error.is_none() %}
+    <p class="help">Set up Discord first: <a href="/setup#notify-panel">Settings &gt; Notifications (Discord)</a></p>
+    {% endif %}
+  </div>
+  {% if has_webhook %}
+  <div class="drawer-foot">
+    <button type="button" class="btn" data-action="drawer-close">Cancel</button>
+    <button type="submit" class="btn primary">Save</button>
+  </div>
+  {% endif %}
+</form>

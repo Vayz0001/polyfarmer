@@ -67,6 +67,7 @@ pub fn router(state: WebState) -> Router {
         .route("/markets/{id}/resume", post(markets::resume_market))
         .route("/markets/group/{cid}/pause", post(markets::pause_group))
         .route("/markets/group/{cid}/resume", post(markets::resume_group))
+        .route("/markets/group/{cid}/alerts", get(notify::market_alerts).post(notify::save_market_alerts))
         .route("/positions", get(positions::page))
         .route("/positions/table", get(positions::table))
         .route("/activity", get(activity::page))
