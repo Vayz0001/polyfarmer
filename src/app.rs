@@ -113,6 +113,7 @@ pub async fn run() -> Result<()> {
         .iter()
         .flat_map(|c| paused_on_load(std::slice::from_ref(c)).into_iter().map(|msg| (c.condition_id.clone(), msg)))
         .collect();
+    let farmed_markets: HashSet<String> = initial_configs.iter().map(|c| c.condition_id.to_lowercase()).collect();
     let state = Arc::new(RwLock::new({
         let mut s = AppState::new(config.markets_file.clone());
         s.zone_fallback = zone_on;
@@ -136,6 +137,14 @@ pub async fn run() -> Result<()> {
     }
     for (market, message) in load_alerts {
         alerter.warn(AlertKind::Paused, Some(&market), message);
+    }
+    match forget_unfarmed_alerts(&notifications, farmed_markets).await {
+        Ok(0) => {}
+        Ok(n) => info!("Discord alerts forgotten for {n} markets no leg farms"),
+        Err(e) => {
+            error!("{e}");
+            alerter.warn(AlertKind::Engine, None, e);
+        }
     }
 
     // Lets the dashboard poke the quote loop to re-evaluate immediately (e.g.
@@ -388,6 +397,21 @@ fn start_notifications(data_dir: PathBuf) -> Notifications {
         }
     };
     Notifications::load(data_dir, transport)
+}
+
+/// Forget the Discord alerts of markets no leg farms, left from before a
+/// remove forgot them. Runs before the dashboard starts, so no save races it.
+/// Returns how many went; an unreadable file is left alone (already reported).
+async fn forget_unfarmed_alerts(notifications: &Notifications, farmed: HashSet<String>) -> Result<usize, String> {
+    if notifications.unreadable().is_some() {
+        return Ok(0);
+    }
+    let gone = notifications.settings().markets.keys().filter(|id| !farmed.contains(*id)).count();
+    if gone == 0 {
+        return Ok(0);
+    }
+    notifications.update(move |n| n.keep_markets(&farmed)).await?;
+    Ok(gone)
 }
 
 /// What gets logged: `env` (`RUST_LOG`, or `polyfarmer=info` without it),
@@ -884,6 +908,57 @@ async fn evaluate_all_markets<A: OrderApi>(
     // legs, carried out by the same runner the book-update path uses.
     let actions = pairing::decide(&mut *state.write().await, |_| true, tokio::time::Instant::now());
     runner::execute(actions, executor, state, alerter, nudge).await;
+}
+
+#[cfg(test)]
+mod forget_unfarmed_alerts_tests {
+    use super::forget_unfarmed_alerts;
+    use crate::notify::{MarketToggles, Notifications, NotifySettings};
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+
+    fn folder() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pf-forget-unfarmed-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn saved(entries: &[&str]) -> NotifySettings {
+        let mut settings = NotifySettings::default();
+        for id in entries {
+            settings.set_market(id, MarketToggles { pauses: true, ..MarketToggles::default() });
+        }
+        settings
+    }
+
+    #[tokio::test]
+    async fn startup_forgets_alerts_of_markets_no_leg_farms() {
+        let dir = folder();
+        saved(&["0xfarmed", "0xgone1", "0xgone2"]).save(&dir).unwrap();
+        let notifications = Notifications::load(dir.clone(), None);
+        let farmed: HashSet<String> = ["0xfarmed".to_string()].into();
+        assert_eq!(forget_unfarmed_alerts(&notifications, farmed).await, Ok(2));
+        let kept = vec!["0xfarmed".to_string()];
+        assert_eq!(notifications.settings().markets.into_keys().collect::<Vec<_>>(), kept, "in memory");
+        assert_eq!(NotifySettings::load(&dir).unwrap().markets.into_keys().collect::<Vec<_>>(), kept, "on disk");
+    }
+
+    #[tokio::test]
+    async fn startup_with_only_farmed_alerts_writes_nothing() {
+        let dir = folder();
+        let notifications = Notifications::load(dir.clone(), None);
+        assert_eq!(forget_unfarmed_alerts(&notifications, HashSet::new()).await, Ok(0));
+        assert!(!dir.join("notify.json").exists(), "no file is created");
+    }
+
+    #[tokio::test]
+    async fn startup_leaves_an_unreadable_file_alone() {
+        let dir = folder();
+        std::fs::write(dir.join("notify.json"), "not json").unwrap();
+        let notifications = Notifications::load(dir.clone(), None);
+        assert_eq!(forget_unfarmed_alerts(&notifications, HashSet::new()).await, Ok(0));
+        assert_eq!(std::fs::read_to_string(dir.join("notify.json")).unwrap(), "not json");
+    }
 }
 
 #[cfg(test)]
