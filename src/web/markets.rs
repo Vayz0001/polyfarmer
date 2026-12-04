@@ -2819,8 +2819,7 @@ pub async fn remove_market(
         return reply(&state, &session, &form, Some("Invalid session — reload the page.".into())).await;
     }
     if startup_check_pending(&state, &id).await {
-        let flash = "The bot is still checking for orders left from its last run — try again in a moment.";
-        return reply(&state, &session, &form, Some(flash.into())).await;
+        return reply(&state, &session, &form, Some(STARTUP_CHECK_PENDING.into())).await;
     }
     // Set once at boot and never cleared, so one read serves the whole remove.
     let (handle, alerter) = (state.engine_handle.get().await, state.engine_handle.alerter().await);
@@ -2838,6 +2837,10 @@ pub async fn remove_market(
     }
     reply(&state, &session, &form, flash).await
 }
+
+/// Why a remove waits ([`startup_check_pending`]).
+const STARTUP_CHECK_PENDING: &str =
+    "The bot is still checking for orders left from its last run — try again in a moment.";
 
 /// Whether removing leg `id` must wait: a wallet is saved but this run's
 /// startup check for orders left by the last run hasn't succeeded yet. Until
@@ -3209,6 +3212,23 @@ async fn restart_price(state: &WebState, id: &str) -> Result<Option<Decimal>, St
 /// quote again. Pausing claims every leg's order for cancelling under the same
 /// lock, so no leg is still quoting while another's cancel waits on Polymarket.
 async fn set_paused(state: &WebState, legs: &[(String, Option<Decimal>)], pausing: bool) -> Result<(), String> {
+    // Set once at boot, before the engine places any order, and never
+    // cleared: read before the change, it is the one each cancel would read
+    // after it.
+    let (handle, alerter) = (state.engine_handle.get().await, state.engine_handle.alerter().await);
+    let api = handle.as_ref().zip(alerter.as_deref()).map(|((executor, _), alerter)| (executor.as_ref(), alerter));
+    set_paused_with(state, api, legs, pausing).await
+}
+
+/// [`set_paused`] against any [`OrderApi`], so tests can stand in for
+/// Polymarket. `api` is `None` while the engine isn't running: a claimed
+/// order then stays `Cancelling`, unconfirmed.
+async fn set_paused_with<A: OrderApi>(
+    state: &WebState,
+    api: Option<(&A, &Alerter)>,
+    legs: &[(String, Option<Decimal>)],
+    pausing: bool,
+) -> Result<(), String> {
     let orders_to_cancel = {
         let mut s = state.engine.write().await;
         // Per leg changed: its id, its old (paused, benchmark), and whether the benchmark was restarted.
@@ -3275,8 +3295,12 @@ async fn set_paused(state: &WebState, legs: &[(String, Option<Decimal>)], pausin
         orders
     };
 
-    futures_util::future::join_all(orders_to_cancel.iter().map(|(id, order_id)| cancel_claimed(state, id, order_id)))
-        .await;
+    futures_util::future::join_all(orders_to_cancel.iter().map(|(id, order_id)| async move {
+        if let Some(api) = api {
+            settle_claimed(&state.engine, api, id, order_id).await;
+        }
+    }))
+    .await;
     // On resume, poke the quote loop so it re-quotes right away.
     if !pausing {
         state.quote_nudge.notify_one();
@@ -3294,26 +3318,49 @@ async fn pause_resume(
     if !verify_csrf(&session, &form.csrf).await {
         return reply(&state, &session, form, Some("Invalid session — reload the page.".into())).await;
     }
-    // A leg loaded paused for an invalid value stays paused until Edit fixes
-    // it. Checked before anything else, so nothing changes or is saved, and no
-    // best bid is looked up for a leg without a token.
-    if !pausing {
-        if let Some(problem) = invalid_leg(&state, &ids).await {
-            return reply(&state, &session, form, Some(format!("Can't resume {problem}"))).await;
+    let legs = if pausing {
+        ids.into_iter().map(|id| (id, None)).collect()
+    } else {
+        match resume_preflight(&state, ids).await {
+            Ok(legs) => legs,
+            Err(Unresumable::Invalid(problem)) => {
+                return reply(&state, &session, form, Some(format!("Can't resume {problem}"))).await
+            }
+            Err(Unresumable::NoPrice(why)) => return reply(&state, &session, form, Some(why)).await,
         }
-    }
-    // Read every restart price before resuming anything, so a failed lookup
-    // resumes none of the group's legs (a lone leg would only wait on the
-    // two-sided rule).
-    let mut legs = Vec::with_capacity(ids.len());
-    for id in ids {
-        match if pausing { Ok(None) } else { restart_price(&state, &id).await } {
-            Ok(p) => legs.push((id, p)),
-            Err(e) => return reply(&state, &session, form, Some(e)).await,
-        }
-    }
+    };
     let flash = set_paused(&state, &legs, pausing).await.err();
     reply(&state, &session, form, flash).await
+}
+
+/// Why legs can't be resumed, found before anything changes ([`resume_preflight`]).
+#[derive(Debug)]
+enum Unresumable {
+    /// A leg loaded paused for an invalid value, as
+    /// `MarketConfig::describe_problem` tells it: "<label> (<side>): …".
+    Invalid(String),
+    /// A leg's auto-pause can't restart: its restart price couldn't be read.
+    NoPrice(String),
+}
+
+/// Legs `ids` as a resume restarts them, each with its restart price (see
+/// [`restart_price`]), read before anything changes. A leg loaded paused for
+/// an invalid value stays paused until Edit fixes it: checked first, so no
+/// best bid is looked up for a leg without a token. Every restart price is
+/// read before any leg resumes, so a failed lookup resumes none of them (a
+/// lone leg of a pair would only wait on the two-sided rule).
+async fn resume_preflight(state: &WebState, ids: Vec<String>) -> Result<Vec<(String, Option<Decimal>)>, Unresumable> {
+    if let Some(problem) = invalid_leg(state, &ids).await {
+        return Err(Unresumable::Invalid(problem));
+    }
+    let mut legs = Vec::with_capacity(ids.len());
+    for id in ids {
+        match restart_price(state, &id).await {
+            Ok(p) => legs.push((id, p)),
+            Err(why) => return Err(Unresumable::NoPrice(why)),
+        }
+    }
+    Ok(legs)
 }
 
 /// The first of `ids` whose values are invalid, described for the user.
