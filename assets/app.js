@@ -341,17 +341,17 @@
       ok.textContent = (e.detail.elt && e.detail.elt.getAttribute("data-confirm-label")) || "Confirm";
       pending = e.detail; m.hidden = false; $("#pf-modal-cancel").focus();
     });
-    // While the dialog is open, don't let a background refresh replace the
-    // panel holding the clicked button: htmx silently drops a request whose
-    // element has left the page, so Confirm would do nothing.
+    // Keep the table behind the dialog stable: a row opener must stay in the
+    // DOM for Confirm to work, and bulk confirmation must match its selection.
     document.body.addEventListener("htmx:beforeSwap", function (e) {
-      if (pending && e.detail.target && e.detail.target.contains(pending.elt)) e.detail.shouldSwap = false;
+      var target = e.detail.target;
+      if (pending && target && (target === pending.target || target.contains(pending.elt))) e.detail.shouldSwap = false;
     });
     ok.onclick = function () {
       if (!pending) return;
       var d = pending; pending = null; m.hidden = true;
       // The row may disappear with the response: park focus on its panel.
-      var home = d.elt && d.elt.closest("[tabindex='-1']");
+      var home = d.elt.closest("[tabindex='-1']") || d.target.closest("[tabindex='-1']");
       if (home) home.focus({ preventScroll: true });
       d.issueRequest(true);
     };
@@ -418,6 +418,9 @@
     // toast, because the panel's own banner is replaced by the next refresh.
     document.body.addEventListener("pf-error", function (e) {
       toast("Couldn't do that", (e.detail && e.detail.value) || "", "err", -1);
+    });
+    document.body.addEventListener("pf-notice", function (e) {
+      toast(e.detail.value, "", "info");
     });
     document.body.addEventListener("pf-saved", function (e) {
       drawerClose();
@@ -549,6 +552,71 @@
     var left = keptScroll.left; keptScroll = null;
     $$(".tbl-wrap", e.detail.target).forEach(function (w, i) { if (left[i]) w.scrollLeft = left[i]; });
   });
+
+  // ── Farms bulk actions ──────────────────────────────────────────────────
+  function initMarketsBulk() {
+    var bar = $("#markets-bulk"), panel = $("#markets-panel");
+    if (!bar) return;
+    var count = $(".markets-bulk-count", bar), all;
+    var selected = new Set(), picks = new Map();
+    function sync() {
+      var legs = 0, markets = selected.size;
+      picks.forEach(function (pick, cid) {
+        pick.checked = selected.has(cid);
+        if (pick.checked) legs += Number(pick.dataset.legs);
+      });
+      if (all) {
+        all.checked = markets > 0 && markets === picks.size;
+        all.indeterminate = markets > 0 && markets < picks.size;
+      }
+      bar.hidden = markets === 0;
+      count.textContent = markets + (markets === 1 ? " market (" : " markets (") +
+        legs + (legs === 1 ? " leg) selected" : " legs) selected");
+    }
+    function readRows() {
+      all = $(".bulk-all", panel);
+      picks.clear();
+      panel.querySelectorAll(".bulk-pick").forEach(function (pick) {
+        picks.set(pick.dataset.cid.toLowerCase(), pick);
+      });
+      selected.forEach(function (cid) { if (!picks.has(cid)) selected.delete(cid); });
+      sync();
+    }
+    panel.addEventListener("change", function (e) {
+      var pick = e.target;
+      if (pick === all) {
+        selected.clear();
+        if (pick.checked) picks.forEach(function (_, cid) { selected.add(cid); });
+      } else if (pick.matches(".bulk-pick")) {
+        var cid = pick.dataset.cid.toLowerCase();
+        if (pick.checked) selected.add(cid); else selected.delete(cid);
+      } else return;
+      sync();
+    });
+    panel.addEventListener("htmx:afterSwap", function (e) { if (e.target === panel) readRows(); });
+    $("#markets-bulk-clear").addEventListener("click", function () {
+      selected.clear();
+      sync();
+      if (all) all.focus();
+    });
+    bar.addEventListener("htmx:confirm", function (e) {
+      if (!e.detail.question) return;
+      var names = [];
+      for (var cid of selected) {
+        if (names.length === 8) break;
+        names.push("“" + picks.get(cid).dataset.label + "”");
+      }
+      var more = selected.size - names.length;
+      e.detail.question = e.detail.elt.dataset.confirmLabel + " " + selected.size +
+        (selected.size === 1 ? " market? " : " markets? ") + names.join("; ") +
+        (more ? "; +" + more + " more" : "");
+    });
+    bar.addEventListener("htmx:configRequest", function (e) {
+      if (!selected.size) { e.preventDefault(); return; }
+      e.detail.parameters.cid = Array.from(selected);
+    });
+    readRows();
+  }
 
   // ── "Added to your markets" after Start farming ─────────────────────────
   // The start request answers with a redirect to Markets; note the market in
@@ -1821,6 +1889,7 @@
     initTips();
     initModal();
     initDrawer();
+    initMarketsBulk();
     initShare();
     initWindow();
     mvInit();
