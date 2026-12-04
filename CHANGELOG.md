@@ -9,6 +9,13 @@ anything may change between releases.
 
 ### Added
 
+- **Discord alerts where you farm.** Each market on Farms and in the market page's "You're farming this" panel has a
+  small bell that opens a drawer with that market's Discord alerts (Fills, Pauses & expiry, Orders placed & cancelled,
+  Errors & rejections); the bell is highlighted when any are on. Start farming has a folded "Discord alerts" section,
+  saved when you press Start; a problem saving it never stops the farm, it only shows a warning. "Save as my defaults"
+  and Settings' defaults panel now keep the alerts a new market starts with (all off unless you choose). Markets farmed
+  before this update keep their alerts as they were. Removing a market's last leg forgets its alerts. Without a Discord
+  webhook, both places point to Settings > Notifications.
 - **Paste a friend's farm.** Copy a farm with "Copy for Discord", and whoever pastes that message into their own
   Polyfarmer (Ctrl+V anywhere on the dashboard, or the Paste setup box in Find Markets) gets that market's page with
   Start farming filled in: side, size, bid, depth ahead, auto-pause, expiry and the reward-zone switch. Nothing is

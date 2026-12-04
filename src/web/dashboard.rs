@@ -26,6 +26,7 @@ use crate::cache::TtlCache;
 use crate::engine::orderbook::TokenBook;
 use crate::engine::pairing::{own_orders, PairWait};
 use crate::engine::ws_manager::AppState;
+use crate::notify::MarketToggles;
 use crate::rewards::{gamma_resolve, market_data, portfolio};
 use crate::types::{MarketConfig, OrderStatus};
 
@@ -237,8 +238,31 @@ pub struct MarketRow {
     pub legs: Vec<LegRow>,
     pub all_paused: bool,
     pub zone_on: bool,
+    pub alerts: MarketToggles,
     /// The "Copy for Discord" text (see [`discord_text`]).
     pub discord: String,
+}
+
+impl MarketRow {
+    /// Whether this market has any Discord alerts turned on.
+    pub fn alerts_on(&self) -> bool {
+        self.alerts != MarketToggles::default()
+    }
+
+    /// Accessible name and hover title for the market's alerts button.
+    pub fn alerts_title(&self) -> String {
+        let t = self.alerts;
+        let mut names = [(t.fills, "Fills"), (t.pauses, "Pauses"), (t.orders, "Orders"), (t.errors, "Errors")]
+            .into_iter()
+            .filter_map(|(on, name)| on.then_some(name));
+        let mut title = String::from("Discord alerts: ");
+        title.push_str(names.next().unwrap_or("off"));
+        for name in names {
+            title.push_str(", ");
+            title.push_str(name);
+        }
+        title
+    }
 }
 
 /// Scoring verdicts for every live order, from a 15s cache — never blocks.
@@ -381,6 +405,7 @@ pub(super) async fn build_rows(state: &WebState) -> Vec<MarketRow> {
         entry.push((c, detail));
     }
 
+    let alerts = state.notify.settings().markets;
     order
         .into_iter()
         .map(|cid| {
@@ -407,6 +432,7 @@ pub(super) async fn build_rows(state: &WebState) -> Vec<MarketRow> {
             MarketRow {
                 discord: discord_text(&first.url, earned_today, &legs),
                 zone_on,
+                alerts: alerts.get(&key).copied().unwrap_or_default(),
                 condition_id: cid,
                 label: first.label.clone(),
                 url: first.url.clone(),
@@ -1221,6 +1247,7 @@ mod tests {
                 max_spread: None,
                 all_paused: false,
                 zone_on: on,
+                alerts: MarketToggles::default(),
                 discord: String::new(),
                 legs: (0..2).map(|i| leg_row(&c, i, None, None, None, &HashMap::new())).collect(),
             }];
@@ -1952,6 +1979,7 @@ mod tests {
             max_spread: None,
             all_paused: false,
             zone_on: false,
+            alerts: MarketToggles::default(),
             discord: String::new(),
             legs: vec![leg],
         }

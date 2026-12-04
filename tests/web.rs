@@ -4200,6 +4200,300 @@ async fn an_unreadable_notify_file_is_shown_and_left_alone() {
     assert_eq!(std::fs::read_to_string(dir.join("notify.json")).unwrap(), "{ broken");
 }
 
+mod market_alerts_drawer {
+    use super::*;
+    use polyfarmer::notify::{GlobalToggles, MarketToggles, Notifications, NotifySettings};
+    use polyfarmer::types::OrderStatus;
+
+    const ALERTS: &str = "/markets/group/0xabc/alerts";
+    const SAVED: &str = r#"{"pf-saved":"Discord alerts saved"}"#;
+
+    fn with_webhook() -> NotifySettings {
+        NotifySettings {
+            webhook: Some("https://discord.com/api/webhooks/123/fake-token-abcd".parse().unwrap()),
+            ..NotifySettings::default()
+        }
+    }
+
+    fn app_with_alerts(settings: &NotifySettings) -> (Router, String, std::path::PathBuf) {
+        let (_, pw, _, path, state) = app_state_with_leg(OrderStatus::Idle);
+        let dir = path.parent().unwrap().to_path_buf();
+        settings.save(&dir).unwrap();
+        (router(state.with_notifications(Notifications::load(dir.clone(), None))), pw, dir)
+    }
+
+    async fn post(app: &Router, cookie: &str, uri: &str, body: String, htmx: bool) -> axum::response::Response {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::COOKIE, cookie)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        if htmx {
+            req = req.header("HX-Request", "true");
+        }
+        app.clone().oneshot(req.body(Body::from(body)).unwrap()).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn polish_drawer_uses_the_settings_labels() {
+        let (app, pw, _) = app_with_alerts(&with_webhook());
+        let cookie = login(&app, &pw).await;
+        let drawer = body_string(htmx_request(&app, "GET", ALERTS, Some(&cookie)).await).await;
+        for label in ["Fills", "Pauses &amp; expiry", "Orders placed &amp; cancelled", "Errors &amp; rejections"] {
+            assert!(drawer.contains(&format!(" /> {label}</label>")), "missing drawer label: {label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn polish_drawer_explains_both_sides_only_for_two_legs() {
+        let (_, pw, engine, path, state) = app_state_with_leg(OrderStatus::Idle);
+        let dir = path.parent().unwrap().to_path_buf();
+        let mut settings = with_webhook();
+        settings.set_market("0xdead", MarketToggles { fills: true, ..MarketToggles::default() });
+        settings.save(&dir).unwrap();
+        let app = router(state.with_notifications(Notifications::load(dir, None)));
+        let cookie = login(&app, &pw).await;
+        let help = "Applies to both sides.";
+        for uri in [ALERTS, "/markets/group/0xdead/alerts"] {
+            let res = htmx_request(&app, "GET", uri, Some(&cookie)).await;
+            assert_eq!(res.status(), StatusCode::OK);
+            assert!(!body_string(res).await.contains(help), "{uri} has fewer than two legs");
+        }
+
+        {
+            let mut s = engine.write().await;
+            let mut leg = s.configs[0].clone();
+            leg.id = "mar_leg_no".into();
+            leg.condition_id = "0xABC".into();
+            leg.token_id = "456".into();
+            leg.token_label = "No".into();
+            leg.paused = true;
+            s.configs.push(leg);
+        }
+        let res = htmx_request(&app, "GET", ALERTS, Some(&cookie)).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(body_string(res).await.matches(help).count(), 1, "two legs share the alert settings");
+    }
+
+    /// Start can add a second leg on the same token; that is one side.
+    #[tokio::test]
+    async fn two_legs_on_one_side_are_not_both_sides() {
+        let (_, pw, engine, path, state) = app_state_with_leg(OrderStatus::Idle);
+        let dir = path.parent().unwrap().to_path_buf();
+        with_webhook().save(&dir).unwrap();
+        let app = router(state.with_notifications(Notifications::load(dir, None)));
+        let cookie = login(&app, &pw).await;
+        {
+            let mut s = engine.write().await;
+            let mut leg = s.configs[0].clone();
+            leg.id = "mar_leg_yes_2".into();
+            leg.paused = true;
+            s.configs.push(leg);
+        }
+        let res = htmx_request(&app, "GET", ALERTS, Some(&cookie)).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(!body_string(res).await.contains("Applies to both sides."), "both legs are on one token");
+    }
+
+    #[tokio::test]
+    async fn polish_drawer_links_to_notification_settings() {
+        // Without a webhook the drawer's own setup line is the one link
+        // (`without_webhook_links_to_settings_once`).
+        for settings in [with_webhook()] {
+            let (app, pw, _) = app_with_alerts(&settings);
+            let cookie = login(&app, &pw).await;
+            let drawer = body_string(htmx_request(&app, "GET", ALERTS, Some(&cookie)).await).await;
+            assert!(
+                drawer.contains(r#"Webhook and whole-bot alerts: <a href="/setup#notify-panel">Settings</a>"#),
+                "missing Settings footer"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn polish_bell_uses_the_active_class_only_when_alerts_are_enabled() {
+        let mut settings = with_webhook();
+        settings.set_market("0xabc", MarketToggles { fills: true, ..MarketToggles::default() });
+        let (_, pw, engine, path, state) = app_state_with_leg(OrderStatus::Idle);
+        let dir = path.parent().unwrap().to_path_buf();
+        settings.save(&dir).unwrap();
+        {
+            let mut s = engine.write().await;
+            let mut leg = s.configs[0].clone();
+            leg.id = "mar_leg_off".into();
+            leg.condition_id = "0xdef".into();
+            leg.token_id = "456".into();
+            s.configs.push(leg);
+        }
+        let app = router(state.with_notifications(Notifications::load(dir, None)));
+        let cookie = login(&app, &pw).await;
+
+        // Render without yielding to the background Gamma cache refresh.
+        tokio::task::unconstrained(async {
+            let (status, farms, _) = get_authed(&app, &cookie, "/markets/table").await;
+            assert_eq!(status, StatusCode::OK);
+            for (cid, classes) in [("0xabc", "market-alerts is-on"), ("0xdef", "market-alerts")] {
+                let uri = format!("/markets/view/position?cid={cid}");
+                let (status, position, _) = get_authed(&app, &cookie, &uri).await;
+                assert_eq!(status, StatusCode::OK);
+                for (html, prefix) in [(&farms, "mkt"), (&position, "pos")] {
+                    let id = format!(r#"id="{prefix}-{cid}-alerts""#);
+                    let button = html.split('<').find(|tag| tag.starts_with("button ") && tag.contains(&id)).unwrap();
+                    assert!(button.contains(&format!(r#"class="{classes}""#)), "{button}");
+                }
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn shows_saved_boxes_and_writes_only_the_chosen_market() {
+        let mut settings = with_webhook();
+        settings.global = GlobalToggles { connection: true, engine: true, daily_summary: true };
+        settings.set_market("0xabc", MarketToggles { fills: true, errors: true, ..MarketToggles::default() });
+        settings.set_market("0xdead", MarketToggles { pauses: true, ..MarketToggles::default() });
+        let (app, pw, dir) = app_with_alerts(&settings);
+        let cookie = login(&app, &pw).await;
+
+        let resp = htmx_request(&app, "GET", "/markets/group/0xABC/alerts", Some(&cookie)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let drawer = body_string(resp).await;
+        assert!(drawer.contains("Will the test pass?") && !drawer.contains("fake-token-abcd"));
+        let boxes: Vec<_> =
+            drawer.split('<').filter(|tag| tag.starts_with("input ") && tag.contains("checkbox")).collect();
+        assert_eq!(boxes.len(), 4);
+        for (name, checked) in [("fills", true), ("pauses", false), ("orders", false), ("errors", true)] {
+            let field = boxes.iter().find(|tag| tag.contains(&format!(r#"name="{name}""#))).unwrap();
+            assert_eq!(field.contains(" checked"), checked, "{field}");
+        }
+
+        let csrf = extract_csrf(&drawer);
+        for fields in ["&pauses=true&orders=true", "&pauses=true&orders=true", ""] {
+            let resp = post(&app, &cookie, ALERTS, format!("csrf={csrf}{fields}"), true).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(resp.headers()["HX-Trigger"], SAVED);
+            if fields.is_empty() {
+                settings.markets.remove("0xabc");
+            } else {
+                settings.set_market("0xabc", MarketToggles { pauses: true, orders: true, ..MarketToggles::default() });
+            }
+            assert_eq!(NotifySettings::load(&dir).unwrap(), settings);
+        }
+
+        let saved_only = "/markets/group/0xDEAD/alerts";
+        assert_eq!(htmx_request(&app, "GET", saved_only, Some(&cookie)).await.status(), StatusCode::OK);
+        let resp = post(&app, &cookie, saved_only, format!("csrf={csrf}"), true).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["HX-Trigger"], SAVED);
+        settings.markets.remove("0xdead");
+        assert_eq!(NotifySettings::load(&dir).unwrap(), settings);
+        assert_eq!(htmx_request(&app, "GET", saved_only, Some(&cookie)).await.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn refuses_missing_htmx_bad_csrf_and_unknown_markets() {
+        let settings = with_webhook();
+        let (app, pw, dir) = app_with_alerts(&settings);
+        let (cookie, csrf) = authed_on_settings(&app, &pw).await;
+        assert_eq!(get_authed(&app, &cookie, ALERTS).await.0, StatusCode::SEE_OTHER);
+        let resp = post(&app, &cookie, ALERTS, format!("csrf={csrf}&fills=true"), false).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let resp = post(&app, &cookie, ALERTS, "csrf=wrong&fills=true".into(), true).await;
+        assert!(resp.headers().get("HX-Trigger").is_none());
+        assert!(body_string(resp).await.contains("Invalid session"));
+
+        let unknown = "/markets/group/0xdef/alerts";
+        assert_eq!(htmx_request(&app, "GET", unknown, Some(&cookie)).await.status(), StatusCode::NOT_FOUND);
+        let resp = post(&app, &cookie, unknown, format!("csrf={csrf}&fills=true"), true).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(NotifySettings::load(&dir).unwrap(), settings);
+    }
+
+    #[tokio::test]
+    async fn without_webhook_shows_setup_instead_of_saving() {
+        let settings = NotifySettings::default();
+        let (app, pw, dir) = app_with_alerts(&settings);
+        let (cookie, csrf) = authed_on_settings(&app, &pw).await;
+        let get = htmx_request(&app, "GET", ALERTS, Some(&cookie)).await;
+        let post = post(&app, &cookie, ALERTS, format!("csrf={csrf}&fills=true"), true).await;
+        for resp in [get, post] {
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert!(resp.headers().get("HX-Trigger").is_none());
+            let drawer = body_string(resp).await;
+            assert_eq!(drawer.matches("Set up Discord first:").count(), 1);
+            assert!(drawer.contains(r#"href="/setup#notify-panel">Settings &gt; Notifications (Discord)"#));
+            assert!(!drawer.contains("checkbox") && !drawer.contains(r#"type="submit""#));
+        }
+        assert_eq!(NotifySettings::load(&dir).unwrap(), settings);
+    }
+
+    /// Without a webhook the drawer has one pointer to Settings, not a
+    /// second footer link beside it.
+    #[tokio::test]
+    async fn without_webhook_links_to_settings_once() {
+        let (app, pw, _dir) = app_with_alerts(&NotifySettings::default());
+        let (cookie, _) = authed_on_settings(&app, &pw).await;
+        let drawer = body_string(htmx_request(&app, "GET", ALERTS, Some(&cookie)).await).await;
+        assert_eq!(drawer.matches("/setup#notify-panel").count(), 1, "{drawer}");
+        assert!(!drawer.contains("Webhook and whole-bot alerts"), "{drawer}");
+    }
+
+    #[tokio::test]
+    async fn shows_the_settings_error_when_the_notify_file_is_unreadable() {
+        let (_, pw, _, path, state) = app_state_with_leg(OrderStatus::Idle);
+        let dir = path.parent().unwrap();
+        let file = dir.join("notify.json");
+        std::fs::write(&file, "{ broken").unwrap();
+        let app = router(state.with_notifications(Notifications::load(dir.to_path_buf(), None)));
+        let (cookie, csrf) = authed_on_settings(&app, &pw).await;
+        let (_, settings, _) = get_authed(&app, &cookie, "/setup").await;
+        let error = settings.split_once("Notifications are off: ").unwrap().1.split_once("</div>").unwrap().0;
+
+        let get = htmx_request(&app, "GET", ALERTS, Some(&cookie)).await;
+        let post = post(&app, &cookie, ALERTS, format!("csrf={csrf}&fills=true"), true).await;
+        for resp in [get, post] {
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert!(resp.headers().get("HX-Trigger").is_none());
+            let drawer = body_string(resp).await;
+            assert!(drawer.contains(&format!("Notifications are off: {error}")));
+            assert!(!drawer.contains(r#"type="submit""#));
+        }
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "{ broken");
+    }
+
+    #[tokio::test]
+    async fn farms_and_position_buttons_show_the_market_alert_state() {
+        let off = NotifySettings::default();
+        let mut on = with_webhook();
+        on.set_market("0xABC", MarketToggles { fills: true, errors: true, ..MarketToggles::default() });
+        let mut views = Vec::new();
+        for (settings, title, enabled) in [(&off, "off", false), (&on, "Fills, Errors", true)] {
+            let (app, pw, _) = app_with_alerts(settings);
+            let cookie = login(&app, &pw).await;
+            views.push((app, cookie, title, enabled));
+        }
+
+        // The views schedule a Gamma cache refresh; keep this current-thread test from yielding to it.
+        tokio::task::unconstrained(async {
+            for (app, cookie, title, enabled) in views {
+                for uri in ["/markets/table", "/markets/view/position?cid=0xabc"] {
+                    let (status, html, _) = get_authed(&app, &cookie, uri).await;
+                    assert_eq!(status, StatusCode::OK);
+                    let button = html
+                        .split("<button")
+                        .skip(1)
+                        .find(|button| button.contains(&format!(r#"hx-get="{ALERTS}""#)))
+                        .unwrap_or_else(|| panic!("no Discord button in {uri}"));
+                    assert!(button.contains(&format!(r#"title="Discord alerts: {title}""#)), "{button}");
+                    assert!(button.contains(r##"hx-target="#pf-drawer""##), "{button}");
+                    assert_eq!(button.contains("<circle"), enabled, "{button}");
+                }
+            }
+        })
+        .await;
+    }
+}
+
 /// A pasted farm setup: the raw "Copy for Discord" text of a farm.
 const PASTED_SETUP: &str = "```https://polymarket.com/event/e/m```\n\
 **`$150.00` ~ `333` Yes** @`45¢`\n\

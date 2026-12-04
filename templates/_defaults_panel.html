@@ -37,6 +37,15 @@
         </div>
         <p class="help exp-custom-help">Whole hours or days, from 1 hour to 1 year.</p>
       </div>
+      <div class="field" id="d-alerts">
+        <span class="label">Discord alerts</span>
+        <input type="hidden" name="alerts_shown" value="" />
+        <label><input type="checkbox" name="alert_fills" value="true" id="d-alert-fills"{% if d.alerts.fills %} checked{% endif %} /> Fills</label>
+        <label><input type="checkbox" name="alert_pauses" value="true" id="d-alert-pauses"{% if d.alerts.pauses %} checked{% endif %} /> Pauses &amp; expiry</label>
+        <label><input type="checkbox" name="alert_orders" value="true" id="d-alert-orders"{% if d.alerts.orders %} checked{% endif %} /> Orders</label>
+        <label><input type="checkbox" name="alert_errors" value="true" id="d-alert-errors"{% if d.alerts.errors %} checked{% endif %} /> Errors</label>
+        <p class="help">Ticked in Start farming for a market you don't farm yet. They go out through the webhook in <a href="/setup#notify-panel">Notifications (Discord)</a>.</p>
+      </div>
       <div class="actions">
         <button class="btn" type="submit" id="d-save">Save defaults</button>
         {% if d_saved %}<button class="btn ghost" type="button" id="d-reset" hx-post="/setup/defaults/reset" hx-vals='{"csrf":"{{ csrf_token }}"}' hx-target="#defaults-panel" hx-swap="outerHTML">Reset to built-in</button>{% endif %}

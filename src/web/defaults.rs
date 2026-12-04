@@ -22,6 +22,7 @@ use super::auth::{csrf_token, verify_csrf};
 use super::input;
 use super::shell::render as render_tpl;
 use super::state::WebState;
+use crate::notify::MarketToggles;
 
 const FILE: &str = "defaults.json";
 /// A real defaults file is ~200 bytes; anything far bigger isn't ours.
@@ -44,6 +45,9 @@ pub struct FormDefaults {
     pub expires_custom: Option<u32>,
     /// "h" or "d".
     pub expires_custom_unit: String,
+    /// The Discord alerts Start farming ticks for a market with no legs yet.
+    /// A file saved before these existed reads as all off.
+    pub alerts: MarketToggles,
 }
 
 impl Default for FormDefaults {
@@ -55,6 +59,7 @@ impl Default for FormDefaults {
             expires: "7d".into(),
             expires_custom: None,
             expires_custom_unit: "h".into(),
+            alerts: MarketToggles::default(),
         }
     }
 }
@@ -91,6 +96,7 @@ impl FormDefaults {
             expires,
             expires_custom,
             expires_custom_unit,
+            alerts: f.alerts().unwrap_or_default(),
         })
     }
 
@@ -104,6 +110,11 @@ impl FormDefaults {
             expires_in: self.expires.clone(),
             expires_custom: self.custom(),
             expires_custom_unit: self.expires_custom_unit.clone(),
+            alerts_shown: Some(String::new()),
+            alert_fills: self.alerts.fills,
+            alert_pauses: self.alerts.pauses,
+            alert_orders: self.alerts.orders,
+            alert_errors: self.alerts.errors,
         }
     }
 
@@ -201,6 +212,41 @@ pub struct DefaultsForm {
     expires_custom: String,
     #[serde(default)]
     expires_custom_unit: String,
+    /// Sent along with the alert boxes. Start farming leaves both out when no
+    /// webhook is set, and an unticked box isn't sent: only this tells "all
+    /// off" from "not on the form".
+    #[serde(default)]
+    alerts_shown: Option<String>,
+    #[serde(default)]
+    alert_fills: bool,
+    #[serde(default)]
+    alert_pauses: bool,
+    #[serde(default)]
+    alert_orders: bool,
+    #[serde(default)]
+    alert_errors: bool,
+}
+
+impl DefaultsForm {
+    /// The ticked alert boxes; `None` when the form didn't have them.
+    fn alerts(&self) -> Option<MarketToggles> {
+        self.alerts_shown.as_ref().map(|_| MarketToggles {
+            fills: self.alert_fills,
+            pauses: self.alert_pauses,
+            orders: self.alert_orders,
+            errors: self.alert_errors,
+        })
+    }
+}
+
+/// The defaults `f` saves. A form without the alert boxes keeps the saved
+/// alerts rather than turning them off.
+fn to_save(dir: &Path, f: &DefaultsForm) -> Result<FormDefaults, String> {
+    let d = FormDefaults::from_fields(f)?;
+    Ok(match f.alerts() {
+        Some(_) => d,
+        None => FormDefaults { alerts: load(dir).alerts, ..d },
+    })
 }
 
 #[derive(Template)]
@@ -249,7 +295,7 @@ pub async fn save_settings(
     if !verify_csrf(&session, &form.csrf).await {
         return panel(&state, &session, None, Some("Invalid session — reload the page.".into())).await.into_response();
     }
-    let parsed = match FormDefaults::from_fields(&form) {
+    let parsed = match to_save(state.store.dir(), &form) {
         Ok(d) => d,
         // Keep what was typed, so it can be fixed.
         Err(e) => return typed_panel(&state, &session, &form, e).await,
@@ -285,6 +331,7 @@ fn typed(f: &DefaultsForm) -> FormDefaults {
         expires: if PRESETS.contains(&f.expires_in.trim()) { f.expires_in.trim().into() } else { base.expires },
         expires_custom: f.expires_custom.trim().parse().ok(),
         expires_custom_unit: if f.expires_custom_unit.trim() == "d" { "d".into() } else { "h".into() },
+        alerts: f.alerts().unwrap_or_default(),
     }
 }
 
@@ -308,7 +355,8 @@ pub async fn reset_settings(
 }
 
 /// POST /setup/defaults/from-order — "Save as my defaults" on the new-order
-/// form: saves its size and safeguards; answers with a one-line note.
+/// form: saves its size, safeguards and Discord alerts; answers with a
+/// one-line note.
 pub async fn save_from_order(
     State(state): State<WebState>,
     session: Session,
@@ -318,7 +366,7 @@ pub async fn save_from_order(
     if !verify_csrf(&session, &form.csrf).await {
         return note(false, "Invalid session — reload the page.");
     }
-    match FormDefaults::from_fields(&form).and_then(|d| save(state.store.dir(), &d)) {
+    match to_save(state.store.dir(), &form).and_then(|d| save(state.store.dir(), &d)) {
         Ok(()) => note(true, "Saved as your defaults for new markets."),
         Err(e) => note(false, &e),
     }
@@ -337,6 +385,7 @@ mod tests {
             expires_in: exp.into(),
             expires_custom: n.into(),
             expires_custom_unit: unit.into(),
+            ..DefaultsForm::default()
         }
     }
 
@@ -402,6 +451,87 @@ mod tests {
         reset(&dir).unwrap();
         assert!(load(&dir).is_builtin());
         reset(&dir).unwrap(); // nothing to remove is fine
+    }
+
+    fn with_alerts(mut f: DefaultsForm, ticked: &[&str]) -> DefaultsForm {
+        f.alerts_shown = Some(String::new());
+        f.alert_fills = ticked.contains(&"fills");
+        f.alert_pauses = ticked.contains(&"pauses");
+        f.alert_orders = ticked.contains(&"orders");
+        f.alert_errors = ticked.contains(&"errors");
+        f
+    }
+
+    const FILLS_ERRORS: MarketToggles = MarketToggles { fills: true, pauses: false, orders: false, errors: true };
+
+    #[test]
+    fn alerts_are_off_built_in_and_round_trip_when_saved() {
+        assert_eq!(FormDefaults::default().alerts, MarketToggles::default());
+        let dir = tmp();
+        let d = FormDefaults::from_fields(&with_alerts(form("40", "250", "3", "7d", "", ""), &["fills", "errors"]))
+            .unwrap();
+        assert_eq!(d.alerts, FILLS_ERRORS);
+        save(&dir, &d).unwrap();
+        assert_eq!(load(&dir), d);
+        assert_eq!(load(&dir).alerts, FILLS_ERRORS);
+    }
+
+    /// A defaults file saved before alerts existed keeps its values and has
+    /// every alert off.
+    #[test]
+    fn an_old_defaults_file_without_alerts_loads_all_off() {
+        let dir = tmp();
+        let old = r#"{"order_size":"40","min_depth_usd":"250","auto_pause_cents":"3","expires":"3d","expires_custom":null,"expires_custom_unit":"h"}"#;
+        std::fs::write(path(&dir), old).unwrap();
+        let d = load(&dir);
+        assert_eq!(
+            (d.size(), d.depth(), d.auto_pause(), d.expires.as_str()),
+            ("40".into(), "250".into(), "3".into(), "3d")
+        );
+        assert_eq!(d.alerts, MarketToggles::default());
+    }
+
+    /// Start farming leaves the alert boxes out without a webhook; saving
+    /// its defaults then keeps the saved alerts instead of turning them off.
+    #[test]
+    fn saving_a_form_without_alert_boxes_keeps_the_saved_alerts() {
+        let dir = tmp();
+        let saved_d = FormDefaults { alerts: FILLS_ERRORS, ..FormDefaults::default() };
+        save(&dir, &saved_d).unwrap();
+        let without = to_save(&dir, &form("60", "500", "5", "7d", "", "")).unwrap();
+        assert_eq!((without.size(), without.alerts), ("60".into(), FILLS_ERRORS));
+        let none_ticked = to_save(&dir, &with_alerts(form("60", "500", "5", "7d", "", ""), &[])).unwrap();
+        assert_eq!(none_ticked.alerts, MarketToggles::default(), "boxes shown and unticked: off");
+        let pauses = to_save(&dir, &with_alerts(form("60", "500", "5", "7d", "", ""), &["pauses"])).unwrap();
+        assert_eq!(pauses.alerts, MarketToggles { pauses: true, ..MarketToggles::default() });
+    }
+
+    #[test]
+    fn the_settings_panel_shows_the_four_alert_boxes() {
+        let panel = |alerts| {
+            DefaultsPanelTemplate {
+                csrf_token: "t".into(),
+                d: FormDefaults { alerts, ..FormDefaults::default() },
+                d_saved: true,
+                d_notice: None,
+                d_error: None,
+            }
+            .render()
+            .unwrap()
+        };
+        let html = panel(FILLS_ERRORS);
+        for (name, on) in [("fills", true), ("pauses", false), ("orders", false), ("errors", true)] {
+            let tag = html.split_once(&format!(r#"name="alert_{name}""#)).unwrap().1.split_once('>').unwrap().0;
+            assert_eq!(tag.contains("checked"), on, "{name}: {tag}");
+        }
+        assert!(html.contains(r#"name="alerts_shown""#), "{html}");
+        assert!(!panel(MarketToggles::default()).contains("checked"));
+        let typed_back = typed(&with_alerts(form("60", "500", "5", "7d", "", ""), &["orders"]));
+        assert_eq!(
+            typed_back.alerts,
+            MarketToggles { orders: true, ..MarketToggles::default() },
+            "kept after an error"
+        );
     }
 
     #[test]

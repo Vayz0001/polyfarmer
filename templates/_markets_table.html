@@ -38,6 +38,10 @@
             <button type="button" class="ext copy-more" id="mkt-{{ row.condition_id }}-copy-more" title="Copy for Web or Discord" aria-label="Copy for Web or Discord" aria-haspopup="menu" aria-expanded="false"><svg class="i sm" aria-hidden="true"><use href="#i-chev-down"/></svg></button>
             <span class="copy-menu" role="menu" aria-label="Copy as" hidden><button type="button" role="menuitemradio" aria-checked="false" data-copy-as="web" title="Copy for Web" aria-label="Copy for Web"><svg class="i"><use href="#i-globe"/></svg></button><button type="button" role="menuitemradio" aria-checked="false" data-copy-as="discord" title="Copy for Discord" aria-label="Copy for Discord"><svg class="i"><use href="#i-discord"/></svg></button></span>
           </span>
+          {% let alerts_title = row.alerts_title() %}
+          <button type="button" class="market-alerts{% if row.alerts_on() %} is-on{% endif %}" id="mkt-{{ row.condition_id }}-alerts" title="{{ alerts_title }}" aria-label="{{ alerts_title }}" hx-get="/markets/group/{{ row.condition_id }}/alerts" hx-target="#pf-drawer">
+            <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-bell"/>{% if row.alerts_on() %}<circle cx="20" cy="4" r="3.5"/>{% endif %}</svg>
+          </button>
         </div>
         <div class="mkt-sub">
           {% if let Some(ms) = row.max_spread %}zone {{ ms }} · {% endif %}{{ row.legs.len() }} leg{% if row.legs.len() != 1 %}s{% endif %}

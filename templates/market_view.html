@@ -190,7 +190,28 @@
               <button type="button" class="btn sm" id="save-defaults" hx-post="/setup/defaults/from-order" hx-target="#defaults-note" hx-swap="innerHTML">Save as my defaults</button>
               <span id="defaults-note" class="help" role="status" aria-live="polite"></span>
             </div>
-            <p class="help">Saves the size and these safeguards for new markets. Change them any time in <a href="/setup#defaults-panel">Settings</a>.</p>
+            <p class="help">Saves the size, these safeguards and the Discord alerts below for new markets. Change them any time in <a href="/setup#defaults-panel">Settings</a>.</p>
+          </div>
+        </details>
+
+        <details class="adv" id="alerts-section">
+          <summary><svg class="i sm"><use href="#i-chev"/></svg><span id="alerts-summary">Discord alerts · {{ alerts.summary() }}</span></summary>
+          <div class="adv-body">
+            {% match alerts %}
+            {% when AlertsSection::Boxes with (b) %}
+            <input type="hidden" name="alerts_shown" value="{{ b.shown_value() }}" />
+            <div class="field">
+              <label><input type="checkbox" name="alert_fills" value="true" id="alert-fills" data-alert-label="Fills"{% if b.ticked.fills %} checked{% endif %} /> Fills</label>
+              <label><input type="checkbox" name="alert_pauses" value="true" id="alert-pauses" data-alert-label="Pauses &amp; expiry"{% if b.ticked.pauses %} checked{% endif %} /> Pauses &amp; expiry</label>
+              <label><input type="checkbox" name="alert_orders" value="true" id="alert-orders" data-alert-label="Orders"{% if b.ticked.orders %} checked{% endif %} /> Orders</label>
+              <label><input type="checkbox" name="alert_errors" value="true" id="alert-errors" data-alert-label="Errors"{% if b.ticked.errors %} checked{% endif %} /> Errors</label>
+              <p class="help">Sent to your Discord for this market. Saved when you press Start farming.</p>
+            </div>
+            {% when AlertsSection::NoWebhook %}
+            <p class="help" id="alerts-setup">Set up Discord first: <a href="/setup#notify-panel">Settings &gt; Notifications (Discord)</a></p>
+            {% when AlertsSection::Unreadable with (e) %}
+            <div class="alert err" role="alert">{{ e }}</div>
+            {% endmatch %}
           </div>
         </details>
 
