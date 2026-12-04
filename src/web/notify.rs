@@ -619,7 +619,11 @@ mod tests {
         // the saves above ran on blocking threads.
         tokio::time::pause();
         let body = tokio::time::timeout(Duration::from_secs(60), rx.recv()).await.unwrap().unwrap();
-        assert!(body.contains("Daily rewards · Dec 2: $14.79"), "{body}");
+        assert!(
+            body.contains(r#""title":"Daily rewards · Dec 2""#)
+                && body.contains(r#""name":"Yesterday","value":"$14.79""#),
+            "{body}"
+        );
         tokio::time::resume();
 
         paid(&state, WALLET, &[(1, "9"), (2, "14.79"), (3, "1")]);
