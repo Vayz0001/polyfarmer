@@ -52,9 +52,9 @@
             <div class="field">
               <span class="label">Yes price, ¢ <span class="tip" tabindex="0" data-tip="The first outcome's price: Yes on most markets, a team or Over on some.">i</span></span>
               <div class="bf-range">
-                <input class="input" type="number" name="yes_min" min="0" max="100" step="1" placeholder="0" value="{{ panel.yes_min }}" aria-label="Yes price at least, in cents" />
+                <input class="input" type="number" name="yes_min" min="0" max="99" step="1" placeholder="0" value="{{ panel.yes_min }}" aria-label="Yes price at least, in cents" />
                 <span class="faint">–</span>
-                <input class="input" type="number" name="yes_max" min="0" max="100" step="1" placeholder="100" value="{{ panel.yes_max }}" aria-label="Yes price at most, in cents" />
+                <input class="input" type="number" name="yes_max" min="1" max="100" step="1" placeholder="100" value="{{ panel.yes_max }}" aria-label="Yes price at most, in cents" />
               </div>
             </div>
             <div class="field">

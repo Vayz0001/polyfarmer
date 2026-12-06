@@ -2211,10 +2211,43 @@ fn whole_cents(s: &str) -> Option<Decimal> {
     filter_number(s).filter(|c| c.fract().is_zero() && *c >= Decimal::ZERO && *c <= dec!(100))
 }
 
-/// Dollars, 0 up to [`MAX_FILTER_USD`]; a `$` and thousands separators are fine.
+/// A Yes minimum, 0 to 99 cents: nothing can be priced above 100¢.
+fn yes_min_cents(s: &str) -> Option<Decimal> {
+    whole_cents(s).filter(|c| *c < dec!(100))
+}
+
+/// A Yes maximum, 1 to 100 cents: Polymarket ignores a 0 maximum.
+fn yes_max_cents(s: &str) -> Option<Decimal> {
+    whole_cents(s).filter(|c| *c > Decimal::ZERO)
+}
+
+/// Dollars to the cent, 0 up to [`MAX_FILTER_USD`]. A `$` and thousands
+/// separators are fine where they belong ("$1,500,000.25"); a comma anywhere
+/// else ("1,5") makes the amount unreadable, not another amount. Cents only,
+/// so a chip shows the very bound the rows are checked against.
 fn filter_usd(s: &str) -> Option<Decimal> {
-    let plain = s.strip_prefix('$').unwrap_or(s).replace(',', "");
-    filter_number(plain.trim()).filter(|v| *v >= Decimal::ZERO && *v <= MAX_FILTER_USD)
+    let s = s.strip_prefix('$').unwrap_or(s).trim();
+    let (whole, fraction) = match s.split_once('.') {
+        Some((whole, fraction)) => (whole, Some(fraction)),
+        None => (s, None),
+    };
+    let whole = ungrouped(whole)?;
+    let plain = fraction.map_or_else(|| whole.clone(), |f| format!("{whole}.{f}"));
+    filter_number(&plain).filter(|v| *v >= Decimal::ZERO && *v <= MAX_FILTER_USD && v.scale() <= 2)
+}
+
+/// Whole digits without their thousands separators: as typed when there are
+/// none, `None` unless they group the digits by threes ("1,500,000").
+fn ungrouped(whole: &str) -> Option<String> {
+    let digits = |g: &str| g.bytes().all(|b| b.is_ascii_digit());
+    let mut groups = whole.split(',');
+    let first = groups.next()?;
+    let rest: Vec<&str> = groups.collect();
+    if rest.is_empty() {
+        return Some(whole.to_string());
+    }
+    let grouped = (1..=3).contains(&first.len()) && digits(first) && rest.iter().all(|g| g.len() == 3 && digits(g));
+    grouped.then(|| whole.replace(',', ""))
 }
 
 /// Shares, 0 up to [`MAX_FILTER_SHARES`].
@@ -2234,12 +2267,19 @@ struct FilterReader<'a> {
 }
 
 impl FilterReader<'_> {
+    /// Note `label` as dropped, once however many of its values were.
+    fn ignore(&mut self, label: &'static str) {
+        if !self.ignored.contains(&label) {
+            self.ignored.push(label);
+        }
+    }
+
     /// `key`'s value through `parse`; text it refuses is dropped as `label`.
     fn value(&mut self, key: &str, parse: fn(&str) -> Option<Decimal>, label: &'static str) -> Option<Decimal> {
         let raw = first_value(self.pairs, key)?;
         let v = parse(raw);
         if v.is_none() {
-            self.ignored.push(label);
+            self.ignore(label);
         }
         v
     }
@@ -2248,7 +2288,7 @@ impl FilterReader<'_> {
     /// dropped as `label`.
     fn band(&mut self, min: Option<Decimal>, max: Option<Decimal>, label: &'static str) -> Option<Band> {
         Band::new(min, max).unwrap_or_else(|markets_browse::Inverted| {
-            self.ignored.push(label);
+            self.ignore(label);
             None
         })
     }
@@ -2259,7 +2299,7 @@ impl FilterReader<'_> {
             None => false,
             Some("1") => true,
             Some(_) => {
-                self.ignored.push(label);
+                self.ignore(label);
                 false
             }
         }
@@ -2272,13 +2312,14 @@ impl FilterReader<'_> {
                 Some(c) if !categories.contains(&c) => categories.push(c),
                 Some(_) => {}
                 None if v.trim().is_empty() => {}
-                None => self.ignored.push("Category"),
+                None => self.ignore("Category"),
             }
         }
         categories.sort();
-        // 0¢, 100¢ and $0 minimums let everything through: no filter.
-        let yes_min = self.value("yes_min", whole_cents, "Yes min").filter(|c| *c > Decimal::ZERO);
-        let yes_max = self.value("yes_max", whole_cents, "Yes max").filter(|c| *c < dec!(100));
+        // A 0¢ minimum, a 100¢ maximum and $0 minimums let everything
+        // through: no filter.
+        let yes_min = self.value("yes_min", yes_min_cents, "Yes min").filter(|c| *c > Decimal::ZERO);
+        let yes_max = self.value("yes_max", yes_max_cents, "Yes max").filter(|c| *c < dec!(100));
         let yes_cents = self.band(yes_min, yes_max, "Yes price (min above max)");
         let min_volume_24hr = self.value("vol_min", filter_usd, "24h volume").filter(|v| *v > Decimal::ZERO);
         let liq_min = self.value("liq_min", filter_usd, "Liquidity min").filter(|v| *v > Decimal::ZERO);
@@ -2289,7 +2330,7 @@ impl FilterReader<'_> {
         let min_time_left = first_value(self.pairs, "left").and_then(|v| {
             let t = MinTimeLeft::ALL.into_iter().find(|t| time_left_param(*t) == v);
             if t.is_none() {
-                self.ignored.push("Ends");
+                self.ignore("Ends");
             }
             t
         });
@@ -2366,14 +2407,17 @@ impl BrowseParams {
         let mut reader = FilterReader { pairs, ignored: Vec::new() };
         let filters = reader.filters();
         let text = |key| first_value(pairs, key).map(str::to_string);
+        let cursor = text("cursor");
+        // Only a Load more has rows before it: a first page counts from zero.
+        let so_far = if input::cursor(cursor.as_deref()).is_some() { Tally::read(pairs) } else { Tally::default() };
         Self {
             q: text("q").unwrap_or_default(),
             sort: text("sort"),
             dir: text("dir"),
-            cursor: text("cursor"),
+            cursor,
             filters,
             ignored: reader.ignored,
-            so_far: Tally::read(pairs),
+            so_far,
         }
     }
 
@@ -2633,8 +2677,10 @@ struct BrowseResultsTemplate {
     liquidity_unapplied: Option<String>,
     /// The Liquidity column is blank because Gamma failed.
     liquidity_missing: Option<String>,
-    /// What to say instead of rows on a first page with none.
+    /// What to say while no rows have come, across every Load more so far.
     empty: Option<String>,
+    /// The same view with $0 pools shown, when hiding them left it short.
+    show_zero_href: Option<String>,
     chips: Vec<Chip>,
     clear_href: Option<String>,
     /// Filter values dropped, by name.
@@ -2696,6 +2742,7 @@ fn results_template(
         liquidity_unapplied: None,
         liquidity_missing: None,
         empty: None,
+        show_zero_href: None,
         chips: params
             .filters
             .chips()
@@ -2744,9 +2791,16 @@ fn results_template(
         }
         _ => None,
     };
-    let empty = (scan.rows.is_empty() && !template.append).then(|| match scan.checked {
+    let empty = (tally.shown == 0).then(|| match tally.checked {
         0 => "No reward-eligible markets matched.".to_string(),
         checked => format!("None of the {} markets checked match the filters.", n(checked)),
+    });
+    // Under some sorts $0 pools come first, so hiding them can leave a scan
+    // short: offer the same view with them.
+    let rows = &params.filters.rows;
+    let show_zero_href = (rows.zero_rewards == ZeroRewards::Hide && scan.end != ScanEnd::Filled).then(|| {
+        let with_zero = RowFilters { zero_rewards: ZeroRewards::Show, ..rows.clone() };
+        params.page_url(&BrowseFilters { rows: with_zero, ..params.filters.clone() })
     });
     BrowseResultsTemplate {
         rows: scan
@@ -2760,6 +2814,7 @@ fn results_template(
         liquidity_unapplied,
         liquidity_missing,
         empty,
+        show_zero_href,
         ..template
     }
 }
@@ -5740,7 +5795,7 @@ mod tests {
         use axum::response::Html;
         use rust_decimal_macros::dec;
 
-        use super::super::{browse_key, browse_results_from, cached_page, BrowseParams, Tally, BROWSE};
+        use super::super::{browse_key, browse_results_from, cached_page, url_component, BrowseParams, Tally, BROWSE};
         use crate::rewards::market_liquidity::Liquidity;
         use crate::rewards::markets_browse::{
             BrowseQuery, Category, Farmed, MinTimeLeft, RewardsMultiMarket, RewardsMultiResponse, ZeroRewards,
@@ -5973,12 +6028,12 @@ mod tests {
 
         #[tokio::test]
         async fn a_scan_that_hits_the_cap_says_so_and_offers_load_more() {
-            let none = |n| rows(n, "0");
+            let none = |from: usize, n: usize| (from..from + n).map(|i| row(i, "0")).collect::<Vec<_>>();
             let listing = Listing::new([
-                ("", page(none(30), "c1")),
-                ("c1", page(none(500), "c2")),
-                ("c2", page(none(500), "c3")),
-                ("c3", page(none(470), "c4")),
+                ("", page(none(0, 30), "c1")),
+                ("c1", page(none(30, 500), "c2")),
+                ("c2", page(none(530, 500), "c3")),
+                ("c3", page(none(1030, 470), "c4")),
             ]);
             let html = html("sort=spread&reward_min=5", &listing, no_gamma).await;
             assert!(html.contains("Checked 1,500 markets, found 0. Load more to keep looking."), "{html}");
@@ -6083,6 +6138,129 @@ mod tests {
             let listing = Listing::new([("", page(rows(30, "10"), "LTE="))]);
             let html = html("sort=spread&yes_min=abc&tag=culture", &listing, no_gamma).await;
             assert!(html.contains("Ignored: Category, Yes min"), "{html}");
+        }
+
+        /// Polymarket ignores `max_price=0`, and a 100¢ minimum is no better:
+        /// such a bound is dropped and named, never shown as a chip it doesn't
+        /// apply.
+        #[tokio::test]
+        async fn a_price_bound_polymarket_would_ignore_is_dropped_and_named() {
+            for (query, ignored) in
+                [("yes_max=0", "Yes max"), ("yes_min=100", "Yes min"), ("yes_min=0&yes_max=0", "Yes max")]
+            {
+                let p = params(query);
+                assert_eq!(p.ignored, [ignored], "{query}");
+                assert_eq!(p.filters.yes_cents, None, "{query}");
+                let sent = p.listing_query().pairs();
+                assert!(!sent.iter().any(|(k, _)| matches!(*k, "min_price" | "max_price")), "{query}: {sent:?}");
+            }
+            let listing = Listing::new([("", page(rows(30, "10"), "LTE="))]);
+            let html = html("sort=spread&yes_max=0", &listing, no_gamma).await;
+            assert!(!html.contains("Yes ≤ 0¢"), "{html}");
+            assert!(html.contains("Ignored: Yes max"), "{html}");
+            // The tightest bounds that mean something still go through.
+            assert_eq!(params("yes_max=1").listing_query().max_price, Some(dec!(0.01)));
+            assert_eq!(params("yes_min=99").listing_query().min_price, Some(dec!(0.99)));
+        }
+
+        /// Only a Load more carries counts: a first page starts from zero,
+        /// whatever its URL says.
+        #[tokio::test]
+        async fn a_first_page_starts_its_counts_at_zero() {
+            let listing = Listing::new([("", page(rows(30, "10"), "c2"))]);
+            let html = html("sort=spread&shown=100&checked=100", &listing, no_gamma).await;
+            assert!(html.contains("30 shown · 30 checked · 0 hidden by filters"), "{html}");
+            assert!(more_url(&html).ends_with("&cursor=c2&shown=30&checked=30"), "{html}");
+            assert_eq!(params("shown=10&checked=12&nodata=1").so_far, Tally::default());
+            assert_eq!(
+                params("cursor=c2&shown=10&checked=12&nodata=1").so_far,
+                Tally { shown: 10, checked: 12, no_data: 1 }
+            );
+        }
+
+        #[test]
+        fn dollar_amounts_take_thousands_separators_only_where_they_belong() {
+            for (typed, value) in [
+                ("1,500", dec!(1500)),
+                ("1,500,000", dec!(1500000)),
+                ("1500.5", dec!(1500.5)),
+                ("$12,345.67", dec!(12345.67)),
+                ("999", dec!(999)),
+            ] {
+                let p = params(&format!("reward_min={}", url_component(typed)));
+                assert!(p.ignored.is_empty(), "{typed}: {:?}", p.ignored);
+                assert_eq!(p.filters.rows.min_daily_reward, Some(value), "{typed}");
+            }
+            for typed in ["1,5", "1,50", "15,00", ",500", "1,500,00", "1.500,5", "1,,500", "1,500,"] {
+                let p = params(&format!("reward_min={}", url_component(typed)));
+                assert_eq!(p.ignored, ["Daily reward"], "{typed}");
+                assert_eq!(p.filters.rows.min_daily_reward, None, "{typed}");
+            }
+        }
+
+        /// Dollar bounds are whole cents, so a chip shows the very bound the
+        /// rows are checked against.
+        #[tokio::test]
+        async fn a_dollar_bound_is_whole_cents_and_its_chip_is_exact() {
+            assert_eq!(params("reward_min=5.004").ignored, ["Daily reward"]);
+            assert_eq!(params("liq_min=10000.001").ignored, ["Liquidity min"]);
+            assert_eq!(params("vol_min=0.001").ignored, ["24h volume"]);
+            assert_eq!(params("reward_min=5.010").filters.rows.min_daily_reward, Some(dec!(5.01)));
+            let listing = Listing::new([("", page(vec![row(0, "5"), row(1, "5.01")], "LTE="))]);
+            let html = html("sort=spread&reward_min=5.01", &listing, no_gamma).await;
+            assert!(html.contains("≥ $5.01/day"), "{html}");
+            assert!(!html.contains("Filter fixture 0?") && html.contains("Filter fixture 1?"), "{html}");
+        }
+
+        /// The "none match" message sits in the footer a Load more replaces:
+        /// it stays, with the counts so far, while no rows have come, and goes
+        /// once they do.
+        #[tokio::test]
+        async fn the_none_match_message_lives_in_the_footer_until_rows_come() {
+            let footer = |html: &str| {
+                let (rows, footer) = html.split_once(r#"<tr id="browse-more">"#).expect("footer row");
+                assert!(!rows.contains("match the filters"), "only the footer says so: {html}");
+                footer.to_string()
+            };
+            let first = Listing::new([("", page(rows(30, "0"), "c1"))]);
+            let html = html("sort=spread&reward_min=5", &first, no_gamma).await;
+            let foot = footer(&html);
+            assert!(foot.contains("None of the 30 markets checked match the filters."), "{html}");
+            assert!(foot.contains(">Clear filters</a>"), "{html}");
+
+            let still_none = Listing::new([("c1", page(rows(30, "0"), "c2"))]);
+            let html = self::html("sort=spread&reward_min=5&cursor=c1&shown=0&checked=30", &still_none, no_gamma).await;
+            assert!(footer(&html).contains("None of the 60 markets checked match the filters."), "{html}");
+
+            let found = Listing::new([("c1", page(vec![row(0, "10")], "LTE="))]);
+            let html = self::html("sort=spread&reward_min=5&cursor=c1&shown=0&checked=30", &found, no_gamma).await;
+            assert!(html.contains("Filter fixture 0?"), "{html}");
+            assert!(!footer(&html).contains("match the filters"), "{html}");
+        }
+
+        /// With $0 pools hidden (the default), a scan that comes up short
+        /// offers to show them: under some sorts they come first.
+        #[tokio::test]
+        async fn a_short_scan_with_zero_reward_markets_hidden_offers_to_show_them() {
+            let show =
+                format!("{}>Show markets paying $0</a>", href("/markets/browse?sort=spread&dir=ASC&show_zero=1"));
+            let few = Listing::new([("", page(vec![row(0, "10"), row(1, "0")], "LTE="))]);
+            let html = html("sort=spread&dir=ASC", &few, no_gamma).await;
+            assert!(html.contains(&show), "{html}");
+            let none = Listing::new([("", page(rows(30, "0"), "c1"))]);
+            let html = self::html("sort=spread&dir=ASC", &none, no_gamma).await;
+            assert!(html.contains(&show), "{html}");
+            // Not when they are shown already, nor when a page's worth matched.
+            let shown = self::html("sort=spread&dir=ASC&show_zero=1", &few, no_gamma).await;
+            assert!(!shown.contains("Show markets paying $0"), "{shown}");
+            let full = Listing::new([("", page(rows(30, "10"), "c2"))]);
+            let filled = self::html("sort=spread&dir=ASC", &full, no_gamma).await;
+            assert!(!filled.contains("Show markets paying $0"), "{filled}");
+        }
+
+        #[test]
+        fn bad_categories_are_named_once() {
+            assert_eq!(params("tag=a&tag=b&tag=c&yes_min=x").ignored, ["Category", "Yes min"]);
         }
 
         /// The listing is cached by what Polymarket gets, not by the filters

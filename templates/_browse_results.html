@@ -42,14 +42,13 @@
       <td class="right"><a class="btn sm" href="/markets/view?slug={{ row.market_slug }}" target="_blank" rel="noopener">Open<svg class="i sm"><use href="#i-chev"/></svg></a></td>
     </tr>
     {% endfor %}
-    {% if let Some(msg) = empty %}
-    <tr><td colspan="9"><div class="empty"><div>{{ msg }}</div>{% if let Some(href) = clear_href %}<div class="actions"><a class="btn sm" href="{{ href }}">Clear filters</a></div>{% endif %}</div></td></tr>
-    {% endif %}
     {% if append || error.is_none() %}
     <tr id="browse-more"><td colspan="9">
+      {% if let Some(msg) = empty %}<div class="empty"><div>{{ msg }}</div>{% if let Some(href) = clear_href %}<div class="actions"><a class="btn sm" href="{{ href }}">Clear filters</a></div>{% endif %}</div>{% endif %}
       <div class="browse-foot">
         {% if let Some(e) = error %}<span class="neg" role="alert">{{ e }}</span>{% else %}<span class="browse-tally" role="status">{{ tally }}</span>{% endif %}
         {% if let Some(n) = note %}<span class="browse-note-text">{{ n }}</span>{% endif %}
+        {% if let Some(href) = show_zero_href %}<a class="btn sm ghost" href="{{ href }}">Show markets paying $0</a>{% endif %}
         {% if let Some(n) = liquidity_missing %}<span class="help warn">{{ n }}</span>{% endif %}
         {% if let Some(m) = more %}<button class="btn sm" hx-get="/markets/browse/results?{% for (k, v) in pairs %}{% if !loop.first %}&{% endif %}{{ k }}={{ v|urlencode }}{% endfor %}&cursor={{ m.cursor|urlencode }}&shown={{ m.tally.shown }}&checked={{ m.tally.checked }}{% if m.tally.no_data > 0 %}&nodata={{ m.tally.no_data }}{% endif %}"
               hx-target="#browse-more" hx-swap="outerHTML" hx-sync="#browse-results:drop" hx-indicator="#browse-results">{{ m.label }}</button>{% endif %}

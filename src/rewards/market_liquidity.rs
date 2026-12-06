@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::LazyLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eyre::Result;
 use futures_util::stream::{self, StreamExt};
@@ -29,26 +29,44 @@ pub enum Liquidity {
     Unknown,
 }
 
+/// A cached answer and when Gamma gave it.
+#[derive(Clone, Copy, Debug)]
+struct Answer {
+    liquidity: Liquidity,
+    fetched: Instant,
+}
+
+impl Answer {
+    fn now(liquidity: Liquidity) -> Self {
+        Self { liquidity, fetched: Instant::now() }
+    }
+}
+
 /// Condition ids per Gamma call.
 pub const BATCH: usize = 100;
 /// Gamma calls one lookup has in flight at once.
 const IN_FLIGHT: usize = 4;
 const TTL: Duration = Duration::from_secs(180);
+/// How old a cached answer may be and still stand in for a failed Gamma call:
+/// a few TTLs, like the cache's own limit on what is worth showing. Past
+/// that, the lookup fails rather than filter on old figures.
+const STALE_LIMIT: Duration = TTL.saturating_mul(4);
 /// Room for every reward market (about 11,000) with some to spare.
 const CAPACITY: usize = 16_384;
 
-static CACHE: LazyLock<TtlCache<Liquidity>> = LazyLock::new(|| TtlCache::with_capacity(TTL, CAPACITY));
+static CACHE: LazyLock<TtlCache<Answer>> = LazyLock::new(|| TtlCache::with_capacity(TTL, CAPACITY));
 
 /// Liquidity of each market in `condition_ids`, keyed by the id in lowercase.
 /// Fresh cached answers are used as they are; the rest go to Gamma. Text that
 /// isn't a condition id is `Unknown` without asking. A failed Gamma call falls
-/// back to stale cached answers for its markets; without one, it's an error.
+/// back to stale cached answers up to [`STALE_LIMIT`] old for its markets;
+/// without one, it's an error.
 pub async fn lookup(condition_ids: &[String]) -> Result<HashMap<String, Liquidity>> {
     lookup_in(&CACHE, condition_ids, fetch_batch).await
 }
 
 async fn lookup_in<F, Fut>(
-    cache: &TtlCache<Liquidity>,
+    cache: &TtlCache<Answer>,
     condition_ids: &[String],
     fetch: F,
 ) -> Result<HashMap<String, Liquidity>>
@@ -67,14 +85,14 @@ where
         }
         match (cache.peek(&key), key.parse::<B256>()) {
             (Some((v, true)), _) => {
-                found.insert(key, v);
+                found.insert(key, v.liquidity);
             }
             (_, Err(_)) => {
                 found.insert(key, Liquidity::Unknown);
             }
             (cached, Ok(id)) => {
-                if let Some((v, _)) = cached {
-                    stale.insert(key.clone(), v);
+                if let Some((v, _)) = cached.filter(|(v, _)| v.fetched.elapsed() < STALE_LIMIT) {
+                    stale.insert(key.clone(), v.liquidity);
                 }
                 misses.push((id, key));
             }
@@ -97,7 +115,7 @@ where
                     markets.into_iter().filter_map(|(id, liq)| liq.map(|l| (id, l))).collect();
                 for (id, key) in batch {
                     let v = by_id.get(&id).map_or(Liquidity::Unknown, |l| Liquidity::Known(*l));
-                    cache.put(&key, v);
+                    cache.put(&key, Answer::now(v));
                     found.insert(key, v);
                 }
             }
@@ -142,7 +160,7 @@ mod tests {
         format!("0x{n:064X}")
     }
 
-    fn cache() -> TtlCache<Liquidity> {
+    fn cache() -> TtlCache<Answer> {
         TtlCache::new(TTL)
     }
 
@@ -221,11 +239,29 @@ mod tests {
 
         // Stale answers for both: they stand in for the failed call.
         let cache = TtlCache::new(Duration::from_millis(5));
-        cache.put(&a.to_lowercase(), Liquidity::Known(dec!(7)));
-        cache.put(&b.to_lowercase(), Liquidity::Unknown);
+        cache.put(&a.to_lowercase(), Answer::now(Liquidity::Known(dec!(7))));
+        cache.put(&b.to_lowercase(), Answer::now(Liquidity::Unknown));
         std::thread::sleep(Duration::from_millis(20));
         let found = lookup_in(&cache, &[a.clone(), b.clone()], down).await.unwrap();
         assert_eq!(found[&a.to_lowercase()], Liquidity::Known(dec!(7)));
         assert_eq!(found[&b.to_lowercase()], Liquidity::Unknown);
+    }
+
+    /// A stale answer stands in for a failed call only while it is a few
+    /// TTLs old: past that, the lookup fails, so the page says the liquidity
+    /// filter was not applied instead of filtering on old figures.
+    #[tokio::test]
+    async fn a_stale_answer_too_old_to_trust_does_not_stand_in_for_a_failed_call() {
+        let (young, old) = (cid(1), cid(2));
+        let down = |_: Vec<B256>| async { Err::<Vec<(B256, Option<Decimal>)>, _>(eyre::eyre!("gamma down")) };
+        let cache = TtlCache::new(Duration::from_millis(5));
+        cache.put(&young.to_lowercase(), Answer::now(Liquidity::Known(dec!(7))));
+        let long_ago = Instant::now().checked_sub(TTL * 4 + Duration::from_secs(1)).unwrap();
+        cache.put(&old.to_lowercase(), Answer { liquidity: Liquidity::Known(dec!(50000)), fetched: long_ago });
+        std::thread::sleep(Duration::from_millis(20));
+        let err = lookup_in(&cache, &[young.clone(), old.clone()], down).await.unwrap_err();
+        assert!(err.to_string().contains("gamma down"), "{err}");
+        let found = lookup_in(&cache, std::slice::from_ref(&young), down).await.unwrap();
+        assert_eq!(found[&young.to_lowercase()], Liquidity::Known(dec!(7)), "a young stale answer still stands in");
     }
 }
