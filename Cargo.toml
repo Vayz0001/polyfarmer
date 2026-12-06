@@ -13,7 +13,7 @@ repository = "https://github.com/Vayz0001/polyfarmer"
 # used to resolve a pasted Polymarket URL without hand-rolled JSON parsing.
 # alloy is PINNED to the major this SDK uses (one shared copy) — do NOT bump it
 # apart from the SDK. The SDK brings its own reqwest 0.13; ours below is separate.
-polymarket_client_sdk_v2 = { version = "0.7.0", features = ["clob", "gamma"] }
+polymarket_client_sdk_v2 = { version = "0.9.1", features = ["clob", "gamma"] }
 
 # ── Async runtime + networking ────────────────────────────────────────────────
 tokio = { version = "1", features = ["full"] }
