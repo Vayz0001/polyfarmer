@@ -5,7 +5,7 @@
 //! lock (rollback on save failure).
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock};
@@ -38,11 +38,18 @@ use crate::engine::ws_manager::AppState;
 use crate::engine::{pairing, zone_data};
 use crate::notify::{MarketToggles, Notifications, NotifySettings};
 use crate::rewards::gamma_resolve::{self, MarketRef};
+use crate::rewards::market_liquidity::{self, Liquidity};
+#[cfg(test)]
+use crate::rewards::markets_browse::parse_end_date;
+use crate::rewards::markets_browse::{
+    Band, BrowseQuery, Category, Farmed, LiquidityFilter, MinTimeLeft, RowFilters, Scan, ScanEnd, ScanError,
+    ScanRequest, ZeroRewards,
+};
 use crate::rewards::{market_data, market_flow, markets_browse};
 use crate::types::{AlertKind, EnginePhase, MarketConfig, OrderStatus, WsCommand};
 
 use super::auth::{csrf_token, verify_csrf};
-use super::dashboard::{cents, render_markets_table, render_markets_table_partly, until, with_notice_toast};
+use super::dashboard::{cents, render_markets_table, render_markets_table_partly, until, usd_exact, with_notice_toast};
 use super::input;
 use super::rewards;
 use super::setup_paste;
@@ -52,18 +59,19 @@ use super::state::{EngineHandle, WebState};
 /// Hard upper bound on any handler-initiated network call — a request
 /// handler must not hang on a flaky upstream.
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(8);
-/// Polymarket's pagination sentinel (base64 of "-1").
-const TERMINAL_CURSOR: &str = "LTE=";
 /// Book levels per side on the ladder (the ladder area scrolls).
 const LADDER_LEVELS: usize = 50;
 /// Live-book pushes are coalesced to at most one per this interval.
 const BOOK_PUSH_MIN_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Browse results (query → response). Polymarket's endpoint takes ~5–10s, so
-/// results are served stale-while-revalidate: instant after the first load.
+/// Find Markets' listing pages, keyed by the exact query Polymarket gets (so a
+/// filter checked on the rows reuses the pages another one read). A cold page
+/// takes Polymarket 1–3 s, so pages are served stale-while-revalidate: instant
+/// after the first load. A 500-row page is about 0.5 MB parsed.
 static BROWSE: LazyLock<Arc<TtlCache<Arc<markets_browse::RewardsMultiResponse>>>> =
     LazyLock::new(|| Arc::new(TtlCache::with_capacity(Duration::from_secs(60), 64)));
-const BROWSE_PAGE_SIZE: u32 = 30;
+/// Time limit on one Find Markets request, every page and Gamma call in it.
+const BROWSE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Schemes a pasted market URL may have. Anything else (file:, javascript:,
 /// data:, …) can't be a Polymarket link, so it is rejected up front. The URL
@@ -213,14 +221,17 @@ fn dashboard_view_slug(text: &str) -> Option<Result<String, String>> {
 /// `/markets/browse` searching for `words` (cut like the browse page cuts them),
 /// percent-encoded so the words stay one query value.
 fn browse_search_path(words: &str) -> String {
-    let q: String = input::search_text(words)
-        .bytes()
+    format!("/markets/browse?q={}", url_component(&input::search_text(words)))
+}
+
+/// `s` percent-encoded as one URL query value: only unreserved characters stay.
+fn url_component(s: &str) -> String {
+    s.bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => char::from(b).to_string(),
             _ => format!("%{b:02X}"),
         })
-        .collect();
-    format!("/markets/browse?q={q}")
+        .collect()
 }
 
 /// Splits a leading URI scheme off `input` per RFC 3986
@@ -243,22 +254,47 @@ fn split_scheme(input: &str) -> Option<(String, &str)> {
     Some((head.to_ascii_lowercase(), &input[idx + 1..]))
 }
 
+/// Cache key of a search's first listing page without listing filters, as
+/// a request reads it (tests seed the cache with it).
+#[cfg(test)]
 fn browse_key(q: &str, sort: &str, dir: &str, cursor: &str) -> String {
-    format!("{q}|{sort}|{dir}|{cursor}")
+    BrowseQuery {
+        q: Some(q.to_string()).filter(|q| !q.is_empty()),
+        order_by: Some(sort.to_string()),
+        position: Some(dir.to_string()),
+        page_size: Some(markets_browse::FIRST_PAGE),
+        next_cursor: Some(cursor.to_string()).filter(|c| !c.is_empty()),
+        ..Default::default()
+    }
+    .cache_key()
 }
 
-/// Warm the default browse view (top daily pools) in the background so the
-/// first visit to "Find markets" doesn't wait on Polymarket.
+/// One listing page through [`BROWSE`]: a cached page (even a stale one) at
+/// once, refreshed behind the scenes; otherwise fetched and cached.
+async fn cached_page(query: BrowseQuery) -> eyre::Result<Arc<markets_browse::RewardsMultiResponse>> {
+    let key = query.cache_key();
+    if let Some((page, _)) = BROWSE.peek(&key) {
+        BROWSE.get_swr(&key, move || async move { markets_browse::browse(&query).await.map(Arc::new) });
+        return Ok(page);
+    }
+    BROWSE.get_or_fetch(&key, || async { markets_browse::browse(&query).await.map(Arc::new) }).await
+}
+
+/// Warm the default browse view (top daily pools, $0 pools hidden) and its
+/// liquidity in the background, so the first visit to "Find markets" doesn't
+/// wait on Polymarket.
 pub fn prewarm_browse() {
     tokio::spawn(async {
-        let query = markets_browse::BrowseQuery {
-            order_by: Some("rate_per_day".into()),
-            position: Some("DESC".into()),
-            page_size: Some(BROWSE_PAGE_SIZE),
-            ..Default::default()
-        };
-        if let Ok(resp) = markets_browse::browse(&query).await {
-            BROWSE.put(&browse_key("", "rate_per_day", "DESC", ""), Arc::new(resp));
+        let query =
+            BrowseQuery { page_size: Some(markets_browse::FIRST_PAGE), ..BrowseParams::default().listing_query() };
+        match cached_page(query).await {
+            Ok(page) => {
+                let ids: Vec<String> = page.data.iter().map(|m| m.condition_id.clone()).collect();
+                if let Err(e) = market_liquidity::lookup(&ids).await {
+                    tracing::debug!("Find Markets prewarm: liquidity not loaded: {e}");
+                }
+            }
+            Err(e) => tracing::debug!("Find Markets prewarm: markets not loaded: {e}"),
         }
     });
 }
@@ -2018,20 +2054,329 @@ fn rand_alpha(n: usize) -> String {
 
 // ── Browse reward-eligible markets ──────────────────────────────────────────
 
-#[derive(Deserialize, Default, Clone)]
-pub struct BrowseParams {
-    #[serde(default)]
-    pub q: String,
-    pub sort: Option<String>,
-    pub dir: Option<String>,
-    pub cursor: Option<String>,
-}
-
 /// Sort columns the browse form offers. Anything else (the value goes upstream and
 /// into a cache key) falls back to the default.
 const BROWSE_SORTS: [&str; 5] = ["rate_per_day", "competitiveness", "spread", "volume_24hr", "end_date"];
 
+/// Largest dollar amount a filter takes.
+const MAX_FILTER_USD: Decimal = dec!(1_000_000_000);
+/// Largest share count a filter takes.
+const MAX_FILTER_SHARES: Decimal = dec!(10_000_000);
+/// Longest number a filter box takes.
+const MAX_FILTER_NUMBER_LEN: usize = 32;
+/// Largest running count a Load more link may carry.
+const MAX_TALLY: u32 = 10_000_000;
+
+/// Find Markets' filters: the listing's own, which Polymarket applies, and the
+/// ones checked on each row.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct BrowseFilters {
+    /// In `Category::ALL` order, each once.
+    categories: Vec<Category>,
+    /// The first outcome's price, in whole cents.
+    yes_cents: Option<Band>,
+    min_volume_24hr: Option<Decimal>,
+    rows: RowFilters,
+}
+
+impl BrowseFilters {
+    /// The filters as URL query pairs, in a fixed order. A filter at its
+    /// default adds nothing.
+    fn pairs(&self) -> Vec<(&'static str, String)> {
+        let rows = &self.rows;
+        let mut pairs: Vec<(&'static str, String)> =
+            self.categories.iter().map(|c| ("tag", c.slug().to_string())).collect();
+        let values = [
+            ("yes_min", self.yes_cents.and_then(|b| b.min())),
+            ("yes_max", self.yes_cents.and_then(|b| b.max())),
+            ("vol_min", self.min_volume_24hr),
+            ("liq_min", rows.liquidity.and_then(|b| b.min())),
+            ("liq_max", rows.liquidity.and_then(|b| b.max())),
+            ("reward_min", rows.min_daily_reward),
+            ("size_max", rows.max_min_size),
+        ];
+        pairs.extend(values.into_iter().filter_map(|(k, v)| v.map(|v| (k, v.normalize().to_string()))));
+        if let Some(t) = rows.min_time_left {
+            pairs.push(("left", time_left_param(t).to_string()));
+        }
+        if rows.farmed == Farmed::Hide {
+            pairs.push(("hide_farmed", "1".to_string()));
+        }
+        if rows.zero_rewards == ZeroRewards::Show {
+            pairs.push(("show_zero", "1".to_string()));
+        }
+        pairs
+    }
+
+    /// Filters set, not counting the $0 pools hidden by default.
+    fn count(&self) -> usize {
+        let rows = &self.rows;
+        [
+            !self.categories.is_empty(),
+            self.yes_cents.is_some(),
+            self.min_volume_24hr.is_some(),
+            rows.liquidity.is_some(),
+            rows.min_daily_reward.is_some(),
+            rows.max_min_size.is_some(),
+            rows.min_time_left.is_some(),
+            rows.farmed == Farmed::Hide,
+        ]
+        .into_iter()
+        .filter(|on| *on)
+        .count()
+    }
+
+    /// One removable chip per filter in force: its label, and the filters
+    /// without it.
+    fn chips(&self) -> Vec<(String, BrowseFilters)> {
+        let without = |edit: &dyn Fn(&mut BrowseFilters)| {
+            let mut f = self.clone();
+            edit(&mut f);
+            f
+        };
+        let mut chips: Vec<(String, BrowseFilters)> = self
+            .categories
+            .iter()
+            .map(|c| (c.label().to_string(), without(&|f| f.categories.retain(|o| o != c))))
+            .collect();
+        if let Some(b) = self.yes_cents {
+            chips.push((format!("Yes {}", band_label(b, cents_label)), without(&|f| f.yes_cents = None)));
+        }
+        if let Some(v) = self.min_volume_24hr {
+            chips.push((format!("24h volume ≥ {}", usd_exact(v)), without(&|f| f.min_volume_24hr = None)));
+        }
+        let rows = &self.rows;
+        if let Some(b) = rows.liquidity {
+            chips.push((format!("Liquidity {}", band_label(b, usd_exact)), without(&|f| f.rows.liquidity = None)));
+        }
+        if let Some(v) = rows.min_daily_reward {
+            chips.push((format!("≥ {}/day", usd_exact(v)), without(&|f| f.rows.min_daily_reward = None)));
+        }
+        if let Some(v) = rows.max_min_size {
+            chips.push((format!("Min size ≤ {} sh", v.normalize()), without(&|f| f.rows.max_min_size = None)));
+        }
+        if let Some(t) = rows.min_time_left {
+            chips.push((time_left_label(t).to_string(), without(&|f| f.rows.min_time_left = None)));
+        }
+        if rows.farmed == Farmed::Hide {
+            chips.push(("Not farming yet".to_string(), without(&|f| f.rows.farmed = Farmed::Show)));
+        }
+        if rows.zero_rewards == ZeroRewards::Hide {
+            chips.push(("$0 rewards hidden".to_string(), without(&|f| f.rows.zero_rewards = ZeroRewards::Show)));
+        }
+        chips
+    }
+}
+
+fn time_left_param(t: MinTimeLeft) -> &'static str {
+    match t {
+        MinTimeLeft::Day => "1d",
+        MinTimeLeft::Week => "7d",
+        MinTimeLeft::Month => "30d",
+    }
+}
+
+fn time_left_label(t: MinTimeLeft) -> &'static str {
+    match t {
+        MinTimeLeft::Day => "≥ 1 day left",
+        MinTimeLeft::Week => "≥ 7 days left",
+        MinTimeLeft::Month => "≥ 30 days left",
+    }
+}
+
+fn band_label(b: Band, show: fn(Decimal) -> String) -> String {
+    match (b.min(), b.max()) {
+        (Some(lo), Some(hi)) => format!("{}–{}", show(lo), show(hi)),
+        (Some(lo), None) => format!("≥ {}", show(lo)),
+        (None, Some(hi)) => format!("≤ {}", show(hi)),
+        (None, None) => String::new(),
+    }
+}
+
+fn cents_label(c: Decimal) -> String {
+    format!("{}¢", c.normalize())
+}
+
+/// A filter box's number: plain decimal text (no exponent), bounded in length.
+fn filter_number(s: &str) -> Option<Decimal> {
+    let plain = s.bytes().all(|b| b.is_ascii_digit() || b == b'.' || b == b'-');
+    if !plain || s.len() > MAX_FILTER_NUMBER_LEN {
+        return None;
+    }
+    s.parse::<Decimal>().ok().map(|v| v.normalize())
+}
+
+/// A whole number of cents, 0 to 100.
+fn whole_cents(s: &str) -> Option<Decimal> {
+    filter_number(s).filter(|c| c.fract().is_zero() && *c >= Decimal::ZERO && *c <= dec!(100))
+}
+
+/// Dollars, 0 up to [`MAX_FILTER_USD`]; a `$` and thousands separators are fine.
+fn filter_usd(s: &str) -> Option<Decimal> {
+    let plain = s.strip_prefix('$').unwrap_or(s).replace(',', "");
+    filter_number(plain.trim()).filter(|v| *v >= Decimal::ZERO && *v <= MAX_FILTER_USD)
+}
+
+/// Shares, 0 up to [`MAX_FILTER_SHARES`].
+fn filter_shares(s: &str) -> Option<Decimal> {
+    filter_number(s).filter(|v| *v >= Decimal::ZERO && *v <= MAX_FILTER_SHARES)
+}
+
+/// The first value of `key` in a query, trimmed; `None` when absent or blank.
+fn first_value<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    pairs.iter().find(|(k, _)| *k == key).map(|(_, v)| v.trim()).filter(|v| !v.is_empty())
+}
+
+/// Reads filter values, noting each one dropped.
+struct FilterReader<'a> {
+    pairs: &'a [(String, String)],
+    ignored: Vec<&'static str>,
+}
+
+impl FilterReader<'_> {
+    /// `key`'s value through `parse`; text it refuses is dropped as `label`.
+    fn value(&mut self, key: &str, parse: fn(&str) -> Option<Decimal>, label: &'static str) -> Option<Decimal> {
+        let raw = first_value(self.pairs, key)?;
+        let v = parse(raw);
+        if v.is_none() {
+            self.ignored.push(label);
+        }
+        v
+    }
+
+    /// A range from two values; one whose minimum is above its maximum is
+    /// dropped as `label`.
+    fn band(&mut self, min: Option<Decimal>, max: Option<Decimal>, label: &'static str) -> Option<Band> {
+        Band::new(min, max).unwrap_or_else(|markets_browse::Inverted| {
+            self.ignored.push(label);
+            None
+        })
+    }
+
+    /// A checkbox: on only as "1".
+    fn checked(&mut self, key: &str, label: &'static str) -> bool {
+        match first_value(self.pairs, key) {
+            None => false,
+            Some("1") => true,
+            Some(_) => {
+                self.ignored.push(label);
+                false
+            }
+        }
+    }
+
+    fn filters(&mut self) -> BrowseFilters {
+        let mut categories = Vec::new();
+        for (_, v) in self.pairs.iter().filter(|(k, _)| k == "tag") {
+            match Category::from_slug(v.trim()) {
+                Some(c) if !categories.contains(&c) => categories.push(c),
+                Some(_) => {}
+                None if v.trim().is_empty() => {}
+                None => self.ignored.push("Category"),
+            }
+        }
+        categories.sort();
+        // 0¢, 100¢ and $0 minimums let everything through: no filter.
+        let yes_min = self.value("yes_min", whole_cents, "Yes min").filter(|c| *c > Decimal::ZERO);
+        let yes_max = self.value("yes_max", whole_cents, "Yes max").filter(|c| *c < dec!(100));
+        let yes_cents = self.band(yes_min, yes_max, "Yes price (min above max)");
+        let min_volume_24hr = self.value("vol_min", filter_usd, "24h volume").filter(|v| *v > Decimal::ZERO);
+        let liq_min = self.value("liq_min", filter_usd, "Liquidity min").filter(|v| *v > Decimal::ZERO);
+        let liq_max = self.value("liq_max", filter_usd, "Liquidity max");
+        let liquidity = self.band(liq_min, liq_max, "Liquidity (min above max)");
+        let min_daily_reward = self.value("reward_min", filter_usd, "Daily reward").filter(|v| *v > Decimal::ZERO);
+        let max_min_size = self.value("size_max", filter_shares, "Min size");
+        let min_time_left = first_value(self.pairs, "left").and_then(|v| {
+            let t = MinTimeLeft::ALL.into_iter().find(|t| time_left_param(*t) == v);
+            if t.is_none() {
+                self.ignored.push("Ends");
+            }
+            t
+        });
+        let farmed = if self.checked("hide_farmed", "Hide farmed") { Farmed::Hide } else { Farmed::Show };
+        let zero_rewards = if self.checked("show_zero", "Show $0") { ZeroRewards::Show } else { ZeroRewards::Hide };
+        BrowseFilters {
+            categories,
+            yes_cents,
+            min_volume_24hr,
+            rows: RowFilters { min_daily_reward, max_min_size, min_time_left, farmed, zero_rewards, liquidity },
+        }
+    }
+}
+
+/// Running counts of a page's rows across Load more.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Tally {
+    shown: u32,
+    checked: u32,
+    no_data: u32,
+}
+
+impl Tally {
+    /// The counts a Load more link carries; none at all for counts that can't be.
+    fn read(pairs: &[(String, String)]) -> Self {
+        let count =
+            |key| first_value(pairs, key).map_or(Some(0), |v| v.parse::<u32>().ok().filter(|n| *n <= MAX_TALLY));
+        match (count("shown"), count("checked"), count("nodata")) {
+            (Some(shown), Some(checked), Some(no_data)) if shown.saturating_add(no_data) <= checked => {
+                Self { shown, checked, no_data }
+            }
+            _ => Self::default(),
+        }
+    }
+
+    fn plus(self, scan: &Scan) -> Self {
+        Self {
+            shown: self.shown.saturating_add(scan.shown),
+            checked: self.checked.saturating_add(scan.checked),
+            no_data: self.no_data.saturating_add(scan.no_liquidity_data),
+        }
+    }
+
+    /// "30 shown · 34 checked · 4 hidden by filters".
+    fn line(self) -> String {
+        let n = |v: u32| super::rewards::thousands(u64::from(v));
+        let hidden = self.checked.saturating_sub(self.shown).saturating_sub(self.no_data);
+        let mut line =
+            format!("{} shown · {} checked · {} hidden by filters", n(self.shown), n(self.checked), n(hidden));
+        if self.no_data > 0 {
+            line.push_str(&format!(" · {} without liquidity data", n(self.no_data)));
+        }
+        line
+    }
+}
+
+/// What the page shows: search, sort and filters, read from the URL. A filter
+/// value that doesn't parse, is out of range or contradicts its other end is
+/// dropped, so it never goes upstream, and named in `ignored`.
+#[derive(Clone, Default)]
+pub struct BrowseParams {
+    q: String,
+    sort: Option<String>,
+    dir: Option<String>,
+    cursor: Option<String>,
+    filters: BrowseFilters,
+    ignored: Vec<&'static str>,
+    /// Rows already on the page, for a Load more request.
+    so_far: Tally,
+}
+
 impl BrowseParams {
+    fn read(pairs: &[(String, String)]) -> Self {
+        let mut reader = FilterReader { pairs, ignored: Vec::new() };
+        let filters = reader.filters();
+        let text = |key| first_value(pairs, key).map(str::to_string);
+        Self {
+            q: text("q").unwrap_or_default(),
+            sort: text("sort"),
+            dir: text("dir"),
+            cursor: text("cursor"),
+            filters,
+            ignored: reader.ignored,
+            so_far: Tally::read(pairs),
+        }
+    }
+
     fn sort_or_default(&self) -> String {
         match self.sort.as_deref() {
             Some(s) if BROWSE_SORTS.contains(&s) => s.to_string(),
@@ -2052,6 +2397,149 @@ impl BrowseParams {
     fn cursor(&self) -> Option<String> {
         input::cursor(self.cursor.as_deref())
     }
+
+    /// Search, sort and filters as URL query pairs: every results request and
+    /// Load more link carries them all.
+    fn pairs(&self) -> Vec<(&'static str, String)> {
+        let mut pairs = vec![("q", self.q()), ("sort", self.sort_or_default()), ("dir", self.dir_or_default())];
+        pairs.extend(self.filters.pairs());
+        pairs
+    }
+
+    /// This page with `filters` instead, search and sort kept.
+    fn page_url(&self, filters: &BrowseFilters) -> String {
+        page_url(&self.q(), &self.sort_or_default(), &self.dir_or_default(), filters)
+    }
+
+    /// The listing request from here: search, sort, the filters Polymarket
+    /// applies, and the cursor.
+    fn listing_query(&self) -> BrowseQuery {
+        let f = &self.filters;
+        let price = |cents: Option<Decimal>| cents.map(|c| c / dec!(100));
+        BrowseQuery {
+            q: Some(self.q()).filter(|q| !q.is_empty()),
+            order_by: Some(self.sort_or_default()),
+            position: Some(self.dir_or_default()),
+            page_size: None,
+            next_cursor: self.cursor(),
+            categories: f.categories.clone(),
+            min_price: price(f.yes_cents.and_then(|b| b.min())),
+            max_price: price(f.yes_cents.and_then(|b| b.max())),
+            min_volume_24hr: f.min_volume_24hr,
+        }
+    }
+}
+
+/// `/markets/browse` with this search, sort and filters.
+fn page_url(q: &str, sort: &str, dir: &str, filters: &BrowseFilters) -> String {
+    let mut pairs = Vec::new();
+    if !q.is_empty() {
+        pairs.push(("q", q.to_string()));
+    }
+    pairs.extend([("sort", sort.to_string()), ("dir", dir.to_string())]);
+    pairs.extend(filters.pairs());
+    let query: Vec<String> = pairs.iter().map(|(k, v)| format!("{k}={}", url_component(v))).collect();
+    format!("/markets/browse?{}", query.join("&"))
+}
+
+/// A link with a fixed label.
+struct Link {
+    label: &'static str,
+    title: &'static str,
+    href: String,
+}
+
+/// One-click starting points. Each sets only its own filters, and "My picks"
+/// its sort too; the search stays.
+fn presets(params: &BrowseParams) -> Vec<Link> {
+    let band = |lo: Decimal, hi: Decimal| Band::new(Some(lo), Some(hi)).ok().flatten();
+    let q = params.q();
+    let (sort, dir) = (params.sort_or_default(), params.dir_or_default());
+    let picks = BrowseFilters {
+        yes_cents: band(dec!(30), dec!(75)),
+        rows: RowFilters { liquidity: band(dec!(10000), dec!(100000)), ..RowFilters::default() },
+        ..BrowseFilters::default()
+    };
+    let safe = BrowseFilters {
+        yes_cents: band(dec!(10), dec!(90)),
+        rows: RowFilters { min_time_left: Some(MinTimeLeft::Week), ..RowFilters::default() },
+        ..BrowseFilters::default()
+    };
+    let high_reward = BrowseFilters {
+        rows: RowFilters {
+            min_daily_reward: Some(dec!(100)),
+            min_time_left: Some(MinTimeLeft::Day),
+            ..RowFilters::default()
+        },
+        ..BrowseFilters::default()
+    };
+    vec![
+        Link {
+            label: "My picks",
+            title: "Liquidity $10k–$100k, Yes 30–75¢, highest daily rewards first",
+            href: page_url(&q, "rate_per_day", "DESC", &picks),
+        },
+        Link { label: "Safe", title: "At least 7 days left, Yes 10–90¢", href: page_url(&q, &sort, &dir, &safe) },
+        Link {
+            label: "High reward",
+            title: "At least $100 a day, at least 1 day left",
+            href: page_url(&q, &sort, &dir, &high_reward),
+        },
+    ]
+}
+
+/// "Clear filters": every filter back to its default, search and sort kept.
+fn clear_href(params: &BrowseParams) -> Option<String> {
+    let default = BrowseFilters::default();
+    (params.filters != default).then(|| params.page_url(&default))
+}
+
+struct CategoryBox {
+    slug: &'static str,
+    label: &'static str,
+    checked: bool,
+}
+
+/// The filter panel's fields, as the page applied them: a dropped value shows
+/// as empty.
+struct FilterPanel {
+    categories: Vec<CategoryBox>,
+    yes_min: String,
+    yes_max: String,
+    vol_min: String,
+    liq_min: String,
+    liq_max: String,
+    reward_min: String,
+    size_max: String,
+    /// "Ends" choices: value, label, selected.
+    left_choices: Vec<(&'static str, &'static str, bool)>,
+    hide_farmed: bool,
+    show_zero: bool,
+}
+
+impl FilterPanel {
+    fn new(f: &BrowseFilters) -> Self {
+        let text = |v: Option<Decimal>| v.map(|v| v.normalize().to_string()).unwrap_or_default();
+        Self {
+            categories: Category::ALL
+                .into_iter()
+                .map(|c| CategoryBox { slug: c.slug(), label: c.label(), checked: f.categories.contains(&c) })
+                .collect(),
+            yes_min: text(f.yes_cents.and_then(|b| b.min())),
+            yes_max: text(f.yes_cents.and_then(|b| b.max())),
+            vol_min: text(f.min_volume_24hr),
+            liq_min: text(f.rows.liquidity.and_then(|b| b.min())),
+            liq_max: text(f.rows.liquidity.and_then(|b| b.max())),
+            reward_min: text(f.rows.min_daily_reward),
+            size_max: text(f.rows.max_min_size),
+            left_choices: MinTimeLeft::ALL
+                .into_iter()
+                .map(|t| (time_left_param(t), time_left_label(t), f.rows.min_time_left == Some(t)))
+                .collect(),
+            hide_farmed: f.rows.farmed == Farmed::Hide,
+            show_zero: f.rows.zero_rewards == ZeroRewards::Show,
+        }
+    }
 }
 
 #[derive(Template)]
@@ -2063,10 +2551,18 @@ struct BrowsePageTemplate {
     dir: String,
     /// Why the last pasted setup couldn't open a market.
     paste_error: Option<String>,
+    /// Search, sort and filters, for the first results request.
+    pairs: Vec<(&'static str, String)>,
+    panel: FilterPanel,
+    filter_count: usize,
+    presets: Vec<Link>,
+    clear_href: Option<String>,
+    /// Filters in the page link that were dropped as invalid, by label.
+    ignored: String,
 }
 
-pub async fn browse_page(session: Session, Query(params): Query<BrowseParams>) -> Html<String> {
-    browse_page_with(&session, &params, None).await
+pub async fn browse_page(session: Session, Query(pairs): Query<Vec<(String, String)>>) -> Html<String> {
+    browse_page_with(&session, &BrowseParams::read(&pairs), None).await
 }
 
 async fn browse_page_with(session: &Session, params: &BrowseParams, paste_error: Option<String>) -> Html<String> {
@@ -2076,6 +2572,12 @@ async fn browse_page_with(session: &Session, params: &BrowseParams, paste_error:
         sort: params.sort_or_default(),
         dir: params.dir_or_default(),
         paste_error,
+        pairs: params.pairs(),
+        panel: FilterPanel::new(&params.filters),
+        filter_count: params.filters.count(),
+        presets: presets(params),
+        clear_href: clear_href(params),
+        ignored: params.ignored.join(", "),
     })
 }
 
@@ -2095,86 +2597,178 @@ pub struct BrowseRow {
     /// One-sided earns 0 here (midpoint outside 10–90¢).
     pub needs_two_sided: bool,
     pub farming: bool,
+    /// Gamma's liquidity, "—" when unknown.
+    pub liquidity: String,
+}
+
+/// A request for more rows from `cursor`, carrying the counts so far.
+struct More {
+    label: &'static str,
+    cursor: String,
+    tally: Tally,
+}
+
+struct Chip {
+    label: String,
+    href: String,
 }
 
 #[derive(Template)]
 #[template(path = "_browse_results.html")]
 struct BrowseResultsTemplate {
     rows: Vec<BrowseRow>,
-    has_more: bool,
-    next_cursor: String,
-    q: String,
-    sort: String,
-    dir: String,
-    error: Option<String>,
+    /// Rows for a table already on the page (Load more).
     append: bool,
+    /// Nothing could be read.
+    error: Option<String>,
+    /// Search, sort and filters, for Load more.
+    pairs: Vec<(&'static str, String)>,
+    /// Load more, or Retry after a failed Load more.
+    more: Option<More>,
+    /// "30 shown · 34 checked · …", across every Load more so far.
+    tally: String,
+    /// Why this request stopped where it did, when that is worth saying.
+    note: Option<String>,
+    /// The liquidity filter is set but couldn't be applied.
+    liquidity_unapplied: Option<String>,
+    /// The Liquidity column is blank because Gamma failed.
+    liquidity_missing: Option<String>,
+    /// What to say instead of rows on a first page with none.
+    empty: Option<String>,
+    chips: Vec<Chip>,
+    clear_href: Option<String>,
+    /// Filter values dropped, by name.
+    ignored: String,
+    filter_count: usize,
+    presets: Vec<Link>,
+    /// This view's own URL, for the address bar.
+    page_url: String,
 }
 
-/// htmx target for the browse page's search/sort/pagination.
-pub async fn browse_results(State(state): State<WebState>, Query(params): Query<BrowseParams>) -> Html<String> {
-    let query = markets_browse::BrowseQuery {
-        q: Some(params.q()).filter(|q| !q.is_empty()),
-        order_by: Some(params.sort_or_default()),
-        position: Some(params.dir_or_default()),
-        page_size: Some(BROWSE_PAGE_SIZE),
-        next_cursor: params.cursor(),
-    };
-    let tracked: Vec<String> =
-        state.engine.read().await.configs.iter().map(|c| c.condition_id.to_lowercase()).collect();
-
-    // Polymarket's browse endpoint takes several seconds; cache each query
-    // briefly so paging back / revisiting is instant.
-    let key = browse_key(
-        &params.q(),
-        &params.sort_or_default(),
-        &params.dir_or_default(),
-        params.cursor().as_deref().unwrap_or(""),
-    );
-    let outcome = match BROWSE.peek(&key) {
-        // Cached (fresh or stale): answer now; a stale entry refreshes behind the scenes.
-        Some((resp, _)) => {
-            let q = query.clone();
-            BROWSE.get_swr(&key, move || async move { markets_browse::browse(&q).await.map(Arc::new) });
-            Ok(Ok(resp))
-        }
-        None => {
-            tokio::time::timeout(
-                Duration::from_secs(15),
-                BROWSE.get_or_fetch(&key, || async { markets_browse::browse(&query).await.map(Arc::new) }),
-            )
-            .await
-        }
-    };
-    let (rows, has_more, next_cursor, error) = match outcome {
-        Ok(Ok(resp)) => {
-            let resp = Arc::unwrap_or_clone(resp);
-            let next_cursor = resp.next_cursor.unwrap_or_default();
-            let has_more = !next_cursor.is_empty() && next_cursor != TERMINAL_CURSOR;
-            (resp.data.into_iter().map(|m| to_browse_row(m, &tracked)).collect(), has_more, next_cursor, None)
-        }
-        Ok(Err(e)) => (Vec::new(), false, String::new(), Some(format!("Could not load markets: {e}"))),
-        Err(_) => (Vec::new(), false, String::new(), Some("Request timed out — try again.".to_string())),
-    };
-
-    render(&BrowseResultsTemplate {
-        rows,
-        has_more,
-        next_cursor,
-        q: params.q(),
-        sort: params.sort_or_default(),
-        dir: params.dir_or_default(),
-        error,
-        append: params.cursor().is_some(),
+/// htmx target for the browse page's search/sort/filters/pagination.
+pub async fn browse_results(State(state): State<WebState>, Query(pairs): Query<Vec<(String, String)>>) -> Html<String> {
+    let params = BrowseParams::read(&pairs);
+    let farmed: Vec<String> = state.engine.read().await.configs.iter().map(|c| c.condition_id.to_lowercase()).collect();
+    browse_results_from(&params, &farmed, cached_page, |ids: Vec<String>| async move {
+        market_liquidity::lookup(&ids).await
     })
+    .await
 }
 
-/// The rewards API sends Postgres-style timestamps ("2029-01-01 04:59:00+00");
-/// accept those and RFC 3339.
-fn parse_end_date(s: &str) -> Option<chrono::DateTime<Utc>> {
-    chrono::DateTime::parse_from_rfc3339(s)
-        .or_else(|_| chrono::DateTime::parse_from_str(&format!("{s}00"), "%Y-%m-%d %H:%M:%S%z"))
-        .ok()
-        .map(|d| d.with_timezone(&Utc))
+/// [`browse_results`] with its listing and Gamma lookups passed in.
+async fn browse_results_from<P, PF, L, LF>(
+    params: &BrowseParams,
+    farmed: &[String],
+    fetch_page: P,
+    lookup_liquidity: L,
+) -> Html<String>
+where
+    P: Fn(BrowseQuery) -> PF,
+    PF: Future<Output = eyre::Result<Arc<markets_browse::RewardsMultiResponse>>>,
+    L: Fn(Vec<String>) -> LF,
+    LF: Future<Output = eyre::Result<HashMap<String, Liquidity>>>,
+{
+    let request = ScanRequest {
+        query: params.listing_query(),
+        filters: &params.filters.rows,
+        farmed,
+        now: Utc::now(),
+        deadline: tokio::time::Instant::now() + BROWSE_TIMEOUT,
+    };
+    let outcome = markets_browse::scan(request, fetch_page, lookup_liquidity).await;
+    render(&results_template(params, outcome, farmed))
+}
+
+fn results_template(
+    params: &BrowseParams,
+    outcome: Result<Scan, ScanError>,
+    farmed: &[String],
+) -> BrowseResultsTemplate {
+    let n = |v: u32| super::rewards::thousands(u64::from(v));
+    let template = BrowseResultsTemplate {
+        rows: Vec::new(),
+        append: params.cursor().is_some(),
+        error: None,
+        pairs: params.pairs(),
+        more: None,
+        tally: params.so_far.line(),
+        note: None,
+        liquidity_unapplied: None,
+        liquidity_missing: None,
+        empty: None,
+        chips: params
+            .filters
+            .chips()
+            .into_iter()
+            .map(|(label, without)| Chip { label, href: params.page_url(&without) })
+            .collect(),
+        clear_href: clear_href(params),
+        ignored: params.ignored.join(", "),
+        filter_count: params.filters.count(),
+        presets: presets(params),
+        page_url: params.page_url(&params.filters),
+    };
+    let scan = match outcome {
+        Ok(scan) => scan,
+        Err(e) => {
+            let error = match e {
+                ScanError::Failed(e) => format!("Could not load markets: {e}"),
+                ScanError::TimedOut => "Request timed out — try again.".to_string(),
+            };
+            // A failed Load more keeps the rows above it and retries the same page.
+            let more = params.cursor().map(|cursor| More { label: "Retry", cursor, tally: params.so_far });
+            return BrowseResultsTemplate { error: Some(error), more, ..template };
+        }
+    };
+    let tally = params.so_far.plus(&scan);
+    let note = match &scan.end {
+        ScanEnd::Capped => {
+            Some(format!("Checked {} markets, found {}. Load more to keep looking.", n(scan.checked), n(scan.shown)))
+        }
+        ScanEnd::Interrupted(why) => Some(format!(
+            "Polymarket stopped answering after {} markets were checked ({why}). Load more to try again.",
+            n(scan.checked)
+        )),
+        ScanEnd::Filled | ScanEnd::Exhausted => None,
+    };
+    let liquidity_unapplied = match &scan.liquidity_filter {
+        LiquidityFilter::NotApplied(why) => Some(format!(
+            "Couldn't load liquidity from Polymarket ({why}), so the liquidity filter was not applied: \
+             these rows are not filtered by liquidity."
+        )),
+        LiquidityFilter::Off | LiquidityFilter::Applied => None,
+    };
+    let liquidity_missing = match (&scan.liquidity_error, &liquidity_unapplied) {
+        (Some(why), None) => {
+            Some(format!("Couldn't load liquidity from Polymarket ({why}): the Liquidity column is blank."))
+        }
+        _ => None,
+    };
+    let empty = (scan.rows.is_empty() && !template.append).then(|| match scan.checked {
+        0 => "No reward-eligible markets matched.".to_string(),
+        checked => format!("None of the {} markets checked match the filters.", n(checked)),
+    });
+    BrowseResultsTemplate {
+        rows: scan
+            .rows
+            .into_iter()
+            .map(|r| BrowseRow { liquidity: liquidity_label(r.liquidity), ..to_browse_row(r.market, farmed) })
+            .collect(),
+        more: scan.next_cursor.map(|cursor| More { label: "Load more", cursor, tally }),
+        tally: tally.line(),
+        note,
+        liquidity_unapplied,
+        liquidity_missing,
+        empty,
+        ..template
+    }
+}
+
+fn liquidity_label(liquidity: Option<Liquidity>) -> String {
+    match liquidity {
+        Some(Liquidity::Known(v)) => market_data::fmt_usd(v),
+        Some(Liquidity::Unknown) | None => "—".to_string(),
+    }
 }
 
 /// Time left on a listed market; one past its end date (still listed while
@@ -2188,7 +2782,8 @@ fn browse_ends(t: chrono::DateTime<Utc>) -> String {
 }
 
 fn to_browse_row(m: markets_browse::RewardsMultiMarket, tracked: &[String]) -> BrowseRow {
-    let daily_pool: Decimal = m.rewards_config.iter().map(|c| c.rate_per_day).sum();
+    let daily_pool = m.daily_pool();
+    let ends = m.ends_at();
     // The spread comes as a price (0.03), the reward zone in cents (2.5).
     let qualifies_now = m.spread * dec!(100) <= m.rewards_max_spread;
     let first_price = m.tokens.first().map(|t| t.price).unwrap_or(dec!(0.5));
@@ -2204,11 +2799,12 @@ fn to_browse_row(m: markets_browse::RewardsMultiMarket, tracked: &[String]) -> B
         spread_now: format!("{}¢", cents(m.spread)),
         qualifies_now,
         volume_24hr: m.volume_24hr.map(market_data::fmt_usd).unwrap_or_else(|| "—".to_string()),
-        ends: m.end_date.as_deref().and_then(parse_end_date).map(browse_ends).unwrap_or_else(|| "—".to_string()),
+        ends: ends.map(browse_ends).unwrap_or_else(|| "—".to_string()),
         outcomes,
         prices_cents,
         needs_two_sided: !market_data::single_sided_allowed(first_price),
         farming,
+        liquidity: "—".to_string(),
     }
 }
 
@@ -4217,20 +4813,32 @@ mod tests {
         crate::web::auth::begin_session(&session, &state).await;
         session.save().await.unwrap();
 
-        let page: markets_browse::RewardsMultiResponse = serde_json::from_value(serde_json::json!({
-            "count": 1,
-            "next_cursor": "page-2",
-            "data": [{
-                "condition_id": "0x123",
-                "event_slug": "new-tab-fixture",
-                "market_slug": "new-tab-fixture",
-                "question": "Will the fixture market open?",
+        // A paying market (the default view hides $0 pools) and 29 more, so the
+        // first page fills and nothing is read past it.
+        let mut data = vec![serde_json::json!({
+            "condition_id": "0x123",
+            "event_slug": "new-tab-fixture",
+            "market_slug": "new-tab-fixture",
+            "question": "Will the fixture market open?",
+            "rewards_max_spread": "3",
+            "rewards_min_size": "50",
+            "spread": "0.02",
+            "rewards_config": [{ "rate_per_day": "5" }]
+        })];
+        data.extend((1..30).map(|i| {
+            serde_json::json!({
+                "condition_id": format!("0xf{i}"),
+                "event_slug": format!("new-tab-filler-{i}"),
+                "market_slug": format!("new-tab-filler-{i}"),
+                "question": format!("Filler {i}?"),
                 "rewards_max_spread": "3",
                 "rewards_min_size": "50",
-                "spread": "0.02"
-            }]
-        }))
-        .unwrap();
+                "spread": "0.02",
+                "rewards_config": [{ "rate_per_day": "5" }]
+            })
+        }));
+        let page: markets_browse::RewardsMultiResponse =
+            serde_json::from_value(serde_json::json!({ "count": 30, "next_cursor": "page-2", "data": data })).unwrap();
         BROWSE.put(&browse_key("new-tab-fixture", "rate_per_day", "DESC", ""), Arc::new(page));
 
         let response = crate::web::router(state)
@@ -4249,7 +4857,7 @@ mod tests {
         let (button, _) = html.split_once(">Load more</button>").expect("Load more button");
         let (_, button) = button.rsplit_once("<button ").expect("Load more opening tag");
         for attr in [
-            r#"hx-get="/markets/browse/results?q=new-tab-fixture&sort=rate_per_day&dir=DESC&cursor=page-2""#,
+            r#"hx-get="/markets/browse/results?q=new-tab-fixture&sort=rate_per_day&dir=DESC&cursor=page-2&shown=30&checked=30""#,
             r##"hx-target="#browse-more""##,
             r#"hx-swap="outerHTML""#,
         ] {
@@ -5120,6 +5728,384 @@ mod tests {
         assert!(!row("0.03", "2.5").qualifies_now, "3¢ is wider than ±2.5¢");
         assert!(!row("0.10", "4.5").qualifies_now, "10¢ is wider than ±4.5¢");
         assert_eq!(row("0.03", "2.5").spread_now, "3¢");
+    }
+
+    /// Find Markets' filters, from the URL to the rendered results. The
+    /// listing and Gamma are stand-ins: nothing here touches the network.
+    mod browse_filters {
+        use std::collections::HashMap;
+        use std::future::{ready, Ready};
+        use std::sync::{Arc, Mutex};
+
+        use axum::response::Html;
+        use rust_decimal_macros::dec;
+
+        use super::super::{browse_key, browse_results_from, cached_page, BrowseParams, Tally, BROWSE};
+        use crate::rewards::market_liquidity::Liquidity;
+        use crate::rewards::markets_browse::{
+            BrowseQuery, Category, Farmed, MinTimeLeft, RewardsMultiMarket, RewardsMultiResponse, ZeroRewards,
+        };
+
+        type Page = Arc<RewardsMultiResponse>;
+        type Found = eyre::Result<HashMap<String, Liquidity>>;
+
+        /// Listing row `i`, paying `pool` dollars a day (0: nothing).
+        fn row(i: usize, pool: &str) -> RewardsMultiMarket {
+            serde_json::from_value(serde_json::json!({
+                "condition_id": format!("0x{i:064X}"),
+                "event_slug": format!("filter-fixture-{i}"),
+                "market_slug": format!("filter-fixture-{i}"),
+                "question": format!("Filter fixture {i}?"),
+                "rewards_max_spread": "4.5",
+                "rewards_min_size": "20",
+                "spread": "0.01",
+                "rewards_config": [{ "rate_per_day": pool }]
+            }))
+            .unwrap()
+        }
+
+        fn rows(n: usize, pool: &str) -> Vec<RewardsMultiMarket> {
+            (0..n).map(|i| row(i, pool)).collect()
+        }
+
+        fn page(data: Vec<RewardsMultiMarket>, next: &str) -> Page {
+            Arc::new(RewardsMultiResponse { count: 0, next_cursor: Some(next.to_string()), data })
+        }
+
+        /// A listing serving `pages` by cursor ("" first), recording each
+        /// request's cache key.
+        struct Listing {
+            pages: HashMap<String, Page>,
+            asked: Mutex<Vec<String>>,
+        }
+
+        impl Listing {
+            fn new<const N: usize>(pages: [(&str, Page); N]) -> Self {
+                let pages = pages.into_iter().map(|(cursor, p)| (cursor.to_string(), p)).collect();
+                Self { pages, asked: Mutex::new(Vec::new()) }
+            }
+
+            fn fetch(&self, q: BrowseQuery) -> Ready<eyre::Result<Page>> {
+                self.asked.lock().unwrap().push(q.cache_key());
+                let cursor = q.next_cursor.unwrap_or_default();
+                ready(self.pages.get(&cursor).cloned().ok_or_else(|| eyre::eyre!("no page at {cursor}")))
+            }
+
+            fn asked(&self) -> Vec<String> {
+                self.asked.lock().unwrap().clone()
+            }
+        }
+
+        fn no_gamma(_: Vec<String>) -> Ready<Found> {
+            ready(Ok(HashMap::new()))
+        }
+
+        fn gamma_down(_: Vec<String>) -> Ready<Found> {
+            ready(Err(eyre::eyre!("gamma down")))
+        }
+
+        /// The page's query string as the browser sends it.
+        fn params(query: &str) -> BrowseParams {
+            let url = reqwest::Url::parse(&format!("http://dashboard/markets/browse/results?{query}")).unwrap();
+            BrowseParams::read(&url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect::<Vec<_>>())
+        }
+
+        async fn html(query: &str, listing: &Listing, gamma: impl Fn(Vec<String>) -> Ready<Found>) -> String {
+            let Html(html) = browse_results_from(&params(query), &[], |q| listing.fetch(q), gamma).await;
+            html
+        }
+
+        /// The Load more (or Retry) button's request, as the browser reads it.
+        fn more_url(html: &str) -> String {
+            let (_, button) = html.split_once(r#"<tr id="browse-more">"#).expect("footer row");
+            let (_, url) = button.split_once(r#"hx-get=""#).expect("a Load more button");
+            url.split_once('"').unwrap().0.replace("&#38;", "&")
+        }
+
+        /// A URL as askama writes it in an attribute.
+        fn esc(url: &str) -> String {
+            url.replace('&', "&#38;")
+        }
+
+        fn href(url: &str) -> String {
+            format!(r#"href="{}""#, esc(url))
+        }
+
+        #[test]
+        fn every_filter_reads_from_the_url() {
+            let p = params(
+                "q=btc&sort=spread&dir=ASC&tag=politics&tag=crypto&tag=politics&yes_min=30&yes_max=75&vol_min=%241%2C000\
+                 &liq_min=10000&liq_max=100000&reward_min=5.5&size_max=50&left=7d&hide_farmed=1&show_zero=1",
+            );
+            assert!(p.ignored.is_empty(), "{:?}", p.ignored);
+            let f = &p.filters;
+            assert_eq!(f.categories, vec![Category::Crypto, Category::Politics], "each once, in a fixed order");
+            let yes = f.yes_cents.unwrap();
+            assert_eq!((yes.min(), yes.max()), (Some(dec!(30)), Some(dec!(75))));
+            assert_eq!(f.min_volume_24hr, Some(dec!(1000)), "a $ and separators are fine");
+            let liq = f.rows.liquidity.unwrap();
+            assert_eq!((liq.min(), liq.max()), (Some(dec!(10000)), Some(dec!(100000))));
+            assert_eq!(f.rows.min_daily_reward, Some(dec!(5.5)));
+            assert_eq!(f.rows.max_min_size, Some(dec!(50)));
+            assert_eq!(f.rows.min_time_left, Some(MinTimeLeft::Week));
+            assert_eq!(f.rows.farmed, Farmed::Hide);
+            assert_eq!(f.rows.zero_rewards, ZeroRewards::Show);
+            assert_eq!(f.count(), 8);
+
+            // Written back to a URL and read again, nothing changes.
+            let again = params(&p.pairs().iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("&"));
+            assert_eq!(again.filters, p.filters);
+
+            // Nothing set: $0 pools hidden, nothing else, and nothing counted.
+            let none = params("q=&yes_min=&tag=&left=");
+            assert!(none.filters == Default::default() && none.ignored.is_empty());
+            assert_eq!((none.filters.count(), none.filters.rows.zero_rewards), (0, ZeroRewards::Hide));
+            // Bounds that let everything through are no filter at all.
+            let open = params("yes_min=0&yes_max=100&vol_min=0&liq_min=0&reward_min=0");
+            assert!(open.filters == Default::default() && open.ignored.is_empty());
+        }
+
+        #[test]
+        fn bad_filter_values_are_dropped_and_named() {
+            let cases: &[(&str, &[&str])] = &[
+                ("yes_min=abc", &["Yes min"]),
+                ("yes_max=101", &["Yes max"]),
+                ("yes_min=-1", &["Yes min"]),
+                ("yes_min=30.5", &["Yes min"]),
+                ("yes_min=80&yes_max=20", &["Yes price (min above max)"]),
+                ("tag=culture&tag=crypto", &["Category"]),
+                ("tag=Crypto", &["Category"]),
+                ("vol_min=1e9", &["24h volume"]),
+                ("vol_min=1000000001", &["24h volume"]),
+                ("liq_min=500&liq_max=100", &["Liquidity (min above max)"]),
+                ("liq_max=-5", &["Liquidity max"]),
+                ("reward_min=NaN", &["Daily reward"]),
+                ("size_max=99999999999", &["Min size"]),
+                ("left=2d", &["Ends"]),
+                ("hide_farmed=yes&show_zero=on", &["Hide farmed", "Show $0"]),
+            ];
+            for (query, ignored) in cases {
+                let p = params(query);
+                assert_eq!(p.ignored, *ignored, "{query}");
+                // Nothing dropped reaches the listing request.
+                let sent = p.listing_query().pairs();
+                assert!(
+                    !sent.iter().any(|(k, _)| matches!(*k, "min_price" | "max_price" | "min_volume_24hr")),
+                    "{query}: {sent:?}"
+                );
+            }
+            assert_eq!(
+                params("tag=culture&tag=crypto").filters.categories,
+                vec![Category::Crypto],
+                "the good one stays"
+            );
+            assert_eq!(params(&format!("vol_min={}", "1".repeat(40))).ignored, ["24h volume"], "too long to read");
+        }
+
+        #[test]
+        fn the_listing_gets_categories_prices_as_decimals_and_volume_only() {
+            let p = params("q=btc&tag=crypto&tag=weather&yes_min=30&yes_max=75&vol_min=10000&reward_min=5&size_max=50");
+            let q = p.listing_query();
+            assert_eq!(q.categories, vec![Category::Crypto, Category::Weather]);
+            assert_eq!((q.min_price, q.max_price), (Some(dec!(0.3)), Some(dec!(0.75))));
+            assert_eq!(q.min_volume_24hr, Some(dec!(10000)));
+            let sent: Vec<String> = q.pairs().iter().map(|(k, v)| format!("{k}={v}")).collect();
+            assert_eq!(
+                sent,
+                [
+                    "q=btc",
+                    "order_by=rate_per_day",
+                    "position=DESC",
+                    "tag_slug=crypto",
+                    "tag_slug=weather",
+                    "min_price=0.3",
+                    "max_price=0.75",
+                    "min_volume_24hr=10000",
+                ]
+            );
+        }
+
+        #[tokio::test]
+        async fn markets_paying_nothing_are_hidden_unless_asked_for() {
+            let listing = Listing::new([("", page(vec![row(0, "10"), row(1, "0")], "LTE="))]);
+            let hidden = html("sort=spread", &listing, no_gamma).await;
+            assert!(hidden.contains("Filter fixture 0?") && !hidden.contains("Filter fixture 1?"), "{hidden}");
+            assert!(hidden.contains("$0 rewards hidden"), "the hiding is shown, and can be removed");
+            assert!(hidden.contains("1 shown · 2 checked · 1 hidden by filters"), "{hidden}");
+
+            let shown = html("sort=spread&show_zero=1", &listing, no_gamma).await;
+            assert!(shown.contains("Filter fixture 0?") && shown.contains("Filter fixture 1?"), "{shown}");
+            assert!(!shown.contains("$0 rewards hidden"));
+        }
+
+        #[tokio::test]
+        async fn load_more_carries_every_filter_and_the_counts_so_far() {
+            let query = "q=btc&sort=spread&dir=ASC&tag=politics&tag=crypto&yes_min=30&yes_max=75&vol_min=1000\
+                         &liq_min=10000&liq_max=100000&reward_min=5&size_max=50&left=7d&hide_farmed=1&show_zero=1";
+            let listing = Listing::new([("", page(rows(30, "10"), "c2"))]);
+            let all_liquid = |ids: Vec<String>| {
+                ready(Ok(ids.into_iter().map(|id| (id.to_lowercase(), Liquidity::Known(dec!(50000)))).collect()))
+            };
+            let more = more_url(&html(query, &listing, all_liquid).await);
+            assert_eq!(
+                more,
+                "/markets/browse/results?q=btc&sort=spread&dir=ASC&tag=crypto&tag=politics&yes_min=30&yes_max=75\
+                 &vol_min=1000&liq_min=10000&liq_max=100000&reward_min=5&size_max=50&left=7d&hide_farmed=1\
+                 &show_zero=1&cursor=c2&shown=30&checked=30"
+            );
+            let next = params(more.split_once('?').unwrap().1);
+            assert_eq!(next.filters, params(query).filters, "the next page is filtered the same way");
+            assert_eq!(next.cursor().as_deref(), Some("c2"));
+            assert_eq!(next.so_far, Tally { shown: 30, checked: 30, no_data: 0 });
+        }
+
+        #[tokio::test]
+        async fn counts_add_up_across_load_more() {
+            let listing = Listing::new([("c2", page(vec![row(0, "10"), row(1, "0")], "c3"))]);
+            let html = html("sort=spread&cursor=c2&shown=30&checked=34&nodata=1", &listing, no_gamma).await;
+            assert!(html.contains("31 shown · 36 checked · 4 hidden by filters · 1 without liquidity data"), "{html}");
+            assert!(!html.contains("<table"), "Load more adds rows to the table on the page");
+            assert!(more_url(&html).ends_with("&cursor=c3&shown=31&checked=36&nodata=1"), "{html}");
+            // Counts that can't be are dropped, not trusted.
+            assert_eq!(params("shown=40&checked=30").so_far, Tally::default());
+            assert_eq!(params("shown=1&checked=x").so_far, Tally::default());
+        }
+
+        #[tokio::test]
+        async fn a_scan_that_hits_the_cap_says_so_and_offers_load_more() {
+            let none = |n| rows(n, "0");
+            let listing = Listing::new([
+                ("", page(none(30), "c1")),
+                ("c1", page(none(500), "c2")),
+                ("c2", page(none(500), "c3")),
+                ("c3", page(none(470), "c4")),
+            ]);
+            let html = html("sort=spread&reward_min=5", &listing, no_gamma).await;
+            assert!(html.contains("Checked 1,500 markets, found 0. Load more to keep looking."), "{html}");
+            assert!(html.contains("None of the 1,500 markets checked match the filters."), "{html}");
+            assert!(html.contains(">Clear filters</a>"), "{html}");
+            assert!(more_url(&html).contains("&cursor=c4&shown=0&checked=1500"), "{html}");
+            assert_eq!(listing.asked().len(), 4);
+        }
+
+        #[tokio::test]
+        async fn a_later_page_that_fails_keeps_the_rows_and_retries_from_it() {
+            let mut first = rows(30, "0");
+            first[0] = row(0, "10");
+            let listing = Listing::new([("", page(first, "c1"))]);
+            let html = html("sort=spread", &listing, no_gamma).await;
+            assert!(html.contains("Filter fixture 0?"), "{html}");
+            assert!(html.contains("Polymarket stopped answering after 30 markets were checked"), "{html}");
+            assert!(more_url(&html).contains("&cursor=c1&shown=1&checked=30"), "{html}");
+        }
+
+        #[tokio::test]
+        async fn a_failed_load_more_offers_to_retry_the_same_page() {
+            let listing = Listing::new([]);
+            let html = html("sort=spread&cursor=c9&shown=30&checked=30", &listing, no_gamma).await;
+            assert!(html.trim_start().starts_with(r#"<tr id="browse-more">"#), "{html}");
+            assert!(html.contains("Could not load markets") && html.contains(">Retry</button>"), "{html}");
+            assert!(more_url(&html).ends_with("&cursor=c9&shown=30&checked=30"), "{html}");
+            assert!(html.contains(r##"hx-target="#browse-more" hx-swap="outerHTML""##), "{html}");
+        }
+
+        #[tokio::test]
+        async fn liquidity_shows_and_filters_and_unknown_markets_are_counted() {
+            let listing = Listing::new([("", page(rows(30, "10"), "LTE="))]);
+            let gamma = |ids: Vec<String>| {
+                let found = ids
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(i, id)| match i % 3 {
+                        0 => Some((id.to_lowercase(), Liquidity::Known(dec!(50000)))),
+                        1 => Some((id.to_lowercase(), Liquidity::Known(dec!(5000)))),
+                        _ => None,
+                    })
+                    .collect();
+                ready(Ok(found))
+            };
+            let html = html("sort=spread&liq_min=10000&liq_max=100000", &listing, gamma).await;
+            assert!(
+                html.contains("10 shown · 30 checked · 10 hidden by filters · 10 without liquidity data"),
+                "{html}"
+            );
+            assert!(html.contains(r#"<td class="num">$50.0k</td>"#), "the Liquidity column: {html}");
+            assert!(html.contains("Liquidity $10,000–$100,000"), "its chip: {html}");
+        }
+
+        #[tokio::test]
+        async fn when_gamma_fails_the_page_says_the_liquidity_filter_was_not_applied() {
+            let listing = Listing::new([("", page(rows(30, "10"), "LTE="))]);
+            let html = html("sort=spread&liq_min=10000", &listing, gamma_down).await;
+            assert!(
+                html.contains("so the liquidity filter was not applied: these rows are not filtered by liquidity"),
+                "{html}"
+            );
+            assert!(html.contains("30 shown · 30 checked · 0 hidden by filters"), "{html}");
+
+            // Without the filter, only the column is blank, and the page says so.
+            let column_only = self::html("sort=spread", &listing, gamma_down).await;
+            assert!(!column_only.contains("liquidity filter was not applied"), "{column_only}");
+            assert!(column_only.contains("the Liquidity column is blank"), "{column_only}");
+        }
+
+        #[tokio::test]
+        async fn chips_presets_and_clear_keep_the_search_and_sort() {
+            let listing = Listing::new([("", page(rows(30, "10"), "LTE="))]);
+            let html = html("q=btc&sort=spread&dir=ASC&tag=crypto&yes_min=30&reward_min=5", &listing, no_gamma).await;
+            let base = "/markets/browse?q=btc&sort=spread&dir=ASC";
+            for (label, without) in [
+                ("Crypto", format!("{base}&yes_min=30&reward_min=5")),
+                ("Yes ≥ 30¢", format!("{base}&tag=crypto&reward_min=5")),
+                ("≥ $5/day", format!("{base}&tag=crypto&yes_min=30")),
+                ("$0 rewards hidden", format!("{base}&tag=crypto&yes_min=30&reward_min=5&show_zero=1")),
+            ] {
+                let chip =
+                    format!(r#"{} title="Remove this filter" aria-label="Remove filter: {label}">"#, href(&without));
+                assert!(html.contains(&chip), "chip {label}: {html}");
+            }
+            assert!(html.contains(&format!(r#"{}>Clear filters</a>"#, href(base))), "{html}");
+            // Presets keep the search; My picks sets its own sort.
+            let picks =
+                "/markets/browse?q=btc&sort=rate_per_day&dir=DESC&yes_min=30&yes_max=75&liq_min=10000&liq_max=100000";
+            let safe = format!("{base}&yes_min=10&yes_max=90&left=7d");
+            let high = format!("{base}&reward_min=100&left=1d");
+            for preset in [picks.to_string(), safe, high] {
+                assert!(html.contains(&href(&preset)), "{preset}: {html}");
+            }
+            assert!(html.contains(r#"id="browse-filter-count" class="filter-count" hx-swap-oob="true">3</span>"#));
+            let own = esc(&format!("{base}&tag=crypto&yes_min=30&reward_min=5"));
+            assert!(html.contains(&format!(r#"data-url="{own}""#)), "the address bar follows: {html}");
+        }
+
+        #[tokio::test]
+        async fn ignored_values_are_named_on_the_page() {
+            let listing = Listing::new([("", page(rows(30, "10"), "LTE="))]);
+            let html = html("sort=spread&yes_min=abc&tag=culture", &listing, no_gamma).await;
+            assert!(html.contains("Ignored: Category, Yes min"), "{html}");
+        }
+
+        /// The listing is cached by what Polymarket gets, not by the filters
+        /// checked on the rows: one fetched page serves every such filter.
+        #[tokio::test]
+        async fn one_cached_page_serves_every_row_filter() {
+            let listing = Listing::new([("", page(rows(30, "10"), "LTE="))]);
+            for query in ["q=x", "q=x&reward_min=5", "q=x&size_max=50&hide_farmed=1&left=1d", "q=x&show_zero=1"] {
+                html(query, &listing, no_gamma).await;
+            }
+            let asked = listing.asked();
+            assert_eq!(asked.len(), 4);
+            assert!(asked.iter().all(|key| *key == browse_key("x", "rate_per_day", "DESC", "")), "{asked:?}");
+            html("q=x&yes_min=30", &listing, no_gamma).await;
+            assert_ne!(listing.asked().last(), asked.first(), "a listing filter is a different request");
+
+            // Through the real cache: one seeded page, two row filters, no fetch.
+            BROWSE.put(&browse_key("cache-key-fixture", "rate_per_day", "DESC", ""), page(rows(30, "10"), "LTE="));
+            for query in ["q=cache-key-fixture&reward_min=5", "q=cache-key-fixture&size_max=50"] {
+                let Html(html) = browse_results_from(&params(query), &[], cached_page, no_gamma).await;
+                assert!(html.contains("Filter fixture 29?") && html.contains("30 shown"), "{query}: {html}");
+            }
+        }
     }
 
     mod commit_edit {

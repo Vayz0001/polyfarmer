@@ -1316,6 +1316,14 @@
     form.addEventListener("change", function (e) {
       if (e.target.id === "browse-sort" || e.target.id === "browse-dir") abort();
     }, true);
+    // New results carry their own page URL (search, sort and filters). The address
+    // bar follows it, so a reload or a shared link shows the same view. Replacing
+    // the current entry adds no history step: Back leaves the page as before.
+    results.addEventListener("htmx:afterSwap", function () {
+      var state = $("#browse-state", results);
+      var url = state && state.getAttribute("data-url");
+      if (url && url !== location.pathname + location.search) history.replaceState(history.state, "", url);
+    });
   }
 
   // ── rewards share card ──────────────────────────────────────────────────

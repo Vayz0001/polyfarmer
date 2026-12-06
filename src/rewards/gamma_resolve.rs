@@ -119,14 +119,14 @@ pub enum Resolved {
 }
 
 /// One shared Gamma client (connection reuse) for every lookup.
-static GAMMA: LazyLock<GammaClient> = LazyLock::new(GammaClient::default);
+pub(super) static GAMMA: LazyLock<GammaClient> = LazyLock::new(GammaClient::default);
 
 /// Time limit on one Gamma call. The SDK's Gamma client has none, and a hung
 /// background refresh would hold its cache slot until restart.
 const GAMMA_LIMIT: Duration = Duration::from_secs(10);
 
 /// Run one Gamma call with [`GAMMA_LIMIT`]; running out of time is an error.
-async fn bounded<T>(
+pub(super) async fn bounded<T>(
     what: &str,
     call: impl std::future::Future<Output = polymarket_client_sdk_v2::Result<T>>,
 ) -> Result<T> {
