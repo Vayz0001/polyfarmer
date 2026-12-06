@@ -62,11 +62,12 @@ static CACHE: LazyLock<TtlCache<Answer>> = LazyLock::new(|| TtlCache::with_capac
 /// back to stale cached answers up to [`STALE_LIMIT`] old for its markets;
 /// without one, it's an error.
 pub async fn lookup(condition_ids: &[String]) -> Result<HashMap<String, Liquidity>> {
-    lookup_in(&CACHE, condition_ids, fetch_batch).await
+    lookup_in(&CACHE, STALE_LIMIT, condition_ids, fetch_batch).await
 }
 
 async fn lookup_in<F, Fut>(
     cache: &TtlCache<Answer>,
+    stale_limit: Duration,
     condition_ids: &[String],
     fetch: F,
 ) -> Result<HashMap<String, Liquidity>>
@@ -91,8 +92,8 @@ where
                 found.insert(key, Liquidity::Unknown);
             }
             (cached, Ok(id)) => {
-                if let Some((v, _)) = cached.filter(|(v, _)| v.fetched.elapsed() < STALE_LIMIT) {
-                    stale.insert(key.clone(), v.liquidity);
+                if let Some((v, _)) = cached {
+                    stale.insert(key.clone(), v);
                 }
                 misses.push((id, key));
             }
@@ -120,8 +121,14 @@ where
                 }
             }
             Err(e) => {
-                let fallback: Option<Vec<(String, Liquidity)>> =
-                    batch.into_iter().map(|(_, key)| stale.get(&key).map(|v| (key.clone(), *v))).collect();
+                // Aged as of now, when the call has failed, not when it went out.
+                let fallback: Option<Vec<(String, Liquidity)>> = batch
+                    .into_iter()
+                    .map(|(_, key)| {
+                        let usable = stale.get(&key).filter(|v| v.fetched.elapsed() < stale_limit);
+                        usable.map(|v| (key.clone(), v.liquidity))
+                    })
+                    .collect();
                 match fallback {
                     Some(fallback) => found.extend(fallback),
                     None => {
@@ -173,7 +180,7 @@ mod tests {
         let (a, b, c) = (cid(1), cid(2), cid(3));
         let cache = cache();
         let asked = Mutex::new(Vec::new());
-        let found = lookup_in(&cache, &[a.clone(), b.clone(), c.clone()], |ids: Vec<B256>| {
+        let found = lookup_in(&cache, STALE_LIMIT, &[a.clone(), b.clone(), c.clone()], |ids: Vec<B256>| {
             asked.lock().unwrap().push(ids);
             // Out of order, and `c` is missing: Gamma doesn't know it.
             let answer = vec![(id(&b), Some(dec!(25000))), (id(&a), Some(dec!(1200.5)))];
@@ -186,10 +193,11 @@ mod tests {
         assert_eq!(found[&c.to_lowercase()], Liquidity::Unknown, "a market Gamma lacks is unknown, not zero");
         assert_eq!(asked.lock().unwrap().len(), 1);
         // Every answer, the unknown one too, is cached: the next lookup asks nobody.
-        let again =
-            lookup_in(&cache, &[a.to_lowercase(), c.clone()], |_| async { Err(eyre::eyre!("no call expected")) })
-                .await
-                .unwrap();
+        let again = lookup_in(&cache, STALE_LIMIT, &[a.to_lowercase(), c.clone()], |_| async {
+            Err(eyre::eyre!("no call expected"))
+        })
+        .await
+        .unwrap();
         assert_eq!(again[&a.to_lowercase()], Liquidity::Known(dec!(1200.5)));
         assert_eq!(again[&c.to_lowercase()], Liquidity::Unknown);
     }
@@ -199,7 +207,7 @@ mod tests {
         let mut ids: Vec<String> = (0..250).map(cid).collect();
         ids.push(ids[0].to_lowercase());
         let sizes = Mutex::new(Vec::new());
-        let found = lookup_in(&cache(), &ids, |batch: Vec<B256>| {
+        let found = lookup_in(&cache(), STALE_LIMIT, &ids, |batch: Vec<B256>| {
             sizes.lock().unwrap().push(batch.len());
             async { Ok(Vec::new()) }
         })
@@ -221,7 +229,7 @@ mod tests {
 
     #[tokio::test]
     async fn text_that_is_not_a_condition_id_never_goes_to_gamma() {
-        let found = lookup_in(&cache(), &["0x123".to_string(), "x&y=1".to_string()], |_| async {
+        let found = lookup_in(&cache(), STALE_LIMIT, &["0x123".to_string(), "x&y=1".to_string()], |_| async {
             Err(eyre::eyre!("no call expected"))
         })
         .await
@@ -234,7 +242,7 @@ mod tests {
     async fn a_failed_call_is_an_error_unless_every_market_has_a_stale_answer() {
         let (a, b) = (cid(1), cid(2));
         let down = |_: Vec<B256>| async { Err::<Vec<(B256, Option<Decimal>)>, _>(eyre::eyre!("gamma down")) };
-        let err = lookup_in(&cache(), &[a.clone(), b.clone()], down).await.unwrap_err();
+        let err = lookup_in(&cache(), STALE_LIMIT, &[a.clone(), b.clone()], down).await.unwrap_err();
         assert!(err.to_string().contains("gamma down"), "{err}");
 
         // Stale answers for both: they stand in for the failed call.
@@ -242,26 +250,47 @@ mod tests {
         cache.put(&a.to_lowercase(), Answer::now(Liquidity::Known(dec!(7))));
         cache.put(&b.to_lowercase(), Answer::now(Liquidity::Unknown));
         std::thread::sleep(Duration::from_millis(20));
-        let found = lookup_in(&cache, &[a.clone(), b.clone()], down).await.unwrap();
+        let found = lookup_in(&cache, STALE_LIMIT, &[a.clone(), b.clone()], down).await.unwrap();
         assert_eq!(found[&a.to_lowercase()], Liquidity::Known(dec!(7)));
         assert_eq!(found[&b.to_lowercase()], Liquidity::Unknown);
     }
 
-    /// A stale answer stands in for a failed call only while it is a few
-    /// TTLs old: past that, the lookup fails, so the page says the liquidity
-    /// filter was not applied instead of filtering on old figures.
+    /// A stale answer stands in for a failed call only while it is younger
+    /// than the stale limit: past that, the lookup fails, so the page says
+    /// the liquidity filter was not applied instead of filtering on old
+    /// figures. Ages are milliseconds: an `Instant` can't reach back past
+    /// boot on Windows and macOS.
     #[tokio::test]
     async fn a_stale_answer_too_old_to_trust_does_not_stand_in_for_a_failed_call() {
         let (young, old) = (cid(1), cid(2));
         let down = |_: Vec<B256>| async { Err::<Vec<(B256, Option<Decimal>)>, _>(eyre::eyre!("gamma down")) };
+        let limit = Duration::from_millis(200);
         let cache = TtlCache::new(Duration::from_millis(5));
+        cache.put(&old.to_lowercase(), Answer::now(Liquidity::Known(dec!(50000))));
+        std::thread::sleep(limit + Duration::from_millis(20));
         cache.put(&young.to_lowercase(), Answer::now(Liquidity::Known(dec!(7))));
-        let long_ago = Instant::now().checked_sub(TTL * 4 + Duration::from_secs(1)).unwrap();
-        cache.put(&old.to_lowercase(), Answer { liquidity: Liquidity::Known(dec!(50000)), fetched: long_ago });
         std::thread::sleep(Duration::from_millis(20));
-        let err = lookup_in(&cache, &[young.clone(), old.clone()], down).await.unwrap_err();
+        let err = lookup_in(&cache, limit, &[young.clone(), old.clone()], down).await.unwrap_err();
         assert!(err.to_string().contains("gamma down"), "{err}");
-        let found = lookup_in(&cache, std::slice::from_ref(&young), down).await.unwrap();
+        let found = lookup_in(&cache, limit, std::slice::from_ref(&young), down).await.unwrap();
         assert_eq!(found[&young.to_lowercase()], Liquidity::Known(dec!(7)), "a young stale answer still stands in");
+    }
+
+    /// The age that counts is the age when the call has failed: an answer
+    /// young enough when the call went out but too old when it failed does
+    /// not stand in.
+    #[tokio::test]
+    async fn a_stale_answer_that_ages_out_during_a_slow_failed_call_does_not_stand_in() {
+        let a = cid(1);
+        let limit = Duration::from_millis(200);
+        let cache = TtlCache::new(Duration::from_millis(5));
+        cache.put(&a.to_lowercase(), Answer::now(Liquidity::Known(dec!(50000))));
+        std::thread::sleep(Duration::from_millis(20));
+        let slow_and_down = |_: Vec<B256>| async move {
+            tokio::time::sleep(limit).await;
+            Err::<Vec<(B256, Option<Decimal>)>, _>(eyre::eyre!("gamma down"))
+        };
+        let err = lookup_in(&cache, limit, std::slice::from_ref(&a), slow_and_down).await.unwrap_err();
+        assert!(err.to_string().contains("gamma down"), "{err}");
     }
 }

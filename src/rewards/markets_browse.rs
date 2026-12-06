@@ -24,6 +24,8 @@ const REWARDS_MULTI_URL: &str = "https://clob.polymarket.com/rewards/markets/mul
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Polymarket's "no more pages" cursor (base64 of "-1").
 pub const TERMINAL_CURSOR: &str = "LTE=";
+/// Polymarket's first-page cursor (base64 of "0").
+pub const INITIAL_CURSOR: &str = "MA==";
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct RewardsMultiResponse {
@@ -467,10 +469,14 @@ where
         let mut past_floor = false;
         for m in &page.data {
             read = read.saturating_add(1);
-            if past_floor || !seen.insert(m.condition_id.to_lowercase()) {
+            if !seen.insert(m.condition_id.to_lowercase()) {
                 continue;
             }
             checked = checked.saturating_add(1);
+            // Past the floor every row fails it: counted, not evaluated.
+            if past_floor {
+                continue;
+            }
             if req.filters.keeps(m, req.farmed, req.now) {
                 candidates.push(ScanRow { market: m.clone(), liquidity: None });
             } else if floor_ends_list && req.filters.below_reward_floor(m) {
@@ -880,6 +886,17 @@ mod tests {
         let listing = Listing::new(markets(1000, |i| i < 20));
         run(&listing, request("volume_24hr", &RowFilters::default(), &[])).await;
         assert!(listing.asked().len() > 1);
+    }
+
+    /// Rows after the first unpaid one under rewards high to low are known
+    /// to fail the floor: each still counts as checked and hidden, though no
+    /// later page is read.
+    #[tokio::test]
+    async fn rows_past_the_reward_floor_count_as_checked_and_hidden() {
+        let listing = Listing::new(markets(1000, |i| i < 20));
+        let scan = run(&listing, request("rate_per_day", &RowFilters::default(), &[])).await;
+        assert_eq!(listing.asked(), vec![(None, 30)]);
+        assert_eq!((scan.shown, scan.checked, scan.hidden), (20, 30, 10));
     }
 
     #[tokio::test]

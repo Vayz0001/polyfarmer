@@ -43,7 +43,7 @@ use crate::rewards::market_liquidity::{self, Liquidity};
 use crate::rewards::markets_browse::parse_end_date;
 use crate::rewards::markets_browse::{
     Band, BrowseQuery, Category, Farmed, LiquidityFilter, MinTimeLeft, RowFilters, Scan, ScanEnd, ScanError,
-    ScanRequest, ZeroRewards,
+    ScanRequest, ZeroRewards, INITIAL_CURSOR, SCAN_TARGET,
 };
 use crate::rewards::{market_data, market_flow, markets_browse};
 use crate::types::{AlertKind, EnginePhase, MarketConfig, OrderStatus, WsCommand};
@@ -2407,7 +2407,8 @@ impl BrowseParams {
         let mut reader = FilterReader { pairs, ignored: Vec::new() };
         let filters = reader.filters();
         let text = |key| first_value(pairs, key).map(str::to_string);
-        let cursor = text("cursor");
+        // Polymarket's first-page cursor asks for a first page, like none.
+        let cursor = text("cursor").filter(|c| c != INITIAL_CURSOR);
         // Only a Load more has rows before it: a first page counts from zero.
         let so_far = if input::cursor(cursor.as_deref()).is_some() { Tally::read(pairs) } else { Tally::default() };
         Self {
@@ -2796,9 +2797,12 @@ fn results_template(
         checked => format!("None of the {} markets checked match the filters.", n(checked)),
     });
     // Under some sorts $0 pools come first, so hiding them can leave a scan
-    // short: offer the same view with them.
+    // short: offer the same view with them, unless a daily-reward minimum
+    // excludes them anyway.
     let rows = &params.filters.rows;
-    let show_zero_href = (rows.zero_rewards == ZeroRewards::Hide && scan.end != ScanEnd::Filled).then(|| {
+    let offer_zero =
+        rows.zero_rewards == ZeroRewards::Hide && rows.min_daily_reward.is_none() && scan.shown < SCAN_TARGET;
+    let show_zero_href = offer_zero.then(|| {
         let with_zero = RowFilters { zero_rewards: ZeroRewards::Show, ..rows.clone() };
         params.page_url(&BrowseFilters { rows: with_zero, ..params.filters.clone() })
     });
@@ -6178,6 +6182,18 @@ mod tests {
             );
         }
 
+        /// `MA==` is Polymarket's first-page cursor: a request carrying it is
+        /// a first page, so it starts its counts at zero and doesn't append.
+        #[tokio::test]
+        async fn the_first_page_cursor_is_a_first_page() {
+            let listing = Listing::new([("", page(rows(30, "10"), "c2"))]);
+            let html = html("sort=spread&cursor=MA%3D%3D&shown=100&checked=100", &listing, no_gamma).await;
+            assert!(html.contains("30 shown · 30 checked · 0 hidden by filters"), "{html}");
+            assert!(more_url(&html).ends_with("&cursor=c2&shown=30&checked=30"), "{html}");
+            let p = params("cursor=MA%3D%3D&shown=10&checked=12&nodata=1");
+            assert_eq!((p.cursor(), p.so_far), (None, Tally::default()));
+        }
+
         #[test]
         fn dollar_amounts_take_thousands_separators_only_where_they_belong() {
             for (typed, value) in [
@@ -6256,6 +6272,16 @@ mod tests {
             let full = Listing::new([("", page(rows(30, "10"), "c2"))]);
             let filled = self::html("sort=spread&dir=ASC", &full, no_gamma).await;
             assert!(!filled.contains("Show markets paying $0"), "{filled}");
+        }
+
+        /// A daily-reward minimum excludes $0 pools on its own: showing them
+        /// would change nothing, so the link isn't offered.
+        #[tokio::test]
+        async fn a_reward_minimum_means_no_offer_to_show_zero_reward_markets() {
+            let few = Listing::new([("", page(vec![row(0, "10"), row(1, "0")], "LTE="))]);
+            let html = html("sort=spread&dir=ASC&reward_min=5", &few, no_gamma).await;
+            assert!(html.contains("Filter fixture 0?"), "{html}");
+            assert!(!html.contains("Show markets paying $0"), "{html}");
         }
 
         #[test]
