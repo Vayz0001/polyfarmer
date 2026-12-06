@@ -36,6 +36,7 @@ use tracing::{error, info, warn};
 
 use crate::engine::alerts::{Alerter, LegAlert};
 use crate::engine::executor::Executor;
+use crate::engine::order_asset;
 use crate::engine::user_feed;
 use crate::engine::ws_manager::{AppState, PlacedOrder, MAX_PLACE_FAILURES};
 use crate::storage::save_markets;
@@ -1373,13 +1374,15 @@ fn pause_reason(msg: &str, shares: Option<Decimal>) -> String {
 }
 
 /// A placement failure that says nothing about the order itself: the network,
-/// a timeout, or Polymarket busy or down (5xx, 429, session sync). The SDK
-/// reports network errors as `Internal: …` and HTTP ones as `Status: error(503
-/// …)`; a 4xx or a validation error is a real rejection.
+/// a timeout, or Polymarket busy or down (5xx, 429, session sync), or the
+/// market's version not learned (no order was sent). The SDK reports network
+/// errors as `Internal: …` and HTTP ones as `Status: error(503 …)`; a 4xx or a
+/// validation error is a real rejection.
 pub fn is_transient(msg: &str) -> bool {
     let m = msg.to_ascii_lowercase();
     m.starts_with("internal:")
         || m.starts_with("synchronization")
+        || m.starts_with(order_asset::LOOKUP_FAILED)
         || m.contains("error(5")
         || m.contains("error(429")
         || m.contains("timed out")

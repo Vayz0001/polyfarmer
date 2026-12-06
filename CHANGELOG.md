@@ -128,6 +128,12 @@ anything may change between releases.
 
 ### Fixed
 
+- **Orders on Polymarket's newer markets are accepted.** Some markets (Polymarket's "V2 position" markets) refused
+  every order with "invalid POLY_1271 signature: signature does not match order hash", so those legs paused after
+  three tries. Their orders must be signed for Polymarket's newer exchange. The bot now asks Polymarket once per
+  market which kind it is, and signs each order for the right exchange; other markets are signed as before. If
+  Polymarket can't say, nothing is placed and the bot tries again a little later, as when Polymarket is down: the leg
+  is never paused for it. The order library (polymarket_client_sdk_v2) moves from 0.7.0 to 0.9.1 for this.
 - **Find Markets: "Spread now" is green only inside the reward zone.** Polymarket sends the spread as a price and
   the zone in cents, and the two were compared as they came, so almost every market showed green, even a 100¢ spread
   against a ±4.5¢ zone. They are now compared in cents.

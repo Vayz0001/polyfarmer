@@ -16,6 +16,7 @@ use std::str::FromStr;
 use std::time::Duration;
 use tracing::{error, info, warn};
 
+use crate::engine::order_asset::{self, OrderAsset};
 use crate::engine::placer::{Bulk, Fate, OrderApi};
 
 const CLOB_URL: &str = "https://clob.polymarket.com";
@@ -61,6 +62,10 @@ type AuthClient = Client<Authenticated<Normal>>;
 pub struct Executor {
     pub client: AuthClient,
     pub signer: PrivateKeySigner,
+    /// For the one CLOB read the SDK doesn't offer: a market's version.
+    http: reqwest::Client,
+    /// Whether each token's market takes token or position orders, once learned.
+    assets: order_asset::Learned,
 }
 
 impl Executor {
@@ -125,9 +130,10 @@ impl Executor {
             other => auth.funder(proxy_wallet).signature_type(other),
         };
         let client = bounded("signing in to Polymarket", SIGN_IN_LIMIT, auth.authenticate()).await?;
+        let http = reqwest::Client::builder().build()?;
 
         info!("Authenticated with Polymarket CLOB ({sig_type:?})");
-        Ok(Self { client, signer })
+        Ok(Self { client, signer, http, assets: order_asset::Learned::default() })
     }
 
     /// Compute share quantity from a USD order size and a price.
@@ -186,17 +192,16 @@ impl Executor {
         // tick although it is 0.21. Drop trailing zeros first.
         let price = price.normalize();
 
-        // One limit over building (may read market info), signing and posting.
+        // One limit over learning the market's version, building (may read
+        // market info), signing and posting: shutdown waits that long for a
+        // placement still out.
         let response = bounded("placing the order", PLACE_LIMIT, async {
-            let order = self
-                .client
-                .limit_order()
-                .token_id(token_id_u256)
-                .price(price)
-                .size(size)
-                .side(Side::Buy)
-                .build()
-                .await?;
+            // A position's order is signed for Exchange V3, a token's for V2.
+            let order = match self.order_asset(token_id_u256).await? {
+                OrderAsset::Token => self.client.limit_order().token_id(token_id_u256),
+                OrderAsset::Position => self.client.limit_order().position_id(token_id_u256),
+            };
+            let order = order.price(price).size(size).side(Side::Buy).build().await?;
             let signed = self.client.sign(&self.signer, order).await?;
             Ok::<_, eyre::Report>(self.client.post_order(signed).await?)
         })
@@ -205,6 +210,26 @@ impl Executor {
 
         info!("Order placed: {} @ {} size {}", order_id, price, size);
         Ok(order_id)
+    }
+
+    /// Whether `token`'s market takes token or position orders: learned once
+    /// per token, from its market's version on the CLOB. When that can't be
+    /// learned the error starts with [`order_asset::LOOKUP_FAILED`], which the
+    /// placer counts as an outage.
+    async fn order_asset(&self, token: U256) -> Result<OrderAsset> {
+        if let Some(kind) = self.assets.get(token) {
+            return Ok(kind);
+        }
+        let read = async {
+            let market = bounded("finding the token's market", READ_LIMIT, self.client.market_by_token(token)).await?;
+            let host = self.client.host().as_str();
+            let info = order_asset::read(&self.http, host, market.condition_id);
+            bounded("reading the market's version", READ_LIMIT, info).await
+        };
+        let kind = read.await.map_err(|e| eyre::eyre!("{}: {e}", order_asset::LOOKUP_FAILED))?;
+        info!("Token {}…: its market takes {kind:?} orders", token.to_string().get(..8).unwrap_or_default());
+        self.assets.keep(token, kind);
+        Ok(kind)
     }
 
     /// Cancel a single order by ID.
@@ -1070,5 +1095,271 @@ mod tests {
         let huge = Decimal::from_i128_with_scale(10_i128.pow(28), 0);
         let err = Executor::shares_from_usd(huge, dec!(0.10)).unwrap_err().to_string();
         assert!(err.contains("too large"), "{err}");
+    }
+}
+
+/// Orders on a "v2" market (a Polymarket V2 position) are signed for Exchange
+/// V3, those on a "v1" market (a CTF token) for Exchange V2 as before, and a
+/// market whose version can't be read gets no order. Run against a CLOB on
+/// loopback, with a throwaway key made up for each test.
+#[cfg(test)]
+mod order_asset_tests {
+    use super::*;
+    use crate::engine::orderbook::TokenBook;
+    use crate::engine::placer::{begin_place, run_place, Outcome};
+    use crate::engine::test_support::{env, leg, TOKEN};
+    use alloy::sol_types::Eip712Domain;
+    use polymarket_client_sdk_v2::POLYGON;
+    use rust_decimal_macros::dec;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::time::Instant;
+
+    const CID: &str = "0xabababababababababababababababababababababababababababababababab";
+    /// The deposit wallet that makes the orders (Poly1271, the failing case).
+    const FUNDER: Address = Address::repeat_byte(0x42);
+
+    /// A status line and a body.
+    type Reply = (&'static str, String);
+
+    fn ok(body: &str) -> Reply {
+        ("200 OK", body.to_string())
+    }
+
+    fn market(v: &str) -> Reply {
+        ok(&serde_json::json!({ "c": CID, "v": v, "mts": 0.01, "nr": true }).to_string())
+    }
+
+    fn found() -> Reply {
+        ok(&serde_json::json!({ "condition_id": CID, "primary_token_id": TOKEN, "secondary_token_id": "1" })
+            .to_string())
+    }
+
+    /// What the fake CLOB saw: each request as "METHOD /path", and each
+    /// order posted.
+    #[derive(Default)]
+    struct Seen {
+        requests: Vec<String>,
+        orders: Vec<serde_json::Value>,
+    }
+
+    impl Seen {
+        fn asked(&self, prefix: &str) -> usize {
+            self.requests.iter().filter(|r| r.starts_with(prefix)).count()
+        }
+    }
+
+    /// A CLOB on loopback with what signing in and placing an order use, for
+    /// a 1¢ market that isn't neg-risk. `/markets-by-token/{id}` answers
+    /// `by_token`, `/clob-markets/{cid}` answers `info`.
+    async fn fake_clob(by_token: Reply, info: Reply) -> (String, Arc<Mutex<Seen>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let log = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                tokio::spawn(answer(sock, by_token.clone(), info.clone(), Arc::clone(&log)));
+            }
+        });
+        (url, seen)
+    }
+
+    async fn answer(mut sock: tokio::net::TcpStream, by_token: Reply, info: Reply, seen: Arc<Mutex<Seen>>) {
+        let mut req = Vec::new();
+        let mut buf = [0u8; 4096];
+        let head_end = loop {
+            if let Some(i) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i + 4;
+            }
+            match sock.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => req.extend_from_slice(&buf[..n]),
+            }
+        };
+        let head = String::from_utf8_lossy(&req[..head_end]).to_string();
+        let length = head
+            .lines()
+            .filter_map(|l| l.split_once(':'))
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+            .map_or(0, |(_, v)| v.trim().parse::<usize>().unwrap());
+        while req.len() < head_end + length {
+            match sock.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => req.extend_from_slice(&buf[..n]),
+            }
+        }
+        let mut words = head.split_whitespace();
+        let (method, target) = (words.next().unwrap().to_string(), words.next().unwrap().to_string());
+        let path = target.split('?').next().unwrap();
+        seen.lock().unwrap().requests.push(format!("{method} {path}"));
+        let (status, body) = match (method.as_str(), path) {
+            ("POST", "/auth/api-key") => ok(&serde_json::json!({
+                "apiKey": uuid::Uuid::new_v4().to_string(),
+                "secret": hex::encode([7u8; 24]),
+                "passphrase": "pass",
+            })
+            .to_string()),
+            ("GET", p) if p.starts_with("/markets-by-token/") => by_token,
+            ("GET", p) if p.starts_with("/clob-markets/") => info,
+            ("GET", "/tick-size") => ok(r#"{"minimum_tick_size":0.01}"#),
+            ("GET", "/neg-risk") => ok(r#"{"neg_risk":false}"#),
+            ("GET", "/version") => ok(r#"{"version":2}"#),
+            ("POST", "/order") => {
+                let order = serde_json::from_slice(&req[head_end..head_end + length]).unwrap();
+                seen.lock().unwrap().orders.push(order);
+                ok(
+                    r#"{"errorMsg":"","makingAmount":"","takingAmount":"","orderID":"0xfeed","status":"live","success":true}"#,
+                )
+            }
+            _ => ("404 Not Found", "{}".to_string()),
+        };
+        let reply = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = sock.write_all(reply.as_bytes()).await;
+    }
+
+    /// Signed in to the CLOB at `url` with a key made up here, orders made
+    /// by a deposit wallet.
+    async fn executor(url: &str) -> Executor {
+        let signer = PrivateKeySigner::random().with_chain_id(Some(POLYGON_CHAIN_ID));
+        Executor::sign_in(url, signer, SignatureType::Poly1271, FUNDER).await.unwrap()
+    }
+
+    /// The EIP-712 domain separator of the exchange an order is signed for,
+    /// in hex. A deposit wallet's (Poly1271) signature carries it.
+    fn domain(version: &'static str) -> String {
+        let config = polymarket_client_sdk_v2::contract_config(POLYGON, false).unwrap();
+        let exchange = if version == "3" { config.exchange_v3 } else { config.exchange_v2 };
+        let domain = Eip712Domain::new(
+            Some("Polymarket CTF Exchange".into()),
+            Some(version.into()),
+            Some(U256::from(POLYGON_CHAIN_ID)),
+            exchange,
+            None,
+        );
+        hex::encode(domain.separator())
+    }
+
+    fn signature(order: &serde_json::Value) -> String {
+        order["order"]["signature"].as_str().unwrap().to_lowercase()
+    }
+
+    /// The bug: Polymarket refused every order on a V2 position market with
+    /// "invalid POLY_1271 signature: signature does not match order hash",
+    /// because it was signed for Exchange V2. The market's version is read
+    /// once per token.
+    #[tokio::test]
+    async fn an_order_on_a_v2_position_market_is_signed_for_exchange_v3() {
+        let (url, seen) = fake_clob(found(), market("v2")).await;
+        let ex = executor(&url).await;
+        assert_eq!(ex.place_buy_order(TOKEN, dec!(0.21), dec!(10)).await.unwrap(), "0xfeed");
+        assert_eq!(ex.place_buy_order(TOKEN, dec!(0.22), dec!(10)).await.unwrap(), "0xfeed");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.orders.len(), 2);
+        for order in &seen.orders {
+            let sig = signature(order);
+            assert!(sig.contains(&domain("3")), "signed for Exchange V3: {sig}");
+            assert!(!sig.contains(&domain("2")), "not for Exchange V2: {sig}");
+            assert_eq!(order["order"]["tokenId"], TOKEN, "the position id goes out as the order's asset");
+        }
+        assert_eq!(seen.asked("GET /markets-by-token/"), 1, "{:?}", seen.requests);
+        assert_eq!(seen.asked("GET /clob-markets/"), 1, "the version is read once per token: {:?}", seen.requests);
+    }
+
+    /// Unchanged: an order on a "v1" market (a CTF token) is signed for
+    /// Exchange V2, at the size asked for (two decimals, which the order
+    /// library's rounding down to the lot size leaves alone).
+    #[tokio::test]
+    async fn an_order_on_a_v1_market_is_signed_for_exchange_v2_at_its_size() {
+        let (url, seen) = fake_clob(found(), market("v1")).await;
+        let ex = executor(&url).await;
+        let shares = Executor::shares_from_usd(dec!(50), dec!(0.29)).unwrap();
+        assert_eq!(shares, dec!(172.41));
+        assert_eq!(ex.place_buy_order(TOKEN, dec!(0.29), shares).await.unwrap(), "0xfeed");
+        let seen = seen.lock().unwrap();
+        let order = &seen.orders[0];
+        let sig = signature(order);
+        assert!(sig.contains(&domain("2")), "signed for Exchange V2: {sig}");
+        assert!(!sig.contains(&domain("3")), "not for Exchange V3: {sig}");
+        assert_eq!(order["order"]["takerAmount"], "172410000", "172.41 shares, not rounded");
+        assert_eq!(order["order"]["makerAmount"], "49998900", "172.41 × 0.29 = $49.9989");
+        assert_eq!(seen.asked("GET /clob-markets/"), 1);
+    }
+
+    /// A market whose version can't be read (Polymarket down, no version,
+    /// one we don't know, a reply that isn't JSON, or the token not found)
+    /// gets no order. The placer backs off as for an outage: no failure is
+    /// counted, so it never pauses the leg. Nothing is cached: the next
+    /// attempt asks again.
+    #[tokio::test]
+    async fn a_failed_version_lookup_places_nothing_and_backs_off() {
+        let cases = [
+            (found(), ("503 Service Unavailable", "{}".to_string())),
+            (found(), ok(&serde_json::json!({ "c": CID, "mts": 0.01 }).to_string())),
+            (found(), market("v3")),
+            (found(), ok("<html>busy</html>")),
+            (("404 Not Found", r#"{"error":"market not found"}"#.to_string()), market("v2")),
+        ];
+        for (by_token, info) in cases {
+            let case = format!("{by_token:?} {info:?}");
+            let (url, seen) = fake_clob(by_token, info).await;
+            let ex = Arc::new(executor(&url).await);
+            let e = env(vec![leg("a", dec!(0.01))]);
+            e.state.write().await.books.insert(TOKEN.into(), TokenBook::default());
+            for tries in 1..=2 {
+                let attempt = {
+                    // Past the wait, and past the open-orders check every
+                    // outage asks for: not what is tested here.
+                    let mut s = e.state.write().await;
+                    s.place_retry_at.clear();
+                    s.reconcile_tokens.clear();
+                    begin_place(&mut s, "a", dec!(0.21), Instant::now()).unwrap()
+                };
+                let out = run_place(
+                    Arc::clone(&ex),
+                    Arc::clone(&e.state),
+                    Arc::clone(&e.alerter),
+                    "a".into(),
+                    attempt,
+                    TOKEN.into(),
+                    dec!(150),
+                    dec!(0.21),
+                    dec!(0.01),
+                )
+                .await;
+                assert_eq!(out, Outcome::Outage { tries }, "{case}");
+            }
+            let s = e.state.read().await;
+            assert!(!s.configs[0].paused, "{case}");
+            assert!(s.place_failures.is_empty(), "never counted as a rejection: {case}");
+            assert!(s.place_retry_at.contains_key("a"), "backs off: {case}");
+            let seen = seen.lock().unwrap();
+            assert!(seen.orders.is_empty(), "nothing placed: {case}");
+            assert_eq!(seen.asked("POST /order"), 0, "{case}");
+            assert_eq!(seen.asked("GET /markets-by-token/"), 2, "asked again, not cached: {case}");
+        }
+    }
+
+    /// The error of a failed lookup says what came back, for the log and
+    /// the "Can't place" alert.
+    #[tokio::test]
+    async fn a_failed_version_lookup_says_what_came_back() {
+        let cases = [
+            (found(), ("503 Service Unavailable", "{}".to_string()), format!("market info for {CID} answered 503")),
+            (found(), ok(r#"{"c":"0xab"}"#), r#"no market version ("v") in the market info: {"c":"0xab"}"#.into()),
+            (found(), market("v3"), r#"unknown market version "v3""#.into()),
+            (found(), ok("<html>busy</html>"), "unreadable market info (".into()),
+            (("404 Not Found", "{}".to_string()), market("v2"), "404 Not Found".into()),
+        ];
+        for (by_token, info, says) in cases {
+            let (url, seen) = fake_clob(by_token, info).await;
+            let err = executor(&url).await.place_buy_order(TOKEN, dec!(0.21), dec!(10)).await.unwrap_err().to_string();
+            assert!(err.starts_with(&format!("{}: ", order_asset::LOOKUP_FAILED)), "{err}");
+            assert!(err.contains(&says), "{err}");
+            assert!(seen.lock().unwrap().orders.is_empty(), "{err}");
+        }
     }
 }
