@@ -2189,7 +2189,8 @@ fn browse_ends(t: chrono::DateTime<Utc>) -> String {
 
 fn to_browse_row(m: markets_browse::RewardsMultiMarket, tracked: &[String]) -> BrowseRow {
     let daily_pool: Decimal = m.rewards_config.iter().map(|c| c.rate_per_day).sum();
-    let qualifies_now = m.spread <= m.rewards_max_spread;
+    // The spread comes as a price (0.03), the reward zone in cents (2.5).
+    let qualifies_now = m.spread * dec!(100) <= m.rewards_max_spread;
     let first_price = m.tokens.first().map(|t| t.price).unwrap_or(dec!(0.5));
     let farming = tracked.contains(&m.condition_id.to_lowercase());
     let (outcomes, prices_cents) = m.tokens.into_iter().map(|t| (t.outcome, cents(t.price))).unzip();
@@ -5094,6 +5095,31 @@ mod tests {
     fn browse_says_ended_for_listed_markets_past_their_end_date() {
         assert_eq!(browse_ends(Utc::now() - chrono::Duration::hours(1)), "ended");
         assert_eq!(browse_ends(Utc::now() + chrono::Duration::days(3) + chrono::Duration::minutes(5)), "3d 0h");
+    }
+
+    /// Polymarket sends the book spread as a price (0.03) and the reward
+    /// zone in cents (2.5): "Spread now" is marked inside the zone only when
+    /// the spread in cents is at most the zone.
+    #[test]
+    fn browse_marks_the_spread_inside_the_zone_in_the_same_units() {
+        let row = |spread: &str, zone: &str| {
+            let m: markets_browse::RewardsMultiMarket = serde_json::from_value(serde_json::json!({
+                "condition_id": "0x1",
+                "event_slug": "e",
+                "market_slug": "m",
+                "question": "Q?",
+                "rewards_max_spread": zone,
+                "rewards_min_size": "50",
+                "spread": spread
+            }))
+            .unwrap();
+            to_browse_row(m, &[])
+        };
+        assert!(row("0.02", "2.5").qualifies_now, "2¢ inside ±2.5¢");
+        assert!(row("0.025", "2.5").qualifies_now, "2.5¢ on the edge counts");
+        assert!(!row("0.03", "2.5").qualifies_now, "3¢ is wider than ±2.5¢");
+        assert!(!row("0.10", "4.5").qualifies_now, "10¢ is wider than ±4.5¢");
+        assert_eq!(row("0.03", "2.5").spread_now, "3¢");
     }
 
     mod commit_edit {

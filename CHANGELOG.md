@@ -112,6 +112,9 @@ anything may change between releases.
 
 ### Fixed
 
+- **Find Markets: "Spread now" is green only inside the reward zone.** Polymarket sends the spread as a price and
+  the zone in cents, and the two were compared as they came, so almost every market showed green, even a 100¢ spread
+  against a ±4.5¢ zone. They are now compared in cents.
 - **Leftover Discord alerts are cleared at start.** Alerts kept for a market you no longer farm (removed before
   removing a market forgot its alerts) are forgotten when the bot starts, so Settings > Notifications no longer lists
   them as "not farmed".
