@@ -3,6 +3,7 @@
 //! by the SDK (which only wraps `/rewards/markets/current`), so this is a
 //! plain `reqwest` call rather than a gap to work around.
 
+use chrono::{DateTime, Utc};
 use eyre::Result;
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -35,6 +36,27 @@ pub struct RewardsMultiMarket {
     pub tokens: Vec<RewardsMultiToken>,
     #[serde(default)]
     pub rewards_config: Vec<RewardsMultiConfig>,
+}
+
+impl RewardsMultiMarket {
+    /// USDC per day across the market's reward programs.
+    pub fn daily_pool(&self) -> Decimal {
+        self.rewards_config.iter().map(|c| c.rate_per_day).sum()
+    }
+
+    /// The market's end date, when it has one in a format we can read.
+    pub fn ends_at(&self) -> Option<DateTime<Utc>> {
+        self.end_date.as_deref().and_then(parse_end_date)
+    }
+}
+
+/// The rewards API sends Postgres-style timestamps ("2029-01-01 04:59:00+00");
+/// accept those and RFC 3339.
+pub fn parse_end_date(s: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(s)
+        .or_else(|_| DateTime::parse_from_str(&format!("{s}00"), "%Y-%m-%d %H:%M:%S%z"))
+        .ok()
+        .map(|d| d.with_timezone(&Utc))
 }
 
 #[derive(Debug, Deserialize, Clone)]

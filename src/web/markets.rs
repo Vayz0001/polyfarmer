@@ -38,6 +38,8 @@ use crate::engine::ws_manager::AppState;
 use crate::engine::{pairing, zone_data};
 use crate::notify::{MarketToggles, Notifications, NotifySettings};
 use crate::rewards::gamma_resolve::{self, MarketRef};
+#[cfg(test)]
+use crate::rewards::markets_browse::parse_end_date;
 use crate::rewards::{market_data, market_flow, markets_browse};
 use crate::types::{AlertKind, EnginePhase, MarketConfig, OrderStatus, WsCommand};
 
@@ -213,14 +215,17 @@ fn dashboard_view_slug(text: &str) -> Option<Result<String, String>> {
 /// `/markets/browse` searching for `words` (cut like the browse page cuts them),
 /// percent-encoded so the words stay one query value.
 fn browse_search_path(words: &str) -> String {
-    let q: String = input::search_text(words)
-        .bytes()
+    format!("/markets/browse?q={}", url_component(&input::search_text(words)))
+}
+
+/// `s` percent-encoded as one URL query value: only unreserved characters stay.
+fn url_component(s: &str) -> String {
+    s.bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => char::from(b).to_string(),
             _ => format!("%{b:02X}"),
         })
-        .collect();
-    format!("/markets/browse?q={q}")
+        .collect()
 }
 
 /// Splits a leading URI scheme off `input` per RFC 3986
@@ -2168,15 +2173,6 @@ pub async fn browse_results(State(state): State<WebState>, Query(params): Query<
     })
 }
 
-/// The rewards API sends Postgres-style timestamps ("2029-01-01 04:59:00+00");
-/// accept those and RFC 3339.
-fn parse_end_date(s: &str) -> Option<chrono::DateTime<Utc>> {
-    chrono::DateTime::parse_from_rfc3339(s)
-        .or_else(|_| chrono::DateTime::parse_from_str(&format!("{s}00"), "%Y-%m-%d %H:%M:%S%z"))
-        .ok()
-        .map(|d| d.with_timezone(&Utc))
-}
-
 /// Time left on a listed market; one past its end date (still listed while
 /// its rewards run) reads "ended" rather than "expired", which on this app
 /// means one of your legs stopped quoting.
@@ -2188,7 +2184,8 @@ fn browse_ends(t: chrono::DateTime<Utc>) -> String {
 }
 
 fn to_browse_row(m: markets_browse::RewardsMultiMarket, tracked: &[String]) -> BrowseRow {
-    let daily_pool: Decimal = m.rewards_config.iter().map(|c| c.rate_per_day).sum();
+    let daily_pool = m.daily_pool();
+    let ends = m.ends_at();
     // The spread comes as a price (0.03), the reward zone in cents (2.5).
     let qualifies_now = m.spread * dec!(100) <= m.rewards_max_spread;
     let first_price = m.tokens.first().map(|t| t.price).unwrap_or(dec!(0.5));
@@ -2204,7 +2201,7 @@ fn to_browse_row(m: markets_browse::RewardsMultiMarket, tracked: &[String]) -> B
         spread_now: format!("{}¢", cents(m.spread)),
         qualifies_now,
         volume_24hr: m.volume_24hr.map(market_data::fmt_usd).unwrap_or_else(|| "—".to_string()),
-        ends: m.end_date.as_deref().and_then(parse_end_date).map(browse_ends).unwrap_or_else(|| "—".to_string()),
+        ends: ends.map(browse_ends).unwrap_or_else(|| "—".to_string()),
         outcomes,
         prices_cents,
         needs_two_sided: !market_data::single_sided_allowed(first_price),
