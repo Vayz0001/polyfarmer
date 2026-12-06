@@ -13,7 +13,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use eyre::Result;
 use rust_decimal::Decimal;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -433,8 +433,10 @@ pub enum ScanError {
 /// Read listing pages from `req.query`'s cursor, keeping the rows that pass
 /// every filter, until [`SCAN_TARGET`] match, the list ends, [`SCAN_CAP`]
 /// markets or [`MAX_PAGES`] pages are read, or a later page fails. Pages are
-/// read whole, so the next request starts at Polymarket's own cursor. The
-/// shown rows get their liquidity too. Only a failed first page is an error.
+/// read whole, so the next request starts at Polymarket's own cursor. A
+/// market the listing repeats (it can shift between pages) is checked once,
+/// but every row read counts toward the cap. The shown rows get their
+/// liquidity too. Only a failed first page is an error.
 pub async fn scan<P, PF, L, LF>(req: ScanRequest<'_>, fetch_page: P, lookup_liquidity: L) -> Result<Scan, ScanError>
 where
     P: Fn(BrowseQuery) -> PF,
@@ -445,11 +447,13 @@ where
     let band = req.filters.liquidity;
     let floor_ends_list = req.query.by_rewards_high_to_low();
     let mut cursor = req.query.next_cursor.clone();
-    let (mut checked, mut pages) = (0u32, 0u32);
+    // `read` counts every row for the work cap; `checked` counts markets once.
+    let (mut read, mut checked, mut pages) = (0u32, 0u32, 0u32);
+    let mut seen: HashSet<String> = HashSet::new();
     let mut candidates: Vec<ScanRow> = Vec::new();
     let mut liquidity_error: Option<String> = None;
     let end = loop {
-        let size = next_page_size(checked, matches(&candidates, band, liquidity_error.is_some()));
+        let size = next_page_size(read, matches(&candidates, band, liquidity_error.is_some()));
         let query = BrowseQuery { page_size: Some(size), next_cursor: cursor.clone(), ..req.query.clone() };
         let page = match tokio::time::timeout_at(req.deadline, fetch_page(query)).await {
             Ok(Ok(page)) => page,
@@ -462,10 +466,11 @@ where
         let first_new = candidates.len();
         let mut past_floor = false;
         for m in &page.data {
-            checked = checked.saturating_add(1);
-            if past_floor {
+            read = read.saturating_add(1);
+            if past_floor || !seen.insert(m.condition_id.to_lowercase()) {
                 continue;
             }
+            checked = checked.saturating_add(1);
             if req.filters.keeps(m, req.farmed, req.now) {
                 candidates.push(ScanRow { market: m.clone(), liquidity: None });
             } else if floor_ends_list && req.filters.below_reward_floor(m) {
@@ -484,7 +489,7 @@ where
         if !req.filters.any() || matches(&candidates, band, liquidity_error.is_some()) >= SCAN_TARGET {
             break ScanEnd::Filled;
         }
-        if checked >= SCAN_CAP || pages >= MAX_PAGES {
+        if read >= SCAN_CAP || pages >= MAX_PAGES {
             break ScanEnd::Capped;
         }
     };
@@ -536,18 +541,18 @@ fn matches(rows: &[ScanRow], band: Option<Band>, liquidity_failed: bool) -> u32 
 
 /// The next listing page's size: [`FIRST_PAGE`] first, then the smallest size
 /// that should bring the rest of a page's worth at the match rate so far (with
-/// a quarter to spare), never past [`SCAN_CAP`].
-fn next_page_size(checked: u32, matched: u32) -> u32 {
-    if checked == 0 {
+/// a quarter to spare), never past [`SCAN_CAP`] rows read.
+fn next_page_size(read: u32, matched: u32) -> u32 {
+    if read == 0 {
         return FIRST_PAGE;
     }
     let needed = u64::from(SCAN_TARGET.saturating_sub(matched));
     let want = match u64::from(matched) {
         0 => u64::MAX,
-        m => (needed * u64::from(checked)).div_ceil(m) * 5 / 4,
+        m => (needed * u64::from(read)).div_ceil(m) * 5 / 4,
     };
     let size = PAGE_SIZES.into_iter().find(|s| u64::from(*s) >= want).unwrap_or(LARGEST_PAGE);
-    size.min(SCAN_CAP.saturating_sub(checked))
+    size.min(SCAN_CAP.saturating_sub(read))
 }
 
 /// Look up the liquidity of `rows`, by the deadline.
@@ -821,6 +826,37 @@ mod tests {
         assert_eq!(listing.asked(), vec![(None, 30), (at(30), 500), (at(530), 500), (at(1030), 470)]);
         assert_eq!((scan.shown, scan.checked), (0, SCAN_CAP));
         assert_eq!((scan.end, scan.next_cursor), (ScanEnd::Capped, at(1500)));
+    }
+
+    /// The listing can shift while a scan reads on, so a market seen on one
+    /// page comes back on the next: it is shown and counted once.
+    #[tokio::test]
+    async fn a_market_repeated_on_a_later_page_is_shown_and_counted_once() {
+        // 29 match on the first page; the second starts with the 29th again
+        // (in lowercase), and the 30th match is further on.
+        let mut list = markets(1000, |i| i < 29 || i == 100);
+        list[30] = RewardsMultiMarket { condition_id: list[28].condition_id.to_lowercase(), ..list[28].clone() };
+        let listing = Listing::new(list);
+        let scan = run(&listing, request("spread", &RowFilters::default(), &[])).await;
+        let mut ids: Vec<String> = scan.rows.iter().map(|r| r.market.condition_id.to_lowercase()).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!((ids.len(), scan.rows.len(), scan.shown), (30, 30, 30), "{:?}", listing.asked());
+        assert!(scan.rows.iter().any(|r| r.market.question == "Market 100?"));
+        assert_eq!(scan.end, ScanEnd::Filled);
+        let read: u32 = listing.asked().iter().map(|(_, size)| size).sum();
+        assert_eq!(scan.checked, read - 1, "the repeat isn't another market checked");
+        assert_eq!(scan.hidden, scan.checked - scan.shown);
+    }
+
+    /// Repeats still count toward the work cap: a listing that keeps
+    /// repeating itself can't stretch a scan.
+    #[tokio::test]
+    async fn repeated_markets_still_count_toward_the_scan_cap() {
+        let listing = Listing::new(vec![market(0, Decimal::ZERO); 5000]);
+        let scan = run(&listing, request("spread", &RowFilters::default(), &[])).await;
+        assert_eq!(listing.asked(), vec![(None, 30), (at(30), 500), (at(530), 500), (at(1030), 470)]);
+        assert_eq!((scan.end, scan.checked, scan.shown), (ScanEnd::Capped, 1, 0));
     }
 
     #[tokio::test]

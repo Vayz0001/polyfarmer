@@ -14,7 +14,8 @@ anything may change between releases.
   pop culture), the Yes price in cents (the first outcome's price, "Yes" on most markets), minimum 24h volume,
   liquidity from and to, minimum daily rewards, the largest min size you can meet, time left before the market ends
   (any, 1, 7 or 30 days; a market without an end date passes), and hiding markets you already farm. Markets paying
-  $0 a day are now hidden unless you tick "Show markets paying $0". Presets set a few at once: My picks (liquidity
+  $0 a day are now hidden unless you tick "Show markets paying $0"; a page left short by hiding them links to the
+  same view with them. Presets set a few at once: My picks (liquidity
   $10k–$100k, Yes 30–75¢, highest daily rewards first), Safe (at least 7 days left, Yes 10–90¢) and High reward
   (at least $100 a day, at least 1 day left). Every filter is in the page address, so Back, reload and a shared
   link keep it. Each one shows as a chip you can remove; Clear filters keeps the search and sort. A value that
