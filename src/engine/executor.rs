@@ -260,9 +260,10 @@ impl Executor {
         Ok(kind)
     }
 
-    /// The condition id of `token`'s market, looked up once per token
-    /// (`GET /markets-by-token/{token}`), for both its orders' kind and the
-    /// listing of its open orders. The caller bounds it in time.
+    /// The condition id of `token`'s market (`GET /markets-by-token/{token}`),
+    /// for both its orders' kind and the listing of its open orders. Kept
+    /// once a lookup succeeds; two callers that miss at the same moment
+    /// both ask. The caller bounds it in time.
     async fn market_of(&self, token: U256) -> Result<B256> {
         if let Some(market) = self.markets.get(token) {
             return Ok(market);
