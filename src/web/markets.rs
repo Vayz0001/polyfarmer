@@ -2557,6 +2557,8 @@ struct BrowsePageTemplate {
     filter_count: usize,
     presets: Vec<Link>,
     clear_href: Option<String>,
+    /// Filters in the page link that were dropped as invalid, by label.
+    ignored: String,
 }
 
 pub async fn browse_page(session: Session, Query(pairs): Query<Vec<(String, String)>>) -> Html<String> {
@@ -2575,6 +2577,7 @@ async fn browse_page_with(session: &Session, params: &BrowseParams, paste_error:
         filter_count: params.filters.count(),
         presets: presets(params),
         clear_href: clear_href(params),
+        ignored: params.ignored.join(", "),
     })
 }
 

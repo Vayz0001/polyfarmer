@@ -91,6 +91,7 @@
       </details>
     </form>
   </div>
+  {% if !ignored.is_empty() %}<div class="browse-alert"><span class="help warn" role="status">Ignored: {{ ignored }}</span></div>{% endif %}
   <div id="browse-results" hx-get="/markets/browse/results?{% for (k, v) in pairs %}{% if !loop.first %}&{% endif %}{{ k }}={{ v|urlencode }}{% endfor %}" hx-trigger="load" hx-swap="innerHTML" hx-sync="#browse-results:drop">
     <div class="skel-rows"><span class="faint">Loading reward markets from Polymarket — the first load can take a few seconds…</span><span class="skel"></span><span class="skel"></span><span class="skel"></span></div>
   </div>

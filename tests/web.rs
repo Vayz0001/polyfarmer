@@ -4765,6 +4765,22 @@ async fn find_markets_filters_follow_the_page_url() {
     );
 }
 
+/// A bad filter value in the page link is dropped before the results request,
+/// so the page itself says which ones it ignored.
+#[tokio::test]
+async fn find_markets_names_the_link_values_it_ignored() {
+    let (app, pw) = test_app();
+    let cookie = login(&app, &pw).await;
+    let (status, page, _) =
+        get_authed(&app, &cookie, "/markets/browse?tag=bogus&yes_min=abc&yes_max=50&reward_min=1e9").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("Ignored: Category, Yes min, Daily reward"), "{page}");
+    assert!(page.contains(r#"hx-get="/markets/browse/results?q=&sort=rate_per_day&dir=DESC&yes_max=50""#), "{page}");
+
+    let (_, clean, _) = get_authed(&app, &cookie, "/markets/browse?yes_max=50").await;
+    assert!(!clean.contains("Ignored:"), "{clean}");
+}
+
 /// With no filters set, $0 pools are hidden (the box to show them is off),
 /// nothing is counted and there is nothing to clear.
 #[tokio::test]
