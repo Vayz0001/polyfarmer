@@ -16,11 +16,17 @@ use eyre::{bail, eyre, Result};
 
 use crate::sync_ext::LockExt as _;
 
-/// How an error that a market's kind couldn't be learned starts. It says
-/// nothing about the order, and no order was sent: the placer counts it as an
-/// outage (`placer::is_transient`), never as a rejection. Lowercase, as the
-/// placer compares it.
+/// How an error that a market's kind couldn't be learned starts, followed by
+/// ": " and what came back ([`lookup_failure`]).
 pub(crate) const LOOKUP_FAILED: &str = "couldn't tell whether the market takes token or position orders";
+
+/// What came back, when `msg` says a market's kind couldn't be learned. Such
+/// a failure says nothing about the order, and no order was sent: the placer
+/// counts it as an outage (`placer::is_transient`), never as a rejection, and
+/// doesn't look for an order that may have landed.
+pub(crate) fn lookup_failure(msg: &str) -> Option<&str> {
+    msg.strip_prefix(LOOKUP_FAILED).map(|rest| rest.strip_prefix(": ").unwrap_or(rest))
+}
 
 /// Most of a reply quoted in an error.
 const QUOTE_MAX_CHARS: usize = 80;
@@ -134,12 +140,14 @@ mod tests {
     }
 
     /// The placer reads a failed lookup as an outage (back off), never as a
-    /// rejection (pause). It compares in lowercase.
+    /// rejection (pause), and can tell what came back.
     #[test]
     fn a_failed_lookup_is_an_outage_to_the_placer() {
-        assert_eq!(LOOKUP_FAILED, LOOKUP_FAILED.to_ascii_lowercase());
         let err = format!("{LOOKUP_FAILED}: unknown market version \"v3\"");
         assert!(crate::engine::placer::is_transient(&err));
+        assert_eq!(lookup_failure(&err), Some("unknown market version \"v3\""));
+        assert_eq!(lookup_failure("placing the order timed out after 15s"), None);
+        assert_eq!(lookup_failure(&format!("order rejected: {LOOKUP_FAILED}")), None, "only at the start");
     }
 
     #[test]
