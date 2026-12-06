@@ -1,4 +1,4 @@
-use alloy::primitives::{Address, U256};
+use alloy::primitives::{Address, B256, U256};
 use alloy::signers::local::PrivateKeySigner;
 use alloy::signers::Signer as _;
 use chrono::NaiveDate;
@@ -64,8 +64,10 @@ pub struct Executor {
     pub signer: PrivateKeySigner,
     /// For the one CLOB read the SDK doesn't offer: a market's version.
     http: reqwest::Client,
+    /// Each token's market (its condition id), once learned.
+    markets: order_asset::Learned<B256>,
     /// Whether each token's market takes token or position orders, once learned.
-    assets: order_asset::Learned,
+    assets: order_asset::Learned<OrderAsset>,
 }
 
 impl Executor {
@@ -133,7 +135,13 @@ impl Executor {
         let http = reqwest::Client::builder().build()?;
 
         info!("Authenticated with Polymarket CLOB ({sig_type:?})");
-        Ok(Self { client, signer, http, assets: order_asset::Learned::default() })
+        Ok(Self {
+            client,
+            signer,
+            http,
+            markets: order_asset::Learned::default(),
+            assets: order_asset::Learned::default(),
+        })
     }
 
     /// Compute share quantity from a USD order size and a price.
@@ -233,15 +241,35 @@ impl Executor {
             return Ok(kind);
         }
         let read = async {
-            let market = self.client.market_by_token(token).await?;
-            order_asset::read(&self.http, self.client.host().as_str(), market.condition_id).await
+            let market = self.market_of(token).await?;
+            order_asset::read(&self.http, self.client.host().as_str(), market).await
         };
-        let kind = bounded("reading the market's version", READ_LIMIT, read)
-            .await
-            .map_err(|e| eyre::eyre!("{}: {e}", order_asset::LOOKUP_FAILED))?;
+        let kind = match bounded("reading the market's version", READ_LIMIT, read).await {
+            Ok(kind) => kind,
+            Err(e) => {
+                // Nothing of a failed lookup is kept, the token's market
+                // included: the next attempt, after the placer's wait, starts
+                // again from the token rather than from a market id
+                // Polymarket couldn't describe.
+                self.markets.forget(token);
+                return Err(eyre::eyre!("{}: {e}", order_asset::LOOKUP_FAILED));
+            }
+        };
         info!("Token {}…: its market takes {kind:?} orders", token.to_string().get(..8).unwrap_or_default());
         self.assets.keep(token, kind);
         Ok(kind)
+    }
+
+    /// The condition id of `token`'s market, looked up once per token
+    /// (`GET /markets-by-token/{token}`), for both its orders' kind and the
+    /// listing of its open orders. The caller bounds it in time.
+    async fn market_of(&self, token: U256) -> Result<B256> {
+        if let Some(market) = self.markets.get(token) {
+            return Ok(market);
+        }
+        let market = self.client.market_by_token(token).await?.condition_id;
+        self.markets.keep(token, market);
+        Ok(market)
     }
 
     /// Cancel a single order by ID.
@@ -432,11 +460,18 @@ impl Executor {
     }
 
     /// Fetch all open order IDs for a single token_id, handling pagination.
-    /// Retries each page fetch on transient errors.
+    /// Retries each page fetch on transient errors. Polymarket lists a
+    /// token's orders only when told its market too (from December 14, 2026
+    /// it refuses the token alone), so the market is looked up first
+    /// ([`Executor::market_of`]). If that fails the listing fails, and
+    /// nothing is listed.
     pub async fn fetch_open_order_ids(&self, token_id: &str) -> Result<Vec<String>> {
         use polymarket_client_sdk_v2::clob::types::request::OrdersRequest;
         let asset_id = U256::from_str(token_id).map_err(|e| eyre::eyre!("invalid token_id {token_id}: {e}"))?;
-        let req = OrdersRequest::builder().asset_id(asset_id).build();
+        let market = bounded("the lookup", READ_LIMIT, self.market_of(asset_id))
+            .await
+            .map_err(|e| eyre::eyre!("couldn't find the token's market: {e}"))?;
+        let req = OrdersRequest::builder().market(market).asset_id(asset_id).build();
         let mut ids = Vec::new();
         let mut cursor: Option<String> = None;
         let mut pages = 0usize;
@@ -1112,7 +1147,8 @@ mod tests {
 
 /// Orders on a "v2" market (a Polymarket V2 position) are signed for Exchange
 /// V3, those on a "v1" market (a CTF token) for Exchange V2 as before, and a
-/// market whose version can't be read gets no order. Run against a CLOB on
+/// market whose version can't be read gets no order. A token's open orders
+/// are listed with its market, looked up once for both. Run against a CLOB on
 /// loopback, with a throwaway key made up for each test.
 #[cfg(test)]
 mod order_asset_tests {
@@ -1150,12 +1186,50 @@ mod order_asset_tests {
             .to_string())
     }
 
+    /// `/markets-by-token/{id}` placing [`TOKEN`] in the market `cid`.
+    fn found_in(cid: &str) -> Reply {
+        ok(&serde_json::json!({ "condition_id": cid, "primary_token_id": TOKEN, "secondary_token_id": "1" })
+            .to_string())
+    }
+
+    /// `/data/orders` as Polymarket answers it from December 14, 2026: a
+    /// token without its market is refused. [`TOKEN`] in the market [`CID`]
+    /// has two open orders, one per page; any other pair has none.
+    fn open_orders_page(query: &str) -> Reply {
+        let params: Vec<(&str, &str)> = query.split('&').filter_map(|p| p.split_once('=')).collect();
+        let param = |name: &str| params.iter().find(|(n, _)| *n == name).map(|(_, v)| *v);
+        if param("asset_id").is_some() && param("market").is_none() {
+            return ("400 Bad Request", r#"{"error":"asset_id requires market"}"#.to_string());
+        }
+        let ours = param("asset_id") == Some(TOKEN) && param("market") == Some(CID);
+        let (ids, next_cursor): (&[&str], &str) = match (ours, param("next_cursor")) {
+            (false, _) => (&[], "LTE="),
+            (true, None) => (&["0xopen-1"], "MQ=="),
+            (true, Some(_)) => (&["0xopen-2"], "LTE="),
+        };
+        let data: Vec<serde_json::Value> = ids
+            .iter()
+            .map(|id| {
+                serde_json::json!({
+                    "id": id, "status": "LIVE", "owner": "ffffffff-ffff-ffff-ffff-ffffffffffff",
+                    "maker_address": FUNDER, "market": CID, "asset_id": TOKEN, "side": "BUY",
+                    "original_size": "10", "size_matched": "0", "price": "0.21", "associate_trades": [],
+                    "outcome": "Yes", "created_at": 1_765_000_000, "expiration": "0", "order_type": "GTC",
+                })
+            })
+            .collect();
+        let count = data.len();
+        ok(&serde_json::json!({ "data": data, "next_cursor": next_cursor, "limit": 1, "count": count }).to_string())
+    }
+
     /// What the fake CLOB saw: each request as "METHOD /path", and each
     /// order posted.
     #[derive(Default)]
     struct Seen {
         requests: Vec<String>,
         orders: Vec<serde_json::Value>,
+        /// The query of each `/data/orders` request.
+        order_queries: Vec<String>,
     }
 
     impl Seen {
@@ -1233,6 +1307,7 @@ mod order_asset_tests {
             let mut words = head.split_whitespace();
             let (method, target) = (words.next().unwrap().to_string(), words.next().unwrap().to_string());
             let path = target.split('?').next().unwrap();
+            let query = target.split_once('?').map_or("", |(_, q)| q);
             self.seen.lock().unwrap().requests.push(format!("{method} {path}"));
             let (status, body) = match (method.as_str(), path) {
                 ("POST", "/auth/api-key") => ok(&serde_json::json!({
@@ -1253,6 +1328,10 @@ mod order_asset_tests {
                 ("GET", "/tick-size") => ok(r#"{"minimum_tick_size":0.01}"#),
                 ("GET", "/neg-risk") => ok(&serde_json::json!({ "neg_risk": self.neg_risk }).to_string()),
                 ("GET", "/version") => ok(r#"{"version":2}"#),
+                ("GET", "/data/orders") => {
+                    self.seen.lock().unwrap().order_queries.push(query.to_string());
+                    open_orders_page(query)
+                }
                 ("POST", "/order") => {
                     let order = serde_json::from_slice(&req[head_end..head_end + length]).unwrap();
                     self.seen.lock().unwrap().orders.push(order);
@@ -1508,5 +1587,114 @@ mod order_asset_tests {
             assert!(err.contains(&says), "{err}");
             assert!(clob.seen.lock().unwrap().orders.is_empty(), "{err}");
         }
+    }
+
+    /// From December 14, 2026 Polymarket refuses to list a token's open
+    /// orders without its market: "asset_id requires market". The listing
+    /// names the token's market (its condition id) on every page, looked up
+    /// once per token, and needs nothing else of the market.
+    #[tokio::test]
+    async fn listing_open_orders_names_the_tokens_market_on_every_page() {
+        let clob = FakeClob::start(found(), market("v1", false), false).await;
+        let ex = executor(&clob.url).await;
+        for _ in 0..2 {
+            assert_eq!(OrderApi::open_orders(&ex, TOKEN).await.unwrap(), ["0xopen-1", "0xopen-2"]);
+        }
+        let seen = clob.seen.lock().unwrap();
+        assert_eq!(seen.order_queries.len(), 4, "two pages a listing: {:?}", seen.order_queries);
+        for query in &seen.order_queries {
+            assert!(query.contains(&format!("market={CID}")), "{query}");
+            assert!(query.contains(&format!("asset_id={TOKEN}")), "{query}");
+        }
+        assert_eq!(seen.asked("GET /markets-by-token/"), 1, "once per token: {:?}", seen.requests);
+        assert_eq!(seen.asked("GET /clob-markets/"), 0, "{:?}", seen.requests);
+    }
+
+    /// A token whose market can't be looked up (not found, Polymarket down,
+    /// a reply that isn't JSON) can't be listed: an error, never an empty
+    /// list, and never the listing without its market. Nothing is kept: the
+    /// next listing asks again.
+    #[tokio::test]
+    async fn a_failed_market_lookup_fails_the_listing_and_sends_none() {
+        let cases = [
+            ("404 Not Found", r#"{"error":"market not found"}"#.to_string()),
+            ("503 Service Unavailable", "{}".to_string()),
+            ok("<html>busy</html>"),
+        ];
+        for by_token in cases {
+            let case = format!("{by_token:?}");
+            let clob = FakeClob::start(by_token, market("v1", false), false).await;
+            let ex = executor(&clob.url).await;
+            for _ in 0..2 {
+                let err = OrderApi::open_orders(&ex, TOKEN).await.unwrap_err().to_string();
+                assert!(err.starts_with("couldn't find the token's market: "), "{case}: {err}");
+            }
+            let seen = clob.seen.lock().unwrap();
+            assert_eq!(seen.asked("GET /data/orders"), 0, "nothing listed: {case}");
+            assert_eq!(seen.asked("GET /markets-by-token/"), 2, "asked again, not kept: {case}");
+        }
+    }
+
+    /// The listing and the order's kind share one lookup of the token's
+    /// market, whichever comes first.
+    #[tokio::test]
+    async fn the_listing_and_the_order_kind_share_the_market_lookup() {
+        let clob = FakeClob::start(found(), market("v2", true), true).await;
+        let ex = executor(&clob.url).await;
+        ex.learn_asset(TOKEN).await.unwrap();
+        assert_eq!(ex.fetch_open_order_ids(TOKEN).await.unwrap(), ["0xopen-1", "0xopen-2"]);
+        assert_eq!(clob.seen.lock().unwrap().asked("GET /markets-by-token/"), 1);
+
+        let clob = FakeClob::start(found(), market("v2", true), true).await;
+        let ex = executor(&clob.url).await;
+        assert_eq!(ex.fetch_open_order_ids(TOKEN).await.unwrap(), ["0xopen-1", "0xopen-2"]);
+        ex.learn_asset(TOKEN).await.unwrap();
+        assert_eq!(clob.seen.lock().unwrap().asked("GET /markets-by-token/"), 1);
+    }
+
+    /// A market whose version can't be read is still listed: the listing
+    /// needs only its condition id.
+    #[tokio::test]
+    async fn a_market_whose_version_cant_be_read_is_still_listed() {
+        for info in [("503 Service Unavailable", "{}".to_string()), market("v3", false)] {
+            let clob = FakeClob::start(found(), info, false).await;
+            let ex = executor(&clob.url).await;
+            assert!(ex.learn_asset(TOKEN).await.is_err());
+            assert_eq!(ex.fetch_open_order_ids(TOKEN).await.unwrap(), ["0xopen-1", "0xopen-2"]);
+        }
+    }
+
+    /// A market that can't be looked up is one whose open orders couldn't
+    /// be listed, never one without any, to every caller: the startup check
+    /// and the shutdown sweep fail, and the order check leaves the market
+    /// marked to be checked again, where a market listed with no open
+    /// orders is checked clean. Nothing is listed or cancelled.
+    #[tokio::test]
+    async fn a_market_that_cant_be_looked_up_is_never_taken_for_one_without_orders() {
+        let tokens = [TOKEN.to_string()];
+        let unlisted = "could not list the open orders of 1 market(s)";
+        let clob = FakeClob::start(("503 Service Unavailable", "{}".to_string()), market("v1", false), false).await;
+        let ex = executor(&clob.url).await;
+        assert_eq!(cancel_orders_for_tokens(&ex, &tokens).await.unwrap_err().to_string(), unlisted);
+        let swept = shutdown_sweep(&ex, &tokens, &[], &[], &[], &mut Vec::new()).await;
+        assert_eq!(swept.unwrap_err().to_string(), unlisted);
+        let e = one_leg().await;
+        e.state.write().await.reconcile_tokens.insert(TOKEN.into());
+        assert_eq!(crate::engine::placer::reconcile(&ex, &e.state, &e.alerter, TOKEN).await, 0);
+        assert!(e.state.read().await.reconcile_tokens.contains(TOKEN), "still to be checked");
+        {
+            let seen = clob.seen.lock().unwrap();
+            assert_eq!(seen.asked("GET /data/orders"), 0, "{:?}", seen.requests);
+            assert_eq!(seen.asked("DELETE "), 0, "{:?}", seen.requests);
+        }
+
+        let empty = "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+        let clob = FakeClob::start(found_in(empty), market("v1", false), false).await;
+        let ex = executor(&clob.url).await;
+        let e = one_leg().await;
+        e.state.write().await.reconcile_tokens.insert(TOKEN.into());
+        assert_eq!(crate::engine::placer::reconcile(&ex, &e.state, &e.alerter, TOKEN).await, 0);
+        assert!(e.state.read().await.reconcile_tokens.is_empty(), "listed, none open: checked clean");
+        assert_eq!(clob.seen.lock().unwrap().asked("GET /data/orders"), 1);
     }
 }

@@ -31,8 +31,8 @@ pub(crate) fn lookup_failure(msg: &str) -> Option<&str> {
 /// Most of a reply quoted in an error.
 const QUOTE_MAX_CHARS: usize = 80;
 
-/// Tokens whose kind is kept. Far more than the markets one bot farms; past
-/// it the cache starts over, at the cost of one lookup per market again.
+/// Tokens kept in a [`Learned`]. Far more than the markets one bot farms;
+/// past it the cache starts over, at the cost of one lookup per market again.
 const MAX_KEPT: usize = 1024;
 
 /// What a market's orders carry, by the market's version on the CLOB.
@@ -85,28 +85,38 @@ fn quote(body: &str) -> String {
     quoted
 }
 
-/// Each token's kind once learned, for the life of the executor: a market's
-/// version doesn't change. A lookup that failed is not kept.
-#[derive(Default)]
-pub(crate) struct Learned(Mutex<HashMap<U256, OrderAsset>>);
+/// What was learned of each token's market (its condition id, or its kind),
+/// for the life of the executor: a token's market and a market's version
+/// don't change. A lookup that failed is not kept.
+pub(crate) struct Learned<T>(Mutex<HashMap<U256, T>>);
 
-impl Learned {
-    pub(crate) fn get(&self, token: U256) -> Option<OrderAsset> {
+impl<T> Default for Learned<T> {
+    fn default() -> Self {
+        Self(Mutex::new(HashMap::new()))
+    }
+}
+
+impl<T: Copy> Learned<T> {
+    pub(crate) fn get(&self, token: U256) -> Option<T> {
         self.0.lock_or_recover().get(&token).copied()
     }
 
-    /// Forget every kind, as when the cache starts over.
+    pub(crate) fn forget(&self, token: U256) {
+        self.0.lock_or_recover().remove(&token);
+    }
+
+    /// Forget every token, as when the cache starts over.
     #[cfg(test)]
     pub(crate) fn forget_all(&self) {
         self.0.lock_or_recover().clear();
     }
 
-    pub(crate) fn keep(&self, token: U256, kind: OrderAsset) {
+    pub(crate) fn keep(&self, token: U256, learned: T) {
         let mut kept = self.0.lock_or_recover();
         if kept.len() >= MAX_KEPT && !kept.contains_key(&token) {
             kept.clear();
         }
-        kept.insert(token, kind);
+        kept.insert(token, learned);
     }
 }
 
@@ -174,5 +184,16 @@ mod tests {
         learned.keep(U256::from(MAX_KEPT + 1), OrderAsset::Position);
         assert_eq!(learned.0.lock_or_recover().len(), 1, "full: starts over");
         assert_eq!(learned.get(U256::from(MAX_KEPT + 1)), Some(OrderAsset::Position));
+    }
+
+    #[test]
+    fn a_forgotten_market_is_gone_for_that_token_only() {
+        let markets = Learned::default();
+        markets.keep(U256::from(1), B256::repeat_byte(0xab));
+        markets.keep(U256::from(2), B256::repeat_byte(0xcd));
+        markets.forget(U256::from(1));
+        markets.forget(U256::from(3));
+        assert_eq!(markets.get(U256::from(1)), None);
+        assert_eq!(markets.get(U256::from(2)), Some(B256::repeat_byte(0xcd)));
     }
 }
