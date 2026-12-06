@@ -95,6 +95,12 @@ impl Learned {
         self.0.lock_or_recover().get(&token).copied()
     }
 
+    /// Forget every kind, as when the cache starts over.
+    #[cfg(test)]
+    pub(crate) fn forget_all(&self) {
+        self.0.lock_or_recover().clear();
+    }
+
     pub(crate) fn keep(&self, token: U256, kind: OrderAsset) {
         let mut kept = self.0.lock_or_recover();
         if kept.len() >= MAX_KEPT && !kept.contains_key(&token) {

@@ -188,6 +188,13 @@ impl Executor {
         use polymarket_client_sdk_v2::clob::types::Side;
 
         let token_id_u256 = parse_token(token_id)?;
+        // A position's order is signed for Exchange V3, a token's for V2. The
+        // placer learned which before its last check (`learn_asset`). Nothing
+        // is read after that check, so a kind forgotten since (the cache
+        // started over) sends nothing: the placer backs off and learns it again.
+        let kind = self.assets.get(token_id_u256).ok_or_else(|| {
+            eyre::eyre!("{}: the market's kind was forgotten before the order was sent", order_asset::LOOKUP_FAILED)
+        })?;
         // The SDK compares decimal places, not value: 0.210 fails on a 0.01
         // tick although it is 0.21. Drop trailing zeros first.
         let price = price.normalize();
@@ -195,10 +202,7 @@ impl Executor {
         // One limit over building (may read market info), signing and
         // posting: shutdown waits that long for a placement still out.
         let response = bounded("placing the order", PLACE_LIMIT, async {
-            // A position's order is signed for Exchange V3, a token's for V2.
-            // The placer learned which before its last check (`learn_asset`):
-            // read again only if that was forgotten.
-            let order = match self.order_asset(token_id_u256).await? {
+            let order = match kind {
                 OrderAsset::Token => self.client.limit_order().token_id(token_id_u256),
                 OrderAsset::Position => self.client.limit_order().position_id(token_id_u256),
             };
@@ -1330,8 +1334,10 @@ mod order_asset_tests {
     async fn an_order_on_a_v2_position_market_is_signed_for_exchange_v3() {
         let clob = FakeClob::start(found(), market("v2", true), true).await;
         let ex = executor(&clob.url).await;
-        assert_eq!(ex.place_buy_order(TOKEN, dec!(0.21), dec!(10)).await.unwrap(), "0xfeed");
-        assert_eq!(ex.place_buy_order(TOKEN, dec!(0.22), dec!(10)).await.unwrap(), "0xfeed");
+        for price in [dec!(0.21), dec!(0.22)] {
+            ex.learn_asset(TOKEN).await.unwrap();
+            assert_eq!(ex.place_buy_order(TOKEN, price, dec!(10)).await.unwrap(), "0xfeed");
+        }
         let seen = clob.seen.lock().unwrap();
         assert_eq!(seen.orders.len(), 2);
         for order in &seen.orders {
@@ -1355,6 +1361,7 @@ mod order_asset_tests {
         let ex = executor(&clob.url).await;
         let shares = Executor::shares_from_usd(dec!(50), dec!(0.29)).unwrap();
         assert_eq!(shares, dec!(172.41));
+        ex.learn_asset(TOKEN).await.unwrap();
         assert_eq!(ex.place_buy_order(TOKEN, dec!(0.29), shares).await.unwrap(), "0xfeed");
         let seen = clob.seen.lock().unwrap();
         let order = &seen.orders[0];
@@ -1372,6 +1379,7 @@ mod order_asset_tests {
     async fn an_order_on_a_v1_neg_risk_market_is_signed_for_the_neg_risk_exchange_v2() {
         let clob = FakeClob::start(found(), market("v1", true), true).await;
         let ex = executor(&clob.url).await;
+        ex.learn_asset(TOKEN).await.unwrap();
         assert_eq!(ex.place_buy_order(TOKEN, dec!(0.21), dec!(10)).await.unwrap(), "0xfeed");
         let sig = signature(&clob.seen.lock().unwrap().orders[0]);
         assert!(sig.contains(&domain("2", true)), "signed for the neg-risk Exchange V2: {sig}");
@@ -1418,7 +1426,7 @@ mod order_asset_tests {
     /// the wait places the order, signed for the right exchange.
     #[tokio::test]
     async fn after_a_failed_lookup_the_next_attempt_places_once_the_version_is_read() {
-        let clob = FakeClob::start(found(), ("503 Service Unavailable", "{}".to_string()), false).await;
+        let clob = FakeClob::start(found(), ("503 Service Unavailable", "{}".to_string()), true).await;
         let ex = Arc::new(executor(&clob.url).await);
         let e = one_leg().await;
         assert_eq!(place(&e, &ex, Instant::now()).await, Outcome::Outage { tries: 1 });
@@ -1432,6 +1440,24 @@ mod order_asset_tests {
         let seen = clob.seen.lock().unwrap();
         assert_eq!(seen.orders.len(), 1);
         assert!(signature(&seen.orders[0]).contains(&domain("3", true)), "signed for Exchange V3");
+    }
+
+    /// Nothing is read after the placement's last check: a kind forgotten
+    /// between `learn_asset` and the order (the cache started over) sends
+    /// nothing and reads nothing, and fails as a lookup the placer backs off
+    /// from.
+    #[tokio::test]
+    async fn a_kind_forgotten_before_the_order_sends_and_reads_nothing() {
+        let clob = FakeClob::start(found(), market("v2", true), true).await;
+        let ex = executor(&clob.url).await;
+        ex.learn_asset(TOKEN).await.unwrap();
+        ex.assets.forget_all();
+        let err = ex.place_buy_order(TOKEN, dec!(0.21), dec!(10)).await.unwrap_err().to_string();
+        assert!(order_asset::lookup_failure(&err).is_some(), "{err}");
+        let seen = clob.seen.lock().unwrap();
+        assert!(seen.orders.is_empty(), "nothing sent");
+        assert_eq!(seen.asked("GET /markets-by-token/"), 1, "read once, before the check: {:?}", seen.requests);
+        assert_eq!(seen.asked("GET /clob-markets/"), 1, "{:?}", seen.requests);
     }
 
     /// The market's version is read before the last check before sending:
@@ -1477,8 +1503,7 @@ mod order_asset_tests {
         ];
         for (by_token, info, says) in cases {
             let clob = FakeClob::start(by_token, info, false).await;
-            let err =
-                executor(&clob.url).await.place_buy_order(TOKEN, dec!(0.21), dec!(10)).await.unwrap_err().to_string();
+            let err = executor(&clob.url).await.learn_asset(TOKEN).await.unwrap_err().to_string();
             assert!(err.starts_with(&format!("{}: ", order_asset::LOOKUP_FAILED)), "{err}");
             assert!(err.contains(&says), "{err}");
             assert!(clob.seen.lock().unwrap().orders.is_empty(), "{err}");
