@@ -105,11 +105,21 @@ impl Executor {
             }
         };
         info!("Order maker {proxy_wallet} → signatureType {sig_type:?}");
+        Self::sign_in(CLOB_URL, signer, sig_type, proxy_wallet).await
+    }
 
+    /// Sign in to the CLOB at `host` as `signer`, with orders made by
+    /// `proxy_wallet` under `sig_type` (see [`Executor::new`]).
+    async fn sign_in(
+        host: &str,
+        signer: PrivateKeySigner,
+        sig_type: SignatureType,
+        proxy_wallet: Address,
+    ) -> Result<Self> {
         // A funder with an EOA signature type is rejected by the SDK, so an EOA
         // wallet trades directly (no funder); every managed wallet funds via the
         // proxy / safe / deposit-wallet flow.
-        let auth = Client::new(CLOB_URL, ClobConfig::default())?.authentication_builder(&signer);
+        let auth = Client::new(host, ClobConfig::default())?.authentication_builder(&signer);
         let auth = match sig_type {
             SignatureType::Eoa => auth.signature_type(SignatureType::Eoa),
             other => auth.funder(proxy_wallet).signature_type(other),
