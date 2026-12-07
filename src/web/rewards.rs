@@ -508,7 +508,7 @@ pub async fn history(State(state): State<WebState>) -> Html<String> {
 pub struct RewardRow {
     pub label: String,
     pub slug: String,
-    /// "farming", "placing", "paused", "expired", "waiting" or "removed".
+    /// "farming", "placing", "pausing", "paused", "expired", "waiting" or "removed".
     pub status: &'static str,
     pub share: String,
     pub earned_today: String,
@@ -576,7 +576,18 @@ fn build_table(
         } else if legs.iter().any(|c| !c.paused && matches!(order_status.get(&c.id), Some(OrderStatus::Live { .. }))) {
             "farming"
         } else if legs.iter().all(|c| c.paused) {
-            "paused"
+            // Only a confirmed cancel counts: until then an order may still rest.
+            let order_up = legs.iter().any(|c| {
+                matches!(
+                    order_status.get(&c.id),
+                    Some(OrderStatus::Live { .. } | OrderStatus::Placing { .. } | OrderStatus::Cancelling { .. })
+                )
+            });
+            if order_up {
+                "pausing"
+            } else {
+                "paused"
+            }
         } else if legs.iter().any(|c| {
             !c.paused
                 && matches!(order_status.get(&c.id), Some(OrderStatus::Placing { .. } | OrderStatus::Cancelling { .. }))
@@ -981,5 +992,44 @@ mod tests {
         assert_eq!(by_cid(1), Some("placing"), "an order being placed is not just \"waiting\"");
         assert_eq!(by_cid(2), Some("waiting"));
         assert_eq!(by_cid(3), Some("expired"));
+    }
+
+    /// A paused market says "paused" (no order) only once every cancel is
+    /// confirmed; until then an order may still rest, as Farms says "Pausing".
+    #[test]
+    fn paused_market_with_an_order_still_up_is_pausing() {
+        let entries: Vec<UserRewardsEarningResponse> = Vec::new();
+        let cases = [
+            (Some(OrderStatus::Cancelling { order_id: "o".into(), since: std::time::Instant::now() }), "pausing"),
+            (Some(OrderStatus::Live { order_id: "o".into(), price: dec!(0.5) }), "pausing"),
+            (Some(OrderStatus::Placing { price: dec!(0.5) }), "pausing"),
+            (Some(OrderStatus::Idle), "paused"),
+            (None, "paused"),
+        ];
+        for (leg_b, expected) in cases {
+            let configs = vec![config("a", 1, true), config("b", 1, true)];
+            let mut status = HashMap::new();
+            status.insert("a".to_string(), OrderStatus::Idle);
+            if let Some(st) = leg_b.clone() {
+                status.insert("b".to_string(), st);
+            }
+            let rows = build_table(&entries, &configs, &status);
+            assert_eq!(rows.iter().map(|r| r.status).collect::<Vec<_>>(), vec![expected], "{leg_b:?}");
+        }
+    }
+
+    #[test]
+    fn pausing_pill_does_not_promise_no_order() {
+        let mut row = build_table(&[], &[config("a", 1, true)], &HashMap::new()).remove(0);
+        row.status = "pausing";
+        let html =
+            RewardsTableTemplate { engine_running: true, rows: vec![row], today_total: String::new(), error: None }
+                .render()
+                .unwrap();
+        assert!(
+            html.contains("<span class=\"pill busy\" title=\"Paused: cancelling the order, waiting for Polymarket to confirm it's gone\">Pausing</span>"),
+            "{html}"
+        );
+        assert!(!html.contains("no order"), "{html}");
     }
 }

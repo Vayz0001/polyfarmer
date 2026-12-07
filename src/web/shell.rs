@@ -273,4 +273,164 @@ mod tests {
             assert!(strip.contains(&balance), "{amount}: expected {expected} in the status strip: {strip}");
         }
     }
+
+    use super::super::dashboard::MarketRow;
+    use crate::types::MarketConfig;
+
+    fn state_with(legs: Vec<MarketConfig>) -> (crate::engine::test_support::Env, WebState) {
+        use std::sync::Arc;
+
+        let env = crate::engine::test_support::env(legs);
+        let store = crate::creds::CredentialStore::open(env.dir.join("data")).unwrap();
+        let state = WebState::new(Arc::new(store), Arc::clone(&env.state));
+        (env, state)
+    }
+
+    /// `n` legs of the market `cid`, all `paused` or none.
+    fn legs(cid: &str, n: usize, paused: bool) -> Vec<MarketConfig> {
+        (0..n)
+            .map(|i| MarketConfig {
+                condition_id: cid.to_string(),
+                paused,
+                ..crate::engine::test_support::leg(&format!("{cid}-{i}"), rust_decimal_macros::dec!(0.01))
+            })
+            .collect()
+    }
+
+    /// Whitespace collapsed: line endings differ by checkout (CRLF on Windows).
+    fn squash(html: &str) -> String {
+        html.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// The strip's two counts are markets and paused legs: it names both,
+    /// in the Overview's words.
+    #[tokio::test]
+    async fn status_strip_says_the_paused_count_is_legs() {
+        for (paused, expected) in [(3, "3 legs paused"), (1, "1 leg paused")] {
+            let mut configs = legs("0xabc", 2, false);
+            configs.extend(legs("0xdef", 2, false));
+            for c in configs.iter_mut().take(paused) {
+                c.paused = true;
+            }
+            let (_env, state) = state_with(configs);
+            let Html(strip) = status_strip(State(state.clone())).await;
+            let markets = format!("Markets <b class=\"num\">2</b> <span class=\"faint\">· {expected}</span>");
+            assert!(squash(&strip).contains(&markets), "{strip}");
+            let Html(kpis) = super::super::dashboard::overview_kpis(State(state.clone())).await;
+            assert!(squash(&kpis).contains(&format!("<div class=\"s\">{expected}</div>")), "{kpis}");
+        }
+    }
+
+    #[derive(Template)]
+    #[template(path = "_markets_table.html")]
+    struct FarmsTable {
+        csrf_token: String,
+        rows: Vec<MarketRow>,
+        flash: Option<String>,
+    }
+
+    #[derive(Template)]
+    #[template(path = "_overview_book.html")]
+    struct OverviewBook {
+        rows: Vec<MarketRow>,
+    }
+
+    #[derive(Template)]
+    #[template(path = "_your_position.html")]
+    struct PositionCard {
+        vals: String,
+        discord: Option<String>,
+        row: Option<MarketRow>,
+        farmed_tokens: String,
+        scoring: Option<bool>,
+        reward_pct: Option<String>,
+        earnings_today: Option<String>,
+    }
+
+    impl PositionCard {
+        fn of(row: Option<MarketRow>) -> Self {
+            Self {
+                vals: "{}".into(),
+                discord: None,
+                row,
+                farmed_tokens: String::new(),
+                scoring: None,
+                reward_pct: None,
+                earnings_today: None,
+            }
+        }
+    }
+
+    async fn rows_of(state: &WebState) -> Vec<MarketRow> {
+        // Keep the current-thread test from yielding to the Gamma cache refresh.
+        tokio::task::unconstrained(super::super::dashboard::build_rows(state)).await
+    }
+
+    /// The group action acts on every leg of the market: "both" only when
+    /// there are two.
+    #[tokio::test]
+    async fn group_pause_and_resume_name_how_many_legs_they_act_on() {
+        for (n, paused, label) in [
+            (2, false, "Pause both"),
+            (2, true, "Resume both"),
+            (3, false, "Pause all 3"),
+            (3, true, "Resume all 3"),
+            (4, true, "Resume all 4"),
+        ] {
+            let (_env, state) = state_with(legs("0xabc", n, paused));
+            let farms =
+                FarmsTable { csrf_token: "t".into(), rows: rows_of(&state).await, flash: None }.render().unwrap();
+            let card = PositionCard::of(rows_of(&state).await.pop()).render().unwrap();
+            for (html, panel) in [(&farms, "#markets-panel"), (&card, "#your-position")] {
+                assert!(html.contains(&format!("hx-target=\"{panel}\">{label}</a>")), "{n} legs: {html}");
+                assert_eq!(html.contains("both</a>"), n == 2, "{n} legs: {html}");
+            }
+        }
+    }
+
+    /// A live order outside the reward zone earns nothing: its pill warns,
+    /// and says why, instead of a green "Live".
+    #[tokio::test]
+    async fn a_live_order_outside_the_zone_is_not_shown_as_plain_live() {
+        use rust_decimal_macros::dec;
+
+        let (_env, state) = state_with(legs("0xabc", 2, false));
+        {
+            let mut s = state.engine.write().await;
+            for (i, id) in ["0xabc-0", "0xabc-1"].into_iter().enumerate() {
+                let live = OrderStatus::Live { order_id: format!("o{i}"), price: dec!(0.4) };
+                s.order_status.insert(id.to_string(), live);
+            }
+        }
+        let rows = || async {
+            let mut rows = rows_of(&state).await;
+            for (leg, (in_zone, weight)) in rows[0].legs.iter_mut().zip([(false, "0%"), (true, "19%")]) {
+                leg.quote_detail = None;
+                leg.in_zone = Some(in_zone);
+                leg.weight = Some(weight.to_string());
+            }
+            rows
+        };
+        let farms = FarmsTable { csrf_token: "t".into(), rows: rows().await, flash: None }.render().unwrap();
+        let book = OverviewBook { rows: rows().await }.render().unwrap();
+        let card = PositionCard::of(rows().await.pop()).render().unwrap();
+        let out = "<span class=\"pill warn\" title=\"Your order is resting on the book.&#10;Outside the reward zone, \
+                   so it earns nothing right now.\">Live · not earning</span>";
+        let live = "<span class=\"pill live\" title=\"Your order is resting on the book.\">Live</span>";
+        for html in [&farms, &book, &card] {
+            assert_eq!((html.matches(out).count(), html.matches(live).count()), (1, 1), "{html}");
+        }
+    }
+
+    /// The Farms column shows the leg's minimum depth setting, not the depth
+    /// on the book now: its header says so on hover.
+    #[tokio::test]
+    async fn farms_depth_column_says_it_is_the_minimum_setting() {
+        let (_env, state) = state_with(legs("0xabc", 1, false));
+        let farms = FarmsTable { csrf_token: "t".into(), rows: rows_of(&state).await, flash: None }.render().unwrap();
+        assert!(
+            farms.contains("<th class=\"num two-line\" title=\"Your minimum depth ahead setting, in USD\">"),
+            "{farms}"
+        );
+    }
 }
