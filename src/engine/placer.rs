@@ -1367,6 +1367,58 @@ pub async fn run_place<A: OrderApi>(
     }
 }
 
+/// The longest plain-text answer shown as Polymarket's own words.
+const MAX_PLAIN_ANSWER: usize = 200;
+
+/// `msg` for the owner to read. An SDK HTTP error ("Status: error(400 Bad
+/// Request) making POST call to /order with {json}") becomes what Polymarket
+/// said: the JSON's "error" text, a short plain answer as it is, else the
+/// status alone (never an HTML page). The SDK error must run to the end of
+/// `msg`; text before it is kept. Anything else is returned unchanged.
+/// Classification ([`is_transient`], [`is_too_small`]) reads the raw text,
+/// and the logs keep it.
+pub fn readable_error(msg: &str) -> String {
+    let Some((before, rest)) = msg.split_once("error(") else { return msg.to_string() };
+    let Some((status, call)) = rest.split_once(") making ") else { return msg.to_string() };
+    let body = call.split_once(" with ").map_or("", |(_, body)| body).trim();
+    let lead = before.strip_suffix("Status: ").unwrap_or(before);
+    format!("{lead}{}", polymarket_answer(status, body))
+}
+
+/// Polymarket's JSON error body. Read into this struct, not a
+/// `serde_json::Value`: parsing a `Value` from untrusted text can overflow the
+/// stack in serde_json before 1.0.157 (RUSTSEC-2026-0650).
+#[derive(serde::Deserialize)]
+struct ErrorBody {
+    error: Option<String>,
+}
+
+/// What Polymarket said in an error `body` answered with `status`.
+fn polymarket_answer(status: &str, body: &str) -> String {
+    let status_only = || format!("Polymarket returned an error ({status})");
+    match serde_json::from_str::<ErrorBody>(body) {
+        Ok(ErrorBody { error: Some(said) }) if !said.trim().is_empty() => without_order_hash(said.trim()),
+        Ok(_) => status_only(),
+        Err(_) if plain_answer(body) => body.to_string(),
+        Err(_) => status_only(),
+    }
+}
+
+/// A body short enough to show as is: one line of text, not a web page or
+/// JSON.
+fn plain_answer(body: &str) -> bool {
+    !body.is_empty() && body.len() <= MAX_PLAIN_ANSWER && !body.starts_with(['<', '{', '[']) && !body.contains('\n')
+}
+
+/// "order 0x5c0e… is invalid. …" without the hash, which means nothing to the
+/// owner and fills the line.
+fn without_order_hash(said: &str) -> String {
+    match said.strip_prefix("order 0x") {
+        Some(rest) => format!("Order{}", rest.trim_start_matches(|c: char| c.is_ascii_hexdigit())),
+        None => said.to_string(),
+    }
+}
+
 /// Polymarket refused the order as under the market's minimum size (its
 /// wording: "Size (4.88) lower than the minimum: 5").
 pub fn is_too_small(msg: &str) -> bool {
@@ -1379,13 +1431,14 @@ pub fn is_too_small(msg: &str) -> bool {
 /// shares (`None` when no order was built), then in Polymarket's words. The
 /// engine doesn't know the market's minimum, so it isn't named.
 fn pause_reason(msg: &str, shares: Option<Decimal>) -> String {
+    let said = readable_error(msg);
     match shares {
         Some(shares) if is_too_small(msg) => format!(
-            "Order too small: {} shares, below Polymarket's minimum. Raise the size in Edit.\nPolymarket said: {msg}",
+            "Order too small: {} shares, below Polymarket's minimum. Raise the size in Edit.\nPolymarket said: {said}",
             shares.normalize()
         ),
         _ => format!(
-            "{MAX_PLACE_FAILURES} placements in a row were rejected. Last reason: {msg}\nFix the leg (Edit) and Resume."
+            "{MAX_PLACE_FAILURES} placements in a row were rejected. Last reason: {said}\nFix the leg (Edit) and Resume."
         ),
     }
 }
@@ -1433,7 +1486,10 @@ async fn outage(state: &Arc<RwLock<AppState>>, alerter: &Alerter, config_id: &st
                 "Couldn't learn whether this market takes token or position orders ({why}), so nothing is placed. \
                  Still retrying every minute."
             ),
-            None => format!("Polymarket or the network keeps failing ({msg}). Still retrying every minute."),
+            None => format!(
+                "Polymarket or the network keeps failing ({}). Still retrying every minute.",
+                readable_error(msg)
+            ),
         };
         leg.headed(alerter, AlertLevel::Warn, AlertKind::Connection, "Can't place", detail);
     }
@@ -1458,8 +1514,9 @@ async fn fail(
     }
     error!("Place order failed: {msg}");
     let leg = LegAlert::find(&state.read().await.configs, config_id, "");
-    let message = format!("Order placement failed: {msg}");
-    leg.emit(alerter, AlertLevel::Error, AlertKind::Rejected, "Order placement failed", &msg, message);
+    let said = readable_error(&msg);
+    let message = format!("Order placement failed: {said}");
+    leg.emit(alerter, AlertLevel::Error, AlertKind::Rejected, "Order placement failed", said, message);
     let mut s = state.write().await;
     if !release(&mut s, config_id, attempt) {
         return Outcome::Superseded;
@@ -1719,13 +1776,91 @@ mod tests {
         assert_eq!(
             messages.last().map(String::as_str),
             Some(
-                format!(
-                    "Paused · leg a\nOrder too small: 4.88 shares, below Polymarket's minimum. Raise the size in \
-                     Edit.\nPolymarket said: {raw}"
-                )
-                .as_str()
+                "Paused · leg a\nOrder too small: 4.88 shares, below Polymarket's minimum. Raise the size in \
+                 Edit.\nPolymarket said: Order is invalid. Size (4.88) lower than the minimum: 5"
             )
         );
+    }
+
+    /// A rejection's alert (Activity and Discord alike) says what Polymarket
+    /// said, without the SDK's request line, the JSON around it or the order
+    /// hash. It is still counted as a rejection: only the words change.
+    #[tokio::test]
+    async fn a_placement_failure_alert_says_what_polymarket_said() {
+        let mut e = env_with_book(vec![leg("a", dec!(0.01))]);
+        // The leg's detail, which Discord gets, is only on the live alert.
+        let (tx, mut live) = tokio::sync::broadcast::channel(8);
+        e.alerter = Arc::new(Alerter::new(&e.dir.join("alerts.json"), tx));
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        let hash = format!("0x5c0e{}", "ab".repeat(30));
+        let raw = format!(
+            r#"Status: error(400 Bad Request) making POST call to /order with {{"error":"order {hash} is invalid. Size (2.5) lower than the minimum: 5"}}"#
+        );
+        api.script(Err(&raw));
+        assert_eq!(attempt(&e, &api, "a", dec!(0.21), Instant::now()).await, Some(Outcome::Failed { failures: 1 }));
+        let alert = alerts(&e)
+            .lines()
+            .map(|l| serde_json::from_str::<crate::types::Alert>(l).unwrap())
+            .find(|a| a.kind == AlertKind::Rejected)
+            .expect("a rejection alert");
+        assert_eq!(alert.message, "Order placement failed: Order is invalid. Size (2.5) lower than the minimum: 5");
+        let sent = std::iter::from_fn(|| live.try_recv().ok())
+            .find(|a| a.kind == AlertKind::Rejected)
+            .expect("the live alert");
+        assert_eq!(sent.message, alert.message);
+        let detail = sent.leg.map(|l| l.detail).unwrap_or_default();
+        assert_eq!(detail, "Order is invalid. Size (2.5) lower than the minimum: 5", "the Discord text");
+    }
+
+    /// An SDK HTTP error reads as what Polymarket said: the JSON's "error"
+    /// text without the order hash, a short plain answer as it is, else the
+    /// status alone, never an HTML page. Text before it is kept; any other
+    /// text is unchanged.
+    #[test]
+    fn readable_error_keeps_only_what_polymarket_said() {
+        let sdk = |status: &str, body: &str| format!("Status: error({status}) making POST call to /order with {body}");
+        let hash = format!("0x{}", "5c0e".repeat(16));
+        let cases = [
+            (
+                sdk(
+                    "400 Bad Request",
+                    &format!(r#"{{"error":"order {hash} is invalid. Size (2.5) lower than the minimum: 5"}}"#),
+                ),
+                "Order is invalid. Size (2.5) lower than the minimum: 5".to_string(),
+            ),
+            (
+                sdk("400 Bad Request", r#"{"error":"not enough balance / allowance"}"#),
+                "not enough balance / allowance".into(),
+            ),
+            (sdk("400 Bad Request", "invalid amount"), "invalid amount".into()),
+            (sdk("503 Service Unavailable", ""), "Polymarket returned an error (503 Service Unavailable)".into()),
+            (
+                sdk(
+                    "403 Forbidden",
+                    "<html>\n<head><title>403 Forbidden</title></head>\n<body>cloudflare</body></html>",
+                ),
+                "Polymarket returned an error (403 Forbidden)".into(),
+            ),
+            (
+                sdk("404 Not Found", r#"{"type":"not found error"}"#),
+                "Polymarket returned an error (404 Not Found)".into(),
+            ),
+            (sdk("400 Bad Request", &"x".repeat(300)), "Polymarket returned an error (400 Bad Request)".into()),
+            (sdk("400 Bad Request", r#"{"error":5}"#), "Polymarket returned an error (400 Bad Request)".into()),
+            (
+                format!("Could not load \"x\" from Polymarket: {}", sdk("500 Internal Server Error", "{}")),
+                "Could not load \"x\" from Polymarket: Polymarket returned an error (500 Internal Server Error)".into(),
+            ),
+            ("invalid order size".into(), "invalid order size".into()),
+            (
+                "Internal: error sending request for url (https://clob.polymarket.com/order)".into(),
+                "Internal: error sending request for url (https://clob.polymarket.com/order)".into(),
+            ),
+            (String::new(), String::new()),
+        ];
+        for (raw, said) in cases {
+            assert_eq!(readable_error(&raw), said, "{raw}");
+        }
     }
 
     /// Network errors, timeouts, 5xx and 429 say nothing about the order: they
@@ -2434,15 +2569,18 @@ mod tests {
         for t in [polymarket, "order rejected: order size below minimum"] {
             assert!(is_too_small(t), "{t}");
         }
-        for t in [
-            "order 0.213 is invalid: breaks minimum tick size rule: 0.01",
-            "not enough balance / allowance",
-            "Status: error(400 Bad Request) making POST call to /order with invalid amount",
+        for (t, said) in [
+            (
+                "order 0.213 is invalid: breaks minimum tick size rule: 0.01",
+                "order 0.213 is invalid: breaks minimum tick size rule: 0.01",
+            ),
+            ("not enough balance / allowance", "not enough balance / allowance"),
+            ("Status: error(400 Bad Request) making POST call to /order with invalid amount", "invalid amount"),
         ] {
             assert!(!is_too_small(t), "{t}");
             assert_eq!(
                 pause_reason(t, Some(dec!(4.88))),
-                format!("3 placements in a row were rejected. Last reason: {t}\nFix the leg (Edit) and Resume.")
+                format!("3 placements in a row were rejected. Last reason: {said}\nFix the leg (Edit) and Resume.")
             );
         }
         assert_eq!(

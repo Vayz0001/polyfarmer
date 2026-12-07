@@ -23,7 +23,11 @@
   </div>
 </form>
 {% if let Some(e) = error %}
-<div class="panel-body"><p class="muted">{{ e }}</p></div>
+<div class="panel-body"><p class="muted">{{ e }}</p>
+  {# The same selection again: the filters above are sent with it. #}
+  <button type="button" id="trades-retry" class="btn sm" hx-get="/markets/view/trades" hx-include="#trade-filters"
+          hx-target="#mv-trades" hx-swap="innerHTML" hx-sync="#trades-panel:replace" hx-disabled-elt="this">Retry</button>
+</div>
 {% else %}
 <div class="tbl-wrap">
 <table class="tbl trades-tbl">

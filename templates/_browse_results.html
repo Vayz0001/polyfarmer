@@ -1,6 +1,9 @@
 {% if !append %}
 {% if let Some(e) = error %}
-<div class="panel-body"><div class="alert err"><svg class="i"><use href="#i-warn"/></svg>{{ e }}</div></div>
+<div class="panel-body"><div class="alert err"><svg class="i"><use href="#i-warn"/></svg>{{ e }}
+  <button class="btn sm" hx-get="/markets/browse/results?{% for (k, v) in pairs %}{% if !loop.first %}&{% endif %}{{ k }}={{ v|urlencode }}{% endfor %}"
+          hx-target="#browse-results" hx-swap="innerHTML" hx-sync="#browse-results:replace" hx-indicator="#browse-results">Retry</button>
+</div></div>
 {% else %}
 <div class="browse-bar" id="browse-state" data-url="{{ page_url }}">
   {% for chip in chips %}<a class="chip browse-chip" href="{{ chip.href }}" title="Remove this filter" aria-label="Remove filter: {{ chip.label }}">{{ chip.label }}<svg class="i sm" aria-hidden="true"><use href="#i-x"/></svg></a>{% endfor %}

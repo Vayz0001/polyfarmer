@@ -4629,6 +4629,39 @@ async fn post_paste(app: &Router, cookie: &str, csrf: &str, text: &str) -> axum:
     app.clone().oneshot(req.body(Body::from(body)).unwrap()).await.unwrap()
 }
 
+/// The paste result and the password form render at their POST address, so
+/// a reload, Back or bookmark asks for it by GET: that goes back to the page
+/// with the form, never to a bare 405.
+#[tokio::test]
+async fn a_get_of_a_form_post_address_goes_back_to_its_page() {
+    let (app, pw) = test_app();
+    let cookie = login(&app, &pw).await;
+    for (path, page) in [("/markets/paste", "/markets/browse"), ("/setup/password", "/setup")] {
+        let (status, location, _) = get_no_follow(&app, &cookie, path).await;
+        assert!(status.is_redirection(), "{path}: {status}");
+        assert_eq!(location.as_deref(), Some(page), "{path}");
+    }
+    let res = app.clone().oneshot(Request::builder().uri("/markets/paste").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(res.headers().get(header::LOCATION).unwrap(), "/login", "still login-only");
+}
+
+/// A market link without a slug, or with one Polymarket can't have, shows
+/// the dashboard's own error view, never a bare 400 or Polymarket's error
+/// page. Neither reaches the network.
+#[tokio::test]
+async fn a_market_link_without_a_usable_slug_shows_the_error_view() {
+    let (app, pw) = test_app();
+    let cookie = login(&app, &pw).await;
+    for path in ["/markets/view", "/markets/view?side=1", "/markets/view?slug=%3Cscript%3E", "/markets/view?slug=a/b"] {
+        let (status, page, _) = get_authed(&app, &cookie, path).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {page}");
+        assert!(page.contains("look like a Polymarket market link"), "{path}: {page}");
+        assert!(page.contains(r#"action="/markets/resolve""#) && page.contains("</nav>"), "{path}: the shell");
+    }
+    let (status, page, _) = get_authed(&app, &cookie, "/markets/view?slug=&side=abc").await;
+    assert_eq!(status, StatusCode::OK, "an unreadable side opens the first outcome: {page}");
+}
+
 #[tokio::test]
 async fn pasting_a_setup_needs_a_login() {
     let (app, _) = test_app();
@@ -4686,8 +4719,9 @@ async fn pasting_posts_the_text_with_the_csrf_token() {
     let (_, location, page) =
         post_no_follow(&app, &cookie, "/markets/paste", format!("csrf=wrong&text={}", enc(link))).await;
     assert!(location.is_none() && page.contains("Invalid session"), "{page}");
-    let (status, _, _) = get_authed(&app, &cookie, &format!("/markets/paste?text={}", enc(link))).await;
-    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    let (status, location, _) = get_no_follow(&app, &cookie, &format!("/markets/paste?text={}", enc(link))).await;
+    assert!(status.is_redirection(), "got {status}");
+    assert_eq!(location.as_deref(), Some("/markets/browse"), "a GET never opens the text");
 }
 
 /// The box posts with the CSRF token and has no length cap that would cut a

@@ -5,9 +5,10 @@
 //!
 //! Find Markets' filters come in two kinds. Category, first-outcome price and
 //! 24h volume go upstream, so Polymarket's cursor stays exact. The rest
-//! (daily reward, min size, time left, farmed, $0 pools, liquidity) are checked
-//! here on the rows that come back, so [`scan`] reads on through whole pages
-//! until a page's worth match, the list ends or a cap is hit.
+//! (daily reward, min size, time left, farmed, $0 pools, liquidity, and the end
+//! date passed) are checked here on the rows that come back, so [`scan`] reads
+//! on through whole pages until a page's worth match, the list ends or a cap
+//! is hit.
 
 use chrono::{DateTime, TimeDelta, Utc};
 use eyre::Result;
@@ -319,22 +320,13 @@ pub struct RowFilters {
 }
 
 impl RowFilters {
-    /// Whether any row can fail a filter. With none, a request is one page as
-    /// before.
-    pub fn any(&self) -> bool {
-        self.min_daily_reward.is_some()
-            || self.max_min_size.is_some()
-            || self.min_time_left.is_some()
-            || self.farmed == Farmed::Hide
-            || self.zero_rewards == ZeroRewards::Hide
-            || self.liquidity.is_some()
-    }
-
     /// Every filter but liquidity, which needs a Gamma lookup. `farmed` holds
-    /// condition ids in lowercase.
+    /// condition ids in lowercase. A market past its end date can't be farmed,
+    /// so it fails whatever the filters (the listing still has finished games).
     pub fn keeps(&self, m: &RewardsMultiMarket, farmed: &[String], now: DateTime<Utc>) -> bool {
         let short_of_time = |left: MinTimeLeft| m.ends_at().is_some_and(|end| end - now < TimeDelta::days(left.days()));
-        !self.below_reward_floor(m)
+        !m.ends_at().is_some_and(|end| end <= now)
+            && !self.below_reward_floor(m)
             && !self.max_min_size.is_some_and(|max| m.rewards_min_size > max)
             && !self.min_time_left.is_some_and(short_of_time)
             && !(self.farmed == Farmed::Hide && farmed.contains(&m.condition_id.to_lowercase()))
@@ -360,8 +352,8 @@ pub const SCAN_CAP: u32 = 1_500;
 /// listing calls and 21 Gamma calls: far below Polymarket's limits of 200 and
 /// 300 per 10 s.
 pub const MAX_PAGES: u32 = 6;
-/// The first page of every request: a view without row filters is this one
-/// call, as before, and so is the default view when its rows all pay.
+/// The first page of every request: a view whose first rows all pass (say,
+/// the default view when they all pay and none has ended) is this one call.
 pub const FIRST_PAGE: u32 = 30;
 /// Polymarket's largest page.
 const LARGEST_PAGE: u32 = 500;
@@ -390,7 +382,7 @@ pub struct ScanRow {
 /// Why a request stopped reading.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ScanEnd {
-    /// A page's worth matched, or there are no row filters (one page).
+    /// A page's worth matched.
     Filled,
     /// No more rows, or none left that can match: under daily rewards high to
     /// low, the first row below the reward filters means all after it are too.
@@ -492,7 +484,7 @@ where
         if cursor.is_none() {
             break ScanEnd::Exhausted;
         }
-        if !req.filters.any() || matches(&candidates, band, liquidity_error.is_some()) >= SCAN_TARGET {
+        if matches(&candidates, band, liquidity_error.is_some()) >= SCAN_TARGET {
             break ScanEnd::Filled;
         }
         if read >= SCAN_CAP || pages >= MAX_PAGES {
@@ -778,6 +770,37 @@ mod tests {
         assert!(!not_farmed.keeps(&paying, &farmed, now), "farmed ids match whatever the case");
         assert!(not_farmed.keeps(&market(4, dec!(1)), &farmed, now));
         assert!(RowFilters::default().keeps(&paying, &farmed, now), "farmed markets show unless hidden");
+    }
+
+    /// A market past its end date can't be farmed: it is hidden whatever the
+    /// filters, $0 pools shown or not, and counted with the other hidden rows.
+    #[tokio::test]
+    async fn ended_markets_are_hidden_and_counted() {
+        let now = Utc::now();
+        let ending = |i: usize, end: DateTime<Utc>| RewardsMultiMarket {
+            end_date: Some(end.to_rfc3339()),
+            ..market(i, dec!(500))
+        };
+        let ended = ending(0, now - TimeDelta::hours(1));
+        let show_zero = RowFilters { zero_rewards: ZeroRewards::Show, ..RowFilters::default() };
+        for f in [&RowFilters::default(), &show_zero] {
+            assert!(!f.keeps(&ended, &[], now), "{f:?}");
+            assert!(!f.keeps(&ending(1, now), &[], now), "ends this instant: {f:?}");
+            assert!(f.keeps(&ending(2, now + TimeDelta::minutes(1)), &[], now), "{f:?}");
+            assert!(f.keeps(&RewardsMultiMarket { end_date: None, ..ended.clone() }, &[], now), "{f:?}");
+        }
+
+        // The default view, the ended games paying the most: they are hidden,
+        // counted, and the page still fills from the rows after them.
+        let mut list: Vec<RewardsMultiMarket> = (0..12).map(|i| ending(i, now - TimeDelta::days(1))).collect();
+        list.extend((12..100).map(|i| market(i, dec!(10))));
+        for filters in [RowFilters::default(), show_zero] {
+            let listing = Listing::new(list.clone());
+            let scan = run(&listing, request("rate_per_day", &filters, &[])).await;
+            assert!(scan.rows.iter().all(|r| r.market.daily_pool() == dec!(10)), "{filters:?}");
+            assert_eq!(scan.hidden, 12, "{filters:?}: {:?}", listing.asked());
+            assert!(scan.shown >= SCAN_TARGET && scan.shown + 12 == scan.checked, "{filters:?}");
+        }
     }
 
     #[tokio::test]

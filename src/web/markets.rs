@@ -33,7 +33,7 @@ use tower_sessions::Session;
 use crate::cache::TtlCache;
 use crate::engine::alerts::Alerter;
 use crate::engine::executor::Executor;
-use crate::engine::placer::{Fate, OrderApi};
+use crate::engine::placer::{readable_error, Fate, OrderApi};
 use crate::engine::ws_manager::AppState;
 use crate::engine::{pairing, zone_data};
 use crate::notify::{MarketToggles, Notifications, NotifySettings};
@@ -303,13 +303,32 @@ pub fn prewarm_browse() {
 static HISTORY: LazyLock<TtlCache<Vec<(i64, Decimal)>>> = LazyLock::new(|| TtlCache::new(Duration::from_secs(60)));
 
 async fn load_market(slug: &str) -> Result<MarketRef, String> {
-    if slug.is_empty() || slug.len() > input::MAX_SLUG_LEN {
+    if !usable_slug(slug) {
         return Err("That doesn't look like a Polymarket market link.".to_string());
     }
     match tokio::time::timeout(NETWORK_TIMEOUT, gamma_resolve::market_by_slug_cached(slug)).await {
         Ok(Ok(m)) => Ok(m),
-        Ok(Err(e)) => Err(format!("Could not load this market: {e}")),
+        Ok(Err(e)) => Err(market_load_error(slug, &e.to_string())),
         Err(_) => Err("Request to Polymarket timed out — try again.".to_string()),
+    }
+}
+
+/// A slug Polymarket could have. Anything else (a `<script>`, a path) is
+/// refused before it is sent: Polymarket's firewall answers it with an HTML
+/// page, not a market.
+fn usable_slug(slug: &str) -> bool {
+    slug.len() <= input::MAX_SLUG_LEN && gamma_resolve::valid_slug(slug)
+}
+
+/// What the owner reads when Gamma can't give `slug`: a missing market said
+/// as the paste box says it, else what Polymarket answered. The full error
+/// goes to the log.
+fn market_load_error(slug: &str, error: &str) -> String {
+    tracing::warn!("Market {slug} not loaded: {error}");
+    if error.contains("error(404 ") {
+        format!("Polymarket has no market called \"{slug}\".")
+    } else {
+        format!("Could not load this market: {}", readable_error(error))
     }
 }
 
@@ -370,11 +389,19 @@ async fn your_orders_now(state: &WebState, mr: &MarketRef, side: usize) -> marke
 
 // ── Interactive market view ──────────────────────────────────────────────────
 
+/// An outcome index from a link; one that isn't a number is the first.
+fn outcome_or_first<'de, D: serde::Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
+    Ok(String::deserialize(d)?.trim().parse().unwrap_or(0))
+}
+
 #[derive(Deserialize)]
 pub struct ViewParams {
-    pub slug: String,
-    /// Which outcome (0 or 1) is selected. Defaults to 0.
+    /// Missing in a hand-typed link: the view then says the link is unusable.
     #[serde(default)]
+    pub slug: String,
+    /// Which outcome (0 or 1) is selected. Defaults to 0, as does one that
+    /// isn't a number: a link people type shouldn't end on a bare 400.
+    #[serde(default, deserialize_with = "outcome_or_first")]
     pub side: usize,
     /// "one" | "both" — farm one outcome or both legs. Defaults to "one".
     pub sides: Option<String>,
@@ -874,9 +901,22 @@ pub async fn view_chart(Query(p): Query<ChartParams>) -> Html<String> {
                         .map_err(|_| eyre::eyre!("timeout"))?
                 })
                 .await
-                .unwrap_or_default()
+                .map_err(|e| e.to_string())
         }
-        Err(_) => Vec::new(),
+        Err(e) => Err(e),
+    };
+    // A failed load is not a market without history: say so, and draw nothing.
+    let points = match points {
+        Ok(points) => points,
+        Err(e) => {
+            tracing::debug!("price history unavailable for {}: {e}", p.slug);
+            return render(&ChartTemplate {
+                svg: String::new(),
+                caption: format!("{label} · price history couldn't be loaded. Click a range to try again."),
+                hi: String::new(),
+                lo: String::new(),
+            });
+        }
     };
     let (lo, hi) = match market_data::history_range(&points) {
         Some((lo, hi, _)) => (format!("{lo}¢"), format!("{hi}¢")),
@@ -2759,9 +2799,13 @@ fn results_template(
     let scan = match outcome {
         Ok(scan) => scan,
         Err(e) => {
+            // The upstream error goes to the log: it can quote a URL or a page.
             let error = match e {
-                ScanError::Failed(e) => format!("Could not load markets: {e}"),
-                ScanError::TimedOut => "Request timed out — try again.".to_string(),
+                ScanError::Failed(e) => {
+                    tracing::warn!("Find Markets: listing not loaded: {e:#}");
+                    "Could not load markets from Polymarket. Try again.".to_string()
+                }
+                ScanError::TimedOut => "Polymarket took too long to answer. Try again.".to_string(),
             };
             // A failed Load more keeps the rows above it and retries the same page.
             let more = params.cursor().map(|cursor| More { label: "Retry", cursor, tally: params.so_far });
@@ -2773,23 +2817,28 @@ fn results_template(
         ScanEnd::Capped => {
             Some(format!("Checked {} markets, found {}. Load more to keep looking.", n(scan.checked), n(scan.shown)))
         }
-        ScanEnd::Interrupted(why) => Some(format!(
-            "Polymarket stopped answering after {} markets were checked ({why}). Load more to try again.",
-            n(scan.checked)
-        )),
+        ScanEnd::Interrupted(why) => {
+            tracing::warn!("Find Markets: listing stopped after {} markets: {why}", scan.checked);
+            Some(format!(
+                "Polymarket stopped answering after {} markets were checked. Load more to try again.",
+                n(scan.checked)
+            ))
+        }
         ScanEnd::Filled | ScanEnd::Exhausted => None,
     };
+    if let Some(why) = &scan.liquidity_error {
+        tracing::warn!("Find Markets: liquidity not loaded: {why}");
+    }
     let liquidity_unapplied = match &scan.liquidity_filter {
-        LiquidityFilter::NotApplied(why) => Some(format!(
-            "Couldn't load liquidity from Polymarket ({why}), so the liquidity filter was not applied: \
-             these rows are not filtered by liquidity."
-        )),
+        LiquidityFilter::NotApplied(_) => Some(
+            "Couldn't load liquidity from Polymarket, so the liquidity filter was not applied: these rows are not \
+             filtered by liquidity."
+                .to_string(),
+        ),
         LiquidityFilter::Off | LiquidityFilter::Applied => None,
     };
     let liquidity_missing = match (&scan.liquidity_error, &liquidity_unapplied) {
-        (Some(why), None) => {
-            Some(format!("Couldn't load liquidity from Polymarket ({why}): the Liquidity column is blank."))
-        }
+        (Some(_), None) => Some("Couldn't load liquidity from Polymarket: the Liquidity column is blank.".to_string()),
         _ => None,
     };
     let empty = (tally.shown == 0).then(|| match tally.checked {
@@ -2970,7 +3019,10 @@ async fn resolve_text(session: &Session, text: &str, unapplied: bool) -> Respons
             render(&MarketPickerTemplate { shell: shell(session, "markets").await, candidates, rewarded, notice })
                 .into_response()
         }
-        Ok(Err(e)) => view_error(session, &format!("Could not resolve this URL: {e}")).await,
+        Ok(Err(e)) => {
+            tracing::warn!("Link not resolved: {e:#}");
+            view_error(session, &format!("Could not resolve this URL: {}", readable_error(&e.to_string()))).await
+        }
         Err(_) => view_error(session, "Request to Polymarket timed out — try again.").await,
     }
 }
@@ -3621,6 +3673,7 @@ async fn remove_leg<A: OrderApi>(
         let off_book = |fate| if fate == Fate::Open { Err(eyre::eyre!("it is still live")) } else { Ok(()) };
         if let Err(why) = confirmed.and_then(off_book) {
             tracing::warn!("Remove {id}: could not confirm cancel of {order_id}: {why}");
+            let why = readable_error(&why.to_string());
             let flash = match persist_configs(engine).await {
                 Ok(()) => format!(
                     "Couldn't cancel its order on Polymarket ({why}). The market is paused and kept so the order stays \
@@ -4820,6 +4873,30 @@ mod tests {
         );
     }
 
+    /// A failed first page keeps the filters and offers a Retry of the same
+    /// selection, as a failed Load more does.
+    #[tokio::test]
+    async fn a_failed_first_trades_page_offers_a_retry_with_the_same_filters() {
+        let mr = trades_fixture_market("invalid-condition-fixture");
+        let html = trades_fixture_html(&mr, "min=1000&side=SELL&outcome=1").await;
+        let (_, retry) = html.split_once(r#"id="trades-retry""#).expect("a Retry button");
+        let retry = retry.split_once("</button>").map_or(retry, |(b, _)| b);
+        assert!(retry.ends_with(">Retry"), "{html}");
+        assert!(retry.contains(r##"hx-get="/markets/view/trades" hx-include="#trade-filters""##), "{html}");
+        assert!(retry.contains(r##"hx-target="#mv-trades""##), "{html}");
+        assert_checked_trade_choices(&html, &[("min", "1000"), ("side", "SELL"), ("outcome", "1"), ("sort", "newest")]);
+    }
+
+    /// A market or price history that can't be loaded says so, not "not
+    /// enough history yet".
+    #[tokio::test]
+    async fn a_chart_that_cannot_load_says_so() {
+        let p = ChartParams { slug: String::new(), side: 0, range: "1d".into() };
+        let Html(html) = view_chart(Query(p)).await;
+        assert!(html.contains("24h · price history couldn"), "{html}");
+        assert!(!html.contains("not enough history") && !html.contains("Not enough price history"), "{html}");
+    }
+
     #[tokio::test]
     async fn trades_web_defaults_invalid_filters_and_drops_bad_cursors() {
         let mr = trades_fixture_market("trades-default-fixture");
@@ -5584,6 +5661,34 @@ mod tests {
         assert_eq!(poly_event_url("mk", "mk"), "https://polymarket.com/event/mk");
     }
 
+    /// Only a slug Polymarket could have is looked up: a `<script>` or a path
+    /// would get Cloudflare's HTML error page back, so it is refused here.
+    #[test]
+    fn only_a_slug_polymarket_could_have_is_looked_up() {
+        for slug in ["will-x-happen", "a_b-2", &"x".repeat(200)] {
+            assert!(usable_slug(slug), "{slug}");
+        }
+        for slug in ["", "<script>", "a/b", "../../logout", "a b", "a?b=1", &"x".repeat(201)] {
+            assert!(!usable_slug(slug), "{slug}");
+        }
+    }
+
+    /// A market Polymarket doesn't have is named as the paste box does; any
+    /// other failure says what Polymarket answered, never its body.
+    #[test]
+    fn a_market_that_cannot_load_says_why_in_plain_words() {
+        let not_found = r#"Status: error(404 Not Found) making GET call to /markets/slug/no-such with {"type":"not found error","error":"id not found"}"#;
+        assert_eq!(market_load_error("no-such", not_found), "Polymarket has no market called \"no-such\".");
+        let blocked =
+            "Status: error(403 Forbidden) making GET call to /markets/slug/x with <html><body>blocked</body></html>";
+        assert_eq!(
+            market_load_error("x", blocked),
+            "Could not load this market: Polymarket returned an error (403 Forbidden)"
+        );
+        let ours = "market is not a tradeable binary market (outcomes/tokens != 2)";
+        assert_eq!(market_load_error("x", ours), format!("Could not load this market: {ours}"));
+    }
+
     #[test]
     fn sanitize_market_url_strips_control_chars_and_validates_scheme() {
         // Happy path: a plain https URL survives unchanged (apart from surrounding whitespace).
@@ -6066,6 +6171,36 @@ mod tests {
             assert!(html.contains("Could not load markets") && html.contains(">Retry</button>"), "{html}");
             assert!(more_url(&html).ends_with("&cursor=c9&shown=30&checked=30"), "{html}");
             assert!(html.contains(r##"hx-target="#browse-more" hx-swap="outerHTML""##), "{html}");
+        }
+
+        /// A failed first page says so in the dashboard's words and offers a
+        /// Retry of the same view, as a failed Load more does.
+        #[tokio::test]
+        async fn a_failed_first_page_offers_a_retry_without_the_raw_error() {
+            let listing = Listing::new([]);
+            let html = html("q=btc&sort=spread&reward_min=5", &listing, no_gamma).await;
+            assert!(html.contains("Could not load markets from Polymarket"), "{html}");
+            assert!(!html.contains("no page at"), "the upstream error stays in the log: {html}");
+            let (_, button) = html.split_once("<button").expect("a Retry button");
+            assert!(button.contains(">Retry</button>"), "{html}");
+            assert!(button.contains(r##"hx-target="#browse-results""##), "{html}");
+            assert!(
+                button.contains(r#"hx-get="/markets/browse/results?q=btc&sort=spread&dir=DESC&reward_min=5""#),
+                "the same view again: {html}"
+            );
+        }
+
+        /// A later page or the liquidity lookup failing says what happened,
+        /// not the upstream error text.
+        #[tokio::test]
+        async fn later_page_and_liquidity_failures_leave_the_upstream_error_out() {
+            let mut first = rows(30, "0");
+            first[0] = row(0, "10");
+            let listing = Listing::new([("", page(first, "c1"))]);
+            let html = html("sort=spread", &listing, gamma_down).await;
+            assert!(html.contains("Polymarket stopped answering after 30 markets were checked"), "{html}");
+            assert!(html.contains("the Liquidity column is blank"), "{html}");
+            assert!(!html.contains("no page at") && !html.contains("gamma down"), "{html}");
         }
 
         #[tokio::test]
