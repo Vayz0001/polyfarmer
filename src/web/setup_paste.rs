@@ -13,7 +13,7 @@ use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 
-use super::dashboard::usd_exact;
+use super::dashboard::usd_unrounded;
 use super::defaults::FormDefaults;
 use super::input;
 use crate::rewards::gamma_resolve::{self, MarketRef};
@@ -117,7 +117,9 @@ pub struct PastedSetup {
     pub zone_on: bool,
     /// What couldn't be read, for the note box.
     pub notes: Vec<String>,
-    /// A leg line was there but couldn't be read: its size is unknown.
+    /// A line that looks like part of a leg (a leg line, even one missing
+    /// its opening, or a Depth line with no leg above it) couldn't be read:
+    /// a leg was copied at a size we can't see.
     pub unread_leg: bool,
 }
 
@@ -168,7 +170,10 @@ pub fn parse(text: &str) -> Result<PastedSetup, PasteError> {
         } else if let Some(rest) = body.strip_prefix("Depth") {
             match setup.legs.last_mut().filter(|_| awaiting_settings) {
                 Some(leg) => settings_line(rest, n, leg, &mut setup.notes),
-                None => setup.notes.push(format!("Line {n} couldn't be read.")),
+                None => {
+                    setup.unread_leg = true;
+                    setup.notes.push(format!("Line {n} couldn't be read."));
+                }
             }
             awaiting_settings = false;
         } else if let Some(on) = (body.starts_with("Rewards:") || body.starts_with("Zone:")).then(|| zone_part(body)) {
@@ -177,6 +182,9 @@ pub fn parse(text: &str) -> Result<PastedSetup, PasteError> {
                 None => setup.notes.push(format!("Line {n}: the zone couldn't be read.")),
             }
         } else {
+            // An amount or bold text is most likely a leg that lost its
+            // opening "**`": treat it as a leg we couldn't read.
+            setup.unread_leg |= line.contains('$') || line.contains("**");
             setup.notes.push(format!("Line {n} couldn't be read."));
         }
     }
@@ -405,7 +413,7 @@ pub fn prefill(setup: &PastedSetup, mr: &MarketRef, defaults: &FormDefaults, now
     }
     match first.depth {
         Some(Depth::Off) => fill.set("Depth ahead off".into(), |f| f.min_depth_usd = dec!(0)),
-        Some(Depth::Usd(v)) => fill.set(format!("Depth ahead {}", usd_exact(v)), |f| f.min_depth_usd = v),
+        Some(Depth::Usd(v)) => fill.set(format!("Depth ahead {}", usd_unrounded(v, false)), |f| f.min_depth_usd = v),
         None => {}
     }
     match first.auto_pause {
@@ -505,8 +513,9 @@ fn fill_size(fill: &mut Filler, size: Decimal, rounded: bool, both: bool) {
     let total = if both { size.checked_mul(dec!(2)) } else { Some(size) };
     let total = total.ok_or_else(|| "both sides together are too large.".to_string());
     let rounded = if rounded { " (rounded in the copy)" } else { "" };
-    let filled =
-        total.and_then(|total| fill.try_set(&format!("Size {}{rounded}", usd_exact(total)), |f| f.order_size = total));
+    let filled = total.and_then(|total| {
+        fill.try_set(&format!("Size {}{rounded}", usd_unrounded(total, false)), |f| f.order_size = total)
+    });
     if let Err(e) = filled {
         let why = format!("The size wasn't filled in: {e}");
         fill.notes.push(why.clone());
@@ -949,6 +958,33 @@ mod tests {
         assert_eq!((f.form.size(), f.form.size_unusable), ("100".to_string(), None), "no leg line at all");
         let f = open("```https://polymarket.com/event/e/m```");
         assert_eq!((f.form.size(), f.form.size_unusable), ("100".to_string(), None), "a link alone");
+    }
+
+    /// Any line that looks like part of a leg (an amount, a Depth line)
+    /// means a leg was copied, even when its opening "**`" is lost. Other
+    /// chat around the link doesn't.
+    #[test]
+    fn a_damaged_leg_without_its_opening_leaves_the_size_box_empty() {
+        let open = |rest: &str| {
+            let text = format!("```https://polymarket.com/event/e/m```\n{rest}");
+            prefill(&parse(&text).unwrap(), &market(dec!(0.01)), &FormDefaults::default(), Utc::now())
+        };
+        for broken in [
+            "*$0.05 Yes** _paused_\n> Depth **`$250.00`** · **`±5¢`** · no expiry",
+            "*$0.05 Yes** _paused_",
+            "> Depth **`off`** · **`vol off`** · no expiry",
+            "$0.05 Yes",
+        ] {
+            let f = open(broken);
+            assert_eq!(f.form.size(), "", "{broken}");
+            assert_eq!(
+                f.form.size_unusable.as_deref(),
+                Some("The copied leg couldn't be read, so its size wasn't filled in."),
+                "{broken}"
+            );
+        }
+        let f = open("hey, try this one\n> Zone: **no**");
+        assert_eq!((f.form.size(), f.form.size_unusable), ("100".to_string(), None), "chat, no leg");
     }
 
     /// Both sides legs are summed before the ticket's whole-cent rule: two

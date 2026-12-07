@@ -512,14 +512,25 @@ fn discord_leg(leg: &LegRow) -> String {
     )
 }
 
-/// USD with every stored digit, at least the cents, thousands grouped:
+/// USD with every stored digit and at least the cents, thousands grouped:
 /// "$1,050.00", "$5.005", "$0.004". Never rounded.
 fn usd_full(v: Decimal) -> String {
+    usd_unrounded(v, true)
+}
+
+/// USD with every stored digit, thousands grouped, never rounded. A
+/// fraction shows at least the cents ("$0.50", "$0.004"); a whole amount
+/// shows ".00" only with `cents` ("$1,050" or "$1,050.00").
+pub(super) fn usd_unrounded(v: Decimal, cents: bool) -> String {
     let v = v.normalize();
     let int = market_data::fmt_shares(v.trunc());
     let int = int.strip_suffix(".00").unwrap_or(&int);
     let frac = v.fract().abs().to_string();
-    format!("${int}.{:0<2}", frac.strip_prefix("0.").unwrap_or_default())
+    match frac.strip_prefix("0.") {
+        Some(f) => format!("${int}.{f:0<2}"),
+        None if cents => format!("${int}.00"),
+        None => format!("${int}"),
+    }
 }
 
 /// Saved text as literal Discord text: markdown and mention characters get a
@@ -1996,6 +2007,10 @@ mod tests {
             (f.form.size(), f.form.depth(), f.form.auto_pause()),
             ("10.01".into(), "0.004".into(), "1.0004".into())
         );
+        // The list of what was filled in says the same exact values.
+        for shown in ["Size $10.01", "Depth ahead $0.004", "Auto-pause 1.0004¢"] {
+            assert!(f.filled.contains(&shown.to_string()), "{shown}: {:?}", f.filled);
+        }
         // Older short copies still read.
         let old = parse("```https://polymarket.com/event/e/m```\n**`$4.3k` Yes** _paused_").unwrap();
         assert_eq!(old.legs[0].size_usd, Some(dec!(4300)));
