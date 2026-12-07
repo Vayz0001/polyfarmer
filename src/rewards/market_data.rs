@@ -400,24 +400,35 @@ pub fn build_ladder(
             (p / group).ceil() * group
         }
     };
-    // Aggregate the full book into those buckets. Levels are already sorted
-    // best-first, so same-bucket entries are consecutive.
-    let bucketize = |levels: &[(Decimal, Decimal)], is_bid: bool| -> Vec<(Decimal, Decimal)> {
-        if !grouped {
-            return levels.to_vec();
-        }
-        let mut out: Vec<(Decimal, Decimal)> = Vec::new();
-        for (p, s) in levels {
-            let b = bucket(*p, is_bid);
+    struct Bucket {
+        price: Decimal,
+        shares: Decimal,
+        usd: Decimal,
+    }
+
+    // Levels are sorted best-first, so a displayed bucket is complete when
+    // the next bucket starts. Its rounded price is a label, not a valuation.
+    let bucketize = |levels: &[(Decimal, Decimal)], is_bid: bool| {
+        let mut out: Vec<Bucket> = Vec::new();
+        for &(price, shares) in levels {
+            let b = bucket(price, is_bid);
             match out.last_mut() {
-                Some(last) if last.0 == b => last.1 += *s,
-                _ => out.push((b, *s)),
+                Some(last) if grouped && last.price == b => {
+                    last.shares += shares;
+                    last.usd += price * shares;
+                }
+                _ => {
+                    if out.len() == per_side {
+                        break;
+                    }
+                    out.push(Bucket { price: b, shares, usd: price * shares });
+                }
             }
         }
         out
     };
-    let bid_all = bucketize(&book.bids, true);
-    let ask_all = bucketize(&book.asks, false);
+    let bid_levels = bucketize(&book.bids, true);
+    let ask_levels = bucketize(&book.asks, false);
     // Your live orders are bids — bucket them the same way bid levels are.
     let mine: Vec<Decimal> = yours.live.iter().map(|y| bucket(*y, true).normalize()).collect();
     // Other traders' USD ahead of your order nearest the front of bid bucket
@@ -446,39 +457,11 @@ pub fn build_ladder(
         Some(format!("YOUR {} @ {}", yours.other_label.to_uppercase(), prices.join(", ")))
     };
 
-    // bids best-first (sorted desc); asks best-first (sorted asc).
-    let bid_levels: Vec<(Decimal, Decimal)> = bid_all.iter().take(per_side).copied().collect();
-    let ask_levels: Vec<(Decimal, Decimal)> = ask_all.iter().take(per_side).copied().collect();
-
+    let shares = |levels: &[Bucket]| levels.iter().map(|b| b.shares).sum::<Decimal>();
     // "Total" column = cumulative shares from the best level outward; the depth
     // bar draws the same running total, so it agrees with the number beside it.
     // Both sides share one scale: the deeper side's total is 100%.
-    let cum = |levels: &[(Decimal, Decimal)]| -> Vec<Decimal> {
-        let mut acc = dec!(0);
-        levels
-            .iter()
-            .map(|(_, s)| {
-                acc += s;
-                acc
-            })
-            .collect()
-    };
-    let bid_cum = cum(&bid_levels);
-    let ask_cum = cum(&ask_levels);
-    // Cumulative USD depth: what it would cost / is resting from the best level out.
-    let cum_usd = |levels: &[(Decimal, Decimal)]| -> Vec<Decimal> {
-        let mut acc = dec!(0);
-        levels
-            .iter()
-            .map(|(p, s)| {
-                acc += p * s;
-                acc
-            })
-            .collect()
-    };
-    let bid_usd = cum_usd(&bid_levels);
-    let ask_usd = cum_usd(&ask_levels);
-    let deepest = bid_cum.last().copied().unwrap_or_default().max(ask_cum.last().copied().unwrap_or_default());
+    let deepest = shares(&bid_levels).max(shares(&ask_levels));
 
     let pct = |total: Decimal| -> u32 {
         if deepest <= dec!(0) {
@@ -504,22 +487,23 @@ pub fn build_ladder(
         mirror_tag: if side == "ask" { mirror_tag(p.normalize()) } else { None },
     };
 
-    // asks displayed high→low so the best ask sits just above the midpoint line.
-    let asks: Vec<LadderRow> = ask_levels
-        .iter()
-        .zip(ask_cum.iter())
-        .zip(ask_usd.iter())
-        .enumerate()
-        .map(|(i, (((p, s), c), u))| row(*p, *s, *c, *u, "ask", i == 0))
-        .rev()
-        .collect();
-    let bids: Vec<LadderRow> = bid_levels
-        .iter()
-        .zip(bid_cum.iter())
-        .zip(bid_usd.iter())
-        .enumerate()
-        .map(|(i, (((p, s), c), u))| row(*p, *s, *c, *u, "bid", i == 0))
-        .collect();
+    let rows = |levels: Vec<Bucket>, side| {
+        let mut shares = dec!(0);
+        let mut usd = dec!(0);
+        levels
+            .into_iter()
+            .enumerate()
+            .map(|(i, b)| {
+                shares += b.shares;
+                usd += b.usd;
+                row(b.price, b.shares, shares, usd, side, i == 0)
+            })
+            .collect::<Vec<_>>()
+    };
+    // Asks display high→low so the best ask sits just above the midpoint line.
+    let mut asks = rows(ask_levels, "ask");
+    asks.reverse();
+    let bids = rows(bid_levels, "bid");
 
     let spread = match (book.best_bid, book.best_ask) {
         (Some(b), Some(a)) => exact_cents(a - b, book.tick_size),
@@ -973,6 +957,29 @@ mod tests {
             best_ask: asks.first().map(|l| l.0),
             tick_size: tick,
             min_order_size: dec!(5),
+        }
+    }
+
+    #[test]
+    fn grouped_ladder_preserves_cumulative_usd_on_both_sides() {
+        let b = book_on(
+            dec!(0.001),
+            &[(dec!(0.20), dec!(100)), (dec!(0.038), dec!(100)), (dec!(0.032), dec!(100))],
+            &[(dec!(0.80), dec!(100)), (dec!(0.962), dec!(100)), (dec!(0.968), dec!(100))],
+        );
+        for group in [dec!(0.01), dec!(0.05), dec!(0.10)] {
+            let l = build_ladder(&b, dec!(0.50), dec!(3), 2, &YourOrders::default(), group);
+            // The two low bids add $7 even in the 0¢ bucket; the two high asks add $193.
+            assert_eq!(
+                (
+                    l.bids[0].total_usd.as_str(),
+                    l.bids[1].total_usd.as_str(),
+                    l.asks[1].total_usd.as_str(),
+                    l.asks[0].total_usd.as_str(),
+                ),
+                ("$20", "$27", "$80", "$273"),
+                "group {group}",
+            );
         }
     }
 

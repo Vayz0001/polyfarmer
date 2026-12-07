@@ -128,6 +128,11 @@ anything may change between releases.
 
 ### Fixed
 
+- **The order book's Total $ is right when prices are grouped.** With 1¢, 5¢ or 10¢ grouping, the running dollar total
+  multiplied each bucket's shares by the bucket's rounded price, so bids grouped into the 0¢ bucket counted as $0 and
+  asks were overstated; the same book showed $6.1k, $3.9k or $1.7k depending on the grouping. Each bucket now adds what
+  its orders are actually worth, so switching the grouping no longer changes the total.
+
 - **Orders on Polymarket's newer markets are accepted.** Some markets (Polymarket's "V2 position" markets) refused
   every order with "invalid POLY_1271 signature: signature does not match order hash", so those legs paused after
   three tries. Their orders must be signed for Polymarket's newer exchange. The bot now asks Polymarket once per
