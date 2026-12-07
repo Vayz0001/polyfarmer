@@ -25,6 +25,7 @@ use tower_sessions::Session;
 use crate::cache::TtlCache;
 use crate::engine::orderbook::TokenBook;
 use crate::engine::pairing::{own_orders, PairWait};
+use crate::engine::placer::readable_error;
 use crate::engine::ws_manager::AppState;
 use crate::notify::MarketToggles;
 use crate::rewards::{gamma_resolve, market_data, portfolio};
@@ -203,12 +204,23 @@ pub struct LegRow {
     /// The market's reward-zone fallback switch. It is per market, so every
     /// leg of a market carries the same value (set by `build_rows`).
     zone_on: bool,
+    /// `size`, `min_depth` and the auto-pause limit (price units)
+    /// unrounded, for Copy for Discord.
+    size_usd: Decimal,
+    min_depth_usd: Decimal,
+    auto_pause_limit: Option<Decimal>,
     expires_at: DateTime<Utc>,
     token_id: String,
     mid_value: Option<Decimal>,
     /// This order's own weight, before the two-sided rule (live legs only).
     raw_weight: Option<Decimal>,
+    /// Whether the live order scores above 0 after the two-sided rule; until
+    /// `apply_two_sided` runs, on its own. `None` unknown, as `in_zone`.
+    earns: Option<bool>,
 }
+
+/// Why a live order outside the reward zone earns nothing.
+const OUT_OF_ZONE: &str = "Outside the reward zone, so it earns nothing right now.";
 
 impl LegRow {
     /// The status pill's hover text: the book detail (why the leg waits, or how
@@ -217,6 +229,20 @@ impl LegRow {
         match &self.quote_detail {
             Some(detail) => format!("{detail}\n{}", self.status_title),
             None => self.status_title.to_string(),
+        }
+    }
+
+    /// Why this live order earns nothing right now, for its warning pill:
+    /// outside the reward zone, or in it but scored 0 by the two-sided rule.
+    /// `None` when it earns, isn't live, or that isn't known.
+    pub(super) fn not_earning(&self) -> Option<&str> {
+        if self.status_class != "live" {
+            return None;
+        }
+        match (self.in_zone, self.earns) {
+            (Some(false), _) => Some(OUT_OF_ZONE),
+            (Some(true), Some(false)) => Some(&self.weight_note),
+            _ => None,
         }
     }
 
@@ -472,7 +498,8 @@ pub(super) fn discord_text(url: &str, earned_today: Option<&str>, legs: &[LegRow
 }
 
 /// Copy the table's price or status, shares and risk settings without
-/// recalculating any of them from the market config or book.
+/// recalculating any of them from the market config or book. Size and depth
+/// are exact, not the table's short form: a paste reads them back.
 fn discord_leg(leg: &LegRow) -> String {
     let shares = leg
         .shares
@@ -483,11 +510,16 @@ fn discord_leg(leg: &LegRow) -> String {
         ("Waiting", _) => format!("_{}_", leg.peg.replace('\u{a0}', " ")),
         (label, _) => format!("_{}_", label.to_lowercase()),
     };
-    let depth = if leg.min_depth == "—" { "off" } else { leg.min_depth.as_str() };
-    let (sign, vol) = match &leg.auto_pause {
-        Some((limit, _)) if limit != "—" => ("±", limit.as_str()),
-        Some(_) => ("", "—"),
-        None => ("", "vol off"),
+    let depth = if leg.min_depth_usd > dec!(0) { usd_full(leg.min_depth_usd) } else { "off".to_string() };
+    let vol = match leg.auto_pause_limit.map(|v| v.checked_mul(dec!(100))) {
+        None => "vol off".to_string(),
+        Some(None) => "—".to_string(),
+        Some(Some(cents)) => {
+            // The table's label in the leg's tick ("5.0¢") when it is exact.
+            let shown = leg.auto_pause.as_ref().map(|(label, _)| label.trim_end_matches('¢'));
+            let exact = shown.filter(|s| s.parse::<Decimal>().is_ok_and(|s| s == cents));
+            format!("±{}¢", exact.map_or_else(|| cents.normalize().to_string(), str::to_string))
+        }
     };
     let expiry = match leg.expires.as_str() {
         "never" => "no expiry".to_string(),
@@ -495,10 +527,31 @@ fn discord_leg(leg: &LegRow) -> String {
         _ => format!("expires <t:{}:R>", leg.expires_at.timestamp()),
     };
     format!(
-        "**`{}`{shares} {}** {state}\n> Depth **`{depth}`** · **`{sign}{vol}`** · {expiry}",
-        leg.size,
+        "**`{}`{shares} {}** {state}\n> Depth **`{depth}`** · **`{vol}`** · {expiry}",
+        usd_full(leg.size_usd),
         discord_escape(&leg.side_label)
     )
+}
+
+/// USD with every stored digit and at least the cents, thousands grouped:
+/// "$1,050.00", "$5.005", "$0.004". Never rounded.
+fn usd_full(v: Decimal) -> String {
+    usd_unrounded(v, true)
+}
+
+/// USD with every stored digit, thousands grouped, never rounded. A
+/// fraction shows at least the cents ("$0.50", "$0.004"); a whole amount
+/// shows ".00" only with `cents` ("$1,050" or "$1,050.00").
+pub(super) fn usd_unrounded(v: Decimal, cents: bool) -> String {
+    let v = v.normalize();
+    let int = market_data::fmt_shares(v.trunc());
+    let int = int.strip_suffix(".00").unwrap_or(&int);
+    let frac = v.fract().abs().to_string();
+    match frac.strip_prefix("0.") {
+        Some(f) => format!("${int}.{f:0<2}"),
+        None if cents => format!("${int}.00"),
+        None => format!("${int}"),
+    }
 }
 
 /// Saved text as literal Discord text: markdown and mention characters get a
@@ -530,6 +583,7 @@ fn apply_two_sided(legs: &mut [LegRow]) {
         let other = live.iter().filter(|(t, _)| *t != leg.token_id).map(|(_, w)| *w).max();
         let effective = market_data::effective_weight(mid, w, other);
         leg.weight = Some(pct(effective));
+        leg.earns = Some(effective > dec!(0));
         leg.weight_note = match other {
             Some(o) if o > dec!(0) => {
                 format!("Two-sided: the weaker side sets the score. This order alone: {}.", pct(w))
@@ -752,10 +806,14 @@ fn leg_row(
             (limit, auto_pause_title(v, c.benchmark_bid, c.tick_size))
         }),
         zone_on: false,
+        size_usd: c.order_size,
+        min_depth_usd: c.min_depth_between,
+        auto_pause_limit: c.max_volatility,
         expires_at: c.expires_at,
         token_id: c.token_id.clone(),
         mid_value: mid,
         raw_weight,
+        earns: in_zone,
     }
 }
 
@@ -967,7 +1025,15 @@ pub(super) async fn recent_activity(state: &WebState) -> Result<Vec<portfolio::A
                 .map_err(|_| eyre::eyre!("timeout"))?
         })
         .await
-        .map_err(|e| format!("Could not load activity: {e}"))
+        .map_err(|e| load_failed("Could not load activity", &e))
+}
+
+/// What the owner reads when `what` ("Could not load positions") failed:
+/// the error by [`readable_error`]'s policy. The raw error goes to the log.
+pub(super) fn load_failed(what: &str, error: &impl std::fmt::Display) -> String {
+    let raw = error.to_string();
+    tracing::warn!("{what}: {raw}");
+    format!("{what}: {}", readable_error(&raw))
 }
 
 #[derive(Template)]
@@ -1894,6 +1960,93 @@ mod tests {
         assert!(text.ends_with(&format!("expires <t:{ts}:R>\n> Zone: **yes**")), "{text}");
     }
 
+    /// Sizes and depth are copied exact, not in the table's short form
+    /// ($1,050 as "$1.1k"), so a paste reads back the amounts set.
+    #[test]
+    fn discord_text_copies_exact_size_and_depth() {
+        use super::super::setup_paste::{parse, Depth};
+        let c = MarketConfig {
+            token_label: "Yes".into(),
+            order_size: dec!(1050),
+            min_depth_between: dec!(175049.5),
+            ..absurd_base()
+        };
+        let row = leg_row(&c, 0, None, None, None, &HashMap::new());
+        assert_eq!((row.size.as_str(), row.min_depth.as_str()), ("$1.1k", "$175.0k"), "the table stays short");
+        let ts = c.expires_at.timestamp();
+        assert_eq!(
+            discord_leg(&row),
+            format!("**`$1,050.00` Yes** _paused_\n> Depth **`$175,049.50`** · **`±5¢`** · expires <t:{ts}:R>")
+        );
+        let pasted = parse(&discord_text(DISCORD_URL, None, &[row])).unwrap();
+        assert_eq!(pasted.legs[0].size_usd, Some(dec!(1050)));
+        assert_eq!(pasted.legs[0].depth, Some(Depth::Usd(dec!(175049.50))));
+        let small = leg_row(&MarketConfig { order_size: dec!(0.05), ..c }, 0, None, None, None, &HashMap::new());
+        assert!(discord_leg(&small).starts_with("**`$0.05` Yes**"), "{}", discord_leg(&small));
+    }
+
+    /// Size, depth and auto-pause are copied with every stored digit, so a
+    /// $10.01 Both sides farm ($5.005 a leg) pastes back as the same ticket.
+    #[test]
+    fn discord_copy_pastes_back_the_exact_setup() {
+        use super::super::setup_paste::{parse, prefill};
+        use crate::rewards::gamma_resolve::MarketRef;
+        let yes = MarketConfig {
+            token_label: "Yes".into(),
+            order_size: dec!(5.005),
+            min_depth_between: dec!(0.004),
+            max_volatility: Some(dec!(0.010004)),
+            ..absurd_base()
+        };
+        let no = MarketConfig { id: "n".into(), token_id: "no".into(), token_label: "No".into(), ..yes.clone() };
+        let legs: Vec<LegRow> = [(&yes, 0), (&no, 1)]
+            .iter()
+            .map(|(c, slot)| leg_row(c, *slot, None, None, None, &HashMap::new()))
+            .collect();
+        assert_eq!(legs[0].auto_pause.as_ref().map(|(l, _)| l.as_str()), Some("1¢"), "the table stays short");
+        let text = discord_text(DISCORD_URL, None, &legs);
+        let ts = yes.expires_at.timestamp();
+        assert!(
+            text.contains(&format!(
+                "**`$5.005` Yes** _paused_\n> Depth **`$0.004`** · **`±1.0004¢`** · expires <t:{ts}:R>"
+            )),
+            "{text}"
+        );
+        let mr = MarketRef {
+            condition_id: "0xabc".into(),
+            question: "Q?".into(),
+            group_item_title: None,
+            market_slug: "m".into(),
+            event_slug: "e".into(),
+            image: None,
+            outcomes: vec!["Yes".into(), "No".into()],
+            token_ids: vec!["yes".into(), "no".into()],
+            outcome_prices: vec![dec!(0.45), dec!(0.55)],
+            tick_size: dec!(0.01),
+            rewards_min_size: None,
+            rewards_max_spread: None,
+            reward_pool: dec!(0),
+            volume_24hr: None,
+            liquidity: None,
+            last_trade_price: None,
+            one_day_price_change: None,
+            end_date: None,
+        };
+        let f = prefill(&parse(&text).unwrap(), &mr, &super::super::defaults::FormDefaults::default(), Utc::now());
+        assert!(f.both, "{:?}", f.notes);
+        assert_eq!(
+            (f.form.size(), f.form.depth(), f.form.auto_pause()),
+            ("10.01".into(), "0.004".into(), "1.0004".into())
+        );
+        // The list of what was filled in says the same exact values.
+        for shown in ["Size $10.01", "Depth ahead $0.004", "Auto-pause 1.0004¢"] {
+            assert!(f.filled.contains(&shown.to_string()), "{shown}: {:?}", f.filled);
+        }
+        // Older short copies still read.
+        let old = parse("```https://polymarket.com/event/e/m```\n**`$4.3k` Yes** _paused_").unwrap();
+        assert_eq!(old.legs[0].size_usd, Some(dec!(4300)));
+    }
+
     /// What a friend pastes reads back as the legs it was copied from.
     #[test]
     fn discord_text_round_trips_through_the_paste_reader() {
@@ -1909,6 +2062,7 @@ mod tests {
             let yes = PastedLeg {
                 side_label: "Yes".into(),
                 size_usd: Some(dec!(150)),
+                size_rounded: false,
                 bid_cents: Some(bid),
                 depth: Some(Depth::Usd(dec!(250))),
                 auto_pause: Some(AutoPause::Cents(dec!(5))),
@@ -2090,6 +2244,61 @@ mod tests {
                 assert!(tag.contains(&format!("hx-target=\"{panel}\"")) && !tag.contains("hx-sync"), "{tag}");
             }
         }
+    }
+
+    /// A live order in the zone whose score after the two-sided rule is 0
+    /// earns nothing: alone at a 6¢ midpoint (one-sided under 10¢). Its pill
+    /// warns on Farms, Overview and the market page, saying why; one alone at
+    /// 50¢ earns a third and stays plain Live.
+    #[test]
+    fn a_live_order_the_two_sided_rule_scores_at_zero_is_not_shown_as_plain_live() {
+        // A market whose one leg rests at `bid` with the midpoint at `mid`.
+        let row = |bid: Decimal, mid: Decimal| {
+            let mut legs = vec![leg("y", "yes", 0, Some(bid), mid)];
+            apply_two_sided(&mut legs);
+            MarketRow { legs, ..status_row(None) }
+        };
+        let low = row(dec!(0.05), dec!(0.06));
+        assert_eq!((low.legs[0].in_zone, low.legs[0].weight.as_deref()), (Some(true), Some("0%")));
+        let warn = "<span class=\"pill warn\" title=\"Your order is resting on the book.&#10;One-sided orders earn \
+                    nothing while the midpoint is under 10¢ or over 90¢. Farm both sides.\">Live · not earning</span>";
+        let live = "<span class=\"pill live\" title=\"Your order is resting on the book.\">Live</span>";
+        for ((bid, mid), warns) in [((dec!(0.05), dec!(0.06)), true), ((dec!(0.49), dec!(0.50)), false)] {
+            let farms = MarketsTableTemplate { csrf_token: "t".into(), rows: vec![row(bid, mid)], flash: None }
+                .render()
+                .unwrap();
+            let book = OverviewBookTemplate { rows: vec![row(bid, mid)] }.render().unwrap();
+            let card = PositionCard {
+                vals: "{}".into(),
+                discord: None,
+                row: Some(row(bid, mid)),
+                farmed_tokens: String::new(),
+                scoring: None,
+                reward_pct: None,
+                earnings_today: None,
+            }
+            .render()
+            .unwrap();
+            for html in [&farms, &book, &card] {
+                assert_eq!((html.contains(warn), html.contains(live)), (warns, !warns), "{html}");
+            }
+        }
+    }
+
+    /// A failed load (positions, payouts, reward data, activity) is told in
+    /// Polymarket's words: no SDK endpoint, JSON or order hash.
+    #[test]
+    fn a_failed_load_is_told_plainly() {
+        let hash = format!("0x{}", "ab".repeat(32));
+        let raw = eyre::eyre!(
+            r#"Status: error(400 Bad Request) making GET call to /positions with {{"error":"order {hash} unknown"}}"#
+        );
+        assert_eq!(load_failed("Could not load positions", &raw), "Could not load positions: order unknown");
+        let raw = eyre::eyre!("Polymarket took too long to answer");
+        assert_eq!(
+            load_failed("Couldn't load payouts", &raw),
+            "Couldn't load payouts: Polymarket took too long to answer"
+        );
     }
 
     type Calls = Arc<std::sync::Mutex<Vec<Vec<String>>>>;

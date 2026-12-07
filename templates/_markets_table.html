@@ -21,7 +21,7 @@
       <th><div class="bulk-heading"><input type="checkbox" class="bulk-all" id="markets-bulk-all" aria-label="Select all markets"> Market</div></th><th>Side</th><th>Status</th>
       <th class="num">Bid</th><th class="num" title="Your bid's distance from the midpoint">Δ mid</th>
       <th class="num">Score <span class="tip left" id="markets-score-tip" tabindex="0" data-tip="Reward weight of your live order, ((zone − distance from mid) / zone)², after Polymarket's two-sided rule: with both sides live the weaker one counts; one side alone scores a third, or nothing under 10¢ / over 90¢. Hover a score for details. ✓ = Polymarket confirms it's scoring. 'out' = outside the reward zone, earning nothing.">i</span></th>
-      <th>Distance</th><th class="num">Size</th><th class="num two-line">Depth ahead</th><th>Expires</th><th class="actions-col"><span hidden>Actions</span></th>
+      <th>Distance</th><th class="num">Size</th><th class="num two-line" title="Your minimum depth ahead setting, in USD">Min depth</th><th>Expires</th><th class="actions-col"><span hidden>Actions</span></th>
     </tr>
   </thead>
   {% for row in rows %}
@@ -48,16 +48,16 @@
           {% if let Some(ms) = row.max_spread %}zone {{ ms }} · {% endif %}{{ row.legs.len() }} leg{% if row.legs.len() != 1 %}s{% endif %}
           {% if row.legs.len() > 1 %}·
             {% if row.all_paused %}
-            <a href="#" id="mkt-{{ row.condition_id }}-group" hx-post="/markets/group/{{ row.condition_id }}/resume" hx-vals='{"csrf":"{{ csrf_token }}"}' hx-target="#markets-panel">resume both</a>
+            <a href="#" id="mkt-{{ row.condition_id }}-group" hx-post="/markets/group/{{ row.condition_id }}/resume" hx-vals='{"csrf":"{{ csrf_token }}"}' hx-target="#markets-panel">Resume {% if row.legs.len() == 2 %}both{% else %}all {{ row.legs.len() }}{% endif %}</a>
             {% else %}
-            <a href="#" id="mkt-{{ row.condition_id }}-group" hx-post="/markets/group/{{ row.condition_id }}/pause" hx-vals='{"csrf":"{{ csrf_token }}"}' hx-target="#markets-panel">pause both</a>
+            <a href="#" id="mkt-{{ row.condition_id }}-group" hx-post="/markets/group/{{ row.condition_id }}/pause" hx-vals='{"csrf":"{{ csrf_token }}"}' hx-target="#markets-panel">Pause {% if row.legs.len() == 2 %}both{% else %}all {{ row.legs.len() }}{% endif %}</a>
             {% endif %}
           {% endif %}
         </div>
       </td>
       {% endif %}
       <td><span class="leg-label side-{{ leg.side_class }}" title="{{ leg.side_label }}">{{ leg.side_label }}</span></td>
-      <td><span class="pill {{ leg.status_class }}" title="{{ leg.quote_tooltip() }}">{{ leg.status_label }}</span></td>
+      <td>{% if let Some(why) = leg.not_earning() %}<span class="pill warn" title="{{ leg.quote_tooltip() }}&#10;{{ why }}">Live · not earning</span>{% else %}<span class="pill {{ leg.status_class }}" title="{{ leg.quote_tooltip() }}">{{ leg.status_label }}</span>{% endif %}</td>
       <td class="num">{% if let Some(p) = leg.price %}{{ p }}¢{% else %}<span class="faint">—</span>{% endif %}</td>
       <td class="num"><div class="cell-stack">{% if let Some(d) = leg.dmid %}<span>{{ d }}¢</span>{% else %}<span class="faint">—</span>{% endif %}{% if let Some(m) = leg.mid %}<small>mid {{ m }}¢</small>{% endif %}</div></td>
       <td class="num">

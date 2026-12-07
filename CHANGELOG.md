@@ -128,6 +128,37 @@ anything may change between releases.
 
 ### Fixed
 
+- **Last plain-error and edge-case fixes.** Positions, Rewards, payouts, Activity and the heartbeat alert no longer show
+  raw upstream errors, and error text is shown without order hashes, at most 300 characters, with "<" kept as text. A
+  live order that earns nothing under Polymarket's two-sided rule shows "Live · not earning" with the reason. A market
+  link with a blank or out-of-range outcome shows an error instead of an order form. Both sides needs at least $0.02
+  in all, so each leg gets at least $0.01. Two legs on the same outcome refused in the same words both get an alert.
+
+- **Errors read plainly.** Placement failures in Activity, the alerts window and Discord showed raw request lines,
+  JSON and order hashes; they now show what Polymarket said. A bad or missing market link, an unreadable outcome, a
+  reload of a pasted setup (which gave a bare "405 Method Not Allowed") and failed Find Markets, trades and chart
+  loads now show the dashboard's own message, with Retry where it helps. A link carrying something shaped like a
+  wallet key is refused before any lookup. Two legs of one market refused in the same words are both reported. Find
+  Markets no longer lists markets that have already ended.
+
+- **Order sizes from $0.01, pasted and copied exactly.** The order form, Edit and saved defaults required at least $1
+  while the bot itself accepts smaller orders, so a leg under $1 couldn't be edited at all. Sizes from $0.01 are now
+  accepted everywhere (Polymarket's own minimum is still checked when you start or edit), and Edit keeps a Both sides
+  leg such as $5.005. A pasted setup whose size can't be used, or whose leg line is damaged, now leaves Size empty and
+  says why next to it, instead of opening the order form at your $100 default. Copy for Discord writes exact size,
+  depth and auto-pause ($1,050.00, not $1.1k), so pasting it back gives the same setup; older short copies still
+  paste. Error messages for size, depth, distance and auto-pause now state the range they accept.
+
+- **Status words say what they count and never promise "no order" too early.** Rewards showed a market as Paused
+  ("no order") as soon as its legs were paused, while a cancel could still be waiting for Polymarket's confirmation. It
+  now says Pausing until no order can be resting; Paused, Waiting and Expired only show once none can. Farms and the
+  market page said "Pause both" / "Resume both" for any number of legs while acting on all of them: they now say
+  "Pause both" for two legs and "Pause all 3" for more. The status strip read "Markets 2 (3 paused)", mixing markets
+  with legs: it now reads "Markets 2 · 3 legs paused", and the Overview says "no legs" instead of "all legs active"
+  when there are none. A live order outside the reward zone showed a green "Live" pill while earning nothing: it now
+  shows "Live · not earning" in the warning colour. The Farms column "Depth ahead" showed your minimum setting, not the
+  depth in the book: it is now "Min depth", with a tooltip saying so.
+
 - **The order book's Total $ is right when prices are grouped.** With 1¢, 5¢ or 10¢ grouping, the running dollar total
   multiplied each bucket's shares by the bucket's rounded price, so bids grouped into the 0¢ bucket counted as $0 and
   asks were overstated; the same book showed $6.1k, $3.9k or $1.7k depending on the grouping. Each bucket now adds what
@@ -425,6 +456,12 @@ anything may change between releases.
   looked like a plain cancel, so the leg could buy again. After a reconnect, recent orders are checked, so a fill missed
   while the feed was down still pauses its leg. Your Polymarket API credentials are sent only to Polymarket's private
   feed, over an encrypted connection, and never logged.
+
+### Security
+
+- **serde_json updated to 1.0.157** for RUSTSEC-2026-0649 (a `RawValue` built from a map skipped validation) and
+  RUSTSEC-2026-0650 (a stack overflow when parsing a `Value` that contains the `RawValue` token). The version is
+  taken before the usual 7-day wait as a security exception.
 
 ## [0.1.1] - 2026-11-27
 

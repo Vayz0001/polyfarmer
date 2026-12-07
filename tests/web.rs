@@ -1165,6 +1165,22 @@ async fn start_farming_rejects_hostile_values_with_a_message_not_a_panic() {
     }
 }
 
+/// Both sides splits the total in half, and Edit takes a leg from $0.01: a
+/// Both sides total under $0.02 is refused, before any lookup, saying so.
+#[tokio::test]
+async fn a_both_sides_start_under_two_cents_is_refused() {
+    let (app, pw) = test_app();
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    for size in ["0.01", "0.015", "0.0199"] {
+        let body = format!(
+            "csrf={csrf}&slug=whatever&side=0&sides=both&price_cents=18&order_size={size}&min_depth_usd=0&max_volatility_cents=&expires_in=7d"
+        );
+        let (status, out) = post_form(&app, &cookie, "/markets/start", body).await;
+        assert_eq!(status, StatusCode::OK, "{size}");
+        assert!(out.contains("Both sides needs at least $0.02 in all: $0.01 for each side."), "{size}: {out}");
+    }
+}
+
 #[tokio::test]
 async fn edit_rejects_hostile_values_and_leaves_the_config_untouched() {
     let (app, pw) = test_app_with_market();
@@ -1690,7 +1706,7 @@ async fn safeguards_use_the_same_names_everywhere() {
     }
     let cookie = login(&app, &pw).await;
     let (_, table, _) = get_authed(&app, &cookie, "/markets/table").await;
-    assert!(table.contains(">Depth ahead</th>") && table.contains(">Distance</th>"), "{table}");
+    assert!(table.contains(">Min depth</th>") && table.contains(">Distance</th>"), "{table}");
     assert!(table.contains(r#"title="Auto-pauses if the best bid reaches 26¢ or 36¢">±5¢"#), "{table}");
     let (_, drawer, _) = get_authed(&app, &cookie, "/markets/mar_leg/edit").await;
     for name in ["Depth ahead", "Auto-pause", "Expires", ">Size<", "Distance"] {
@@ -4629,6 +4645,70 @@ async fn post_paste(app: &Router, cookie: &str, csrf: &str, text: &str) -> axum:
     app.clone().oneshot(req.body(Body::from(body)).unwrap()).await.unwrap()
 }
 
+/// The paste result and the password form render at their POST address, so
+/// a reload, Back or bookmark asks for it by GET: that goes back to the page
+/// with the form, never to a bare 405.
+#[tokio::test]
+async fn a_get_of_a_form_post_address_goes_back_to_its_page() {
+    let (app, pw) = test_app();
+    let cookie = login(&app, &pw).await;
+    for (path, page) in [("/markets/paste", "/markets/browse"), ("/setup/password", "/setup")] {
+        let (status, location, _) = get_no_follow(&app, &cookie, path).await;
+        assert!(status.is_redirection(), "{path}: {status}");
+        assert_eq!(location.as_deref(), Some(page), "{path}");
+    }
+    let res = app.clone().oneshot(Request::builder().uri("/markets/paste").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(res.headers().get(header::LOCATION).unwrap(), "/login", "still login-only");
+}
+
+/// A market link without a slug, or with one Polymarket can't have, shows
+/// the dashboard's own error view, never a bare 400 or Polymarket's error
+/// page. Neither reaches the network.
+#[tokio::test]
+async fn a_market_link_without_a_usable_slug_shows_the_error_view() {
+    let (app, pw) = test_app();
+    let cookie = login(&app, &pw).await;
+    for path in ["/markets/view", "/markets/view?side=1", "/markets/view?slug=%3Cscript%3E", "/markets/view?slug=a/b"] {
+        let (status, page, _) = get_authed(&app, &cookie, path).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {page}");
+        assert!(page.contains("look like a Polymarket market link"), "{path}: {page}");
+        assert!(page.contains(r#"action="/markets/resolve""#) && page.contains("</nav>"), "{path}: the shell");
+    }
+}
+
+/// A link naming an outcome that isn't a number (side=No), is blank, or is
+/// past the market's two outcomes shows the error view, never an order form
+/// for another outcome. Refused before any lookup.
+#[tokio::test]
+async fn a_market_link_with_an_unreadable_outcome_opens_no_order_form() {
+    let (app, pw) = test_app();
+    let cookie = login(&app, &pw).await;
+    for side in ["No", "abc", "-1", "1.5", "", "%20", "7", "2"] {
+        let (status, page, _) =
+            get_authed(&app, &cookie, &format!("/markets/view?slug=will-x-happen&side={side}")).await;
+        assert_eq!(status, StatusCode::OK, "{side}: {page}");
+        assert!(
+            page.contains("doesn&#39;t name an outcome") || page.contains("doesn't name an outcome"),
+            "{side}: {page}"
+        );
+        assert!(!page.contains("/markets/start"), "{side}: no order form");
+    }
+}
+
+/// A key-shaped slug in a market link goes to the clean refusal page, as a
+/// pasted key does, before any lookup.
+#[tokio::test]
+async fn a_key_shaped_market_link_goes_to_the_refusal_page() {
+    let (app, pw) = test_app();
+    let cookie = login(&app, &pw).await;
+    let key = "cd".repeat(32);
+    for slug in [key.clone(), format!("0x{key}"), format!("will-{key}")] {
+        let (status, location, _) = get_no_follow(&app, &cookie, &format!("/markets/view?slug={slug}&side=1")).await;
+        assert!(status.is_redirection(), "{slug}: {status}");
+        assert_eq!(location.as_deref(), Some("/markets/resolve?notice=key"), "{slug}");
+    }
+}
+
 #[tokio::test]
 async fn pasting_a_setup_needs_a_login() {
     let (app, _) = test_app();
@@ -4686,8 +4766,9 @@ async fn pasting_posts_the_text_with_the_csrf_token() {
     let (_, location, page) =
         post_no_follow(&app, &cookie, "/markets/paste", format!("csrf=wrong&text={}", enc(link))).await;
     assert!(location.is_none() && page.contains("Invalid session"), "{page}");
-    let (status, _, _) = get_authed(&app, &cookie, &format!("/markets/paste?text={}", enc(link))).await;
-    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    let (status, location, _) = get_no_follow(&app, &cookie, &format!("/markets/paste?text={}", enc(link))).await;
+    assert!(status.is_redirection(), "got {status}");
+    assert_eq!(location.as_deref(), Some("/markets/browse"), "a GET never opens the text");
 }
 
 /// The box posts with the CSRF token and has no length cap that would cut a

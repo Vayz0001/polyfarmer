@@ -2,6 +2,7 @@
 //! setup) behind the auth guard, with a session layer over everything.
 
 use axum::{
+    response::Redirect,
     routing::{get, post},
     Router,
 };
@@ -15,6 +16,12 @@ use super::state::WebState;
 use super::{
     activity, assets, auth, dashboard, defaults, events, markets, notify, positions, rewards, setup, share_card, shell,
 };
+
+/// A GET of an address whose page is a form's POST result (a reload, Back or
+/// a bookmark) goes back to the page with that form, not to a bare 405.
+fn back_to(page: &'static str) -> impl Fn() -> std::future::Ready<Redirect> + Clone {
+    move || std::future::ready(Redirect::to(page))
+}
 
 /// Build the dashboard router with shared [`WebState`].
 pub fn router(state: WebState) -> Router {
@@ -60,7 +67,7 @@ pub fn router(state: WebState) -> Router {
         .route("/markets/view/preview", post(markets::view_preview))
         .route("/markets/start", post(markets::start_farming))
         .route("/markets/resolve", get(markets::resolve_url).post(markets::resolve_post))
-        .route("/markets/paste", post(markets::paste_setup))
+        .route("/markets/paste", get(back_to("/markets/browse")).post(markets::paste_setup))
         .route("/markets/bulk", post(markets::bulk_markets))
         .route("/markets/{id}/edit", get(markets::edit_form).post(markets::edit_submit))
         .route("/markets/{id}/remove", post(markets::remove_market))
@@ -79,7 +86,7 @@ pub fn router(state: WebState) -> Router {
         .route("/rewards/history", get(rewards::history))
         .route("/rewards/share/{file}", get(share_card::card))
         .route("/setup", get(setup::page))
-        .route("/setup/password", post(setup::set_password))
+        .route("/setup/password", get(back_to("/setup")).post(setup::set_password))
         .route("/setup/wallet", post(setup::set_wallet))
         .route("/setup/wallet/detect", post(setup::detect_wallet))
         .route("/setup/engine-status", get(setup::engine_status))

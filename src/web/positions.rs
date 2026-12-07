@@ -13,7 +13,7 @@ use tower_sessions::Session;
 
 use crate::rewards::{market_data, portfolio};
 
-use super::dashboard::{cents, fill_rows, recent_activity, usd, FillRow};
+use super::dashboard::{cents, fill_rows, load_failed, recent_activity, usd, FillRow};
 use super::shell::{render, shell, Shell};
 use super::state::WebState;
 
@@ -158,7 +158,7 @@ pub async fn table(State(state): State<WebState>, Query(p): Query<TabParams>) ->
             total_pnl: "—".into(),
             pnl_tone: "flat",
             tracked_count: 0,
-            error: Some(format!("Could not load positions: {e}")),
+            error: Some(load_failed("Could not load positions", &e)),
         }),
     }
 }

@@ -23,7 +23,12 @@
   </div>
 </form>
 {% if let Some(e) = error %}
-<div class="panel-body"><p class="muted">{{ e }}</p></div>
+<div class="panel-body"><p class="muted">{{ e }}</p>
+  {# The same selection again. hx-vals carries it: without outcome labels the form above has no outcome radio. #}
+  <button type="button" id="trades-retry" class="btn sm" hx-get="/markets/view/trades" hx-include="#trade-filters"
+          hx-vals='{"min":{{ min }},"side":"{{ side }}","outcome":"{{ outcome }}"}'
+          hx-target="#mv-trades" hx-swap="innerHTML" hx-sync="#trades-panel:replace" hx-disabled-elt="this">Retry</button>
+</div>
 {% else %}
 <div class="tbl-wrap">
 <table class="tbl trades-tbl">
