@@ -21,7 +21,7 @@
       <th><div class="bulk-heading"><input type="checkbox" class="bulk-all" id="markets-bulk-all" aria-label="Select all markets"> Market</div></th><th>Side</th><th>Status</th>
       <th class="num">Bid</th><th class="num" title="Your bid's distance from the midpoint">Δ mid</th>
       <th class="num">Score <span class="tip left" id="markets-score-tip" tabindex="0" data-tip="Reward weight of your live order, ((zone − distance from mid) / zone)², after Polymarket's two-sided rule: with both sides live the weaker one counts; one side alone scores a third, or nothing under 10¢ / over 90¢. Hover a score for details. ✓ = Polymarket confirms it's scoring. 'out' = outside the reward zone, earning nothing.">i</span></th>
-      <th>Distance</th><th class="num">Size</th><th class="num two-line" title="Your minimum depth ahead setting, in USD">Depth ahead</th><th>Expires</th><th class="actions-col"><span hidden>Actions</span></th>
+      <th>Distance</th><th class="num">Size</th><th class="num two-line" title="Your minimum depth ahead setting, in USD">Min depth</th><th>Expires</th><th class="actions-col"><span hidden>Actions</span></th>
     </tr>
   </thead>
   {% for row in rows %}

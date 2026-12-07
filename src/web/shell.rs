@@ -422,6 +422,16 @@ mod tests {
         }
     }
 
+    /// No legs at all is not "all legs active".
+    #[tokio::test]
+    async fn overview_kpis_with_no_legs_do_not_say_all_legs_are_active() {
+        for (configs, expected) in [(Vec::new(), "no legs"), (legs("0xabc", 2, false), "all legs active")] {
+            let (_env, state) = state_with(configs);
+            let Html(kpis) = super::super::dashboard::overview_kpis(State(state.clone())).await;
+            assert!(squash(&kpis).contains(&format!("<div class=\"s\">{expected}</div>")), "{kpis}");
+        }
+    }
+
     /// The Farms column shows the leg's minimum depth setting, not the depth
     /// on the book now: its header says so on hover.
     #[tokio::test]
@@ -429,7 +439,9 @@ mod tests {
         let (_env, state) = state_with(legs("0xabc", 1, false));
         let farms = FarmsTable { csrf_token: "t".into(), rows: rows_of(&state).await, flash: None }.render().unwrap();
         assert!(
-            farms.contains("<th class=\"num two-line\" title=\"Your minimum depth ahead setting, in USD\">"),
+            farms.contains(
+                "<th class=\"num two-line\" title=\"Your minimum depth ahead setting, in USD\">Min depth</th>"
+            ),
             "{farms}"
         );
     }

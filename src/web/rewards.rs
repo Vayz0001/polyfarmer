@@ -569,30 +569,26 @@ fn build_table(
     configs: &[MarketConfig],
     order_status: &HashMap<String, OrderStatus>,
 ) -> Vec<RewardRow> {
+    // Only a confirmed cancel counts as gone: until then the leg may still
+    // have an order on the book, paused or not.
+    let order_up = |c: &MarketConfig| {
+        matches!(
+            order_status.get(&c.id),
+            Some(OrderStatus::Live { .. } | OrderStatus::Placing { .. } | OrderStatus::Cancelling { .. })
+        )
+    };
     let status_of = |cid: &str| -> &'static str {
         let legs: Vec<&MarketConfig> = configs.iter().filter(|c| c.condition_id.eq_ignore_ascii_case(cid)).collect();
         if legs.is_empty() {
             "removed"
         } else if legs.iter().any(|c| !c.paused && matches!(order_status.get(&c.id), Some(OrderStatus::Live { .. }))) {
             "farming"
-        } else if legs.iter().all(|c| c.paused) {
-            // Only a confirmed cancel counts: until then an order may still rest.
-            let order_up = legs.iter().any(|c| {
-                matches!(
-                    order_status.get(&c.id),
-                    Some(OrderStatus::Live { .. } | OrderStatus::Placing { .. } | OrderStatus::Cancelling { .. })
-                )
-            });
-            if order_up {
-                "pausing"
-            } else {
-                "paused"
-            }
-        } else if legs.iter().any(|c| {
-            !c.paused
-                && matches!(order_status.get(&c.id), Some(OrderStatus::Placing { .. } | OrderStatus::Cancelling { .. }))
-        }) {
+        } else if legs.iter().any(|c| !c.paused && order_up(c)) {
             "placing"
+        } else if legs.iter().any(|c| order_up(c)) {
+            "pausing"
+        } else if legs.iter().all(|c| c.paused) {
+            "paused"
         } else if legs.iter().all(|c| c.paused || c.expires_at <= chrono::Utc::now()) {
             "expired"
         } else {
@@ -1015,6 +1011,31 @@ mod tests {
             }
             let rows = build_table(&entries, &configs, &status);
             assert_eq!(rows.iter().map(|r| r.status).collect::<Vec<_>>(), vec![expected], "{leg_b:?}");
+        }
+    }
+
+    /// No status that promises no order (paused, waiting, expired) while any
+    /// leg, paused or not, may still have one on the book.
+    #[test]
+    fn a_partly_paused_market_with_a_cancel_unconfirmed_does_not_promise_no_order() {
+        let cancelling = || OrderStatus::Cancelling { order_id: "o".into(), since: std::time::Instant::now() };
+        let live = || OrderStatus::Live { order_id: "o".into(), price: dec!(0.5) };
+        let mut expired = config("b", 1, false);
+        expired.expires_at = chrono::Utc::now() - chrono::Duration::hours(1);
+        let cases = [
+            (config("b", 1, false), cancelling(), "pausing"),
+            (config("b", 1, false), live(), "pausing"),
+            (expired.clone(), cancelling(), "pausing"),
+            (expired, live(), "pausing"),
+            (config("b", 1, false), OrderStatus::Idle, "waiting"),
+        ];
+        for (other, paused_leg, expected) in cases {
+            let configs = vec![config("a", 1, true), other];
+            let mut status = HashMap::new();
+            status.insert("a".to_string(), paused_leg.clone());
+            status.insert("b".to_string(), OrderStatus::Idle);
+            let rows = build_table(&[], &configs, &status);
+            assert_eq!(rows.iter().map(|r| r.status).collect::<Vec<_>>(), vec![expected], "{paused_leg:?}");
         }
     }
 

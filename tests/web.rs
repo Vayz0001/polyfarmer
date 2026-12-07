@@ -1690,7 +1690,7 @@ async fn safeguards_use_the_same_names_everywhere() {
     }
     let cookie = login(&app, &pw).await;
     let (_, table, _) = get_authed(&app, &cookie, "/markets/table").await;
-    assert!(table.contains(">Depth ahead</th>") && table.contains(">Distance</th>"), "{table}");
+    assert!(table.contains(">Min depth</th>") && table.contains(">Distance</th>"), "{table}");
     assert!(table.contains(r#"title="Auto-pauses if the best bid reaches 26¢ or 36¢">±5¢"#), "{table}");
     let (_, drawer, _) = get_authed(&app, &cookie, "/markets/mar_leg/edit").await;
     for name in ["Depth ahead", "Auto-pause", "Expires", ">Size<", "Distance"] {
