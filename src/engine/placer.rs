@@ -36,6 +36,7 @@ use tracing::{error, info, warn};
 
 use crate::engine::alerts::{Alerter, LegAlert};
 use crate::engine::executor::Executor;
+use crate::engine::order_asset;
 use crate::engine::user_feed;
 use crate::engine::ws_manager::{AppState, PlacedOrder, MAX_PLACE_FAILURES};
 use crate::storage::save_markets;
@@ -83,6 +84,12 @@ pub trait OrderApi: Send + Sync + 'static {
     fn sdk_tick(&self, token_id: &str) -> impl Future<Output = Result<Decimal>> + Send;
     /// Drop cached tick data and read the current tick from Polymarket.
     fn refresh_tick(&self, token_id: &str) -> impl Future<Output = Result<Decimal>> + Send;
+    /// Learn whether the token's market takes token or position orders
+    /// (`Executor::learn_asset`), before the placement's last check. The
+    /// test fakes take every order alike: nothing to learn.
+    fn learn_asset(&self, _token_id: &str) -> impl Future<Output = Result<()>> + Send {
+        async { Ok(()) }
+    }
     fn place_buy(&self, token_id: &str, price: Decimal, shares: Decimal)
         -> impl Future<Output = Result<String>> + Send;
     fn cancel(&self, order_id: &str) -> impl Future<Output = Result<Fate>> + Send;
@@ -106,6 +113,9 @@ impl OrderApi for Executor {
     }
     fn refresh_tick(&self, token_id: &str) -> impl Future<Output = Result<Decimal>> + Send {
         Executor::refresh_tick(self, token_id)
+    }
+    fn learn_asset(&self, token_id: &str) -> impl Future<Output = Result<()>> + Send {
+        Executor::learn_asset(self, token_id)
     }
     fn place_buy(
         &self,
@@ -1174,7 +1184,14 @@ pub async fn run_place<A: OrderApi>(
         TickCheck::Error(msg) => return fail(&state, &alerter, &config_id, attempt, msg, None).await,
     }
 
-    // 2. Place.
+    // 2. Learn whether the market takes token or position orders (read once
+    //    per token), before the last check below: the read can be slow too.
+    //    A failed read sent nothing: an outage, as for the tick.
+    if let Err(e) = api.learn_asset(&token_id).await {
+        return fail(&state, &alerter, &config_id, attempt, e.to_string(), None).await;
+    }
+
+    // 3. Place.
     let (shares, sent_usd) = match sized(order_size, price) {
         Ok(s) => s,
         Err(e) => {
@@ -1185,21 +1202,21 @@ pub async fn run_place<A: OrderApi>(
         }
     };
     // The last check before the order is sent: still ours and still allowed.
-    // The tick read can be slow, and meanwhile the leg may have been paused,
-    // edited, removed or claimed again, or the bot lost the heartbeat or the
-    // feed, or began shutting down. Sent anyway, the order would be cancelled
-    // when it lands or rest on a stopped leg. A placement on this market that
-    // went unclear meanwhile holds it, as at the claim, until its open orders
-    // are checked. So does a token with no book: the feed dropped and came
-    // back during the read (a bulk cancel with no answer keeps the slot), and
-    // the price was checked against the book from before the drop. Nothing
-    // is awaited between this and `place_buy`. After it (while the order
-    // library builds, signs and sends the order) only a call-off or a lost
-    // slot counts: the order that comes back is then cancelled (below). A
-    // feed drop doesn't call it off by itself; the bulk cancel run at the
-    // disconnect, before reconnecting, does once Polymarket answers. An order
-    // that comes back while the feed or the heartbeat is down is tracked and
-    // cancelled at once (below).
+    // The tick and market reads can be slow, and meanwhile the leg may have
+    // been paused, edited, removed or claimed again, or the bot lost the
+    // heartbeat or the feed, or began shutting down. Sent anyway, the order
+    // would be cancelled when it lands or rest on a stopped leg. A placement
+    // on this market that went unclear meanwhile holds it, as at the claim,
+    // until its open orders are checked. So does a token with no book: the
+    // feed dropped and came back during a read (a bulk cancel with no answer
+    // keeps the slot), and the price was checked against the book from before
+    // the drop. Nothing is awaited between this and `place_buy`. After it
+    // (while the order library builds, signs and sends the order) only a
+    // call-off or a lost slot counts: the order that comes back is then
+    // cancelled (below). A feed drop doesn't call it off by itself; the bulk
+    // cancel run at the disconnect, before reconnecting, does once Polymarket
+    // answers. An order that comes back while the feed or the heartbeat is
+    // down is tracked and cancelled at once (below).
     {
         let mut s = state.write().await;
         let refused = if !owns(&s, &config_id, attempt) {
@@ -1301,8 +1318,9 @@ pub async fn run_place<A: OrderApi>(
             // A network error, timeout or 5xx may come after the order reached
             // Polymarket. Check that market's open orders before any leg there
             // places again, so an order that did land isn't left untracked
-            // beside a second one.
-            if is_transient(&msg) {
+            // beside a second one. Not when the market's kind couldn't be
+            // learned: that fails before an order is built.
+            if is_transient(&msg) && order_asset::lookup_failure(&msg).is_none() {
                 {
                     let mut s = state.write().await;
                     s.reconcile_tokens.insert(token_id.clone());
@@ -1373,13 +1391,15 @@ fn pause_reason(msg: &str, shares: Option<Decimal>) -> String {
 }
 
 /// A placement failure that says nothing about the order itself: the network,
-/// a timeout, or Polymarket busy or down (5xx, 429, session sync). The SDK
-/// reports network errors as `Internal: …` and HTTP ones as `Status: error(503
-/// …)`; a 4xx or a validation error is a real rejection.
+/// a timeout, or Polymarket busy or down (5xx, 429, session sync), or the
+/// market's version not learned (no order was sent). The SDK reports network
+/// errors as `Internal: …` and HTTP ones as `Status: error(503 …)`; a 4xx or a
+/// validation error is a real rejection.
 pub fn is_transient(msg: &str) -> bool {
     let m = msg.to_ascii_lowercase();
     m.starts_with("internal:")
         || m.starts_with("synchronization")
+        || order_asset::lookup_failure(msg).is_some()
         || m.contains("error(5")
         || m.contains("error(429")
         || m.contains("timed out")
@@ -1408,13 +1428,14 @@ async fn outage(state: &Arc<RwLock<AppState>>, alerter: &Alerter, config_id: &st
     };
     warn!("Placement for '{}' failed for a network/Polymarket reason ({n} in a row) — retrying: {msg}", leg.label);
     if n == OUTAGE_ALERT_AFTER {
-        leg.headed(
-            alerter,
-            AlertLevel::Warn,
-            AlertKind::Connection,
-            "Can't place",
-            format!("Polymarket or the network keeps failing ({msg}). Still retrying every minute."),
-        );
+        let detail = match order_asset::lookup_failure(msg) {
+            Some(why) => format!(
+                "Couldn't learn whether this market takes token or position orders ({why}), so nothing is placed. \
+                 Still retrying every minute."
+            ),
+            None => format!("Polymarket or the network keeps failing ({msg}). Still retrying every minute."),
+        };
+        leg.headed(alerter, AlertLevel::Warn, AlertKind::Connection, "Can't place", detail);
     }
     Outcome::Outage { tries: n }
 }
@@ -1738,6 +1759,43 @@ mod tests {
         // Back up: placed, and the outage count is cleared.
         assert_eq!(attempt(&e, &api, "a", dec!(0.21), Instant::now()).await, Some(Outcome::Placed));
         assert!(e.state.read().await.place_outage.is_empty());
+    }
+
+    /// A placement that failed because the market's kind (token or
+    /// position) couldn't be learned sent nothing: an outage, never counted,
+    /// and without the open-orders check an unclear placement asks for.
+    #[tokio::test]
+    async fn a_failed_market_kind_lookup_in_the_placement_backs_off_without_an_order_check() {
+        let e = env_with_book(vec![leg("a", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        api.script(Err(&format!("{}: unknown market version \"v3\"", order_asset::LOOKUP_FAILED)));
+        assert_eq!(attempt(&e, &api, "a", dec!(0.21), Instant::now()).await, Some(Outcome::Outage { tries: 1 }));
+        let s = e.state.read().await;
+        assert!(s.reconcile_tokens.is_empty(), "nothing was sent: no order to look for");
+        assert!(s.place_failures.is_empty() && !s.configs[0].paused);
+        assert!(s.place_retry_at.contains_key("a"), "backs off");
+        assert!(api.placed.lock().unwrap().is_empty());
+    }
+
+    /// After outages in a row, the alert for a market whose kind can't be
+    /// learned says so, with what came back, instead of blaming the network.
+    #[tokio::test]
+    async fn the_outage_alert_says_when_the_market_kind_cannot_be_learned() {
+        let e = env_with_book(vec![leg("a", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        let later = Instant::now() + Duration::from_secs(3600);
+        for n in 1..=OUTAGE_ALERT_AFTER {
+            api.script(Err(&format!("{}: unknown market version \"v3\"", order_asset::LOOKUP_FAILED)));
+            // Only the alert's words are tested here, whatever else an
+            // outage asks for.
+            e.state.write().await.reconcile_tokens.clear();
+            assert_eq!(attempt(&e, &api, "a", dec!(0.21), later).await, Some(Outcome::Outage { tries: n }));
+        }
+        let text = alerts(&e);
+        assert_eq!(text.matches("Can't place · leg a").count(), 1, "told once: {text}");
+        assert!(text.contains("Couldn't learn whether this market takes token or position orders"), "{text}");
+        assert!(text.contains("unknown market version"), "says what came back: {text}");
+        assert!(!text.contains("Polymarket or the network keeps failing"), "{text}");
     }
 
     /// A placement call is counted until it ends, however it ends: returned,

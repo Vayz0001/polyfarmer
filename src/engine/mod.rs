@@ -7,6 +7,7 @@
 pub mod alerts;
 pub mod executor;
 pub mod heartbeat;
+pub(crate) mod order_asset;
 pub mod orderbook;
 pub mod pairing;
 pub mod placer;

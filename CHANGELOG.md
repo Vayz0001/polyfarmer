@@ -9,6 +9,22 @@ anything may change between releases.
 
 ### Added
 
+- **Filters on Find Markets.** A Filters button next to search and sort (with a count of the filters set) opens a
+  panel: categories (any of crypto, politics, sports, finance, geopolitics, tech, economy, elections, world, weather,
+  pop culture), the Yes price in cents (the first outcome's price, "Yes" on most markets), minimum 24h volume,
+  liquidity from and to, minimum daily rewards, the largest min size you can meet, time left before the market ends
+  (any, 1, 7 or 30 days; a market without an end date passes), and hiding markets you already farm. Markets paying
+  $0 a day are now hidden unless you tick "Show markets paying $0"; a page left short by hiding them links to the
+  same view with them. Presets set a few at once: My picks (liquidity
+  $10k–$100k, Yes 30–75¢, highest daily rewards first), Safe (at least 7 days left, Yes 10–90¢) and High reward
+  (at least $100 a day, at least 1 day left). Every filter is in the page address, so Back, reload and a shared
+  link keep it. Each one shows as a chip you can remove; Clear filters keeps the search and sort. A value that
+  doesn't make sense (text in a number box, a minimum above its maximum) is left out and named. Filters Polymarket
+  can't apply are checked here: the page reads on (up to 1,500 markets a request) until 30 match, and says how many
+  it checked and hid ("Checked 1,500 markets, found 4. Load more to keep looking."). A new Liquidity column shows
+  Polymarket's liquidity figure; a market without one is hidden, and counted, while a liquidity filter is set. If
+  the liquidity lookup fails, the page says the liquidity filter was not applied.
+
 - **Pause, resume or delete many farms at once.** Farms has a box on each market (all its legs) and one in the header
   for every market. A bar shows how many markets and legs are picked, with Pause, Resume and Delete; one action takes
   up to 100 legs, and a bigger selection is refused before anything changes. Pause goes at once; Resume and Delete ask
@@ -112,6 +128,21 @@ anything may change between releases.
 
 ### Fixed
 
+- **Orders on Polymarket's newer markets are accepted.** Some markets (Polymarket's "V2 position" markets) refused
+  every order with "invalid POLY_1271 signature: signature does not match order hash", so those legs paused after
+  three tries. Their orders must be signed for Polymarket's newer exchange. The bot now asks Polymarket once per
+  market which kind it is, and signs each order for the right exchange; other markets are signed as before. If
+  Polymarket can't say, nothing is placed and the bot tries again a little later, as when Polymarket is down: the leg
+  is never paused for it, and after five tries in a row the "Can't place" alert says so, with Polymarket's answer.
+  The order library (polymarket_client_sdk_v2) moves from 0.7.0 to 0.9.1 for this.
+- **Open orders are still listed after Polymarket's December 14 change.** From December 14, 2026 Polymarket refuses
+  to list a market's open orders by token alone ("asset_id requires market"), which would have failed the startup
+  check, every order check and the shutdown sweep. The bot now names the market with the token, looked up once per
+  token and shared with the check of which kind of orders the market takes. If the market can't be looked up, that
+  listing fails as before when Polymarket is down: nothing is taken for "no open orders".
+- **Find Markets: "Spread now" is green only inside the reward zone.** Polymarket sends the spread as a price and
+  the zone in cents, and the two were compared as they came, so almost every market showed green, even a 100¢ spread
+  against a ±4.5¢ zone. They are now compared in cents.
 - **Leftover Discord alerts are cleared at start.** Alerts kept for a market you no longer farm (removed before
   removing a market forgot its alerts) are forgotten when the bot starts, so Settings > Notifications no longer lists
   them as "not farmed".

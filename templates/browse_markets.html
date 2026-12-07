@@ -23,11 +23,11 @@
 
 <section class="panel">
   <div class="panel-head">
-    <form id="browse-form" class="toolbar" style="flex:1"
+    <form id="browse-form" class="toolbar browse-toolbar" style="flex:1" method="get" action="/markets/browse"
           hx-get="/markets/browse/results" hx-target="#browse-results" hx-swap="innerHTML"
           hx-sync="#browse-results:replace" hx-indicator="#browse-results"
           hx-trigger="input delay:300ms from:#browse-q, change from:#browse-sort, change from:#browse-dir">
-      <div class="affix" style="flex:1;max-width:420px"><input class="input" type="search" name="q" id="browse-q" aria-label="Search markets" placeholder="Search markets…" value="{{ q }}" style="height:30px" /></div>
+      <div class="affix browse-search"><input class="input" type="search" name="q" id="browse-q" aria-label="Search markets" placeholder="Search markets…" value="{{ q }}" style="height:30px" /></div>
       <select class="input" name="sort" id="browse-sort" aria-label="Sort by" style="width:auto;height:30px">
         <option value="rate_per_day" {% if sort == "rate_per_day" %}selected{% endif %}>Daily rewards</option>
         <option value="competitiveness" {% if sort == "competitiveness" %}selected{% endif %}>Competition</option>
@@ -39,9 +39,60 @@
         <option value="DESC" {% if dir == "DESC" %}selected{% endif %}>High → low</option>
         <option value="ASC" {% if dir == "ASC" %}selected{% endif %}>Low → high</option>
       </select>
+      <details class="browse-filters" id="browse-filters">
+        <summary class="btn sm">Filters<span id="browse-filter-count" class="filter-count">{% if filter_count > 0 %}{{ filter_count }}{% endif %}</span><svg class="i sm" aria-hidden="true"><use href="#i-chev-down"/></svg></summary>
+        <div class="browse-filter-panel">
+          <fieldset class="bf-group">
+            <legend class="label">Category <span class="hint">any of these</span></legend>
+            <div class="filters">
+              {% for c in panel.categories %}<label class="chip bf-chip"><input type="checkbox" name="tag" value="{{ c.slug }}" {% if c.checked %}checked{% endif %} />{{ c.label }}</label>{% endfor %}
+            </div>
+          </fieldset>
+          <div class="bf-grid">
+            <div class="field">
+              <span class="label">Yes price, ¢ <span class="tip" tabindex="0" data-tip="The first outcome's price: Yes on most markets, a team or Over on some.">i</span></span>
+              <div class="bf-range">
+                <input class="input" type="number" name="yes_min" min="0" max="99" step="1" placeholder="0" value="{{ panel.yes_min }}" aria-label="Yes price at least, in cents" />
+                <span class="faint">–</span>
+                <input class="input" type="number" name="yes_max" min="1" max="100" step="1" placeholder="100" value="{{ panel.yes_max }}" aria-label="Yes price at most, in cents" />
+              </div>
+            </div>
+            <div class="field">
+              <span class="label">Liquidity, $ <span class="tip" tabindex="0" data-tip="Polymarket's liquidity figure for the market (from Gamma). A market without one is hidden while this is set.">i</span></span>
+              <div class="bf-range">
+                <input class="input" type="text" inputmode="decimal" name="liq_min" placeholder="Min" value="{{ panel.liq_min }}" aria-label="Liquidity at least, in dollars" />
+                <span class="faint">–</span>
+                <input class="input" type="text" inputmode="decimal" name="liq_max" placeholder="Max" value="{{ panel.liq_max }}" aria-label="Liquidity at most, in dollars" />
+              </div>
+            </div>
+            <label class="field"><span class="label">Min daily rewards, $/day</span><input class="input" type="text" inputmode="decimal" name="reward_min" placeholder="Any" value="{{ panel.reward_min }}" /></label>
+            <label class="field"><span class="label">Min 24h volume, $</span><input class="input" type="text" inputmode="decimal" name="vol_min" placeholder="Any" value="{{ panel.vol_min }}" /></label>
+            <label class="field"><span class="label">Max min size, shares</span><input class="input" type="text" inputmode="decimal" name="size_max" placeholder="Any" value="{{ panel.size_max }}" /></label>
+            <label class="field"><span class="label">Ends</span>
+              <select class="input" name="left">
+                <option value="">Any time</option>
+                {% for (value, label, selected) in panel.left_choices %}<option value="{{ value }}" {% if *selected %}selected{% endif %}>{{ label }}</option>{% endfor %}
+              </select>
+            </label>
+          </div>
+          <div class="bf-toggles">
+            <label class="bf-check"><input type="checkbox" name="hide_farmed" value="1" {% if panel.hide_farmed %}checked{% endif %} />Hide markets I already farm</label>
+            <label class="bf-check"><input type="checkbox" name="show_zero" value="1" {% if panel.show_zero %}checked{% endif %} />Show markets paying $0</label>
+          </div>
+          <div class="bf-foot">
+            <div id="browse-presets" class="browse-presets">
+              <span class="faint">Presets</span>
+              {% for p in presets %}<a class="chip" href="{{ p.href }}" title="{{ p.title }}">{{ p.label }}</a>{% endfor %}
+              {% if let Some(href) = clear_href %}<a class="btn sm ghost" href="{{ href }}">Clear filters</a>{% endif %}
+            </div>
+            <button class="btn sm primary" type="submit">Apply</button>
+          </div>
+        </div>
+      </details>
     </form>
   </div>
-  <div id="browse-results" hx-get="/markets/browse/results?sort={{ sort }}&dir={{ dir }}&q={{ q|urlencode }}" hx-trigger="load" hx-swap="innerHTML" hx-sync="#browse-results:drop">
+  {% if !ignored.is_empty() %}<div class="browse-alert"><span class="help warn" role="status">Ignored: {{ ignored }}</span></div>{% endif %}
+  <div id="browse-results" hx-get="/markets/browse/results?{% for (k, v) in pairs %}{% if !loop.first %}&{% endif %}{{ k }}={{ v|urlencode }}{% endfor %}" hx-trigger="load" hx-swap="innerHTML" hx-sync="#browse-results:drop">
     <div class="skel-rows"><span class="faint">Loading reward markets from Polymarket — the first load can take a few seconds…</span><span class="skel"></span><span class="skel"></span><span class="skel"></span></div>
   </div>
 </section>

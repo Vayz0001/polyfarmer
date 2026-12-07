@@ -4713,6 +4713,89 @@ async fn find_markets_has_a_paste_setup_box() {
     assert!(page.contains(r#"name="text""#) && !page.contains(r#"id="paste-error""#), "{page}");
 }
 
+/// The tag in `page` that has `attr` (an attribute, or the text right after it).
+fn tag_with<'a>(page: &'a str, attr: &str) -> &'a str {
+    let at = page.find(attr).unwrap_or_else(|| panic!("no {attr} in the page"));
+    let start = page[..at].rfind('<').unwrap();
+    let end = at + page[at..].find('>').unwrap();
+    &page[start..=end]
+}
+
+/// The filter panel is a plain GET form, so it works without JavaScript and
+/// every filter lands in the page URL. It shows the filters the URL set,
+/// leaves out values it dropped, and the first results request carries them.
+#[tokio::test]
+async fn find_markets_filters_follow_the_page_url() {
+    let (app, pw) = test_app();
+    let cookie = login(&app, &pw).await;
+    let url = "/markets/browse?q=btc&tag=crypto&tag=bogus&yes_min=30&yes_max=75&liq_min=10000&reward_min=abc\
+               &left=7d&hide_farmed=1&show_zero=1";
+    let (status, page, _) = get_authed(&app, &cookie, url).await;
+    assert_eq!(status, StatusCode::OK);
+    let form = tag_with(&page, r#"id="browse-form""#);
+    assert!(form.contains(r#"method="get""#) && form.contains(r#"action="/markets/browse""#), "{form}");
+    assert!(page.contains(r#"<details class="browse-filters" id="browse-filters">"#), "{page}");
+
+    assert!(tag_with(&page, r#"value="crypto""#).contains("checked"));
+    assert!(!tag_with(&page, r#"value="politics""#).contains("checked"));
+    assert!(!page.contains("bogus"), "an unknown category is dropped: {page}");
+    assert!(tag_with(&page, r#"name="yes_min""#).contains(r#"value="30""#));
+    assert!(tag_with(&page, r#"name="yes_max""#).contains(r#"value="75""#));
+    assert!(tag_with(&page, r#"name="liq_min""#).contains(r#"value="10000""#));
+    assert!(tag_with(&page, r#"name="reward_min""#).contains(r#"value="""#), "a bad value shows as dropped");
+    assert!(tag_with(&page, r#"value="7d""#).contains("selected"));
+    assert!(tag_with(&page, r#"name="hide_farmed""#).contains("checked"));
+    assert!(tag_with(&page, r#"name="show_zero""#).contains("checked"));
+    // Category, Yes price, liquidity, time left and hide farmed.
+    assert!(page.contains(r#"<span id="browse-filter-count" class="filter-count">5</span>"#), "{page}");
+    assert!(
+        page.contains(
+            r#"hx-get="/markets/browse/results?q=btc&sort=rate_per_day&dir=DESC&tag=crypto&yes_min=30&yes_max=75&liq_min=10000&left=7d&hide_farmed=1&show_zero=1""#
+        ),
+        "{page}"
+    );
+    // Presets and Clear keep the search.
+    for preset in [">My picks</a>", ">Safe</a>", ">High reward</a>"] {
+        let link = tag_with(&page, preset);
+        assert!(link.contains("q=btc"), "{link}");
+    }
+    assert!(
+        page.contains(r#"href="/markets/browse?q=btc&#38;sort=rate_per_day&#38;dir=DESC">Clear filters</a>"#),
+        "{page}"
+    );
+}
+
+/// A bad filter value in the page link is dropped before the results request,
+/// so the page itself says which ones it ignored.
+#[tokio::test]
+async fn find_markets_names_the_link_values_it_ignored() {
+    let (app, pw) = test_app();
+    let cookie = login(&app, &pw).await;
+    let (status, page, _) =
+        get_authed(&app, &cookie, "/markets/browse?tag=bogus&yes_min=abc&yes_max=50&reward_min=1e9").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("Ignored: Category, Yes min, Daily reward"), "{page}");
+    assert!(page.contains(r#"hx-get="/markets/browse/results?q=&sort=rate_per_day&dir=DESC&yes_max=50""#), "{page}");
+
+    let (_, clean, _) = get_authed(&app, &cookie, "/markets/browse?yes_max=50").await;
+    assert!(!clean.contains("Ignored:"), "{clean}");
+}
+
+/// With no filters set, $0 pools are hidden (the box to show them is off),
+/// nothing is counted and there is nothing to clear.
+#[tokio::test]
+async fn find_markets_hides_zero_reward_markets_by_default() {
+    let (app, pw) = test_app();
+    let cookie = login(&app, &pw).await;
+    let (status, page, _) = get_authed(&app, &cookie, "/markets/browse").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!tag_with(&page, r#"name="show_zero""#).contains("checked"), "{page}");
+    assert!(page.contains("Show markets paying $0"), "{page}");
+    assert!(page.contains(r#"<span id="browse-filter-count" class="filter-count"></span>"#), "{page}");
+    assert!(!page.contains(">Clear filters</a>"), "{page}");
+    assert!(page.contains(r#"hx-get="/markets/browse/results?q=&sort=rate_per_day&dir=DESC""#), "{page}");
+}
+
 // ── Bulk pause / resume / delete on Farms ──────────────────────────────────────
 
 /// Market `i`'s legs for a bulk test, running: "Yes" on token 1000+i, and
