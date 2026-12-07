@@ -397,6 +397,16 @@ async fn your_orders_now(state: &WebState, mr: &MarketRef, side: usize) -> marke
 /// Said for a link whose `side` isn't an outcome number.
 const OUTCOME_UNREADABLE: &str = "That link doesn't name an outcome of this market.";
 
+/// The outcome a market link asks for: the first when it names none, `None`
+/// when it names one that is blank, not a number, or past the two every
+/// tradeable market has ([`MarketRef`]). Known before any lookup.
+fn requested_outcome(side: Option<&str>) -> Option<usize> {
+    match side {
+        None => Some(0),
+        Some(side) => side.trim().parse().ok().filter(|side| *side < 2),
+    }
+}
+
 #[derive(Deserialize)]
 pub struct ViewParams {
     /// Missing in a hand-typed link: the view then says the link is unusable.
@@ -662,12 +672,8 @@ pub async fn market_view(State(state): State<WebState>, session: Session, Query(
     if looks_secret(&p.slug) {
         return Redirect::to(KEY_REFUSED_PAGE).into_response();
     }
-    let side = match p.side.as_deref().map(str::trim) {
-        None | Some("") => 0,
-        Some(side) => match side.parse() {
-            Ok(side) => side,
-            Err(_) => return view_error(&session, OUTCOME_UNREADABLE).await,
-        },
+    let Some(side) = requested_outcome(p.side.as_deref()) else {
+        return view_error(&session, OUTCOME_UNREADABLE).await;
     };
     let mr = match load_market(&p.slug).await {
         Ok(m) => m,
@@ -1872,6 +1878,15 @@ pub async fn start_farming(State(state): State<WebState>, session: Session, RawF
         Ok(e) => e,
         Err(e) => return render_start_error(&e),
     };
+    // Each leg gets half, and Edit holds a leg to the same minimum as Start.
+    let both_sides = form.sides.as_deref() == Some("both");
+    let both_sides_min = input::MIN_ORDER_SIZE_USD * dec!(2);
+    if both_sides && order_size < both_sides_min {
+        return render_start_error(&format!(
+            "Both sides needs at least ${both_sides_min} in all: ${} for each side.",
+            input::MIN_ORDER_SIZE_USD
+        ));
+    }
 
     let mr = match load_market(&form.slug).await {
         Ok(m) => m,
@@ -1882,7 +1897,6 @@ pub async fn start_farming(State(state): State<WebState>, session: Session, RawF
         return render_start_error(&e);
     }
     let side = form.side.min(mr.outcomes.len().saturating_sub(1));
-    let both_sides = form.sides.as_deref() == Some("both");
 
     // Money path: always read a fresh REST book for the benchmark.
     let book_a = match tokio::time::timeout(NETWORK_TIMEOUT, market_data::fetch_book(&mr.token_ids[side])).await {

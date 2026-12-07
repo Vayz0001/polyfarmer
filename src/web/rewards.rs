@@ -21,7 +21,7 @@ use crate::rewards::lp_rank::{self, LpRank};
 use crate::rewards::portfolio::{self, DailyPayout};
 use crate::types::{MarketConfig, OrderStatus};
 
-use super::dashboard::{money, slug_of};
+use super::dashboard::{load_failed, money, slug_of};
 use super::shell::{render, shell, Shell};
 use super::state::WebState;
 
@@ -171,7 +171,7 @@ pub(super) async fn load_payouts(state: &WebState) -> Result<Vec<DailyPayout>, S
         })
         .await
         .map(|p| portfolio::daily_payouts(&p))
-        .map_err(|e| format!("Couldn't load payouts: {e}"))
+        .map_err(|e| load_failed("Couldn't load payouts", &e))
 }
 
 /// Yesterday's payout (0 if none has landed yet).
@@ -537,7 +537,7 @@ pub async fn table(State(state): State<WebState>) -> Html<String> {
                 engine_running: true,
                 rows: Vec::new(),
                 today_total: String::new(),
-                error: Some(format!("Could not load reward data: {e}")),
+                error: Some(load_failed("Could not load reward data", &e)),
             })
         }
         None => {

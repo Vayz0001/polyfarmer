@@ -1165,6 +1165,22 @@ async fn start_farming_rejects_hostile_values_with_a_message_not_a_panic() {
     }
 }
 
+/// Both sides splits the total in half, and Edit takes a leg from $0.01: a
+/// Both sides total under $0.02 is refused, before any lookup, saying so.
+#[tokio::test]
+async fn a_both_sides_start_under_two_cents_is_refused() {
+    let (app, pw) = test_app();
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    for size in ["0.01", "0.015", "0.0199"] {
+        let body = format!(
+            "csrf={csrf}&slug=whatever&side=0&sides=both&price_cents=18&order_size={size}&min_depth_usd=0&max_volatility_cents=&expires_in=7d"
+        );
+        let (status, out) = post_form(&app, &cookie, "/markets/start", body).await;
+        assert_eq!(status, StatusCode::OK, "{size}");
+        assert!(out.contains("Both sides needs at least $0.02 in all: $0.01 for each side."), "{size}: {out}");
+    }
+}
+
 #[tokio::test]
 async fn edit_rejects_hostile_values_and_leaves_the_config_untouched() {
     let (app, pw) = test_app_with_market();
@@ -4660,13 +4676,14 @@ async fn a_market_link_without_a_usable_slug_shows_the_error_view() {
     }
 }
 
-/// A link naming an outcome that isn't a number (side=No) shows the error
-/// view, never an order form for another outcome. Refused before any lookup.
+/// A link naming an outcome that isn't a number (side=No), is blank, or is
+/// past the market's two outcomes shows the error view, never an order form
+/// for another outcome. Refused before any lookup.
 #[tokio::test]
 async fn a_market_link_with_an_unreadable_outcome_opens_no_order_form() {
     let (app, pw) = test_app();
     let cookie = login(&app, &pw).await;
-    for side in ["No", "abc", "-1", "1.5"] {
+    for side in ["No", "abc", "-1", "1.5", "", "%20", "7", "2"] {
         let (status, page, _) =
             get_authed(&app, &cookie, &format!("/markets/view?slug=will-x-happen&side={side}")).await;
         assert_eq!(status, StatusCode::OK, "{side}: {page}");

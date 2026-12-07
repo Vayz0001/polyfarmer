@@ -170,7 +170,7 @@ async fn sweep_after_heartbeat_loss<A: OrderApi>(api: &A, state: &RwLock<AppStat
             alerter.error(
                 AlertKind::Connection,
                 None,
-                format!("Heartbeat cancel failed — manual check required: {}", e),
+                format!("Heartbeat cancel failed — manual check required: {}", placer::readable_error(&e.to_string())),
             );
             let mut s = state.write().await;
             s.heartbeat_paused = true;
@@ -235,6 +235,24 @@ mod tests {
         assert_eq!((s.order_status.get("a"), s.heartbeat_paused), (Some(&live("o1")), true));
         drop(s);
         assert!(alerts(&e).contains("Heartbeat cancel failed — manual check required"));
+    }
+
+    /// A failed sweep cancel is told in Polymarket's words, not the SDK's
+    /// raw text with its endpoint, JSON and order hash.
+    #[tokio::test]
+    async fn a_failed_sweep_cancel_is_told_plainly() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        e.state.write().await.order_status.insert("a".into(), live("o1"));
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        let hash = format!("0x{}", "ab".repeat(32));
+        let raw = format!(
+            r#"Status: error(400 Bad Request) making DELETE call to /orders with {{"error":"order {hash} not found"}}"#
+        );
+        api.bulk_script.lock().unwrap().push_back(Err(raw));
+        sweep_after_heartbeat_loss(&*api, &e.state, &e.alerter).await;
+        let told = alerts(&e);
+        assert!(told.contains("Heartbeat cancel failed — manual check required: order not found"), "{told}");
+        assert!(!told.contains(&hash) && !told.contains("DELETE"), "{told}");
     }
 
     /// The leg's live order filled before the heartbeat was lost: the sweep's

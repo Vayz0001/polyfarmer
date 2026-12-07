@@ -29,20 +29,23 @@ pub struct Alerter {
     /// subscribers the send is simply dropped.
     tx: broadcast::Sender<Alert>,
     /// Last (kind, market, message), its leg, and when — used to suppress
-    /// duplicate emissions.
+    /// duplicate emissions. One slot: only a repeat of the last alert is dropped.
     last: Mutex<Option<(DedupKey, LegKey, Instant)>>,
     /// Discord notifications: offered every alert that isn't a duplicate.
     notify: Option<Notifications>,
 }
 
 type DedupKey = (AlertKind, Option<String>, String);
-/// The leg an alert is about (label and outcome), when it is about one: two
-/// legs of one market can be told the same words at once, and both are news.
-type LegKey = Option<(String, String)>;
+/// The leg an alert is about, when it is about one: its config id (`None`
+/// once the config is gone), label and outcome. Two legs of one market, even
+/// on one outcome, can be told the same words at once, and both are news.
+type LegKey = Option<(Option<String>, String, String)>;
 
 /// A leg's alert context, captured before releasing the engine state lock.
 #[derive(Clone)]
 pub(crate) struct LegAlert {
+    /// The leg's [`MarketConfig::id`]; `None` once its config is gone.
+    id: Option<String>,
     pub label: String,
     pub market: Option<String>,
     outcome: Option<(String, String)>,
@@ -51,6 +54,7 @@ pub(crate) struct LegAlert {
 impl From<&MarketConfig> for LegAlert {
     fn from(cfg: &MarketConfig) -> Self {
         Self {
+            id: Some(cfg.id.clone()),
             label: cfg.label.clone(),
             market: Some(cfg.condition_id.clone()),
             outcome: Some((cfg.token_label.clone(), cfg.slug())),
@@ -61,7 +65,7 @@ impl From<&MarketConfig> for LegAlert {
 impl LegAlert {
     /// Keep the legacy label and market for alerts with no remaining config.
     pub fn unavailable(label: impl Into<String>, market: Option<String>) -> Self {
-        Self { label: label.into(), market, outcome: None }
+        Self { id: None, label: label.into(), market, outcome: None }
     }
 
     pub fn find(configs: &[MarketConfig], id: &str, fallback_label: &str) -> Self {
@@ -97,7 +101,7 @@ impl LegAlert {
             title: title.into(),
             detail: detail.into(),
         });
-        alerter.send(alert);
+        alerter.send_about(alert, self.id);
     }
 
     /// Report the common persistence failure without changing the Activity wording.
@@ -134,13 +138,18 @@ impl Alerter {
     }
 
     fn send(&self, alert: Alert) {
+        self.send_about(alert, None);
+    }
+
+    /// [`Self::send`] for an alert about the leg whose config id is `leg_id`.
+    fn send_about(&self, alert: Alert, leg_id: Option<String>) {
         // Suppress an identical message repeated within DEDUP_WINDOW (the
         // dual-path engine can emit the same alert twice for one action).
         {
             let mut last = self.last.lock_or_recover();
             let now = Instant::now();
             let key = (alert.kind, alert.market.clone(), alert.message.clone());
-            let leg = alert.leg.as_ref().map(|l| (l.label.clone(), l.side.clone()));
+            let leg = alert.leg.as_ref().map(|l| (leg_id, l.label.clone(), l.side.clone()));
             if let Some((previous, previous_leg, t)) = last.as_ref() {
                 // Fills are told once each already (`placer::record_fill`):
                 // two partial fills can read alike and both are real.
@@ -237,6 +246,31 @@ mod tests {
         let sides: Vec<String> =
             std::iter::from_fn(|| rx.try_recv().ok()).filter_map(|a| a.leg.map(|l| l.side)).collect();
         assert_eq!(sides, ["Yes", "No"]);
+    }
+
+    /// Two legs on the same outcome of one market differ only by their id:
+    /// both are refused in the same words, both are news. One leg's repeat
+    /// is still dropped.
+    #[test]
+    fn the_same_text_about_two_legs_on_one_outcome_is_two_alerts() {
+        use crate::engine::test_support::leg;
+        let (alerter, mut rx, _dir) = alerter();
+        let a = leg("a", rust_decimal_macros::dec!(0.01));
+        let b = MarketConfig { id: "b".into(), ..a.clone() };
+        let reject = |cfg: &MarketConfig| {
+            LegAlert::from(cfg).emit(
+                &alerter,
+                AlertLevel::Error,
+                AlertKind::Rejected,
+                "Order placement failed",
+                "Size (2.5) lower than the minimum: 5",
+                "Order placement failed: Size (2.5) lower than the minimum: 5",
+            )
+        };
+        reject(&a);
+        reject(&b);
+        reject(&b);
+        assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).count(), 2);
     }
 
     #[test]

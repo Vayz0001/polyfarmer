@@ -57,7 +57,7 @@
       </td>
       {% endif %}
       <td><span class="leg-label side-{{ leg.side_class }}" title="{{ leg.side_label }}">{{ leg.side_label }}</span></td>
-      <td>{% if leg.status_class == "live" && leg.in_zone == Some(false) %}<span class="pill warn" title="{{ leg.quote_tooltip() }}&#10;Outside the reward zone, so it earns nothing right now.">Live · not earning</span>{% else %}<span class="pill {{ leg.status_class }}" title="{{ leg.quote_tooltip() }}">{{ leg.status_label }}</span>{% endif %}</td>
+      <td>{% if let Some(why) = leg.not_earning() %}<span class="pill warn" title="{{ leg.quote_tooltip() }}&#10;{{ why }}">Live · not earning</span>{% else %}<span class="pill {{ leg.status_class }}" title="{{ leg.quote_tooltip() }}">{{ leg.status_label }}</span>{% endif %}</td>
       <td class="num">{% if let Some(p) = leg.price %}{{ p }}¢{% else %}<span class="faint">—</span>{% endif %}</td>
       <td class="num"><div class="cell-stack">{% if let Some(d) = leg.dmid %}<span>{{ d }}¢</span>{% else %}<span class="faint">—</span>{% endif %}{% if let Some(m) = leg.mid %}<small>mid {{ m }}¢</small>{% endif %}</div></td>
       <td class="num">

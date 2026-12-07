@@ -25,6 +25,7 @@ use tower_sessions::Session;
 use crate::cache::TtlCache;
 use crate::engine::orderbook::TokenBook;
 use crate::engine::pairing::{own_orders, PairWait};
+use crate::engine::placer::readable_error;
 use crate::engine::ws_manager::AppState;
 use crate::notify::MarketToggles;
 use crate::rewards::{gamma_resolve, market_data, portfolio};
@@ -213,7 +214,13 @@ pub struct LegRow {
     mid_value: Option<Decimal>,
     /// This order's own weight, before the two-sided rule (live legs only).
     raw_weight: Option<Decimal>,
+    /// Whether the live order scores above 0 after the two-sided rule; until
+    /// `apply_two_sided` runs, on its own. `None` unknown, as `in_zone`.
+    earns: Option<bool>,
 }
+
+/// Why a live order outside the reward zone earns nothing.
+const OUT_OF_ZONE: &str = "Outside the reward zone, so it earns nothing right now.";
 
 impl LegRow {
     /// The status pill's hover text: the book detail (why the leg waits, or how
@@ -222,6 +229,20 @@ impl LegRow {
         match &self.quote_detail {
             Some(detail) => format!("{detail}\n{}", self.status_title),
             None => self.status_title.to_string(),
+        }
+    }
+
+    /// Why this live order earns nothing right now, for its warning pill:
+    /// outside the reward zone, or in it but scored 0 by the two-sided rule.
+    /// `None` when it earns, isn't live, or that isn't known.
+    pub(super) fn not_earning(&self) -> Option<&str> {
+        if self.status_class != "live" {
+            return None;
+        }
+        match (self.in_zone, self.earns) {
+            (Some(false), _) => Some(OUT_OF_ZONE),
+            (Some(true), Some(false)) => Some(&self.weight_note),
+            _ => None,
         }
     }
 
@@ -562,6 +583,7 @@ fn apply_two_sided(legs: &mut [LegRow]) {
         let other = live.iter().filter(|(t, _)| *t != leg.token_id).map(|(_, w)| *w).max();
         let effective = market_data::effective_weight(mid, w, other);
         leg.weight = Some(pct(effective));
+        leg.earns = Some(effective > dec!(0));
         leg.weight_note = match other {
             Some(o) if o > dec!(0) => {
                 format!("Two-sided: the weaker side sets the score. This order alone: {}.", pct(w))
@@ -791,6 +813,7 @@ fn leg_row(
         token_id: c.token_id.clone(),
         mid_value: mid,
         raw_weight,
+        earns: in_zone,
     }
 }
 
@@ -1002,7 +1025,15 @@ pub(super) async fn recent_activity(state: &WebState) -> Result<Vec<portfolio::A
                 .map_err(|_| eyre::eyre!("timeout"))?
         })
         .await
-        .map_err(|e| format!("Could not load activity: {e}"))
+        .map_err(|e| load_failed("Could not load activity", &e))
+}
+
+/// What the owner reads when `what` ("Could not load positions") failed:
+/// the error by [`readable_error`]'s policy. The raw error goes to the log.
+pub(super) fn load_failed(what: &str, error: &impl std::fmt::Display) -> String {
+    let raw = error.to_string();
+    tracing::warn!("{what}: {raw}");
+    format!("{what}: {}", readable_error(&raw))
 }
 
 #[derive(Template)]
@@ -2213,6 +2244,61 @@ mod tests {
                 assert!(tag.contains(&format!("hx-target=\"{panel}\"")) && !tag.contains("hx-sync"), "{tag}");
             }
         }
+    }
+
+    /// A live order in the zone whose score after the two-sided rule is 0
+    /// earns nothing: alone at a 6¢ midpoint (one-sided under 10¢). Its pill
+    /// warns on Farms, Overview and the market page, saying why; one alone at
+    /// 50¢ earns a third and stays plain Live.
+    #[test]
+    fn a_live_order_the_two_sided_rule_scores_at_zero_is_not_shown_as_plain_live() {
+        // A market whose one leg rests at `bid` with the midpoint at `mid`.
+        let row = |bid: Decimal, mid: Decimal| {
+            let mut legs = vec![leg("y", "yes", 0, Some(bid), mid)];
+            apply_two_sided(&mut legs);
+            MarketRow { legs, ..status_row(None) }
+        };
+        let low = row(dec!(0.05), dec!(0.06));
+        assert_eq!((low.legs[0].in_zone, low.legs[0].weight.as_deref()), (Some(true), Some("0%")));
+        let warn = "<span class=\"pill warn\" title=\"Your order is resting on the book.&#10;One-sided orders earn \
+                    nothing while the midpoint is under 10¢ or over 90¢. Farm both sides.\">Live · not earning</span>";
+        let live = "<span class=\"pill live\" title=\"Your order is resting on the book.\">Live</span>";
+        for ((bid, mid), warns) in [((dec!(0.05), dec!(0.06)), true), ((dec!(0.49), dec!(0.50)), false)] {
+            let farms = MarketsTableTemplate { csrf_token: "t".into(), rows: vec![row(bid, mid)], flash: None }
+                .render()
+                .unwrap();
+            let book = OverviewBookTemplate { rows: vec![row(bid, mid)] }.render().unwrap();
+            let card = PositionCard {
+                vals: "{}".into(),
+                discord: None,
+                row: Some(row(bid, mid)),
+                farmed_tokens: String::new(),
+                scoring: None,
+                reward_pct: None,
+                earnings_today: None,
+            }
+            .render()
+            .unwrap();
+            for html in [&farms, &book, &card] {
+                assert_eq!((html.contains(warn), html.contains(live)), (warns, !warns), "{html}");
+            }
+        }
+    }
+
+    /// A failed load (positions, payouts, reward data, activity) is told in
+    /// Polymarket's words: no SDK endpoint, JSON or order hash.
+    #[test]
+    fn a_failed_load_is_told_plainly() {
+        let hash = format!("0x{}", "ab".repeat(32));
+        let raw = eyre::eyre!(
+            r#"Status: error(400 Bad Request) making GET call to /positions with {{"error":"order {hash} unknown"}}"#
+        );
+        assert_eq!(load_failed("Could not load positions", &raw), "Could not load positions: order unknown");
+        let raw = eyre::eyre!("Polymarket took too long to answer");
+        assert_eq!(
+            load_failed("Couldn't load payouts", &raw),
+            "Couldn't load payouts: Polymarket took too long to answer"
+        );
     }
 
     type Calls = Arc<std::sync::Mutex<Vec<Vec<String>>>>;

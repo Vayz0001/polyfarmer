@@ -1381,19 +1381,22 @@ const UNREADABLE: &str = "Polymarket's answer couldn't be read";
 /// ("Status: error(400 Bad Request) making POST call to /order with {json}")
 /// becomes what Polymarket said: the JSON's "error" text or a plain answer,
 /// else the status alone. That SDK error must run to the end of `msg`; text
-/// before it is kept. Classification ([`is_transient`], [`is_too_small`])
-/// reads the raw text, and the logs keep it.
+/// before it is kept, under the same policy. Classification
+/// ([`is_transient`], [`is_too_small`]) reads the raw text, and the logs keep it.
 pub fn readable_error(msg: &str) -> String {
-    let Some((lead, status, body)) = sdk_status_error(msg) else {
-        return shown(msg).unwrap_or_else(|| UNREADABLE.to_string());
+    let text = match sdk_status_error(msg) {
+        Some((lead, status, body)) => {
+            let said = match serde_json::from_str::<ErrorBody>(body) {
+                Ok(ErrorBody { error }) => error,
+                Err(_) if body.starts_with(['{', '[']) => None,
+                Err(_) => Some(body.to_string()),
+            };
+            let said = said.filter(|s| !is_markup(s) && !without_order_hashes(s).trim().is_empty());
+            format!("{lead}{}", said.unwrap_or_else(|| format!("Polymarket returned an error ({status})")))
+        }
+        None => msg.to_string(),
     };
-    let said = match serde_json::from_str::<ErrorBody>(body) {
-        Ok(ErrorBody { error }) => error,
-        Err(_) if body.starts_with(['{', '[']) => None,
-        Err(_) => Some(body.to_string()),
-    };
-    let said = said.as_deref().and_then(shown).filter(|s| !s.is_empty());
-    format!("{lead}{}", said.unwrap_or_else(|| format!("Polymarket returned an error ({status})")))
+    shown(&text).unwrap_or_else(|| UNREADABLE.to_string())
 }
 
 /// The text before an SDK HTTP error, its status, and the body it quotes.
@@ -1415,7 +1418,7 @@ struct ErrorBody {
 /// `said` as the owner sees it ([`readable_error`]'s policy), or `None` when
 /// it is markup.
 fn shown(said: &str) -> Option<String> {
-    if said.contains('<') && said.contains('>') {
+    if is_markup(said) {
         return None;
     }
     let text = without_order_hashes(said).split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1423,6 +1426,12 @@ fn shown(said: &str) -> Option<String> {
         Some(_) => format!("{}…", text.chars().take(MAX_SHOWN - 1).collect::<String>()),
         None => text,
     })
+}
+
+/// Whether `text` holds a tag ("<b", "</", "<!DOCTYPE"): a web page or other
+/// markup. A bare "<" is a word ("price must be > 0 and < 1").
+fn is_markup(text: &str) -> bool {
+    text.as_bytes().windows(2).any(|w| matches!(w, [b'<', c] if c.is_ascii_alphabetic() || matches!(c, b'!' | b'/')))
 }
 
 /// `text` without its order hashes ("order 0x5c0e… is invalid" reads "order
@@ -1898,6 +1907,30 @@ mod tests {
         for (raw, said) in cases {
             assert_eq!(readable_error(&raw), said, "{raw}");
         }
+    }
+
+    /// The policy covers the whole text shown, the words before an SDK error
+    /// as well as Polymarket's answer: no order hash anywhere, at most 300
+    /// characters in all. Comparison signs are words, not markup.
+    #[test]
+    fn readable_error_applies_its_policy_to_the_whole_text() {
+        let hash = format!("0x{}", "5c0e".repeat(16));
+        let answer = format!(r#"{{"error":"{}"}}"#, "x".repeat(400));
+        let raw = format!(
+            "could not check order {hash} after an unclear cancel: Status: error(400 Bad Request) making GET call \
+             to /data/order/{hash} with {answer}"
+        );
+        let shown = readable_error(&raw);
+        assert!(!shown.contains("0x"), "{shown}");
+        assert!(shown.starts_with("could not check order after an unclear cancel: xxx"), "{shown}");
+        assert_eq!(shown.chars().count(), 300, "{shown}");
+        assert!(shown.ends_with('…'), "{shown}");
+
+        let sdk =
+            r#"Status: error(400 Bad Request) making POST call to /order with {"error":"price must be > 0 and < 1"}"#;
+        assert_eq!(readable_error(sdk), "price must be > 0 and < 1");
+        assert_eq!(readable_error("price must be > 0 and < 1"), "price must be > 0 and < 1");
+        assert_eq!(readable_error("refused: <!DOCTYPE html> page"), "Polymarket's answer couldn't be read");
     }
 
     /// Network errors, timeouts, 5xx and 429 say nothing about the order: they
