@@ -128,6 +128,12 @@ anything may change between releases.
 
 ### Fixed
 
+- **Last plain-error and edge-case fixes.** Positions, Rewards, payouts, Activity and the heartbeat alert no longer show
+  raw upstream errors, and error text is shown without order hashes, at most 300 characters, with "<" kept as text. A
+  live order that earns nothing under Polymarket's two-sided rule shows "Live · not earning" with the reason. A market
+  link with a blank or out-of-range outcome shows an error instead of an order form. Both sides needs at least $0.02
+  in all, so each leg gets at least $0.01. Two legs on the same outcome refused in the same words both get an alert.
+
 - **Errors read plainly.** Placement failures in Activity, the alerts window and Discord showed raw request lines,
   JSON and order hashes; they now show what Polymarket said. A bad or missing market link, an unreadable outcome, a
   reload of a pasted setup (which gave a bare "405 Method Not Allowed") and failed Find Markets, trades and chart
