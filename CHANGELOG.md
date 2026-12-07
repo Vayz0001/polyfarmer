@@ -128,6 +128,16 @@ anything may change between releases.
 
 ### Fixed
 
+- **Status words say what they count and never promise "no order" too early.** Rewards showed a market as Paused
+  ("no order") as soon as its legs were paused, while a cancel could still be waiting for Polymarket's confirmation. It
+  now says Pausing until no order can be resting; Paused, Waiting and Expired only show once none can. Farms and the
+  market page said "Pause both" / "Resume both" for any number of legs while acting on all of them: they now say
+  "Pause both" for two legs and "Pause all 3" for more. The status strip read "Markets 2 (3 paused)", mixing markets
+  with legs: it now reads "Markets 2 · 3 legs paused", and the Overview says "no legs" instead of "all legs active"
+  when there are none. A live order outside the reward zone showed a green "Live" pill while earning nothing: it now
+  shows "Live · not earning" in the warning colour. The Farms column "Depth ahead" showed your minimum setting, not the
+  depth in the book: it is now "Min depth", with a tooltip saying so.
+
 - **The order book's Total $ is right when prices are grouped.** With 1¢, 5¢ or 10¢ grouping, the running dollar total
   multiplied each bucket's shares by the bucket's rounded price, so bids grouped into the 0¢ bucket counted as $0 and
   asks were overstated; the same book showed $6.1k, $3.9k or $1.7k depending on the grouping. Each bucket now adds what
