@@ -19,10 +19,11 @@ use serde::{Deserialize, Serialize};
 use tower_sessions::Session;
 
 use super::auth::{csrf_token, verify_csrf};
-use super::input;
+use super::input::{self, MIN_ORDER_SIZE_USD};
 use super::shell::render as render_tpl;
 use super::state::WebState;
 use crate::notify::MarketToggles;
+use crate::types::{MAX_ORDER_SIZE_USD, MAX_VOLATILITY_CENTS};
 
 const FILE: &str = "defaults.json";
 /// A real defaults file is ~200 bytes; anything far bigger isn't ours.
@@ -71,15 +72,22 @@ impl Default for FormDefaults {
 
 impl FormDefaults {
     /// Parse the form fields with the same rules as starting a market, plus
-    /// the auto-pause input's own limit (from 0.1¢), so a saved default can
-    /// always be submitted as is.
+    /// the form inputs' own limits (a size in whole cents, auto-pause from
+    /// 0.1¢), so a saved default can always be submitted as is.
     pub fn from_fields(f: &DefaultsForm) -> Result<Self, String> {
-        let order_size = input::order_size_usd(&f.order_size)?;
+        let order_size =
+            input::order_size_usd(&f.order_size).ok().filter(|s| s.round_dp(2) == *s).ok_or_else(|| {
+                format!(
+                    "Order size must be a dollar amount from ${MIN_ORDER_SIZE_USD} to ${MAX_ORDER_SIZE_USD}, in whole \
+                     cents."
+                )
+            })?;
         let min_depth_usd = input::depth_usd(&f.min_depth_usd)?;
-        let auto_pause_cents = input::volatility_cents(&f.max_volatility_cents)?.map(|v| (v * dec!(100)).normalize());
-        if auto_pause_cents.is_some_and(|c| c < dec!(0.1)) {
-            return Err("Auto-pause must be at least 0.1¢ (or blank for off).".into());
-        }
+        let auto_pause_cents = input::volatility_cents(&f.max_volatility_cents)
+            .ok()
+            .map(|v| v.map(|v| (v * dec!(100)).normalize()))
+            .filter(|c| c.is_none_or(|c| c >= dec!(0.1)))
+            .ok_or_else(|| format!("Auto-pause must be from 0.1 to {MAX_VOLATILITY_CENTS} cents, or blank for off."))?;
         let expires = f.expires_in.trim().to_string();
         if !PRESETS.contains(&expires.as_str()) {
             return Err("Choose when new markets expire.".into());
@@ -453,6 +461,28 @@ mod tests {
             .unwrap();
         let tag = html.split_once(r#"id="d-size""#).unwrap().0.rsplit_once('<').unwrap().1;
         assert!(tag.contains(r#"min="0.01""#), "{tag}");
+    }
+
+    /// A saved size is a total the user types, so whole cents, like the
+    /// form's box; Start and Edit take finer sizes for legs.
+    #[test]
+    fn a_saved_size_is_whole_cents() {
+        let refused = FormDefaults::from_fields(&form("5.005", "500", "5", "7d", "", "")).unwrap_err();
+        assert_eq!(refused, "Order size must be a dollar amount from $0.01 to $1000000, in whole cents.");
+        assert!(FormDefaults::from_fields(&form("0.009", "500", "5", "7d", "", "")).is_err());
+    }
+
+    /// Settings' auto-pause refusal states the range Settings takes, which
+    /// starts higher than Start's.
+    #[test]
+    fn the_auto_pause_refusal_states_the_settings_range() {
+        for vol in ["0.05", "0", "101", "x"] {
+            assert_eq!(
+                FormDefaults::from_fields(&form("100", "500", vol, "7d", "", "")).unwrap_err(),
+                "Auto-pause must be from 0.1 to 100 cents, or blank for off.",
+                "{vol}"
+            );
+        }
     }
 
     #[test]

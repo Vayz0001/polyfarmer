@@ -99,7 +99,7 @@
         <input type="hidden" name="sides" id="f-sides" value="{% if sides_both %}both{% else %}one{% endif %}" />
         {% if let Some(p) = paste %}
         <div class="paste-note" id="paste-note" role="status">
-          <p>{% if p.filled.is_empty() %}<b>No setup values were applied.</b> The form has your own defaults.{% else %}<b>Filled in from a pasted setup.</b> Check it, then press Start farming. Nothing is placed until you do.{% endif %}</p>
+          <p>{% if p.filled.is_empty() %}<b>No setup values were applied.</b> The form has your own defaults{% if d.size_unusable.is_some() %}, except Size{% endif %}.{% else %}<b>Filled in from a pasted setup.</b> Check it, then press Start farming. Nothing is placed until you do.{% endif %}</p>
           {% if !p.filled.is_empty() %}<p class="paste-filled">{% for f in p.filled %}<span>{{ f }}</span>{% endfor %}</p>{% endif %}
           {% if !p.notes.is_empty() %}<ul class="paste-notes">{% for n in p.notes %}<li>{{ n }}</li>{% endfor %}</ul>{% endif %}
         </div>

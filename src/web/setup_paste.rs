@@ -18,7 +18,6 @@ use super::defaults::FormDefaults;
 use super::input;
 use crate::rewards::gamma_resolve::{self, MarketRef};
 use crate::rewards::market_data;
-use crate::types::MAX_ORDER_SIZE_USD;
 
 /// Longest paste read. A two-leg setup is under 500 bytes.
 pub const MAX_PASTE_BYTES: usize = 4096;
@@ -118,6 +117,8 @@ pub struct PastedSetup {
     pub zone_on: bool,
     /// What couldn't be read, for the note box.
     pub notes: Vec<String>,
+    /// A leg line was there but couldn't be read: its size is unknown.
+    pub unread_leg: bool,
 }
 
 impl PastedSetup {
@@ -137,7 +138,7 @@ pub fn parse(text: &str) -> Result<PastedSetup, PasteError> {
         return Err(PasteError::TooLong);
     }
     let (link, url) = find_link(text).ok_or(PasteError::NoLink)?;
-    let mut setup = PastedSetup { link, url, legs: Vec::new(), zone_on: false, notes: Vec::new() };
+    let mut setup = PastedSetup { link, url, legs: Vec::new(), zone_on: false, notes: Vec::new(), unread_leg: false };
     let mut seen_link = false;
     // A Depth line belongs to the leg line right above it.
     let mut awaiting_settings = false;
@@ -159,7 +160,10 @@ pub fn parse(text: &str) -> Result<PastedSetup, PasteError> {
             awaiting_settings = leg.is_some();
             match leg {
                 Some(leg) => setup.legs.push(leg),
-                None => setup.notes.push(format!("Line {n} couldn't be read.")),
+                None => {
+                    setup.unread_leg = true;
+                    setup.notes.push(format!("Line {n} couldn't be read."));
+                }
             }
         } else if let Some(rest) = body.strip_prefix("Depth") {
             match setup.legs.last_mut().filter(|_| awaiting_settings) {
@@ -372,7 +376,14 @@ pub fn prefill(setup: &PastedSetup, mr: &MarketRef, defaults: &FormDefaults, now
     if setup.link.slug() != mr.market_slug {
         return unapplied(defaults, vec![SETUP_UNAPPLIED.into()]);
     }
-    let Some(first) = setup.legs.first() else { return unapplied(defaults, setup.notes.clone()) };
+    let Some(first) = setup.legs.first() else {
+        let mut none = unapplied(defaults, setup.notes.clone());
+        // A leg was copied, at some size we can't see: don't offer the default.
+        if setup.unread_leg {
+            none.form.size_unusable = Some("The copied leg couldn't be read, so its size wasn't filled in.".into());
+        }
+        return none;
+    };
     let mut fill =
         Filler { form: defaults.clone(), filled: Vec::new(), notes: setup.notes.clone(), size_unusable: None };
     let side = outcome_index(mr, &first.side_label);
@@ -490,12 +501,9 @@ impl Filler {
 /// would refuse leaves the size box empty rather than keeping the default:
 /// a default nobody chose could be far more than the copy meant.
 fn fill_size(fill: &mut Filler, size: Decimal, rounded: bool, both: bool) {
-    let total = input::order_size_usd(&size.to_string()).and_then(|each| {
-        let total = if both { each.checked_mul(dec!(2)) } else { Some(each) };
-        total.filter(|t| *t <= MAX_ORDER_SIZE_USD).ok_or_else(|| {
-            format!("both sides together are over ${MAX_ORDER_SIZE_USD}, the most an order size can be.")
-        })
-    });
+    // Summed before the ticket's rules: two $5.005 legs are a $10.01 ticket.
+    let total = if both { size.checked_mul(dec!(2)) } else { Some(size) };
+    let total = total.ok_or_else(|| "both sides together are too large.".to_string());
     let rounded = if rounded { " (rounded in the copy)" } else { "" };
     let filled =
         total.and_then(|total| fill.try_set(&format!("Size {}{rounded}", usd_exact(total)), |f| f.order_size = total));
@@ -634,6 +642,7 @@ mod tests {
             legs,
             zone_on: false,
             notes: Vec::new(),
+            unread_leg: false,
         }
     }
 
@@ -918,6 +927,42 @@ mod tests {
         assert_eq!(f.form.size(), "", "both sides together are over the limit");
         let f = fill(vec![leg("Yes", None)], dec!(0.01));
         assert_eq!((f.form.size(), f.form.size_unusable), ("150".to_string(), None));
+    }
+
+    /// A leg line that is there but can't be read has a size nobody can
+    /// see: Size stays empty. A link alone still opens with the defaults.
+    #[test]
+    fn an_unreadable_leg_line_leaves_the_size_box_empty() {
+        let open =
+            |text: &str| prefill(&parse(text).unwrap(), &market(dec!(0.01)), &FormDefaults::default(), Utc::now());
+        for broken in ["**`$0.05` Yes", "**`$0.05`", "**`"] {
+            let f = open(&format!("```https://polymarket.com/event/e/m```\n{broken}"));
+            assert_eq!(f.form.size(), "", "{broken}");
+            assert_eq!(
+                f.form.size_unusable.as_deref(),
+                Some("The copied leg couldn't be read, so its size wasn't filled in."),
+                "{broken}"
+            );
+            assert!(f.notes.contains(&"Line 2 couldn't be read.".to_string()), "{:?}", f.notes);
+        }
+        let f = open("```https://polymarket.com/event/e/m```\n> Zone: **yes**");
+        assert_eq!((f.form.size(), f.form.size_unusable), ("100".to_string(), None), "no leg line at all");
+        let f = open("```https://polymarket.com/event/e/m```");
+        assert_eq!((f.form.size(), f.form.size_unusable), ("100".to_string(), None), "a link alone");
+    }
+
+    /// Both sides legs are summed before the ticket's whole-cent rule: two
+    /// $5.005 legs are the $10.01 ticket they came from. One alone isn't a
+    /// size the ticket takes.
+    #[test]
+    fn both_sides_sum_before_the_whole_cent_rule() {
+        let half = || PastedLeg { size_usd: Some(dec!(5.005)), ..leg("Yes", None) };
+        let f = fill(vec![half(), PastedLeg { side_label: "No".into(), ..half() }], dec!(0.01));
+        assert!(f.both);
+        assert_eq!((f.form.size(), f.form.size_unusable), ("10.01".to_string(), None));
+        let f = fill(vec![half()], dec!(0.01));
+        assert_eq!(f.form.size(), "");
+        assert!(f.form.size_unusable.as_deref().is_some_and(|n| n.contains("whole cents")), "{:?}", f.form);
     }
 
     /// Only a short amount ("$1.1k") was rounded by the copy; an exact one

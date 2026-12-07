@@ -203,9 +203,11 @@ pub struct LegRow {
     /// The market's reward-zone fallback switch. It is per market, so every
     /// leg of a market carries the same value (set by `build_rows`).
     zone_on: bool,
-    /// `size` and `min_depth` unrounded, for Copy for Discord.
+    /// `size`, `min_depth` and the auto-pause limit (price units)
+    /// unrounded, for Copy for Discord.
     size_usd: Decimal,
     min_depth_usd: Decimal,
+    auto_pause_limit: Option<Decimal>,
     expires_at: DateTime<Utc>,
     token_id: String,
     mid_value: Option<Decimal>,
@@ -487,11 +489,16 @@ fn discord_leg(leg: &LegRow) -> String {
         ("Waiting", _) => format!("_{}_", leg.peg.replace('\u{a0}', " ")),
         (label, _) => format!("_{}_", label.to_lowercase()),
     };
-    let depth = if leg.min_depth_usd > dec!(0) { usd_cents(leg.min_depth_usd) } else { "off".to_string() };
-    let (sign, vol) = match &leg.auto_pause {
-        Some((limit, _)) if limit != "—" => ("±", limit.as_str()),
-        Some(_) => ("", "—"),
-        None => ("", "vol off"),
+    let depth = if leg.min_depth_usd > dec!(0) { usd_full(leg.min_depth_usd) } else { "off".to_string() };
+    let vol = match leg.auto_pause_limit.map(|v| v.checked_mul(dec!(100))) {
+        None => "vol off".to_string(),
+        Some(None) => "—".to_string(),
+        Some(Some(cents)) => {
+            // The table's label in the leg's tick ("5.0¢") when it is exact.
+            let shown = leg.auto_pause.as_ref().map(|(label, _)| label.trim_end_matches('¢'));
+            let exact = shown.filter(|s| s.parse::<Decimal>().is_ok_and(|s| s == cents));
+            format!("±{}¢", exact.map_or_else(|| cents.normalize().to_string(), str::to_string))
+        }
     };
     let expiry = match leg.expires.as_str() {
         "never" => "no expiry".to_string(),
@@ -499,15 +506,20 @@ fn discord_leg(leg: &LegRow) -> String {
         _ => format!("expires <t:{}:R>", leg.expires_at.timestamp()),
     };
     format!(
-        "**`{}`{shares} {}** {state}\n> Depth **`{depth}`** · **`{sign}{vol}`** · {expiry}",
-        usd_cents(leg.size_usd),
+        "**`{}`{shares} {}** {state}\n> Depth **`{depth}`** · **`{vol}`** · {expiry}",
+        usd_full(leg.size_usd),
         discord_escape(&leg.side_label)
     )
 }
 
-/// USD in full, rounded half away from zero to the cent: "$1,050.00".
-fn usd_cents(v: Decimal) -> String {
-    format!("${}", market_data::fmt_shares(v))
+/// USD with every stored digit, at least the cents, thousands grouped:
+/// "$1,050.00", "$5.005", "$0.004". Never rounded.
+fn usd_full(v: Decimal) -> String {
+    let v = v.normalize();
+    let int = market_data::fmt_shares(v.trunc());
+    let int = int.strip_suffix(".00").unwrap_or(&int);
+    let frac = v.fract().abs().to_string();
+    format!("${int}.{:0<2}", frac.strip_prefix("0.").unwrap_or_default())
 }
 
 /// Saved text as literal Discord text: markdown and mention characters get a
@@ -763,6 +775,7 @@ fn leg_row(
         zone_on: false,
         size_usd: c.order_size,
         min_depth_usd: c.min_depth_between,
+        auto_pause_limit: c.max_volatility,
         expires_at: c.expires_at,
         token_id: c.token_id.clone(),
         mid_value: mid,
@@ -1928,6 +1941,64 @@ mod tests {
         assert_eq!(pasted.legs[0].depth, Some(Depth::Usd(dec!(175049.50))));
         let small = leg_row(&MarketConfig { order_size: dec!(0.05), ..c }, 0, None, None, None, &HashMap::new());
         assert!(discord_leg(&small).starts_with("**`$0.05` Yes**"), "{}", discord_leg(&small));
+    }
+
+    /// Size, depth and auto-pause are copied with every stored digit, so a
+    /// $10.01 Both sides farm ($5.005 a leg) pastes back as the same ticket.
+    #[test]
+    fn discord_copy_pastes_back_the_exact_setup() {
+        use super::super::setup_paste::{parse, prefill};
+        use crate::rewards::gamma_resolve::MarketRef;
+        let yes = MarketConfig {
+            token_label: "Yes".into(),
+            order_size: dec!(5.005),
+            min_depth_between: dec!(0.004),
+            max_volatility: Some(dec!(0.010004)),
+            ..absurd_base()
+        };
+        let no = MarketConfig { id: "n".into(), token_id: "no".into(), token_label: "No".into(), ..yes.clone() };
+        let legs: Vec<LegRow> = [(&yes, 0), (&no, 1)]
+            .iter()
+            .map(|(c, slot)| leg_row(c, *slot, None, None, None, &HashMap::new()))
+            .collect();
+        assert_eq!(legs[0].auto_pause.as_ref().map(|(l, _)| l.as_str()), Some("1¢"), "the table stays short");
+        let text = discord_text(DISCORD_URL, None, &legs);
+        let ts = yes.expires_at.timestamp();
+        assert!(
+            text.contains(&format!(
+                "**`$5.005` Yes** _paused_\n> Depth **`$0.004`** · **`±1.0004¢`** · expires <t:{ts}:R>"
+            )),
+            "{text}"
+        );
+        let mr = MarketRef {
+            condition_id: "0xabc".into(),
+            question: "Q?".into(),
+            group_item_title: None,
+            market_slug: "m".into(),
+            event_slug: "e".into(),
+            image: None,
+            outcomes: vec!["Yes".into(), "No".into()],
+            token_ids: vec!["yes".into(), "no".into()],
+            outcome_prices: vec![dec!(0.45), dec!(0.55)],
+            tick_size: dec!(0.01),
+            rewards_min_size: None,
+            rewards_max_spread: None,
+            reward_pool: dec!(0),
+            volume_24hr: None,
+            liquidity: None,
+            last_trade_price: None,
+            one_day_price_change: None,
+            end_date: None,
+        };
+        let f = prefill(&parse(&text).unwrap(), &mr, &super::super::defaults::FormDefaults::default(), Utc::now());
+        assert!(f.both, "{:?}", f.notes);
+        assert_eq!(
+            (f.form.size(), f.form.depth(), f.form.auto_pause()),
+            ("10.01".into(), "0.004".into(), "1.0004".into())
+        );
+        // Older short copies still read.
+        let old = parse("```https://polymarket.com/event/e/m```\n**`$4.3k` Yes** _paused_").unwrap();
+        assert_eq!(old.legs[0].size_usd, Some(dec!(4300)));
     }
 
     /// What a friend pastes reads back as the legs it was copied from.

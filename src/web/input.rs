@@ -51,14 +51,13 @@ pub fn price_cents(s: &str) -> Result<Decimal, String> {
 /// Polymarket's minimum, not here.
 pub const MIN_ORDER_SIZE_USD: Decimal = dec!(0.01);
 
-/// An order size in USD: whole cents from [`MIN_ORDER_SIZE_USD`] to
-/// [`MAX_ORDER_SIZE_USD`], the same as the forms' size boxes.
+/// An order size in USD, from [`MIN_ORDER_SIZE_USD`] to
+/// [`MAX_ORDER_SIZE_USD`]. Not held to whole cents: Both sides splits a
+/// total in half, so a $10.01 start makes $5.005 legs that Edit must keep.
 pub fn order_size_usd(s: &str) -> Result<Decimal, String> {
     match decimal(s) {
-        Some(v) if (MIN_ORDER_SIZE_USD..=MAX_ORDER_SIZE_USD).contains(&v) && v.round_dp(2) == v => Ok(v),
-        _ => Err(format!(
-            "Order size must be a dollar amount from ${MIN_ORDER_SIZE_USD} to ${MAX_ORDER_SIZE_USD}, in whole cents."
-        )),
+        Some(v) if (MIN_ORDER_SIZE_USD..=MAX_ORDER_SIZE_USD).contains(&v) => Ok(v),
+        _ => Err(format!("Order size must be a dollar amount from ${MIN_ORDER_SIZE_USD} to ${MAX_ORDER_SIZE_USD}.")),
     }
 }
 
@@ -222,40 +221,40 @@ mod tests {
         }
     }
 
-    /// One size rule for every form and the server: whole cents from $0.01.
-    /// Whether the market takes an order that small is Start's and Edit's
-    /// own check against Polymarket's minimum.
+    /// Start and Edit take any size from $0.01: a Both sides total of $10.01
+    /// makes $5.005 legs, and Edit must keep saving them. Whether the market
+    /// takes an order that small is Start's and Edit's own check against
+    /// Polymarket's minimum.
     #[test]
-    fn order_size_is_whole_cents_from_one_cent() {
+    fn order_size_starts_at_one_cent_at_any_precision() {
         assert_eq!(order_size_usd("0.01").unwrap(), dec!(0.01));
         assert_eq!(order_size_usd("0.05").unwrap(), dec!(0.05));
-        assert_eq!(order_size_usd("0.5").unwrap(), dec!(0.5));
-        for bad in ["0.005", "0.009", "1.234", "37.555"] {
+        assert_eq!(order_size_usd("5.005").unwrap(), dec!(5.005));
+        assert_eq!(order_size_usd("37.555").unwrap(), dec!(37.555));
+        for bad in ["0.009", "0.005", "0"] {
             assert!(order_size_usd(bad).is_err(), "{bad:?}");
         }
     }
 
-    /// Each form's size box takes the same amounts as the server.
+    /// The size the user types (Start, saved defaults) is whole cents from
+    /// $0.01; Edit also keeps a leg's saved size, which can be finer.
     #[test]
-    fn every_size_box_takes_whole_cents_from_one_cent() {
-        for (name, html) in [
-            ("market_view", include_str!("../../templates/market_view.html")),
-            ("_edit_drawer", include_str!("../../templates/_edit_drawer.html")),
-            ("_defaults_panel", include_str!("../../templates/_defaults_panel.html")),
+    fn every_size_box_starts_at_one_cent() {
+        for (name, html, step) in [
+            ("market_view", include_str!("../../templates/market_view.html"), "0.01"),
+            ("_defaults_panel", include_str!("../../templates/_defaults_panel.html"), "0.01"),
+            ("_edit_drawer", include_str!("../../templates/_edit_drawer.html"), "any"),
         ] {
             let at = html.find(r#"name="order_size""#).unwrap();
             let tag = &html[html[..at].rfind('<').unwrap()..at + html[at..].find('>').unwrap()];
-            assert!(tag.contains(r#"step="0.01""#) && tag.contains(r#"min="0.01""#), "{name}: {tag}");
+            assert!(tag.contains(&format!(r#"step="{step}""#)) && tag.contains(r#"min="0.01""#), "{name}: {tag}");
         }
     }
 
     /// A refusal states the range a value is accepted in.
     #[test]
     fn refusals_state_the_accepted_range() {
-        assert_eq!(
-            order_size_usd("0").unwrap_err(),
-            "Order size must be a dollar amount from $0.01 to $1000000, in whole cents."
-        );
+        assert_eq!(order_size_usd("0").unwrap_err(), "Order size must be a dollar amount from $0.01 to $1000000.");
         assert_eq!(depth_usd("-1").unwrap_err(), "Depth ahead must be a dollar amount from 0 to 100000000.");
         assert_eq!(distance_cents("0").unwrap_err(), "Distance must be more than 0 and at most 50 cents.");
         assert_eq!(volatility_cents("0").unwrap_err(), "Auto-pause must be more than 0 and at most 100 cents.");
