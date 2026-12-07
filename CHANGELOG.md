@@ -426,6 +426,12 @@ anything may change between releases.
   while the feed was down still pauses its leg. Your Polymarket API credentials are sent only to Polymarket's private
   feed, over an encrypted connection, and never logged.
 
+### Security
+
+- **serde_json updated to 1.0.157** for RUSTSEC-2026-0649 (a `RawValue` built from a map skipped validation) and
+  RUSTSEC-2026-0650 (a stack overflow when parsing a `Value` that contains the `RawValue` token). The version is
+  taken before the usual 7-day wait as a security exception.
+
 ## [0.1.1] - 2026-11-27
 
 ### Added
