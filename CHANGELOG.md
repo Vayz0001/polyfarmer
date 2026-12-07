@@ -128,6 +128,14 @@ anything may change between releases.
 
 ### Fixed
 
+- **Order sizes from $0.01, pasted and copied exactly.** The order form, Edit and saved defaults required at least $1
+  while the bot itself accepts smaller orders, so a leg under $1 couldn't be edited at all. Sizes from $0.01 are now
+  accepted everywhere (Polymarket's own minimum is still checked when you start or edit), and Edit keeps a Both sides
+  leg such as $5.005. A pasted setup whose size can't be used, or whose leg line is damaged, now leaves Size empty and
+  says why next to it, instead of opening the order form at your $100 default. Copy for Discord writes exact size,
+  depth and auto-pause ($1,050.00, not $1.1k), so pasting it back gives the same setup; older short copies still
+  paste. Error messages for size, depth, distance and auto-pause now state the range they accept.
+
 - **Status words say what they count and never promise "no order" too early.** Rewards showed a market as Paused
   ("no order") as soon as its legs were paused, while a cancel could still be waiting for Polymarket's confirmation. It
   now says Pausing until no order can be resting; Paused, Waiting and Expired only show once none can. Farms and the
