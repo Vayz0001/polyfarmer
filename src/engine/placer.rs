@@ -1367,22 +1367,41 @@ pub async fn run_place<A: OrderApi>(
     }
 }
 
-/// The longest plain-text answer shown as Polymarket's own words.
-const MAX_PLAIN_ANSWER: usize = 200;
+/// The most characters of an error shown to the owner; the log keeps it all.
+const MAX_SHOWN: usize = 300;
+/// Hex digits after `0x` from which a run is an order hash (they have 64),
+/// not a short id or a number in Polymarket's words.
+const MIN_HASH_DIGITS: usize = 32;
+/// Said when an answer is a web page or other markup.
+const UNREADABLE: &str = "Polymarket's answer couldn't be read";
 
-/// `msg` for the owner to read. An SDK HTTP error ("Status: error(400 Bad
-/// Request) making POST call to /order with {json}") becomes what Polymarket
-/// said: the JSON's "error" text, a short plain answer as it is, else the
-/// status alone (never an HTML page). The SDK error must run to the end of
-/// `msg`; text before it is kept. Anything else is returned unchanged.
-/// Classification ([`is_transient`], [`is_too_small`]) reads the raw text,
-/// and the logs keep it.
+/// `msg` for the owner to read, by one policy whatever its source: order
+/// hashes dropped, whitespace and line breaks folded to single spaces, at
+/// most [`MAX_SHOWN`] characters, and never markup. An SDK HTTP error
+/// ("Status: error(400 Bad Request) making POST call to /order with {json}")
+/// becomes what Polymarket said: the JSON's "error" text or a plain answer,
+/// else the status alone. That SDK error must run to the end of `msg`; text
+/// before it is kept. Classification ([`is_transient`], [`is_too_small`])
+/// reads the raw text, and the logs keep it.
 pub fn readable_error(msg: &str) -> String {
-    let Some((before, rest)) = msg.split_once("error(") else { return msg.to_string() };
-    let Some((status, call)) = rest.split_once(") making ") else { return msg.to_string() };
+    let Some((lead, status, body)) = sdk_status_error(msg) else {
+        return shown(msg).unwrap_or_else(|| UNREADABLE.to_string());
+    };
+    let said = match serde_json::from_str::<ErrorBody>(body) {
+        Ok(ErrorBody { error }) => error,
+        Err(_) if body.starts_with(['{', '[']) => None,
+        Err(_) => Some(body.to_string()),
+    };
+    let said = said.as_deref().and_then(shown).filter(|s| !s.is_empty());
+    format!("{lead}{}", said.unwrap_or_else(|| format!("Polymarket returned an error ({status})")))
+}
+
+/// The text before an SDK HTTP error, its status, and the body it quotes.
+fn sdk_status_error(msg: &str) -> Option<(&str, &str, &str)> {
+    let (before, rest) = msg.split_once("error(")?;
+    let (status, call) = rest.split_once(") making ")?;
     let body = call.split_once(" with ").map_or("", |(_, body)| body).trim();
-    let lead = before.strip_suffix("Status: ").unwrap_or(before);
-    format!("{lead}{}", polymarket_answer(status, body))
+    Some((before.strip_suffix("Status: ").unwrap_or(before), status, body))
 }
 
 /// Polymarket's JSON error body. Read into this struct, not a
@@ -1393,30 +1412,36 @@ struct ErrorBody {
     error: Option<String>,
 }
 
-/// What Polymarket said in an error `body` answered with `status`.
-fn polymarket_answer(status: &str, body: &str) -> String {
-    let status_only = || format!("Polymarket returned an error ({status})");
-    match serde_json::from_str::<ErrorBody>(body) {
-        Ok(ErrorBody { error: Some(said) }) if !said.trim().is_empty() => without_order_hash(said.trim()),
-        Ok(_) => status_only(),
-        Err(_) if plain_answer(body) => body.to_string(),
-        Err(_) => status_only(),
+/// `said` as the owner sees it ([`readable_error`]'s policy), or `None` when
+/// it is markup.
+fn shown(said: &str) -> Option<String> {
+    if said.contains('<') && said.contains('>') {
+        return None;
     }
+    let text = without_order_hashes(said).split_whitespace().collect::<Vec<_>>().join(" ");
+    Some(match text.char_indices().nth(MAX_SHOWN) {
+        Some(_) => format!("{}…", text.chars().take(MAX_SHOWN - 1).collect::<String>()),
+        None => text,
+    })
 }
 
-/// A body short enough to show as is: one line of text, not a web page or
-/// JSON.
-fn plain_answer(body: &str) -> bool {
-    !body.is_empty() && body.len() <= MAX_PLAIN_ANSWER && !body.starts_with(['<', '{', '[']) && !body.contains('\n')
-}
-
-/// "order 0x5c0e… is invalid. …" without the hash, which means nothing to the
-/// owner and fills the line.
-fn without_order_hash(said: &str) -> String {
-    match said.strip_prefix("order 0x") {
-        Some(rest) => format!("Order{}", rest.trim_start_matches(|c: char| c.is_ascii_hexdigit())),
-        None => said.to_string(),
+/// `text` without its order hashes ("order 0x5c0e… is invalid" reads "order
+/// is invalid"): they mean nothing to the owner and fill the line.
+fn without_order_hashes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((head, tail)) = rest.split_once("0x") {
+        out.push_str(head);
+        let after = tail.trim_start_matches(|c: char| c.is_ascii_hexdigit());
+        if tail.len() - after.len() >= MIN_HASH_DIGITS {
+            rest = after;
+        } else {
+            out.push_str("0x");
+            rest = tail;
+        }
     }
+    out.push_str(rest);
+    out
 }
 
 /// Polymarket refused the order as under the market's minimum size (its
@@ -1481,11 +1506,12 @@ async fn outage(state: &Arc<RwLock<AppState>>, alerter: &Alerter, config_id: &st
     };
     warn!("Placement for '{}' failed for a network/Polymarket reason ({n} in a row) — retrying: {msg}", leg.label);
     if n == OUTAGE_ALERT_AFTER {
+        // What came back from the lookup is in the warning above, not here:
+        // it can quote a web page.
         let detail = match order_asset::lookup_failure(msg) {
-            Some(why) => format!(
-                "Couldn't learn whether this market takes token or position orders ({why}), so nothing is placed. \
-                 Still retrying every minute."
-            ),
+            Some(_) => "Couldn't learn whether this market takes token or position orders, so nothing is placed. \
+                        Still retrying every minute."
+                .to_string(),
             None => format!(
                 "Polymarket or the network keeps failing ({}). Still retrying every minute.",
                 readable_error(msg)
@@ -1777,7 +1803,7 @@ mod tests {
             messages.last().map(String::as_str),
             Some(
                 "Paused · leg a\nOrder too small: 4.88 shares, below Polymarket's minimum. Raise the size in \
-                 Edit.\nPolymarket said: Order is invalid. Size (4.88) lower than the minimum: 5"
+                 Edit.\nPolymarket said: order 0x1 is invalid. Size (4.88) lower than the minimum: 5"
             )
         );
     }
@@ -1803,13 +1829,13 @@ mod tests {
             .map(|l| serde_json::from_str::<crate::types::Alert>(l).unwrap())
             .find(|a| a.kind == AlertKind::Rejected)
             .expect("a rejection alert");
-        assert_eq!(alert.message, "Order placement failed: Order is invalid. Size (2.5) lower than the minimum: 5");
+        assert_eq!(alert.message, "Order placement failed: order is invalid. Size (2.5) lower than the minimum: 5");
         let sent = std::iter::from_fn(|| live.try_recv().ok())
             .find(|a| a.kind == AlertKind::Rejected)
             .expect("the live alert");
         assert_eq!(sent.message, alert.message);
         let detail = sent.leg.map(|l| l.detail).unwrap_or_default();
-        assert_eq!(detail, "Order is invalid. Size (2.5) lower than the minimum: 5", "the Discord text");
+        assert_eq!(detail, "order is invalid. Size (2.5) lower than the minimum: 5", "the Discord text");
     }
 
     /// An SDK HTTP error reads as what Polymarket said: the JSON's "error"
@@ -1826,7 +1852,7 @@ mod tests {
                     "400 Bad Request",
                     &format!(r#"{{"error":"order {hash} is invalid. Size (2.5) lower than the minimum: 5"}}"#),
                 ),
-                "Order is invalid. Size (2.5) lower than the minimum: 5".to_string(),
+                "order is invalid. Size (2.5) lower than the minimum: 5".to_string(),
             ),
             (
                 sdk("400 Bad Request", r#"{"error":"not enough balance / allowance"}"#),
@@ -1845,7 +1871,18 @@ mod tests {
                 sdk("404 Not Found", r#"{"type":"not found error"}"#),
                 "Polymarket returned an error (404 Not Found)".into(),
             ),
-            (sdk("400 Bad Request", &"x".repeat(300)), "Polymarket returned an error (400 Bad Request)".into()),
+            (sdk("400 Bad Request", &"x".repeat(400)), format!("{}…", "x".repeat(299))),
+            (sdk("400 Bad Request", &format!("bad\n  order {hash}\tagain")), "bad order again".into()),
+            (
+                sdk("400 Bad Request", r#"{"error":"<b>blocked</b> by <i>policy</i>"}"#),
+                "Polymarket returned an error (400 Bad Request)".into(),
+            ),
+            (
+                format!("order rejected: order {hash} is invalid. Duplicated."),
+                "order rejected: order is invalid. Duplicated.".into(),
+            ),
+            ("order rejected: <html><body>oops</body></html>".into(), "Polymarket's answer couldn't be read".into()),
+            ("order 0x1 is invalid".into(), "order 0x1 is invalid".into()),
             (sdk("400 Bad Request", r#"{"error":5}"#), "Polymarket returned an error (400 Bad Request)".into()),
             (
                 format!("Could not load \"x\" from Polymarket: {}", sdk("500 Internal Server Error", "{}")),
@@ -1929,7 +1966,8 @@ mod tests {
         let text = alerts(&e);
         assert_eq!(text.matches("Can't place · leg a").count(), 1, "told once: {text}");
         assert!(text.contains("Couldn't learn whether this market takes token or position orders"), "{text}");
-        assert!(text.contains("unknown market version"), "says what came back: {text}");
+        assert!(!text.contains("unknown market version"), "the raw reason stays in the log: {text}");
+        assert!(text.contains("nothing is placed. Still retrying every minute."), "{text}");
         assert!(!text.contains("Polymarket or the network keeps failing"), "{text}");
     }
 

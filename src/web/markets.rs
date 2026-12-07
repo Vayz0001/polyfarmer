@@ -302,7 +302,12 @@ pub fn prewarm_browse() {
 /// Price history barely moves at chart resolution — cache per token+range.
 static HISTORY: LazyLock<TtlCache<Vec<(i64, Decimal)>>> = LazyLock::new(|| TtlCache::new(Duration::from_secs(60)));
 
+/// A market by its slug, for every view and fragment. A key-shaped slug is
+/// refused first: it is never looked up or logged.
 async fn load_market(slug: &str) -> Result<MarketRef, String> {
+    if looks_secret(slug) {
+        return Err("That looks like a key or secret, so it wasn't opened.".to_string());
+    }
     if !usable_slug(slug) {
         return Err("That doesn't look like a Polymarket market link.".to_string());
     }
@@ -389,20 +394,18 @@ async fn your_orders_now(state: &WebState, mr: &MarketRef, side: usize) -> marke
 
 // ── Interactive market view ──────────────────────────────────────────────────
 
-/// An outcome index from a link; one that isn't a number is the first.
-fn outcome_or_first<'de, D: serde::Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
-    Ok(String::deserialize(d)?.trim().parse().unwrap_or(0))
-}
+/// Said for a link whose `side` isn't an outcome number.
+const OUTCOME_UNREADABLE: &str = "That link doesn't name an outcome of this market.";
 
 #[derive(Deserialize)]
 pub struct ViewParams {
     /// Missing in a hand-typed link: the view then says the link is unusable.
     #[serde(default)]
     pub slug: String,
-    /// Which outcome (0 or 1) is selected. Defaults to 0, as does one that
-    /// isn't a number: a link people type shouldn't end on a bare 400.
-    #[serde(default, deserialize_with = "outcome_or_first")]
-    pub side: usize,
+    /// Which outcome (0 or 1) is selected; the first when absent. Read as
+    /// text so one that isn't a number gets the error view, not a bare 400
+    /// and never an order form for another outcome.
+    pub side: Option<String>,
     /// "one" | "both" — farm one outcome or both legs. Defaults to "one".
     pub sides: Option<String>,
     /// [`SETUP_NOTICE`]: a pasted setup opened this market without its values.
@@ -655,6 +658,17 @@ fn market_view_zone(s: &AppState, mr: &MarketRef, side: usize, both: bool) -> (b
 /// First paint needs only cached metadata + one book read. The chart loads
 /// lazily, the position refreshes in place, and the book then streams live.
 pub async fn market_view(State(state): State<WebState>, session: Session, Query(p): Query<ViewParams>) -> Response {
+    // As a pasted key does: off this URL before anything reads or logs it.
+    if looks_secret(&p.slug) {
+        return Redirect::to(KEY_REFUSED_PAGE).into_response();
+    }
+    let side = match p.side.as_deref().map(str::trim) {
+        None | Some("") => 0,
+        Some(side) => match side.parse() {
+            Ok(side) => side,
+            Err(_) => return view_error(&session, OUTCOME_UNREADABLE).await,
+        },
+    };
     let mr = match load_market(&p.slug).await {
         Ok(m) => m,
         Err(e) => return view_error(&session, &e).await,
@@ -664,7 +678,7 @@ pub async fn market_view(State(state): State<WebState>, session: Session, Query(
     let fill = |_: &MarketRef, d: &super::defaults::FormDefaults| {
         unapplied.then(|| setup_paste::unapplied(d, vec![setup_paste::SETUP_UNAPPLIED.into()]))
     };
-    view_page(&state, &session, mr, ViewChoice { slug: p.slug, side: p.side, both }, fill).await
+    view_page(&state, &session, mr, ViewChoice { slug: p.slug, side, both }, fill).await
 }
 
 /// What the view opens on: the slug its links use, the outcome and the mode.
@@ -909,7 +923,7 @@ pub async fn view_chart(Query(p): Query<ChartParams>) -> Html<String> {
     let points = match points {
         Ok(points) => points,
         Err(e) => {
-            tracing::debug!("price history unavailable for {}: {e}", p.slug);
+            tracing::debug!("price history unavailable: {e}");
             return render(&ChartTemplate {
                 svg: String::new(),
                 caption: format!("{label} · price history couldn't be loaded. Click a range to try again."),
@@ -4885,6 +4899,31 @@ mod tests {
         assert!(retry.contains(r##"hx-get="/markets/view/trades" hx-include="#trade-filters""##), "{html}");
         assert!(retry.contains(r##"hx-target="#mv-trades""##), "{html}");
         assert_checked_trade_choices(&html, &[("min", "1000"), ("side", "SELL"), ("outcome", "1"), ("sort", "newest")]);
+    }
+
+    /// When the market itself can't be loaded there are no outcome labels to
+    /// draw, so no outcome radio: Retry still asks for the outcome picked.
+    #[tokio::test]
+    async fn a_trades_retry_keeps_the_outcome_when_the_market_did_not_load() {
+        let uri = "/?slug=fixture&min=1000&side=SELL&outcome=1".parse().unwrap();
+        let Query(p) = Query::<FlowParams>::try_from_uri(&uri).unwrap();
+        let Html(html) = trades_fragment(&p, Err("Couldn't load this market.".into())).await;
+        let (_, retry) = html.split_once(r#"id="trades-retry""#).expect("a Retry button");
+        let retry = retry.split_once("</button>").map_or(retry, |(b, _)| b);
+        assert!(retry.contains(r#"hx-vals='{"min":1000,"side":"SELL","outcome":"1"}'"#), "{html}");
+    }
+
+    /// A key-shaped slug is refused before any lookup, as a pasted one is.
+    #[tokio::test]
+    async fn a_key_shaped_slug_is_refused_before_any_lookup() {
+        let key = "ab".repeat(32);
+        for slug in [key.clone(), format!("0x{key}")] {
+            let refused = load_market(&slug).await.err().unwrap_or_default();
+            assert!(refused.contains("looks like a key"), "{refused}");
+            let p = ChartParams { slug, side: 0, range: "1d".into() };
+            let Html(html) = view_chart(Query(p)).await;
+            assert!(html.contains("price history couldn"), "{html}");
+        }
     }
 
     /// A market or price history that can't be loaded says so, not "not

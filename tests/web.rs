@@ -4658,8 +4658,38 @@ async fn a_market_link_without_a_usable_slug_shows_the_error_view() {
         assert!(page.contains("look like a Polymarket market link"), "{path}: {page}");
         assert!(page.contains(r#"action="/markets/resolve""#) && page.contains("</nav>"), "{path}: the shell");
     }
-    let (status, page, _) = get_authed(&app, &cookie, "/markets/view?slug=&side=abc").await;
-    assert_eq!(status, StatusCode::OK, "an unreadable side opens the first outcome: {page}");
+}
+
+/// A link naming an outcome that isn't a number (side=No) shows the error
+/// view, never an order form for another outcome. Refused before any lookup.
+#[tokio::test]
+async fn a_market_link_with_an_unreadable_outcome_opens_no_order_form() {
+    let (app, pw) = test_app();
+    let cookie = login(&app, &pw).await;
+    for side in ["No", "abc", "-1", "1.5"] {
+        let (status, page, _) =
+            get_authed(&app, &cookie, &format!("/markets/view?slug=will-x-happen&side={side}")).await;
+        assert_eq!(status, StatusCode::OK, "{side}: {page}");
+        assert!(
+            page.contains("doesn&#39;t name an outcome") || page.contains("doesn't name an outcome"),
+            "{side}: {page}"
+        );
+        assert!(!page.contains("/markets/start"), "{side}: no order form");
+    }
+}
+
+/// A key-shaped slug in a market link goes to the clean refusal page, as a
+/// pasted key does, before any lookup.
+#[tokio::test]
+async fn a_key_shaped_market_link_goes_to_the_refusal_page() {
+    let (app, pw) = test_app();
+    let cookie = login(&app, &pw).await;
+    let key = "cd".repeat(32);
+    for slug in [key.clone(), format!("0x{key}"), format!("will-{key}")] {
+        let (status, location, _) = get_no_follow(&app, &cookie, &format!("/markets/view?slug={slug}&side=1")).await;
+        assert!(status.is_redirection(), "{slug}: {status}");
+        assert_eq!(location.as_deref(), Some("/markets/resolve?notice=key"), "{slug}");
+    }
 }
 
 #[tokio::test]

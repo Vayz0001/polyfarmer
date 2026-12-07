@@ -12,7 +12,7 @@ use tracing::error;
 /// Max number of alerts buffered in memory when disk writes fail.
 const BUFFER_CAP: usize = 256;
 
-/// Drop an identical alert (same kind, market and message) repeated within
+/// Drop an identical alert (same kind, market, leg and message) repeated within
 /// this window. The engine has two execution paths (the 30s fallback timer and
 /// the WS-event handler) that can both emit the same alert for one logical
 /// action; this collapses those (and any other short-window duplicates) into a
@@ -28,13 +28,17 @@ pub struct Alerter {
     /// Live fan-out to the dashboard (SSE). Best-effort: if there are no
     /// subscribers the send is simply dropped.
     tx: broadcast::Sender<Alert>,
-    /// Last (kind, market, message) and when — used to suppress duplicate emissions.
-    last: Mutex<Option<(DedupKey, Instant)>>,
+    /// Last (kind, market, message), its leg, and when — used to suppress
+    /// duplicate emissions.
+    last: Mutex<Option<(DedupKey, LegKey, Instant)>>,
     /// Discord notifications: offered every alert that isn't a duplicate.
     notify: Option<Notifications>,
 }
 
 type DedupKey = (AlertKind, Option<String>, String);
+/// The leg an alert is about (label and outcome), when it is about one: two
+/// legs of one market can be told the same words at once, and both are news.
+type LegKey = Option<(String, String)>;
 
 /// A leg's alert context, captured before releasing the engine state lock.
 #[derive(Clone)]
@@ -136,15 +140,16 @@ impl Alerter {
             let mut last = self.last.lock_or_recover();
             let now = Instant::now();
             let key = (alert.kind, alert.market.clone(), alert.message.clone());
-            if let Some((previous, t)) = last.as_ref() {
+            let leg = alert.leg.as_ref().map(|l| (l.label.clone(), l.side.clone()));
+            if let Some((previous, previous_leg, t)) = last.as_ref() {
                 // Fills are told once each already (`placer::record_fill`):
                 // two partial fills can read alike and both are real.
-                let repeat = *previous == key && now.duration_since(*t) < DEDUP_WINDOW;
+                let repeat = *previous == key && *previous_leg == leg && now.duration_since(*t) < DEDUP_WINDOW;
                 if repeat && alert.kind != AlertKind::Fill {
                     return;
                 }
             }
-            *last = Some((key, now));
+            *last = Some((key, leg, now));
         }
 
         // Never blocks and takes no engine lock (see `Notifications::offer`).
@@ -206,6 +211,32 @@ mod tests {
         alerter.error(AlertKind::Rejected, Some("0xbbb"), "Order placement failed: no balance");
         let markets: Vec<_> = sent(&mut rx).into_iter().map(|(_, market, _)| market).collect();
         assert_eq!(markets, vec![Some("0xaaa".to_string()), Some("0xbbb".to_string())]);
+    }
+
+    /// Two legs of one market (Yes and No) can be refused in the same words
+    /// at once: each is its own alert. One leg's repeat is still dropped.
+    #[test]
+    fn the_same_text_about_two_legs_of_one_market_is_two_alerts() {
+        use crate::engine::test_support::leg;
+        let (alerter, mut rx, _dir) = alerter();
+        let yes = leg("y", rust_decimal_macros::dec!(0.01));
+        let no = MarketConfig { id: "n".into(), token_id: "2".into(), token_label: "No".into(), ..yes.clone() };
+        let reject = |cfg: &MarketConfig| {
+            LegAlert::from(cfg).emit(
+                &alerter,
+                AlertLevel::Error,
+                AlertKind::Rejected,
+                "Order placement failed",
+                "Size (2.5) lower than the minimum: 5",
+                "Order placement failed: Size (2.5) lower than the minimum: 5",
+            )
+        };
+        reject(&yes);
+        reject(&no);
+        reject(&no);
+        let sides: Vec<String> =
+            std::iter::from_fn(|| rx.try_recv().ok()).filter_map(|a| a.leg.map(|l| l.side)).collect();
+        assert_eq!(sides, ["Yes", "No"]);
     }
 
     #[test]

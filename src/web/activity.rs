@@ -135,25 +135,33 @@ pub struct DayGroup {
     pub items: Vec<AlertView>,
 }
 
-/// Where a placement alert's line ends with Polymarket's error, as the engine
-/// wrote it before it said that error plainly.
+/// What comes right before Polymarket's error in a placement alert, as the
+/// engine wrote it before it said that error plainly.
 const RAW_ERROR_TAILS: [&str; 3] = ["Order placement failed: ", "Polymarket said: ", "Last reason: "];
+/// The guidance a pause reason ends with, after its error.
+const FIX_LEG: &str = "\nFix the leg (Edit) and Resume.";
 
-/// A saved alert line with a raw placement error at its end ([`RAW_ERROR_TAILS`])
-/// shows what Polymarket said instead; any other line is shown as written.
-fn readable_line(line: &str) -> String {
+/// A saved alert with a raw placement error (after one of
+/// [`RAW_ERROR_TAILS`], up to the end or to [`FIX_LEG`]) shows what
+/// Polymarket said instead: the whole error, however many lines it spans.
+/// Any other alert is shown as written.
+fn readable_message(message: &str) -> String {
     RAW_ERROR_TAILS
         .iter()
         .find_map(|tail| {
-            line.split_once(tail).map(|(before, error)| format!("{before}{tail}{}", readable_error(error)))
+            message.split_once(tail).map(|(before, rest)| {
+                let (error, after) = rest.strip_suffix(FIX_LEG).map_or((rest, ""), |error| (error, FIX_LEG));
+                format!("{before}{tail}{}{after}", readable_error(error))
+            })
         })
-        .unwrap_or_else(|| line.to_string())
+        .unwrap_or_else(|| message.to_string())
 }
 
 pub(super) fn alert_view(a: Alert) -> AlertView {
-    let mut lines = a.message.splitn(2, '\n');
-    let title = readable_line(lines.next().unwrap_or(""));
-    let body = lines.next().unwrap_or("").split('\n').map(readable_line).collect::<Vec<_>>().join("\n");
+    let message = readable_message(&a.message);
+    let mut lines = message.splitn(2, '\n');
+    let title = lines.next().unwrap_or("").to_string();
+    let body = lines.next().unwrap_or("").to_string();
     AlertView {
         time_hm: a.ts.format("%H:%M").to_string(),
         ts_iso: a.ts.to_rfc3339(),
@@ -281,8 +289,11 @@ mod tests {
     /// Polymarket said, in the title and in a paused leg's reason alike.
     #[test]
     fn saved_raw_placement_errors_show_what_polymarket_said() {
-        let raw = r#"Status: error(400 Bad Request) making POST call to /order with {"error":"order 0x5c0eab is invalid. Size (2.5) lower than the minimum: 5"}"#;
-        let said = "Order is invalid. Size (2.5) lower than the minimum: 5";
+        let hash = format!("0x{}", "5c0e".repeat(16));
+        let raw = format!(
+            r#"Status: error(400 Bad Request) making POST call to /order with {{"error":"order {hash} is invalid. Size (2.5) lower than the minimum: 5"}}"#
+        );
+        let said = "order is invalid. Size (2.5) lower than the minimum: 5";
         let failed = alert_view(Alert::new(
             AlertLevel::Error,
             AlertKind::Rejected,
@@ -311,6 +322,32 @@ mod tests {
         assert_eq!(
             rejected.body,
             format!("3 placements in a row were rejected. Last reason: {said}\nFix the leg (Edit) and Resume.")
+        );
+        // A web page saved as the reason, over several lines, is cleaned whole:
+        // none of its lines is left in the body.
+        let page = "Status: error(403 Forbidden) making POST call to /order with <html>\n<head><title>403</title></head>\n<body>cloudflare</body>\n</html>";
+        let blocked = alert_view(Alert::new(
+            AlertLevel::Error,
+            AlertKind::Paused,
+            None,
+            format!(
+                "Paused · X\n3 placements in a row were rejected. Last reason: {page}\nFix the leg (Edit) and Resume."
+            ),
+        ));
+        assert_eq!(
+            blocked.body,
+            "3 placements in a row were rejected. Last reason: Polymarket returned an error (403 Forbidden)\nFix the \
+             leg (Edit) and Resume."
+        );
+        let failed = alert_view(Alert::new(
+            AlertLevel::Error,
+            AlertKind::Rejected,
+            None,
+            format!("Order placement failed: {page}"),
+        ));
+        assert_eq!(
+            (failed.title.as_str(), failed.body.as_str()),
+            ("Order placement failed: Polymarket returned an error (403 Forbidden)", "")
         );
         // Anything else is shown as it was written.
         let other =
