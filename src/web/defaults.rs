@@ -48,6 +48,10 @@ pub struct FormDefaults {
     /// The Discord alerts Start farming ticks for a market with no legs yet.
     /// A file saved before these existed reads as all off.
     pub alerts: MarketToggles,
+    /// Why the size box starts empty: a pasted size that couldn't be used.
+    /// Never saved.
+    #[serde(skip)]
+    pub size_unusable: Option<String>,
 }
 
 impl Default for FormDefaults {
@@ -60,19 +64,17 @@ impl Default for FormDefaults {
             expires_custom: None,
             expires_custom_unit: "h".into(),
             alerts: MarketToggles::default(),
+            size_unusable: None,
         }
     }
 }
 
 impl FormDefaults {
     /// Parse the form fields with the same rules as starting a market, plus
-    /// the form inputs' own limits (whole cents from $1, auto-pause from
-    /// 0.1¢), so a saved default can always be submitted as is.
+    /// the auto-pause input's own limit (from 0.1¢), so a saved default can
+    /// always be submitted as is.
     pub fn from_fields(f: &DefaultsForm) -> Result<Self, String> {
         let order_size = input::order_size_usd(&f.order_size)?;
-        if order_size < dec!(1) || order_size.round_dp(2) != order_size {
-            return Err("Size must be at least $1, in whole cents.".into());
-        }
         let min_depth_usd = input::depth_usd(&f.min_depth_usd)?;
         let auto_pause_cents = input::volatility_cents(&f.max_volatility_cents)?.map(|v| (v * dec!(100)).normalize());
         if auto_pause_cents.is_some_and(|c| c < dec!(0.1)) {
@@ -97,6 +99,7 @@ impl FormDefaults {
             expires_custom,
             expires_custom_unit,
             alerts: f.alerts().unwrap_or_default(),
+            size_unusable: None,
         })
     }
 
@@ -119,8 +122,13 @@ impl FormDefaults {
     }
 
     // Template helpers: input values as text.
+    /// Empty when a pasted size couldn't be used, so Start can't go at a
+    /// size nobody chose.
     pub fn size(&self) -> String {
-        self.order_size.normalize().to_string()
+        match self.size_unusable {
+            Some(_) => String::new(),
+            None => self.order_size.normalize().to_string(),
+        }
     }
     pub fn depth(&self) -> String {
         self.min_depth_usd.normalize().to_string()
@@ -332,6 +340,7 @@ fn typed(f: &DefaultsForm) -> FormDefaults {
         expires_custom: f.expires_custom.trim().parse().ok(),
         expires_custom_unit: if f.expires_custom_unit.trim() == "d" { "d".into() } else { "h".into() },
         alerts: f.alerts().unwrap_or_default(),
+        size_unusable: None,
     }
 }
 
@@ -422,7 +431,7 @@ mod tests {
         for (bad, why) in [
             (form("0", "500", "5", "7d", "", ""), "size"),
             (form("37.555", "500", "5", "7d", "", ""), "size the input's step=0.01 refuses"),
-            (form("0.5", "500", "5", "7d", "", ""), "size under the input's min=1"),
+            (form("0.005", "500", "5", "7d", "", ""), "size under the input's min=0.01"),
             (form("100", "500", "0.05", "7d", "", ""), "auto-pause under the input's min=0.1"),
             (form("100", "-1", "5", "7d", "", ""), "depth"),
             (form("100", "500", "500", "7d", "", ""), "auto-pause"),
@@ -432,6 +441,18 @@ mod tests {
         ] {
             assert!(FormDefaults::from_fields(&bad).is_err(), "{why} should be refused");
         }
+    }
+
+    /// Saved defaults take the same sizes as Start: whole cents from $0.01.
+    #[test]
+    fn a_size_under_a_dollar_can_be_saved() {
+        let d = FormDefaults::from_fields(&form("0.05", "500", "5", "7d", "", "")).unwrap();
+        assert_eq!(d.size(), "0.05");
+        let html = DefaultsPanelTemplate { csrf_token: "t".into(), d, d_saved: true, d_notice: None, d_error: None }
+            .render()
+            .unwrap();
+        let tag = html.split_once(r#"id="d-size""#).unwrap().0.rsplit_once('<').unwrap().1;
+        assert!(tag.contains(r#"min="0.01""#), "{tag}");
     }
 
     #[test]

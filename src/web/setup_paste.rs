@@ -18,6 +18,7 @@ use super::defaults::FormDefaults;
 use super::input;
 use crate::rewards::gamma_resolve::{self, MarketRef};
 use crate::rewards::market_data;
+use crate::types::MAX_ORDER_SIZE_USD;
 
 /// Longest paste read. A two-leg setup is under 500 bytes.
 pub const MAX_PASTE_BYTES: usize = 4096;
@@ -89,6 +90,9 @@ pub struct PastedLeg {
     /// The outcome as copied, Discord escapes removed.
     pub side_label: String,
     pub size_usd: Option<Decimal>,
+    /// The size was copied short ("$1.1k"), so rounded. Older copies wrote
+    /// sizes from $1,000 up that way.
+    pub size_rounded: bool,
     /// The live bid in cents; `None` when the leg wasn't quoting.
     pub bid_cents: Option<Decimal>,
     pub depth: Option<Depth>,
@@ -225,7 +229,8 @@ fn leg_line(head: &str, n: usize, notes: &mut Vec<String>) -> Option<PastedLeg> 
             None
         }
     };
-    Some(PastedLeg { side_label, size_usd, bid_cents, depth: None, auto_pause: None, expiry: None })
+    let size_rounded = size.trim().ends_with(['k', 'K', 'm', 'M']);
+    Some(PastedLeg { side_label, size_usd, size_rounded, bid_cents, depth: None, auto_pause: None, expiry: None })
 }
 
 /// Saved text as `dashboard::discord_escape` wrote it, read back up to the
@@ -294,8 +299,9 @@ fn zone_part(body: &str) -> Option<bool> {
     }
 }
 
-/// "$150.00", "$4,512.37", "$4.3k" or "$1.2M" (as `dashboard::usd` writes
-/// them). Commas only group thousands, and never in a compact amount.
+/// "$150.00", "$4,512.37", or from older copies "$4.3k" or "$1.2M" (as
+/// `dashboard::usd` writes them). Commas only group thousands, and never in
+/// a compact amount.
 fn usd(s: &str) -> Option<Decimal> {
     let t = s.trim().strip_prefix('$')?;
     let (num, scale) = match t.strip_suffix(['k', 'K']) {
@@ -340,7 +346,8 @@ pub struct Prefill {
     pub both: bool,
     /// The copied bid in price units, on this market's tick.
     pub bid: Option<Decimal>,
-    /// The owner's defaults with every copied value that passed the form's rules.
+    /// The owner's defaults with every copied value that passed the form's
+    /// rules; no size when the copied one couldn't be used.
     pub form: FormDefaults,
     /// The copied zone switch; `None` when no setup values were applied.
     pub zone_on: Option<bool>,
@@ -357,7 +364,8 @@ pub fn unapplied(defaults: &FormDefaults, notes: Vec<String>) -> Prefill {
 
 /// The form a paste fills on `mr`. Legs copied from another market are never
 /// applied. Every value goes through the same rules as a typed form; one that
-/// fails keeps the default and gets a note. Both legs with the same settings
+/// fails keeps the default and gets a note, except the size, which is left
+/// empty with the reason in `form.size_unusable`. Both legs with the same settings
 /// fill Both sides with their sizes summed; legs that differ fill the first
 /// leg only.
 pub fn prefill(setup: &PastedSetup, mr: &MarketRef, defaults: &FormDefaults, now: DateTime<Utc>) -> Prefill {
@@ -365,7 +373,8 @@ pub fn prefill(setup: &PastedSetup, mr: &MarketRef, defaults: &FormDefaults, now
         return unapplied(defaults, vec![SETUP_UNAPPLIED.into()]);
     }
     let Some(first) = setup.legs.first() else { return unapplied(defaults, setup.notes.clone()) };
-    let mut fill = Filler { form: defaults.clone(), filled: Vec::new(), notes: setup.notes.clone() };
+    let mut fill =
+        Filler { form: defaults.clone(), filled: Vec::new(), notes: setup.notes.clone(), size_unusable: None };
     let side = outcome_index(mr, &first.side_label);
     match side.and_then(|i| mr.outcomes.get(i)) {
         Some(outcome) => fill.filled.push(outcome.clone()),
@@ -378,8 +387,10 @@ pub fn prefill(setup: &PastedSetup, mr: &MarketRef, defaults: &FormDefaults, now
     if both {
         fill.filled.push("Both sides".into());
     }
-    if let Some(size) = first.size_usd {
-        fill_size(&mut fill, size, both);
+    match first.size_usd {
+        Some(size) => fill_size(&mut fill, size, first.size_rounded, both),
+        // The parser's note names the line; this one goes beside the box.
+        None => fill.size_unusable = Some("The copied size couldn't be read.".into()),
     }
     match first.depth {
         Some(Depth::Off) => fill.set("Depth ahead off".into(), |f| f.min_depth_usd = dec!(0)),
@@ -400,7 +411,9 @@ pub fn prefill(setup: &PastedSetup, mr: &MarketRef, defaults: &FormDefaults, now
         None => {}
     }
     let bid = side.and_then(|_| bid(first, mr, &mut fill));
-    Prefill { side, both, bid, form: fill.form, zone_on: Some(setup.zone_on), filled: fill.filled, notes: fill.notes }
+    // Set last: every `Filler::set` checks the form with a size in it.
+    let form = FormDefaults { size_unusable: fill.size_unusable, ..fill.form };
+    Prefill { side, both, bid, form, zone_on: Some(setup.zone_on), filled: fill.filled, notes: fill.notes }
 }
 
 impl Prefill {
@@ -449,6 +462,8 @@ struct Filler {
     form: FormDefaults,
     filled: Vec<String>,
     notes: Vec<String>,
+    /// Why the copied size wasn't used: the size box is left empty.
+    size_unusable: Option<String>,
 }
 
 impl Filler {
@@ -456,30 +471,39 @@ impl Filler {
     /// defaults meet (Start farming's own plus the form inputs' limits);
     /// otherwise keep the default and say why.
     fn set(&mut self, what: String, change: impl FnOnce(&mut FormDefaults)) {
+        if let Err(e) = self.try_set(&what, change) {
+            self.notes.push(format!("{what} wasn't filled in: {e}"));
+        }
+    }
+
+    /// [`Self::set`] that leaves the refusal to the caller.
+    fn try_set(&mut self, what: &str, change: impl FnOnce(&mut FormDefaults)) -> Result<(), String> {
         let mut next = self.form.clone();
         change(&mut next);
-        match FormDefaults::from_fields(&next.to_fields()) {
-            Ok(checked) => {
-                self.form = checked;
-                self.filled.push(what);
-            }
-            Err(e) => self.notes.push(format!("{what} wasn't filled in: {e}")),
-        }
+        self.form = FormDefaults::from_fields(&next.to_fields())?;
+        self.filled.push(what.into());
+        Ok(())
     }
 }
 
-/// The copied size (each leg's), summed for Both sides once it is in bounds.
-fn fill_size(fill: &mut Filler, size: Decimal, both: bool) {
-    if let Err(e) = input::order_size_usd(&size.to_string()) {
-        fill.notes.push(format!("The size wasn't filled in: {e}"));
-        return;
+/// The copied size (each leg's), summed for Both sides. A size the form
+/// would refuse leaves the size box empty rather than keeping the default:
+/// a default nobody chose could be far more than the copy meant.
+fn fill_size(fill: &mut Filler, size: Decimal, rounded: bool, both: bool) {
+    let total = input::order_size_usd(&size.to_string()).and_then(|each| {
+        let total = if both { each.checked_mul(dec!(2)) } else { Some(each) };
+        total.filter(|t| *t <= MAX_ORDER_SIZE_USD).ok_or_else(|| {
+            format!("both sides together are over ${MAX_ORDER_SIZE_USD}, the most an order size can be.")
+        })
+    });
+    let rounded = if rounded { " (rounded in the copy)" } else { "" };
+    let filled =
+        total.and_then(|total| fill.try_set(&format!("Size {}{rounded}", usd_exact(total)), |f| f.order_size = total));
+    if let Err(e) = filled {
+        let why = format!("The size wasn't filled in: {e}");
+        fill.notes.push(why.clone());
+        fill.size_unusable = Some(why);
     }
-    let Some(total) = size.checked_mul(if both { dec!(2) } else { dec!(1) }) else {
-        fill.notes.push("The size wasn't filled in: both sides together are too large.".into());
-        return;
-    };
-    let rounded = if total >= dec!(1000) { " (rounded in the copy)" } else { "" };
-    fill.set(format!("Size {}{rounded}", usd_exact(total)), |f| f.order_size = total);
 }
 
 /// The time left until `at`, in whole hours (at least one), as the form's
@@ -572,6 +596,7 @@ mod tests {
         PastedLeg {
             side_label: label.into(),
             size_usd: Some(dec!(150)),
+            size_rounded: false,
             bid_cents: bid,
             depth: Some(Depth::Usd(dec!(250))),
             auto_pause: Some(AutoPause::Cents(dec!(5))),
@@ -634,6 +659,7 @@ mod tests {
             vec![PastedLeg {
                 side_label: "Yes".into(),
                 size_usd: Some(dec!(4300)),
+                size_rounded: true,
                 bid_cents: Some(dec!(43.3)),
                 depth: Some(Depth::Usd(dec!(175000))),
                 auto_pause: Some(AutoPause::Cents(dec!(4.0))),
@@ -854,13 +880,57 @@ mod tests {
         assert_eq!(f.bid, None, "43.3¢ is off a 1¢ tick");
         assert_eq!(f.notes.len(), 4, "{:?}", f.notes);
         assert!(f.notes.iter().any(|n| n.contains("steps of 1¢")), "{:?}", f.notes);
-        // Under $1 is refused too.
-        let f = fill(vec![PastedLeg { size_usd: Some(dec!(0.5)), ..leg("Yes", None) }], dec!(0.01));
+        // Under a cent is refused too.
+        let f = fill(vec![PastedLeg { size_usd: Some(dec!(0.005)), ..leg("Yes", None) }], dec!(0.01));
         assert_eq!(f.form.order_size, d.order_size);
         // $600k a side is fine alone, but both sides would total $1.2M.
         let big = || PastedLeg { size_usd: Some(dec!(600000)), ..leg("Yes", None) };
         let f = fill(vec![big(), PastedLeg { side_label: "No".into(), ..big() }], dec!(0.01));
         assert!(f.both && f.form.order_size == d.order_size, "{:?}", f.form);
+    }
+
+    /// A copied size under a dollar is a size Start takes, so it fills.
+    #[test]
+    fn a_size_under_a_dollar_fills() {
+        let f = fill(vec![PastedLeg { size_usd: Some(dec!(0.05)), ..leg("Yes", None) }], dec!(0.01));
+        assert_eq!((f.form.order_size, f.form.size()), (dec!(0.05), "0.05".to_string()));
+        assert!(f.filled.contains(&"Size $0.05".to_string()), "{:?}", f.filled);
+    }
+
+    /// A copied size that can't be used leaves the size box empty, so Start
+    /// can't go at a size nobody chose; the reason goes beside the box.
+    #[test]
+    fn a_size_that_cant_be_used_leaves_the_size_box_empty() {
+        let cases = [
+            (Some(dec!(1000001)), "The size wasn't filled in: Order size must be a dollar amount"),
+            (Some(dec!(0.005)), "The size wasn't filled in: Order size must be a dollar amount"),
+            (None, "The copied size couldn't be read."),
+        ];
+        for (size, why) in cases {
+            let f = fill(vec![PastedLeg { size_usd: size, ..leg("Yes", Some(dec!(45))) }], dec!(0.01));
+            assert_eq!(f.form.size(), "", "{size:?}");
+            assert!(f.form.size_unusable.as_deref().is_some_and(|n| n.starts_with(why)), "{size:?}: {:?}", f.form);
+            // Everything else still fills.
+            assert_eq!((f.form.min_depth_usd, f.bid), (dec!(250), Some(dec!(0.45))), "{size:?}");
+        }
+        let big = || PastedLeg { size_usd: Some(dec!(600000)), ..leg("Yes", None) };
+        let f = fill(vec![big(), PastedLeg { side_label: "No".into(), ..big() }], dec!(0.01));
+        assert_eq!(f.form.size(), "", "both sides together are over the limit");
+        let f = fill(vec![leg("Yes", None)], dec!(0.01));
+        assert_eq!((f.form.size(), f.form.size_unusable), ("150".to_string(), None));
+    }
+
+    /// Only a short amount ("$1.1k") was rounded by the copy; an exact one
+    /// of the same size wasn't.
+    #[test]
+    fn only_a_short_size_is_called_rounded() {
+        let filled = |size: &str| {
+            let text = format!("```https://polymarket.com/event/e/m```\n**`{size}` Yes** _paused_");
+            prefill(&parse(&text).unwrap(), &market(dec!(0.01)), &FormDefaults::default(), Utc::now()).filled
+        };
+        assert!(filled("$1,050.00").contains(&"Size $1,050".to_string()), "{:?}", filled("$1,050.00"));
+        assert!(filled("$1050.00").contains(&"Size $1,050".to_string()), "{:?}", filled("$1050.00"));
+        assert!(filled("$1.1k").contains(&"Size $1,100 (rounded in the copy)".to_string()), "{:?}", filled("$1.1k"));
     }
 
     #[test]

@@ -203,6 +203,9 @@ pub struct LegRow {
     /// The market's reward-zone fallback switch. It is per market, so every
     /// leg of a market carries the same value (set by `build_rows`).
     zone_on: bool,
+    /// `size` and `min_depth` unrounded, for Copy for Discord.
+    size_usd: Decimal,
+    min_depth_usd: Decimal,
     expires_at: DateTime<Utc>,
     token_id: String,
     mid_value: Option<Decimal>,
@@ -472,7 +475,8 @@ pub(super) fn discord_text(url: &str, earned_today: Option<&str>, legs: &[LegRow
 }
 
 /// Copy the table's price or status, shares and risk settings without
-/// recalculating any of them from the market config or book.
+/// recalculating any of them from the market config or book. Size and depth
+/// are exact, not the table's short form: a paste reads them back.
 fn discord_leg(leg: &LegRow) -> String {
     let shares = leg
         .shares
@@ -483,7 +487,7 @@ fn discord_leg(leg: &LegRow) -> String {
         ("Waiting", _) => format!("_{}_", leg.peg.replace('\u{a0}', " ")),
         (label, _) => format!("_{}_", label.to_lowercase()),
     };
-    let depth = if leg.min_depth == "—" { "off" } else { leg.min_depth.as_str() };
+    let depth = if leg.min_depth_usd > dec!(0) { usd_cents(leg.min_depth_usd) } else { "off".to_string() };
     let (sign, vol) = match &leg.auto_pause {
         Some((limit, _)) if limit != "—" => ("±", limit.as_str()),
         Some(_) => ("", "—"),
@@ -496,9 +500,14 @@ fn discord_leg(leg: &LegRow) -> String {
     };
     format!(
         "**`{}`{shares} {}** {state}\n> Depth **`{depth}`** · **`{sign}{vol}`** · {expiry}",
-        leg.size,
+        usd_cents(leg.size_usd),
         discord_escape(&leg.side_label)
     )
+}
+
+/// USD in full, rounded half away from zero to the cent: "$1,050.00".
+fn usd_cents(v: Decimal) -> String {
+    format!("${}", market_data::fmt_shares(v))
 }
 
 /// Saved text as literal Discord text: markdown and mention characters get a
@@ -752,6 +761,8 @@ fn leg_row(
             (limit, auto_pause_title(v, c.benchmark_bid, c.tick_size))
         }),
         zone_on: false,
+        size_usd: c.order_size,
+        min_depth_usd: c.min_depth_between,
         expires_at: c.expires_at,
         token_id: c.token_id.clone(),
         mid_value: mid,
@@ -1894,6 +1905,31 @@ mod tests {
         assert!(text.ends_with(&format!("expires <t:{ts}:R>\n> Zone: **yes**")), "{text}");
     }
 
+    /// Sizes and depth are copied exact, not in the table's short form
+    /// ($1,050 as "$1.1k"), so a paste reads back the amounts set.
+    #[test]
+    fn discord_text_copies_exact_size_and_depth() {
+        use super::super::setup_paste::{parse, Depth};
+        let c = MarketConfig {
+            token_label: "Yes".into(),
+            order_size: dec!(1050),
+            min_depth_between: dec!(175049.5),
+            ..absurd_base()
+        };
+        let row = leg_row(&c, 0, None, None, None, &HashMap::new());
+        assert_eq!((row.size.as_str(), row.min_depth.as_str()), ("$1.1k", "$175.0k"), "the table stays short");
+        let ts = c.expires_at.timestamp();
+        assert_eq!(
+            discord_leg(&row),
+            format!("**`$1,050.00` Yes** _paused_\n> Depth **`$175,049.50`** · **`±5¢`** · expires <t:{ts}:R>")
+        );
+        let pasted = parse(&discord_text(DISCORD_URL, None, &[row])).unwrap();
+        assert_eq!(pasted.legs[0].size_usd, Some(dec!(1050)));
+        assert_eq!(pasted.legs[0].depth, Some(Depth::Usd(dec!(175049.50))));
+        let small = leg_row(&MarketConfig { order_size: dec!(0.05), ..c }, 0, None, None, None, &HashMap::new());
+        assert!(discord_leg(&small).starts_with("**`$0.05` Yes**"), "{}", discord_leg(&small));
+    }
+
     /// What a friend pastes reads back as the legs it was copied from.
     #[test]
     fn discord_text_round_trips_through_the_paste_reader() {
@@ -1909,6 +1945,7 @@ mod tests {
             let yes = PastedLeg {
                 side_label: "Yes".into(),
                 size_usd: Some(dec!(150)),
+                size_rounded: false,
                 bid_cents: Some(bid),
                 depth: Some(Depth::Usd(dec!(250))),
                 auto_pause: Some(AutoPause::Cents(dec!(5))),
