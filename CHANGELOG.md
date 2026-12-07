@@ -128,6 +128,13 @@ anything may change between releases.
 
 ### Fixed
 
+- **Errors read plainly.** Placement failures in Activity, the alerts window and Discord showed raw request lines,
+  JSON and order hashes; they now show what Polymarket said. A bad or missing market link, an unreadable outcome, a
+  reload of a pasted setup (which gave a bare "405 Method Not Allowed") and failed Find Markets, trades and chart
+  loads now show the dashboard's own message, with Retry where it helps. A link carrying something shaped like a
+  wallet key is refused before any lookup. Two legs of one market refused in the same words are both reported. Find
+  Markets no longer lists markets that have already ended.
+
 - **Order sizes from $0.01, pasted and copied exactly.** The order form, Edit and saved defaults required at least $1
   while the bot itself accepts smaller orders, so a leg under $1 couldn't be edited at all. Sizes from $0.01 are now
   accepted everywhere (Polymarket's own minimum is still checked when you start or edit), and Edit keeps a Both sides
