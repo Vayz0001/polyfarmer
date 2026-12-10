@@ -8822,12 +8822,19 @@ mod tests {
         use std::sync::Arc;
         use std::time::Duration;
 
+        use axum::body::Bytes;
         use axum::response::Response;
         use rust_decimal_macros::dec;
+        use tokio::sync::Notify;
+        use tower_sessions::Session;
 
-        use super::super::commit_start;
+        use super::super::{commit_start, start_farming_via, StartReads};
+        use super::{book_at, two_outcome_market};
         use crate::creds::CredentialStore;
         use crate::engine::test_support::{env, leg, Env};
+        use crate::rewards::gamma_resolve::MarketRef;
+        use crate::rewards::market_data;
+        use crate::web::auth::csrf_token;
         use crate::web::WebState;
 
         /// The web state over `e`'s engine.
@@ -8868,6 +8875,143 @@ mod tests {
             assert!(redirect, "{html}");
             assert_eq!(e.state.read().await.configs.len(), 2);
             assert!(poked(&state).await, "poked");
+        }
+
+        /// One fresh REST book read, as long as Start's books take here.
+        const BOOK_READ: Duration = Duration::from_secs(2);
+
+        /// The book every [`SlowBooks`] read returns: best bid 40¢.
+        fn book() -> market_data::BookSnapshot {
+            book_at(dec!(0.40), dec!(5))
+        }
+
+        /// Polymarket as Start sees it: the fixture market on `tokens`, each
+        /// book read taking [`BOOK_READ`]; the tokens in `failing` can't be
+        /// read, and the read of `held`'s token stays pending until its gate opens.
+        struct SlowBooks {
+            mr: MarketRef,
+            failing: Vec<String>,
+            held: Option<(String, Arc<Notify>)>,
+        }
+
+        impl SlowBooks {
+            fn new(tokens: [&str; 2], failing: &[&str]) -> Self {
+                let mr = MarketRef { token_ids: tokens.map(String::from).to_vec(), ..two_outcome_market() };
+                Self { mr, failing: failing.iter().map(|t| t.to_string()).collect(), held: None }
+            }
+
+            /// `tokens` read fine, but `tokens[1]`'s read waits for the gate returned.
+            fn holding_other(tokens: [&str; 2]) -> (Self, Arc<Notify>) {
+                let gate = Arc::new(Notify::new());
+                let up = Self { held: Some((tokens[1].to_string(), Arc::clone(&gate))), ..Self::new(tokens, &[]) };
+                (up, gate)
+            }
+        }
+
+        impl StartReads for SlowBooks {
+            async fn market(&self, _slug: &str) -> Result<MarketRef, String> {
+                Ok(self.mr.clone())
+            }
+
+            async fn book(&self, token: &str) -> Option<market_data::BookSnapshot> {
+                tokio::time::sleep(BOOK_READ).await;
+                if let Some((_, gate)) = self.held.as_ref().filter(|(held, _)| held == token) {
+                    gate.notified().await;
+                }
+                (!self.failing.iter().any(|t| t == token)).then(book)
+            }
+        }
+
+        /// A $100 Start of the first outcome with `fields`, as the page sends it.
+        async fn start(state: &WebState, up: &SlowBooks, fields: &str) -> (bool, String) {
+            let session = Session::new(None, Arc::new(state.sessions.clone()), None);
+            let body = format!(
+                "csrf={}&slug=q&side=0&order_size=100&min_depth_usd=0&expires_in=7d&{fields}",
+                csrf_token(&session).await
+            );
+            outcome(start_farming_via(state, up, &session, &Bytes::from(body)).await).await
+        }
+
+        /// A both-sides Start reads its two fresh books at once: it waits for
+        /// one read, not two. A one-sided Start reads its one book.
+        #[tokio::test(start_paused = true)]
+        async fn a_both_sides_start_waits_for_one_book_read_not_two() {
+            for (sides, legs) in [("one", 1), ("both", 2)] {
+                let e = env(vec![]);
+                let state = web_of(&e);
+                let up = SlowBooks::new(["wm-wait-1", "wm-wait-2"], &[]);
+                let began = tokio::time::Instant::now();
+                let (redirect, html) = start(&state, &up, &format!("price_cents=39&sides={sides}")).await;
+                let took = began.elapsed();
+                assert!(redirect, "{sides}: {html}");
+                assert_eq!(e.state.read().await.configs.len(), legs, "{sides}");
+                assert!(took >= BOOK_READ && took < BOOK_READ * 2, "{sides} took {took:?}");
+            }
+        }
+
+        /// A both-sides Start that can't read a book refuses as before, in
+        /// the same order: the chosen side's book, then the price against
+        /// its best bid, and only then the other side's book. Nothing is
+        /// saved, and a book's minimum is kept only once Start got to it.
+        #[tokio::test(start_paused = true)]
+        async fn a_both_sides_start_that_cannot_read_a_book_says_which_as_before() {
+            let chosen = "Could not load the order book — try again.";
+            let other = "Could not load the order book for the other side — try again.";
+            let at_bid = "Your price must be below the current best bid.";
+            for (n, price, fail_a, fail_b, says, cached_a) in [
+                (1, "39", true, true, chosen, false),
+                (2, "39", true, false, chosen, false),
+                (3, "39", false, true, other, true),
+                (4, "40", false, true, at_bid, true),
+                (5, "40", false, false, at_bid, true),
+            ] {
+                let e = env(vec![]);
+                let state = web_of(&e);
+                let (a, b) = (format!("wm-fail-{n}-a"), format!("wm-fail-{n}-b"));
+                let failing: Vec<&str> = [(fail_a, a.as_str()), (fail_b, b.as_str())]
+                    .into_iter()
+                    .filter_map(|(fails, token)| fails.then_some(token))
+                    .collect();
+                let up = SlowBooks::new([&a, &b], &failing);
+                let (redirect, html) = start(&state, &up, &format!("price_cents={price}&sides=both")).await;
+                assert!(!redirect && html.contains(says), "case {n}: {html}");
+                assert!(e.state.read().await.configs.is_empty(), "case {n}");
+                assert_eq!(state.caches.min_order_size.peek(&a).is_some(), cached_a, "case {n}");
+                assert!(state.caches.min_order_size.peek(&b).is_none(), "case {n}");
+            }
+        }
+
+        /// The chosen side's minimum is kept as soon as its book is read, as
+        /// when the reads ran one after the other: Edit checks against it, so
+        /// a stalled other-side read must not leave an older one in its place.
+        #[tokio::test(start_paused = true)]
+        async fn a_both_sides_start_keeps_the_chosen_minimum_while_the_other_book_is_pending() {
+            let e = env(vec![]);
+            let state = web_of(&e);
+            let (up, gate) = SlowBooks::holding_other(["wm-held-1", "wm-held-2"]);
+            let watch = async {
+                tokio::time::sleep(BOOK_READ * 3).await;
+                let cached = state.caches.min_order_size.peek("wm-held-1").map(|(min, _)| min);
+                gate.notify_one();
+                cached
+            };
+            let ((redirect, html), cached) = tokio::join!(start(&state, &up, "price_cents=39&sides=both"), watch);
+            assert_eq!(cached, Some(book().min_order_size), "kept while the other read waits");
+            assert!(redirect, "{html}");
+            assert_eq!(e.state.read().await.configs.len(), 2);
+        }
+
+        /// A refusal on the chosen side's book doesn't wait for the other
+        /// side's read, which it never needs.
+        #[tokio::test(start_paused = true)]
+        async fn a_chosen_side_refusal_does_not_wait_for_the_other_book() {
+            let e = env(vec![]);
+            let state = web_of(&e);
+            let (up, _gate) = SlowBooks::holding_other(["wm-refuse-1", "wm-refuse-2"]);
+            let refused = tokio::time::timeout(BOOK_READ * 3, start(&state, &up, "price_cents=40&sides=both")).await;
+            let (redirect, html) = refused.expect("answered without the other book");
+            assert!(!redirect && html.contains("Your price must be below the current best bid."), "{html}");
+            assert!(e.state.read().await.configs.is_empty());
         }
     }
 }
