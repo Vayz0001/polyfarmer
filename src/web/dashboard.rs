@@ -932,9 +932,20 @@ pub(super) fn resting_bids(s: &AppState) -> RestingBids {
 /// GET /overview/kpis — account numbers (lazy: balance / value / today's
 /// rewards are network reads, each cached).
 pub async fn overview_kpis(State(state): State<WebState>) -> Html<String> {
-    let resting = resting_bids(&*state.engine.read().await);
     let executor = state.engine_handle.get().await.map(|(e, _)| e);
-    let balance = balance_swr(&state).await;
+    kpis(&state, executor.map(|e| move || fetch_today_entries(e))).await
+}
+
+/// The Overview's KPI tiles, reading today's rewards with `fetch_today`:
+/// `None` when the engine isn't running.
+async fn kpis<F, Fut>(state: &WebState, fetch_today: Option<F>) -> Html<String>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = eyre::Result<Arc<Vec<UserRewardsEarningResponse>>>> + Send + 'static,
+{
+    let resting = resting_bids(&*state.engine.read().await);
+    let running = fetch_today.is_some();
+    let balance = balance_swr(state).await;
 
     let value_fut = async {
         let user = state.wallet_address()?;
@@ -953,23 +964,23 @@ pub async fn overview_kpis(State(state): State<WebState>) -> Html<String> {
     // Today's rewards come from a slow call: show the cached total and refresh
     // it in the background so the other numbers never wait for it.
     let cache = &state.caches.reward_markets;
-    let today = match executor.clone() {
-        Some(executor) => cache.get_swr(&today_key(), move || fetch_today_entries(executor)),
+    let today = match fetch_today {
+        Some(fetch) => cache.get_swr(&today_key(), fetch),
         None => cache.peek(&today_key()).map(|(v, _)| v),
     }
     .map(|entries| total_earned(&entries));
     let value = value_fut.await;
-    let st = engine_status(&state).await;
+    let st = engine_status(state).await;
 
     render(&KpisTemplate {
-        running: executor.is_some(),
+        running,
         balance: balance.map(usd_exact),
         in_orders: usd(resting.usd),
         bids: resting.bids,
         cancelling: resting.cancelling,
         portfolio_value: value.map(usd),
         rewards_today: today.map(money),
-        rewards_yesterday: yesterday_payout_swr(&state).map(money),
+        rewards_yesterday: yesterday_payout_swr(state).await.map(money),
         markets: st.markets,
         paused_legs: st.paused_legs,
     })

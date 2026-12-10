@@ -3,6 +3,7 @@
 //! your rewards rank from PolyRewards. Every panel is a lazy fragment.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,9 +17,10 @@ use rust_decimal::{Decimal, RoundingStrategy};
 use rust_decimal_macros::dec;
 use tower_sessions::Session;
 
+use crate::cache::TtlCache;
 use crate::engine::executor::Executor;
 use crate::rewards::lp_rank::{self, LpRank};
-use crate::rewards::portfolio::{self, DailyPayout};
+use crate::rewards::portfolio::{self, Activity, DailyPayout};
 use crate::types::{MarketConfig, OrderStatus};
 
 use super::dashboard::{load_failed, money, slug_of};
@@ -186,14 +188,24 @@ pub(super) fn amount_earned_on(days: &[DailyPayout], day: NaiveDate) -> Option<D
 
 /// Yesterday's payout from the cache, refreshed in the background, so a caller
 /// that must not wait (the Overview cards) never does.
-pub(super) fn yesterday_payout_swr(state: &WebState) -> Option<Decimal> {
+pub(super) async fn yesterday_payout_swr(state: &WebState) -> Option<Decimal> {
     let user = state.wallet_address()?;
     let fetch_user = user.clone();
-    let raw = state.caches.reward_payouts.get_swr(&user, move || async move {
+    yesterday_payout(&state.caches.reward_payouts, &user, move || async move {
         tokio::time::timeout(PAYOUTS_TIMEOUT, portfolio::reward_payouts(&fetch_user))
             .await
             .map_err(|_| eyre::eyre!("Polymarket took too long to answer"))?
-    })?;
+    })
+    .await
+}
+
+/// [`yesterday_payout_swr`] from `cache`, reading `user`'s payouts with `fetch`.
+async fn yesterday_payout<F, Fut>(cache: &Arc<TtlCache<Vec<Activity>>>, user: &str, fetch: F) -> Option<Decimal>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = eyre::Result<Vec<Activity>>> + Send + 'static,
+{
+    let raw = cache.get_swr(user, fetch)?;
     Some(yesterday_amount(&portfolio::daily_payouts(&raw)))
 }
 

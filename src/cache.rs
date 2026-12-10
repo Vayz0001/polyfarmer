@@ -107,7 +107,7 @@ impl<V: Clone + Send + 'static> TtlCache<V> {
     }
 
     /// [`Self::put`] with the time the value was fetched (tests age entries this way).
-    fn put_at(&self, key: &str, value: V, at: Instant) {
+    pub(crate) fn put_at(&self, key: &str, value: V, at: Instant) {
         let mut entries = lock(&self.entries);
         if !entries.contains_key(key) && entries.len() >= self.capacity {
             let horizon = self.useless_after();

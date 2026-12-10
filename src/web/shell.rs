@@ -2,13 +2,17 @@
 //! shell-level actions, and the live status strip (engine phase, market WS,
 //! heartbeat, live orders, pUSD balance).
 
+use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use askama::Template;
 use axum::extract::State;
 use axum::response::Html;
+use rust_decimal::Decimal;
 use tower_sessions::Session;
 
+use crate::cache::TtlCache;
 use crate::types::{EnginePhase, OrderStatus};
 
 use super::auth::csrf_token;
@@ -154,11 +158,11 @@ pub async fn engine_status(state: &WebState) -> EngineStatus {
 /// from — not the signer/EOA key's own address), stale-while-revalidate so it
 /// never blocks a render. Read on-chain (`balanceOf`); the CLOB's cached view is
 /// only a fallback if every RPC fails. `None` until the first read lands.
-pub async fn balance_swr(state: &WebState) -> Option<rust_decimal::Decimal> {
+pub async fn balance_swr(state: &WebState) -> Option<Decimal> {
     let wallet: alloy::primitives::Address = state.wallet_address()?.parse().ok()?;
     let rpc = state.polygon_rpc_url.clone();
     let executor = state.engine_handle.get().await.map(|(e, _)| e);
-    state.caches.balance.get_swr("balance", move || async move {
+    balance_from(&state.caches.balance, move || async move {
         match crate::wallet_detect::pusd_balance(wallet, rpc.as_deref()).await {
             Ok(v) => Ok(v),
             Err(e) => match executor {
@@ -170,6 +174,16 @@ pub async fn balance_swr(state: &WebState) -> Option<rust_decimal::Decimal> {
             },
         }
     })
+    .await
+}
+
+/// [`balance_swr`] from `cache`, reading the balance with `fetch`.
+async fn balance_from<F, Fut>(cache: &Arc<TtlCache<Decimal>>, fetch: F) -> Option<Decimal>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = eyre::Result<Decimal>> + Send + 'static,
+{
+    cache.get_swr("balance", fetch)
 }
 
 #[derive(Template)]
