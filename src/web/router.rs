@@ -51,7 +51,7 @@ pub fn router(state: WebState) -> Router {
         .route("/overview/rewards", get(dashboard::overview_rewards))
         .route("/overview/book", get(dashboard::overview_book))
         .route("/overview/fills", get(dashboard::overview_fills))
-        .route("/status/strip", get(shell::status_strip))
+        .route("/status/strip", get(shell::status_strip_chosen))
         .route("/events", get(events::stream))
         .route("/markets", get(dashboard::markets))
         .route("/markets/table", get(dashboard::markets_table))

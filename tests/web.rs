@@ -5526,3 +5526,102 @@ async fn folded_sidebar_state_is_restored_before_first_paint() {
     let js = body_string(res).await;
     assert!(js.contains(r#"localStorage.getItem("pf-collapsed")"#) && js.contains("dataset.collapsed"), "{js}");
 }
+
+// ── Customisable status strip (Settings → Top bar) ─────────────────────────────
+
+/// The strip's items found in `body`, in the strip's order.
+fn strip_items(body: &str) -> Vec<&'static str> {
+    [
+        "Engine <b>",
+        "Feed <b>",
+        "Heartbeat <b>",
+        "data-label=\"Ping\"",
+        "Live orders <b",
+        "Markets <b",
+        "Paused <b",
+        "Expired <b",
+        "Balance <b",
+        "In orders <b",
+        "Rewards today <b",
+        "Yesterday <b",
+        "Positions <b",
+    ]
+    .into_iter()
+    .filter(|item| body.contains(item))
+    .collect()
+}
+
+/// /status/strip takes the browser's choice from `items` and never refuses a
+/// query: no parameter or an unrelated one gives the defaults, an empty one
+/// only the gear, unknown keys are skipped and a repeated parameter counts once.
+#[tokio::test]
+async fn the_status_strip_shows_the_items_the_browser_asks_for() {
+    let (app, pw) = test_app();
+    let cookie = login(&app, &pw).await;
+    let defaults = vec![
+        "Engine <b>",
+        "Feed <b>",
+        "Heartbeat <b>",
+        "data-label=\"Ping\"",
+        "Live orders <b",
+        "Markets <b",
+        "Balance <b",
+    ];
+    for (uri, expected) in [
+        ("/status/strip", defaults.clone()),
+        ("/status/strip?other=1", defaults.clone()),
+        ("/status/strip?items=", vec![]),
+        ("/status/strip?items=nope%2CENGINE", vec![]),
+        ("/status/strip?items=expired,engine,nope,engine", vec!["Engine <b>", "Expired <b"]),
+        ("/status/strip?items=paused&items=feed", vec!["Paused <b"]),
+        ("/status/strip?items=%2Clive%2C%20feed", vec!["Feed <b>", "Live orders <b"]),
+    ] {
+        let (status, body, _) = get_authed(&app, &cookie, uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        assert_eq!(strip_items(&body), expected, "{uri}: {body}");
+        let gear = r##"<a class="strip-gear" href="/setup#top-bar" aria-label="Customise the top bar""##;
+        assert!(body.contains(gear), "{uri}: {body}");
+    }
+}
+
+/// Every page carries the strip's defaults for app.js and the list the
+/// "+N more" button opens; Settings has the Top bar panel right after
+/// Display, a box per item ticked as the defaults say.
+#[tokio::test]
+async fn settings_has_a_top_bar_panel_with_a_box_per_item() {
+    let (app, pw) = test_app();
+    let (cookie, _) = authed_on_settings(&app, &pw).await;
+    let (_, page, _) = get_authed(&app, &cookie, "/setup").await;
+    assert!(page.contains(r#"data-strip-defaults="engine feed heartbeat ping live markets balance""#), "{page}");
+    assert!(page.contains(r#"hx-trigger="load, pf:state from:body, pf:strip, every 10s""#), "{page}");
+    let pop = r#"<div class="strip-pop" id="pf-strip-more" role="group" aria-label="More top bar items" hidden></div>"#;
+    assert!(page.contains(pop), "{page}");
+    let panel = page.split(r#"<section class="panel" id="top-bar">"#).nth(1).expect("Top bar panel");
+    let panel = panel.split("</section>").next().unwrap();
+    assert!(panel.contains("<h2>Top bar</h2><span class=\"meta\">saved in this browser</span>"), "{panel}");
+    for legend in ["Health", "Orders &#38; markets", "Money"] {
+        assert!(panel.contains(&format!("<legend>{legend}</legend>")), "{legend}: {panel}");
+    }
+    for (key, on) in [
+        ("engine", true),
+        ("feed", true),
+        ("heartbeat", true),
+        ("ping", true),
+        ("live", true),
+        ("markets", true),
+        ("paused", false),
+        ("expired", false),
+        ("balance", true),
+        ("resting", false),
+        ("today", false),
+        ("yesterday", false),
+        ("positions", false),
+    ] {
+        let tick = if on { " checked" } else { "" };
+        let input = format!(r#"<input type="checkbox" data-strip-key="{key}"{tick} />"#);
+        assert!(panel.contains(&input), "{key}: {panel}");
+    }
+    assert!(panel.contains(r#"data-action="strip-reset">Reset to default</button>"#), "{panel}");
+    let display = page.find("<h2>Display</h2>").unwrap();
+    assert!(display < page.find("<h2>Top bar</h2>").unwrap(), "Top bar comes right after Display");
+}

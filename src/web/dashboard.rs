@@ -944,6 +944,16 @@ async fn positions_value(owner: String) -> eyre::Result<Decimal> {
     tokio::time::timeout(ACCOUNT_TIMEOUT, portfolio::value(&owner)).await.map_err(|_| eyre::eyre!("timeout"))?
 }
 
+/// The Overview's positions value from its cache without waiting (the status
+/// strip never waits for the network): see [`Capped`].
+pub(super) fn positions_value_read(state: &WebState) -> Capped<Decimal> {
+    let Some(user) = state.wallet_address() else {
+        return Capped::Unavailable;
+    };
+    let owner = user.clone();
+    state.caches.value.get_swr_capped(&user, move || positions_value(owner))
+}
+
 /// Today's rewards total, reading today's entries with `fetch_today`: `None`
 /// when the engine isn't running. They come from a slow call: this gives the
 /// cached total and refreshes it in the background, so nothing waits for it.
