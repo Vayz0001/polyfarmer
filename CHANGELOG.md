@@ -9,6 +9,13 @@ anything may change between releases.
 
 ### Added
 
+- **Choose what the top bar shows.** Settings > Top bar has a box for each item, grouped as Health (engine, feed,
+  heartbeat, ping), Orders & markets (live orders, markets, paused legs, expired legs) and Money (balance, in orders,
+  rewards today, yesterday's payout, positions value). The default bar is the same items as before, now with a
+  separator between groups. Each change applies at once and is saved in this browser, and Reset to default undoes
+  them. A gear at the end of the bar opens these settings. Hidden money items are not read from Polymarket or the
+  chain. Items that don't fit move behind a "+N more" button, which opens a list of them.
+
 - **Collapsible sidebar.** A "Collapse sidebar" row above Toggle theme folds the sidebar to its icons; » opens it
   again. Folded, hovering or tabbing to an icon shows its name. The choice is kept across pages and reloads, with no
   flash on load, and folding the sidebar in one tab no longer undoes a panel folded in another tab.

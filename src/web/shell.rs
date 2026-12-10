@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use askama::Template;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::response::Html;
 use rust_decimal::Decimal;
 use tower_sessions::Session;
@@ -16,7 +16,8 @@ use crate::cache::{Capped, TtlCache};
 use crate::types::{EnginePhase, OrderStatus};
 
 use super::auth::csrf_token;
-use super::dashboard::usd_exact;
+use super::dashboard::{money, positions_value_read, resting_bids, rewards_today_read, usd, usd_exact};
+use super::rewards::{fetch_today_entries, yesterday_payout_swr};
 use super::state::WebState;
 
 /// Data `base.html` reads from every page template (`shell.*`).
@@ -64,6 +65,8 @@ pub struct EngineStatus {
     pub live_orders: usize,
     pub markets: usize,
     pub paused_legs: usize,
+    /// Legs whose expiry has passed.
+    pub expired_legs: usize,
 }
 
 /// A WS message within this long counts as "live" (the engine PINGs every 10s).
@@ -138,6 +141,8 @@ pub async fn engine_status(state: &WebState) -> EngineStatus {
         cids.len()
     };
     let paused_legs = s.configs.iter().filter(|c| c.paused).count();
+    let now = chrono::Utc::now();
+    let expired_legs = s.configs.iter().filter(|c| c.expires_at <= now).count();
     EngineStatus {
         running,
         phase_label,
@@ -151,6 +156,7 @@ pub async fn engine_status(state: &WebState) -> EngineStatus {
         live_orders,
         markets,
         paused_legs,
+        expired_legs,
     }
 }
 
@@ -194,21 +200,293 @@ where
     cache.get_swr_capped("balance", fetch)
 }
 
+/// One thing the status strip can show. Each browser picks its own set
+/// (Settings → Top bar); the strip always shows them in [`StripItem::ALL`]
+/// order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StripItem {
+    Engine,
+    Feed,
+    Heartbeat,
+    Ping,
+    Live,
+    Markets,
+    Paused,
+    Expired,
+    Balance,
+    Resting,
+    Today,
+    Yesterday,
+    Positions,
+}
+
+impl StripItem {
+    /// Every item, in the strip's order.
+    pub const ALL: [Self; 13] = [
+        Self::Engine,
+        Self::Feed,
+        Self::Heartbeat,
+        Self::Ping,
+        Self::Live,
+        Self::Markets,
+        Self::Paused,
+        Self::Expired,
+        Self::Balance,
+        Self::Resting,
+        Self::Today,
+        Self::Yesterday,
+        Self::Positions,
+    ];
+
+    /// The item's name in the `items` query parameter and in the browser's
+    /// saved choice (`pf-strip`): never change one, or saved choices lose it.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Engine => "engine",
+            Self::Feed => "feed",
+            Self::Heartbeat => "heartbeat",
+            Self::Ping => "ping",
+            Self::Live => "live",
+            Self::Markets => "markets",
+            Self::Paused => "paused",
+            Self::Expired => "expired",
+            Self::Balance => "balance",
+            Self::Resting => "resting",
+            Self::Today => "today",
+            Self::Yesterday => "yesterday",
+            Self::Positions => "positions",
+        }
+    }
+
+    fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|item| item.key() == key)
+    }
+
+    /// Shown until the browser says otherwise: the strip as it was before it
+    /// could be customised.
+    pub fn on_by_default(self) -> bool {
+        matches!(
+            self,
+            Self::Engine | Self::Feed | Self::Heartbeat | Self::Ping | Self::Live | Self::Markets | Self::Balance
+        )
+    }
+
+    /// Its name in Settings → Top bar.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Engine => "Engine",
+            Self::Feed => "Feed",
+            Self::Heartbeat => "Heartbeat",
+            Self::Ping => "Ping",
+            Self::Live => "Live orders",
+            Self::Markets => "Markets",
+            Self::Paused => "Paused legs",
+            Self::Expired => "Expired legs",
+            Self::Balance => "Balance",
+            Self::Resting => "In orders",
+            Self::Today => "Rewards today",
+            Self::Yesterday => "Yesterday",
+            Self::Positions => "Positions",
+        }
+    }
+
+    /// What it shows, in a few words, for Settings → Top bar.
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::Engine => "Running, Starting, Paused · heartbeat",
+            Self::Feed => "market data connection",
+            Self::Heartbeat => "auth heartbeat to Polymarket",
+            Self::Ping => "how fast Polymarket answers",
+            Self::Live => "orders resting on the book",
+            Self::Markets => "markets you farm",
+            Self::Paused => "own item instead of \"· 3 legs paused\"",
+            Self::Expired => "legs past their expiry",
+            Self::Balance => "spendable pUSD",
+            Self::Resting => "capital resting in your bids",
+            Self::Today => "accruing, paid after midnight UTC",
+            Self::Yesterday => "yesterday's payout",
+            Self::Positions => "value of inventory from fills",
+        }
+    }
+
+    fn bit(self) -> u16 {
+        1 << self as u16
+    }
+}
+
+/// The strip's groups, with a separator between each two that show anything.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StripGroup {
+    Health,
+    Orders,
+    Money,
+}
+
+impl StripGroup {
+    pub const ALL: [Self; 3] = [Self::Health, Self::Orders, Self::Money];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Health => "Health",
+            Self::Orders => "Orders & markets",
+            Self::Money => "Money",
+        }
+    }
+
+    /// Its items, in the strip's order.
+    pub fn items(self) -> &'static [StripItem] {
+        match self {
+            Self::Health => &StripItem::ALL[..4],
+            Self::Orders => &StripItem::ALL[4..8],
+            Self::Money => &StripItem::ALL[8..],
+        }
+    }
+}
+
+/// The items one strip shows. Order isn't kept: the strip has one fixed order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StripItems(u16);
+
+impl StripItems {
+    pub fn defaults() -> Self {
+        Self::from_iter(StripItem::ALL.into_iter().filter(|item| item.on_by_default()))
+    }
+
+    /// The `items` query parameter, comma-separated keys: unknown keys are
+    /// ignored and repeats count once. No parameter means the defaults; an
+    /// empty one means no items at all.
+    pub fn from_param(param: Option<&str>) -> Self {
+        match param {
+            None => Self::defaults(),
+            Some(keys) => Self::from_iter(keys.split(',').filter_map(|key| StripItem::from_key(key.trim()))),
+        }
+    }
+
+    pub fn shows(self, item: StripItem) -> bool {
+        self.0 & item.bit() != 0
+    }
+
+    /// The groups with an item to show, each with its shown items.
+    fn groups(self) -> Vec<Vec<StripItem>> {
+        StripGroup::ALL
+            .into_iter()
+            .map(|group| group.items().iter().copied().filter(|item| self.shows(*item)).collect::<Vec<_>>())
+            .filter(|items| !items.is_empty())
+            .collect()
+    }
+}
+
+impl FromIterator<StripItem> for StripItems {
+    fn from_iter<I: IntoIterator<Item = StripItem>>(items: I) -> Self {
+        Self(items.into_iter().fold(0, |bits, item| bits | item.bit()))
+    }
+}
+
+/// The keys of the items shown by default, space-separated: what a browser
+/// with no saved choice shows (`data-strip-defaults` in `base.html`).
+pub fn strip_default_keys() -> String {
+    StripItem::ALL.into_iter().filter(|item| item.on_by_default()).map(StripItem::key).collect::<Vec<_>>().join(" ")
+}
+
+/// Every item's key, space-separated, in the strip's order: the only keys
+/// app.js ever sends (`data-strip-keys` in `base.html`).
+pub fn strip_keys() -> String {
+    StripItem::ALL.map(StripItem::key).join(" ")
+}
+
+/// The strip's money reads that go to the chain or to Polymarket (through
+/// their caches). Each is asked only for a shown item, so a hidden one costs
+/// no request.
+trait StripReads {
+    async fn balance(&self) -> Capped<Decimal>;
+    async fn rewards_today(&self) -> Capped<Decimal>;
+    async fn yesterday(&self) -> Capped<Decimal>;
+    async fn positions(&self) -> Capped<Decimal>;
+}
+
+/// The reads the Overview's KPI tiles make, from the same caches.
+struct CachedReads<'a>(&'a WebState);
+
+impl StripReads for CachedReads<'_> {
+    async fn balance(&self) -> Capped<Decimal> {
+        balance_read(self.0).await
+    }
+
+    async fn rewards_today(&self) -> Capped<Decimal> {
+        let executor = self.0.engine_handle.get().await.map(|(e, _)| e);
+        rewards_today_read(self.0, executor.map(|e| move || fetch_today_entries(e)))
+    }
+
+    async fn yesterday(&self) -> Capped<Decimal> {
+        yesterday_payout_swr(self.0)
+    }
+
+    async fn positions(&self) -> Capped<Decimal> {
+        positions_value_read(self.0)
+    }
+}
+
 #[derive(Template)]
 #[template(path = "_status_strip.html")]
 struct StatusStripTemplate {
     st: EngineStatus,
+    /// The shown items, by group; groups with nothing to show left out.
+    groups: Vec<Vec<StripItem>>,
+    /// Paused legs have their own item: Markets doesn't repeat them.
+    paused_shown: bool,
     balance: Option<String>,
-    /// The balance shows "—" while a new one is on its way: look again soon
-    /// rather than at the next 10 s poll.
+    resting: Option<String>,
+    rewards_today: Option<String>,
+    yesterday: Option<String>,
+    positions: Option<String>,
+    /// A shown money item is "—" while its new value is on its way: look
+    /// again soon rather than at the next 10 s poll.
     repoll: bool,
 }
 
-/// GET /status/strip — the shell's live status bar (refreshed on state events).
-pub async fn status_strip(State(state): State<WebState>) -> Html<String> {
-    let st = engine_status(&state).await;
-    let balance = balance_read(&state).await;
-    render(&StatusStripTemplate { st, repoll: balance.is_pending(), balance: balance.value().map(usd_exact) })
+/// GET /status/strip with no `items` parameter: the default items.
+#[cfg(test)]
+pub async fn status_strip(state: State<WebState>) -> Html<String> {
+    status_strip_chosen(state, Query(Vec::new())).await
+}
+
+/// GET /status/strip?items=engine,feed,… — the shell's live status bar
+/// (refreshed on state events), with the items this browser chose. Read as
+/// pairs so no query (a repeated or unknown parameter) is refused: the strip
+/// is on every page.
+pub async fn status_strip_chosen(
+    State(state): State<WebState>,
+    Query(query): Query<Vec<(String, String)>>,
+) -> Html<String> {
+    let param = query.iter().find(|(name, _)| name == "items").map(|(_, keys)| keys.as_str());
+    render(&strip(&state, StripItems::from_param(param), &CachedReads(&state)).await)
+}
+
+/// The strip showing `items`, with money values from `reads`.
+async fn strip(state: &WebState, items: StripItems, reads: &impl StripReads) -> StatusStripTemplate {
+    let st = engine_status(state).await;
+    let shows = |item| items.shows(item);
+    let balance = if shows(StripItem::Balance) { Some(reads.balance().await) } else { None };
+    let rewards_today = if shows(StripItem::Today) { Some(reads.rewards_today().await) } else { None };
+    let yesterday = if shows(StripItem::Yesterday) { Some(reads.yesterday().await) } else { None };
+    let positions = if shows(StripItem::Positions) { Some(reads.positions().await) } else { None };
+    let resting =
+        if shows(StripItem::Resting) { Some(usd(resting_bids(&*state.engine.read().await).usd)) } else { None };
+    let repoll = [&balance, &rewards_today, &yesterday, &positions]
+        .into_iter()
+        .any(|read| read.as_ref().is_some_and(Capped::is_pending));
+    let shown = |read: Option<Capped<Decimal>>, format: fn(Decimal) -> String| read.and_then(Capped::value).map(format);
+    StatusStripTemplate {
+        st,
+        groups: items.groups(),
+        paused_shown: shows(StripItem::Paused),
+        balance: shown(balance, usd_exact),
+        resting,
+        rewards_today: shown(rewards_today, money),
+        yesterday: shown(yesterday, money),
+        positions: shown(positions, usd),
+        repoll,
+    }
 }
 
 #[cfg(test)]
@@ -524,5 +802,244 @@ mod tests {
         assert!(strip.contains("Markets <b class=\"num\">1</b>"), "{strip}");
         assert!(strip.contains("Balance <b class=\"num\">—</b>"), "{strip}");
         assert!(strip.contains("hx-get=\"/status/strip\" hx-trigger=\"load delay:2s\""), "{strip}");
+    }
+
+    // ── Customisable strip (Settings → Top bar) ─────────────────────────────
+
+    /// Money reads that record what they were asked for and answer at once:
+    /// `pending` says "on its way", everything else is $12.50.
+    #[derive(Default)]
+    struct Recorded {
+        asked: std::sync::Mutex<Vec<StripItem>>,
+        pending: Option<StripItem>,
+    }
+
+    impl Recorded {
+        fn answer(&self, item: StripItem) -> Capped<Decimal> {
+            self.asked.lock().unwrap().push(item);
+            if self.pending == Some(item) {
+                Capped::Pending
+            } else {
+                Capped::Value(rust_decimal_macros::dec!(12.5))
+            }
+        }
+
+        fn asked(&self) -> Vec<StripItem> {
+            self.asked.lock().unwrap().clone()
+        }
+    }
+
+    impl StripReads for Recorded {
+        async fn balance(&self) -> Capped<Decimal> {
+            self.answer(StripItem::Balance)
+        }
+        async fn rewards_today(&self) -> Capped<Decimal> {
+            self.answer(StripItem::Today)
+        }
+        async fn yesterday(&self) -> Capped<Decimal> {
+            self.answer(StripItem::Yesterday)
+        }
+        async fn positions(&self) -> Capped<Decimal> {
+            self.answer(StripItem::Positions)
+        }
+    }
+
+    /// The strip for the `items` query parameter, squashed, money from `reads`.
+    async fn strip_of(state: &WebState, param: Option<&str>, reads: &Recorded) -> String {
+        squash(&strip(state, StripItems::from_param(param), reads).await.render().unwrap())
+    }
+
+    const ITEM: &str = "class=\"strip-item\"";
+    const SEP: &str = "<span class=\"strip-sep\"></span>";
+    const GEAR: &str = "<a class=\"strip-gear\" href=\"/setup#top-bar\" aria-label=\"Customise the top bar\" \
+                        title=\"Customise the top bar\"><svg class=\"i sm\"><use href=\"#i-settings\"/></svg></a>";
+
+    /// With no choice saved the strip shows what it always showed, a
+    /// separator between each group, and the gear to customise it.
+    #[tokio::test]
+    async fn the_default_strip_shows_the_items_it_always_showed() {
+        let (_env, state) = state_with(legs("0xabc", 2, false));
+        let defaults = "engine,feed,heartbeat,ping,live,markets,balance";
+        assert_eq!(StripItems::from_param(None), StripItems::from_param(Some(defaults)));
+        assert_eq!(strip_default_keys(), defaults.replace(',', " "));
+        let Html(strip) = status_strip(State(state.clone())).await;
+        let expected = [
+            "<div class=\"strip-items\" data-overview-summary=\"Engine no wallet\">",
+            "<span class=\"strip-item\" title=\"Trading engine\"><span class=\"dot idle\"></span>Engine <b>No wallet</b></span>",
+            "<span class=\"strip-item\" title=\"Engine's market data WebSocket\"><span class=\"dot idle\"></span>Feed <b>—</b></span>",
+            "<span class=\"strip-item\" title=\"Auth heartbeat to Polymarket (every 5s)\"><span class=\"dot idle\"></span>Heartbeat <b>—</b></span>",
+            "<span class=\"strip-item\" data-label=\"Ping\" title=\"Time for Polymarket to answer the bot's heartbeat (how fast orders and cancels reach it)\"><span class=\"dot idle\"></span><b class=\"num\">—</b></span>",
+            SEP,
+            "<span class=\"strip-item\">Live orders <b class=\"num\">0</b></span>",
+            "<span class=\"strip-item\">Markets <b class=\"num\">1</b></span>",
+            SEP,
+            "<span class=\"strip-item\" title=\"Spendable pUSD in your Polymarket wallet\">Balance <b class=\"num\">—</b></span>",
+            GEAR,
+            "</div>",
+        ]
+        .join(" ");
+        assert_eq!(squash(&strip), expected);
+    }
+
+    /// Each item can be the only one: no separator, just it and the gear.
+    #[tokio::test]
+    async fn each_item_shows_on_its_own() {
+        let (_env, state) = state_with(legs("0xabc", 2, false));
+        for (item, text) in [
+            (StripItem::Engine, "Engine <b>No wallet</b>"),
+            (StripItem::Feed, "Feed <b>—</b>"),
+            (StripItem::Heartbeat, "Heartbeat <b>—</b>"),
+            (StripItem::Ping, "data-label=\"Ping\""),
+            (StripItem::Live, "Live orders <b class=\"num\">0</b>"),
+            (StripItem::Markets, "Markets <b class=\"num\">1</b>"),
+            (StripItem::Paused, "Paused <b class=\"num\">0</b>"),
+            (StripItem::Expired, "Expired <b class=\"num\">0</b>"),
+            (StripItem::Balance, "Balance <b class=\"num\">$12.50</b>"),
+            (StripItem::Resting, "In orders <b class=\"num\">$0.00</b>"),
+            (StripItem::Today, "Rewards today <b class=\"num\">$12.50</b>"),
+            (StripItem::Yesterday, "Yesterday <b class=\"num\">$12.50</b>"),
+            (StripItem::Positions, "Positions <b class=\"num\">$12.50</b>"),
+        ] {
+            let strip = strip_of(&state, Some(item.key()), &Recorded::default()).await;
+            assert_eq!(strip.matches(ITEM).count(), 1, "{item:?}: {strip}");
+            assert!(strip.contains(text), "{item:?}: {strip}");
+            assert!(!strip.contains(SEP), "{item:?}: {strip}");
+            assert!(strip.contains(GEAR), "{item:?}: {strip}");
+        }
+    }
+
+    /// The parameter is read leniently and the order is always the strip's:
+    /// empty shows nothing but the gear, unknown keys are skipped, repeats
+    /// count once, and the groups keep their separators.
+    #[tokio::test]
+    async fn the_items_parameter_is_parsed_into_the_strips_order() {
+        let (_env, state) = state_with(legs("0xabc", 2, false));
+        let strip = strip_of(&state, Some(""), &Recorded::default()).await;
+        assert_eq!(strip.matches(ITEM).count(), 0, "{strip}");
+        assert!(strip.contains(GEAR) && !strip.contains(SEP), "{strip}");
+        assert_eq!(StripItems::from_param(Some("nope,ENGINE,,")), StripItems::from_param(Some("")));
+        assert_eq!(StripItems::from_param(Some("feed,feed, feed ")), StripItems::from_param(Some("feed")));
+
+        let strip = strip_of(&state, Some("balance,bogus,engine,live,balance"), &Recorded::default()).await;
+        assert_eq!(strip.matches(ITEM).count(), 3, "{strip}");
+        let engine = strip.find("Engine <b>").unwrap();
+        let live = strip.find("Live orders").unwrap();
+        let balance = strip.find("Balance <b").unwrap();
+        assert!(engine < live && live < balance, "{strip}");
+        assert_eq!(strip.matches(SEP).count(), 2, "{strip}");
+
+        let strip = strip_of(&state, Some("today,engine"), &Recorded::default()).await;
+        assert_eq!(strip.matches(SEP).count(), 1, "an empty group in between adds no separator: {strip}");
+    }
+
+    /// A hidden money item is never read, so it costs no request to the
+    /// chain or Polymarket.
+    #[tokio::test]
+    async fn hidden_money_items_are_not_read() {
+        use StripItem::{Balance, Positions, Today, Yesterday};
+        let (_env, state) = state_with(legs("0xabc", 2, false));
+        for (param, asked) in [
+            (None, vec![Balance]),
+            (Some(""), vec![]),
+            (Some("engine,feed,resting,live"), vec![]),
+            (Some("today"), vec![Today]),
+            (Some("positions,yesterday"), vec![Yesterday, Positions]),
+            (Some("positions,today,yesterday,balance"), vec![Balance, Today, Yesterday, Positions]),
+        ] {
+            let reads = Recorded::default();
+            strip_of(&state, param, &reads).await;
+            assert_eq!(reads.asked(), asked, "{param:?}");
+        }
+    }
+
+    /// Paused legs show in Markets' "· N legs paused" until they have their
+    /// own item.
+    #[tokio::test]
+    async fn paused_legs_move_from_markets_to_their_own_item() {
+        let mut configs = legs("0xabc", 2, false);
+        configs[0].paused = true;
+        let (_env, state) = state_with(configs);
+        let strip = strip_of(&state, Some("markets"), &Recorded::default()).await;
+        assert!(
+            strip.contains("Markets <b class=\"num\">1</b> <span class=\"faint\">· 1 leg paused</span>"),
+            "{strip}"
+        );
+        let strip = strip_of(&state, Some("markets,paused"), &Recorded::default()).await;
+        assert!(strip.contains("Markets <b class=\"num\">1</b></span>"), "{strip}");
+        assert!(strip.contains("Paused <b class=\"num\">1</b>") && !strip.contains("leg paused"), "{strip}");
+    }
+
+    /// Expired counts legs whose expiry has passed, not markets.
+    #[tokio::test]
+    async fn expired_counts_the_legs_past_their_expiry() {
+        let mut configs = legs("0xabc", 3, false);
+        configs.extend(legs("0xdef", 1, false));
+        let past = chrono::Utc::now() - chrono::Duration::minutes(1);
+        for c in configs.iter_mut().take(3) {
+            c.expires_at = past;
+        }
+        configs[1].condition_id = "0xdef".into();
+        let (_env, state) = state_with(configs);
+        let strip = strip_of(&state, Some("expired"), &Recorded::default()).await;
+        assert!(strip.contains("Expired <b class=\"num\">3</b>"), "{strip}");
+    }
+
+    /// The strip looks again soon only for a shown item still on its way.
+    #[tokio::test]
+    async fn the_strip_looks_again_soon_only_for_a_shown_item_on_its_way() {
+        const REPOLL: &str = "hx-get=\"/status/strip\" hx-trigger=\"load delay:2s\"";
+        let (_env, state) = state_with(legs("0xabc", 2, false));
+        for item in [StripItem::Balance, StripItem::Today, StripItem::Yesterday, StripItem::Positions] {
+            let reads = Recorded { pending: Some(item), ..Recorded::default() };
+            let strip = strip_of(&state, Some(item.key()), &reads).await;
+            assert!(strip.contains(REPOLL), "{item:?} shown and waiting: {strip}");
+            let others = StripItem::ALL.into_iter().filter(|i| *i != item).map(StripItem::key).collect::<Vec<_>>();
+            let reads = Recorded { pending: Some(item), ..Recorded::default() };
+            let strip = strip_of(&state, Some(&others.join(",")), &reads).await;
+            assert!(!strip.contains(REPOLL), "{item:?} hidden: {strip}");
+        }
+    }
+
+    /// The strip's money items read the Overview tiles' caches and show what
+    /// the tiles show.
+    #[tokio::test]
+    async fn money_items_show_what_the_overview_tiles_show() {
+        use rust_decimal_macros::dec;
+
+        let (_env, state) = state_with(legs("0xabc", 2, false));
+        let wallet = "0x0000000000000000000000000000000000000000";
+        state.set_wallet_address(Some(wallet.into()));
+        state.caches.balance.put("balance", dec!(4589.09));
+        state.caches.value.put(wallet, dec!(310.456));
+        state.caches.reward_payouts.put(wallet, vec![]);
+        let zero = format!("0x{}", "0".repeat(40));
+        let earning = serde_json::from_value(serde_json::json!({
+            "condition_id": format!("0x{}", "1".repeat(64)),
+            "question": "Q", "market_slug": "m", "event_slug": "e", "image": "",
+            "rewards_max_spread": "3", "rewards_min_size": "50", "market_competitiveness": "1",
+            "maker_address": zero, "earning_percentage": "1.5",
+            "earnings": [{ "asset_address": zero, "earnings": dec!(12.475), "asset_rate": "1" }],
+        }))
+        .unwrap();
+        state.caches.reward_markets.put(&super::super::rewards::today_key(), Arc::new(vec![earning]));
+        let Html(strip) = status_strip_chosen(
+            State(state.clone()),
+            Query(vec![("items".into(), "balance,resting,today,yesterday,positions".into())]),
+        )
+        .await;
+        let strip = squash(&strip);
+        let Html(kpis) = super::super::dashboard::overview_kpis(State(state.clone())).await;
+        let kpis = squash(&kpis);
+        for (label, tile, value) in [
+            ("Balance", "Available balance</div> <div class=\"v\">", "$4,589.09"),
+            ("In orders", "Resting in orders</div> <div class=\"v\">", "$0.00"),
+            ("Rewards today", "Rewards today</div> <div class=\"v pos\">", "$12.48"),
+            ("Positions", "Positions value</div> <div class=\"v\">", "$310.46"),
+        ] {
+            assert!(kpis.contains(&format!("{tile}{value}</div>")), "{label}: {kpis}");
+            assert!(strip.contains(&format!("{label} <b class=\"num\">{value}</b>")), "{label}: {strip}");
+        }
+        assert!(strip.contains("Yesterday <b class=\"num\">$0.00</b>"), "{strip}");
+        assert!(!strip.contains("data-pf-repoll"), "every value is cached: {strip}");
     }
 }

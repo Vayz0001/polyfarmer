@@ -80,5 +80,21 @@
       </div>
     </div>
   </section>
+
+  {#- The boxes start at the defaults, hidden (data-strip-pending) until app.js ticks this browser's choice; it saves each change. #}
+  <section class="panel" id="top-bar">
+    <div class="panel-head"><h2>Top bar</h2><span class="meta">saved in this browser</span></div>
+    <div class="panel-body stack" data-strip-pending>
+      {% for group in crate::web::shell::StripGroup::ALL %}
+      <fieldset class="strip-prefs">
+        <legend>{{ group.title() }}</legend>
+        {% for item in group.items() %}
+        <label class="strip-pref"><input type="checkbox" data-strip-key="{{ item.key() }}"{% if item.on_by_default() %} checked{% endif %} /><span>{{ item.label() }}</span><span class="hint">{{ item.hint() }}</span></label>
+        {% endfor %}
+      </fieldset>
+      {% endfor %}
+      <div><button type="button" class="btn sm" data-action="strip-reset">Reset to default</button></div>
+    </div>
+  </section>
 </div>
 {% endblock %}

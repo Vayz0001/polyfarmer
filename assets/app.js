@@ -468,6 +468,198 @@
     if (items) summary.textContent = items.dataset.overviewSummary;
   });
 
+  // ── top bar items (Settings → Top bar) ──────────────────────────────────
+  // "pf-strip" holds only what this browser changed from the defaults,
+  // {"on":[keys],"off":[keys]}, so an item added later shows as its default
+  // says. The server owns the item list and the defaults (#status-strip
+  // data-strip-keys, data-strip-defaults).
+  function stripChanges() {
+    var saved = null;
+    try { saved = JSON.parse(pref("pf-strip", "{}")); } catch (e) {}
+    function keys(v) { return Array.isArray(v) ? v.filter(function (k) { return typeof k === "string"; }) : []; }
+    return { on: keys(saved && saved.on), off: keys(saved && saved.off) };
+  }
+  // "stripKeys" (every item, in order) or "stripDefaults"; null without the strip.
+  function stripList(name) {
+    var strip = $("#status-strip"), keys = strip && strip.dataset[name];
+    return keys == null ? null : keys.split(" ").filter(Boolean);
+  }
+  // The keys this browser shows, in the strip's order. Built from the known
+  // keys, so whatever pf-strip holds adds no unknown or repeated key. null on
+  // a page without the strip.
+  function stripShown() {
+    var keys = stripList("stripKeys"), defaults = stripList("stripDefaults"); if (!keys || !defaults) return null;
+    var ch = stripChanges();
+    return keys.filter(function (k) { return defaults.indexOf(k) >= 0 ? ch.off.indexOf(k) < 0 : ch.on.indexOf(k) >= 0; });
+  }
+  function refreshStrip() {
+    var strip = $("#status-strip");
+    if (strip && window.htmx) htmx.trigger(strip, "pf:strip");
+  }
+  function syncStripBoxes() {
+    var shown = stripShown() || [];
+    $$("[data-strip-key]").forEach(function (b) { b.checked = shown.indexOf(b.dataset.stripKey) >= 0; });
+    $$("[data-strip-pending]").forEach(function (el) { el.removeAttribute("data-strip-pending"); });
+  }
+  function saveStrip(ch) {
+    try {
+      if (ch.on.length || ch.off.length) localStorage.setItem("pf-strip", JSON.stringify(ch));
+      else localStorage.removeItem("pf-strip");
+    } catch (e) {}
+    syncStripBoxes();
+    refreshStrip();
+  }
+  // Saves the changes from the defaults for the known keys only.
+  function setStripItem(key, show) {
+    var defaults = stripList("stripDefaults") || [], shown = stripShown() || [], ch = { on: [], off: [] };
+    (stripList("stripKeys") || []).forEach(function (k) {
+      var on = k === key ? show : shown.indexOf(k) >= 0, isDefault = defaults.indexOf(k) >= 0;
+      if (on && !isDefault) ch.on.push(k);
+      if (!on && isDefault) ch.off.push(k);
+    });
+    saveStrip(ch);
+  }
+  document.addEventListener("change", function (e) {
+    if (e.target.matches("[data-strip-key]")) setStripItem(e.target.dataset.stripKey, e.target.checked);
+  });
+  // Another tab changed the choice (or cleared storage): follow it.
+  window.addEventListener("storage", function (e) {
+    if (e.key !== "pf-strip" && e.key !== null) return;
+    syncStripBoxes();
+    refreshStrip();
+  });
+  // Every strip request (its poll, a refresh, the quick re-look, the catch-up
+  // after the tab was hidden) names the items to show. Registered before htmx
+  // loads the strip, so the first request carries them too.
+  document.addEventListener("htmx:configRequest", function (e) {
+    if (e.detail.path.split("?")[0] !== "/status/strip") return;
+    var shown = stripShown();
+    if (shown) e.detail.parameters.items = shown.join(",");
+  });
+
+  // ── top bar overflow ────────────────────────────────────────────────────
+  // Items that don't fit move, from the end, behind a "+N more" button before
+  // the gear; it lists them in #pf-strip-more. Refitted right after every swap
+  // (before the browser paints, so nothing flickers) and whenever the window
+  // or the bar resizes. An open list stays open across the poll, with new values.
+  var stripMoreOpen = false, stripFocus = null;
+  // Whether the row's content (up to the gear) reaches past the room it has
+  // on screen. The app keeps a minimum width, so on a phone the row runs past
+  // the window's right edge: the room is the row's width or what of it the
+  // window shows, whichever is less, measured as if unscrolled.
+  function overflowing(row) {
+    var box = row.getBoundingClientRect(), gear = $(".strip-gear", row);
+    var room = Math.min(row.clientWidth, document.documentElement.clientWidth - (box.left + window.scrollX));
+    var reach = gear ? gear.getBoundingClientRect().right - box.left : row.scrollWidth;
+    return reach > room + 0.5;
+  }
+  // A separator shows only between shown items of different groups.
+  function tidySeps(row) {
+    var seen = false, sep = null;
+    Array.prototype.forEach.call(row.children, function (el) {
+      if (el.classList.contains("strip-sep")) { el.hidden = true; if (seen) sep = el; }
+      else if (el.classList.contains("strip-item") && !el.hidden) { if (sep) { sep.hidden = false; sep = null; } seen = true; }
+    });
+  }
+  // Under the button, kept inside the window; placed within the bar, which
+  // contains it (the bar's backdrop-filter would also capture position: fixed).
+  function placeStripMore(more, pop) {
+    var r = more.getBoundingClientRect(), bar = (pop.offsetParent || document.body).getBoundingClientRect();
+    var left = Math.max(8, Math.min(r.left, document.documentElement.clientWidth - pop.offsetWidth - 8));
+    pop.style.top = Math.round(r.bottom + 6 - bar.top) + "px";
+    pop.style.left = Math.round(left - bar.left) + "px";
+  }
+  function closeStripMore(returnFocus) {
+    var pop = $("#pf-strip-more"), more = $("#status-strip .strip-more");
+    stripMoreOpen = false;
+    if (pop) pop.hidden = true;
+    if (more) { more.setAttribute("aria-expanded", "false"); if (returnFocus) more.focus(); }
+  }
+  function openStripMore() {
+    var pop = $("#pf-strip-more"), more = $("#status-strip .strip-more"); if (!pop || !more) return;
+    stripMoreOpen = true;
+    pop.hidden = false;
+    more.setAttribute("aria-expanded", "true");
+    placeStripMore(more, pop);
+  }
+  // The row's "+N more" button, made hidden the first time; a refit reuses it.
+  function stripMoreButton(row) {
+    var more = $(".strip-more", row);
+    if (more) return more;
+    more = document.createElement("button");
+    more.type = "button";
+    more.className = "strip-more";
+    more.dataset.action = "strip-more";
+    more.setAttribute("aria-controls", "pf-strip-more");
+    more.hidden = true;
+    row.insertBefore(more, $(".strip-gear", row));
+    return more;
+  }
+  function fitStrip() {
+    var row = $("#status-strip .strip-items"), pop = $("#pf-strip-more"); if (!row || !pop) return;
+    var items = $$(".strip-item", row), more = stripMoreButton(row), over = [];
+    // Hiding the button to measure drops its focus: given back below.
+    var focused = document.activeElement === more;
+    items.forEach(function (el) { el.hidden = false; });
+    more.hidden = true;
+    tidySeps(row);
+    if (items.length && overflowing(row)) {
+      more.hidden = false;
+      var i = items.length;
+      do {
+        i--;
+        items[i].hidden = true;
+        over.unshift(items[i]);
+        more.innerHTML = "+" + over.length + ' more<svg class="i sm" aria-hidden="true"><use href="#i-chev-down"/></svg>';
+        tidySeps(row);
+      } while (i > 0 && overflowing(row));
+    }
+    if (!over.length) {
+      closeStripMore(false);
+      pop.replaceChildren();
+      // Nothing behind the button any more: focus goes on to the gear.
+      if (focused) $(".strip-gear", row).focus();
+      return;
+    }
+    pop.replaceChildren.apply(pop, over.map(function (el) { var c = el.cloneNode(true); c.hidden = false; return c; }));
+    if (stripMoreOpen) openStripMore(); else more.setAttribute("aria-expanded", "false");
+    if (focused && document.activeElement !== more) more.focus();
+  }
+  document.addEventListener("htmx:beforeSwap", function (e) {
+    if (e.detail.target.id !== "status-strip") return;
+    // An answer for another item set was asked before the choice changed: it
+    // would put the old items back. The change sent its own request.
+    var shown = stripShown(), url = e.detail.xhr && e.detail.xhr.responseURL;
+    if (shown && url && new URL(url).searchParams.get("items") !== shown.join(",")) {
+      e.detail.shouldSwap = false;
+      return;
+    }
+    // A swap replaces the button and the gear: keep the keyboard focus on them.
+    var a = document.activeElement;
+    stripFocus = a && e.detail.target.contains(a) ? [".strip-more", ".strip-gear"].filter(function (s) { return a.matches(s); })[0] : null;
+  });
+  document.addEventListener("htmx:afterSwap", function (e) {
+    if (e.target.id !== "status-strip") return;
+    fitStrip();
+    // The button is gone if everything fits now: the gear takes its focus.
+    var f = stripFocus && ($(stripFocus + ":not([hidden])", e.target) || $(".strip-gear", e.target));
+    stripFocus = null;
+    if (f) f.focus();
+  });
+  document.addEventListener("keydown", function (e) {
+    if (e.key === "Escape" && stripMoreOpen) closeStripMore(true);
+  });
+  document.addEventListener("click", function (e) {
+    if (stripMoreOpen && !e.target.closest("#pf-strip-more, .strip-more")) closeStripMore(false);
+  });
+  function watchStripWidth() {
+    var bar = $(".strip"); if (!bar) return;
+    // The window: on a phone the bar keeps the app's minimum width, so only the window changes.
+    window.addEventListener("resize", fitStrip);
+    // The bar's own width (sidebar fold), never the items': no refit loop.
+    if (window.ResizeObserver) new ResizeObserver(function () { fitStrip(); }).observe(bar);
+  }
+
   // ── row actions win over their panel's refresh ──────────────────────────
   // A row action (Pause, Remove…) answers with its live panel re-rendered, and
   // so does the panel's own background refresh. A refresh that started before
@@ -1460,6 +1652,8 @@
       case "theme": setTheme(theme() === "dark" ? "light" : "dark"); break;
       case "pref-theme": setTheme(el.dataset.value); break;
       case "pref-toasts": setPref("pf-toasts", el.dataset.value); syncPrefSegs(); break;
+      case "strip-reset": saveStrip({ on: [], off: [] }); break;
+      case "strip-more": if (stripMoreOpen) closeStripMore(false); else openStripMore(); break;
       case "drawer-close": drawerClose(); break;
       case "share": shareOpen(el); break;
       case "reveal": {
@@ -1969,6 +2163,7 @@
     setInterval(function () { PF.relTime(); }, 30000);
     document.body.addEventListener("htmx:afterSwap", function (e) { PF.relTime(e.target); PF.localTimes(e.target); applyActivityFilter(); syncExpiry(e.target); chartHover(e.target); syncCopyButtons(e.target); });
     syncCollapseButtons(); chartHover(document); syncCopyButtons(document);
+    syncStripBoxes(); watchStripWidth();
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot); else boot();
 })();

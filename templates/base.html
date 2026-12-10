@@ -41,9 +41,11 @@
 
     <div class="main">
       <div class="strip">
-        <div id="status-strip" hx-get="/status/strip" hx-trigger="load, pf:state from:body, every 10s" hx-swap="innerHTML">
+        {#- app.js adds the browser's chosen items to every request (Settings → Top bar). #}
+        <div id="status-strip" hx-get="/status/strip" hx-trigger="load, pf:state from:body, pf:strip, every 10s" hx-swap="innerHTML" data-strip-keys="{{ crate::web::shell::strip_keys() }}" data-strip-defaults="{{ crate::web::shell::strip_default_keys() }}">
           <div class="strip-items"><span class="skel" style="width:280px"></span></div>
         </div>
+        <div class="strip-pop" id="pf-strip-more" role="group" aria-label="More top bar items" hidden></div>
         {#- Settings is where a wallet key is typed: no one-click Paste there. #}
         {% if shell.active != "settings" %}
         <form class="qbar" id="pf-search" action="/markets/resolve" method="post" role="search">

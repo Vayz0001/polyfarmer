@@ -2,15 +2,42 @@
 {% if st.running %}Farming {{ st.markets }} market{% if st.markets != 1 %}s{% endif %} · {{ st.live_orders }} live order{% if st.live_orders != 1 %}s{% endif %}{% else %}Engine {{ st.phase_label|lower }}{% endif %}
 {%- endmacro %}
 <div class="strip-items" data-overview-summary="{% call summary(st) %}{% endcall %}">
+{%- for group in groups %}
+  {%- if !loop.first %}
+  <span class="strip-sep"></span>
+  {%- endif %}
+  {%- for item in group %}
+  {%- match item %}
+  {%- when StripItem::Engine %}
   <span class="strip-item" title="Trading engine"><span class="dot {{ st.phase_tone }}"></span>Engine <b>{{ st.phase_label }}</b></span>
-  <span class="strip-sep"></span>
+  {%- when StripItem::Feed %}
   <span class="strip-item" title="Engine's market data WebSocket"><span class="dot {{ st.ws_tone }}"></span>Feed <b>{{ st.ws_label }}</b></span>
+  {%- when StripItem::Heartbeat %}
   <span class="strip-item" title="Auth heartbeat to Polymarket (every 5s)"><span class="dot {{ st.hb_tone }}"></span>Heartbeat <b>{{ st.hb_label }}</b></span>
-  <span class="strip-item" title="Time for Polymarket to answer the bot's heartbeat (how fast orders and cancels reach it)"><span class="dot {{ st.ping_tone }}"></span><b class="num">{{ st.ping_label }}</b></span>
-  <span class="strip-sep"></span>
+  {%- when StripItem::Ping %}
+  <span class="strip-item" data-label="Ping" title="Time for Polymarket to answer the bot's heartbeat (how fast orders and cancels reach it)"><span class="dot {{ st.ping_tone }}"></span><b class="num">{{ st.ping_label }}</b></span>
+  {%- when StripItem::Live %}
   <span class="strip-item">Live orders <b class="num">{{ st.live_orders }}</b></span>
-  <span class="strip-item">Markets <b class="num">{{ st.markets }}</b>{% if st.paused_legs > 0 %} <span class="faint">· {{ st.paused_legs }} leg{% if st.paused_legs != 1 %}s{% endif %} paused</span>{% endif %}</span>
+  {%- when StripItem::Markets %}
+  <span class="strip-item">Markets <b class="num">{{ st.markets }}</b>{% if st.paused_legs > 0 && !paused_shown %} <span class="faint">· {{ st.paused_legs }} leg{% if st.paused_legs != 1 %}s{% endif %} paused</span>{% endif %}</span>
+  {%- when StripItem::Paused %}
+  <span class="strip-item" title="Legs paused, by you or by a safety check">Paused <b class="num">{{ st.paused_legs }}</b></span>
+  {%- when StripItem::Expired %}
+  <span class="strip-item" title="Legs past their expiry">Expired <b class="num">{{ st.expired_legs }}</b></span>
+  {%- when StripItem::Balance %}
   <span class="strip-item" title="Spendable pUSD in your Polymarket wallet">Balance <b class="num">{% if let Some(b) = balance %}{{ b }}{% else %}—{% endif %}</b></span>
+  {%- when StripItem::Resting %}
+  <span class="strip-item" title="Capital resting in your live bids">In orders <b class="num">{% if let Some(r) = resting %}{{ r }}{% else %}—{% endif %}</b></span>
+  {%- when StripItem::Today %}
+  <span class="strip-item" title="Rewards accruing today, paid after midnight UTC">Rewards today <b class="num">{% if let Some(r) = rewards_today %}{{ r }}{% else %}—{% endif %}</b></span>
+  {%- when StripItem::Yesterday %}
+  <span class="strip-item" title="Yesterday's reward payout">Yesterday <b class="num">{% if let Some(y) = yesterday %}{{ y }}{% else %}—{% endif %}</b></span>
+  {%- when StripItem::Positions %}
+  <span class="strip-item" title="Value of your inventory from fills">Positions <b class="num">{% if let Some(p) = positions %}{{ p }}{% else %}—{% endif %}</b></span>
+  {%- endmatch %}
+  {%- endfor %}
+{%- endfor %}
+  <a class="strip-gear" href="/setup#top-bar" aria-label="Customise the top bar" title="Customise the top bar"><svg class="i sm"><use href="#i-settings"/></svg></a>
 </div>
-{#- The balance waits for a new read: look again soon instead of at the next 10 s poll. #}
+{#- A shown money item waits for a new read: look again soon instead of at the next 10 s poll. #}
 {% if repoll %}<div hidden data-pf-repoll hx-get="/status/strip" hx-trigger="load delay:2s" hx-target="#status-strip" hx-swap="innerHTML"></div>{% endif %}

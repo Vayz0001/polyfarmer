@@ -118,6 +118,17 @@ html[data-collapsed~="sidebar"] .foot-note { display: none; }
 .strip-item { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); font-size: 12px; }
 .strip-item b { color: var(--fg); font-weight: 550; }
 .strip-sep { width: 1px; height: 16px; background: var(--line-2); }
+.strip-gear { flex: none; display: inline-grid; place-items: center; width: 22px; height: 22px; border-radius: var(--r-sm); color: var(--faint); }
+.strip-gear:hover { color: var(--fg); background: var(--hover); }
+/* Items that don't fit go behind "+N more" (app.js), which opens #pf-strip-more. */
+.strip-more { flex: none; display: inline-flex; align-items: center; gap: 2px; height: 22px; padding: 0 5px 0 7px; border: 1px solid var(--line-2); border-radius: var(--r-sm); background: var(--panel); color: var(--fg-2); font-size: 12px; font-weight: 550; cursor: pointer; }
+.strip-more:hover, .strip-more[aria-expanded="true"] { border-color: var(--accent-line); color: var(--fg); }
+:is(.strip-gear, .strip-more):focus-visible { outline: 2px solid var(--accent-line); outline-offset: 1px; }
+.strip-pop { position: absolute; z-index: 60; min-width: 190px; max-width: calc(100vw - 16px); padding: 4px 0; border-radius: var(--r-sm); background: var(--panel); box-shadow: var(--pop); }
+.strip-pop .strip-item { display: flex; padding: 6px 12px; white-space: nowrap; }
+.strip-pop .strip-item > b { margin-left: auto; padding-left: 16px; }
+/* An item with no words of its own in the bar (the ping) is named in the list. */
+.strip-pop .strip-item[data-label]::before { content: attr(data-label); order: -1; }
 .bell { position: relative; flex: none; display: inline-grid; place-items: center; width: 28px; height: 28px; padding: 0; border-radius: var(--r-sm); border: 1px solid var(--line-2); background: var(--panel); color: var(--fg-2); cursor: pointer; }
 .bell:hover, .bell.active { border-color: var(--accent-line); color: var(--fg); }
 .badge-count { min-width: 16px; height: 16px; padding: 0 4px; display: inline-grid; place-items: center; border-radius: 8px; background: var(--ask-solid); color: #fff; font: 600 10px/1 var(--mono); }
@@ -678,6 +689,14 @@ details.adv summary:hover { color: var(--fg); }
 #wallet-field-wrap.pf-collapse { max-height: 0; opacity: 0; pointer-events: none; margin-top: -12px; }
 #wallet-detect-status:empty { display: none; }
 .cand-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+#top-bar { scroll-margin-top: calc(var(--strip-h) + 14px); }
+/* Until app.js has ticked this browser's choice, the boxes would show the defaults. */
+[data-strip-pending] { visibility: hidden; }
+.strip-prefs { display: flex; flex-direction: column; margin: 0; padding: 0; border: 0; min-width: 0; }
+.strip-prefs legend { padding: 0 0 4px; color: var(--faint); font-size: 11px; font-weight: 550; letter-spacing: .06em; text-transform: uppercase; }
+.strip-pref { display: flex; align-items: center; gap: 10px; padding: 5px 0; font-size: 12.5px; cursor: pointer; }
+.strip-pref input { flex: none; width: 14px; height: 14px; margin: 0; accent-color: var(--accent-solid); cursor: pointer; }
+.strip-pref .hint { margin-left: auto; color: var(--faint); font-size: 12px; text-align: right; }
 .pf-rise { animation: pf-rise .25s var(--ease) both; }
 @keyframes pf-rise { from { opacity: 0; transform: translateY(4px); } }
 
