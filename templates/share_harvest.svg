@@ -44,6 +44,6 @@
 {%- endif %}
 {% for s in stats -%}
 <text x="{{ s.x }}" y="580" font-size="17" fill="#7d8794">{{ s.label }}</text>
-<text x="{{ s.x }}" y="616" font-size="{{ stat_size }}" font-weight="600" letter-spacing="-0.3" fill="#e6e9ee">{{ s.value }}{% if let Some(n) = s.note %}<tspan dx="8" font-size="{{ note_size }}" font-weight="450" letter-spacing="0" fill="#8791a0">{{ n }}</tspan>{% endif %}</text>
+<text x="{{ s.x }}" y="616" font-size="{{ stat_size }}" font-weight="600" letter-spacing="-0.3" fill="#e6e9ee">{{ s.value }}</text>
 {% endfor -%}
 </svg>

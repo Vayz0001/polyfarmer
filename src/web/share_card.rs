@@ -663,8 +663,6 @@ struct Guide {
 struct Stat {
     label: String,
     value: String,
-    /// Small text after the value. No stat has one at present.
-    note: Option<String>,
     x: Px,
 }
 
@@ -688,7 +686,6 @@ struct HarvestSvg<'a> {
     today: Option<(Px, Px, Px)>,
     stats: Vec<Stat>,
     stat_size: Px,
-    note_size: Px,
 }
 
 /// The same pseudo-random sway on every render (Park-Miller, as the design).
@@ -834,8 +831,7 @@ fn harvest(c: &Card) -> HarvestSvg<'_> {
     // The return on capital and its APR when known; each column as wide as
     // its label or value, spread across the card. Values shrink if they
     // would collide.
-    let stat =
-        |label: &str, value: &str| Stat { label: label.to_string(), value: value.to_string(), note: None, x: Px(0.0) };
+    let stat = |label: &str, value: &str| Stat { label: label.to_string(), value: value.to_string(), x: Px(0.0) };
     let mut stats =
         vec![stat("Yesterday", &c.yesterday), stat("Last 7 days", &c.last_7), stat("Last 30 days", &c.last_30)];
     if let Some(r) = &c.returns {
@@ -843,13 +839,7 @@ fn harvest(c: &Card) -> HarvestSvg<'_> {
         stats.push(stat(&r.apr.label, &r.apr.value));
     }
     let widths = |stats: &[Stat], value_size: f64| -> Vec<f64> {
-        stats
-            .iter()
-            .map(|s| {
-                let note = s.note.as_ref().map_or(0.0, |n| 8.0 + text_width(n, value_size * 0.63, 450.0));
-                text_width(&s.label, 17.0, 400.0).max(text_width(&s.value, value_size, 600.0) + note)
-            })
-            .collect()
+        stats.iter().map(|s| text_width(&s.label, 17.0, 400.0).max(text_width(&s.value, value_size, 600.0))).collect()
     };
     const MIN_GAP: f64 = 28.0;
     let room = 1088.0 - MIN_GAP * (stats.len() - 1) as f64;
@@ -879,7 +869,6 @@ fn harvest(c: &Card) -> HarvestSvg<'_> {
         today,
         stats,
         stat_size: Px(stat_size),
-        note_size: Px(stat_size * 0.63),
     }
 }
 
@@ -1224,7 +1213,12 @@ mod tests {
         assert!(svg.contains(">$10.92<"), "{svg}");
         // 10.92 / 1000 = 1.092% yesterday, the only paid day: times 365 is 398.6%.
         assert!(svg.contains(">1.09%</tspan> return on capital yesterday<"), "the cached balance: {svg}");
-        assert!(svg.contains(">399%</tspan> 1-day APR<"), "{svg}");
+        // The card reads the clock itself. Made after midnight UTC, its
+        // yesterday is `today` and the history covers two days of 10.92.
+        let (_, stamp) = svg.split_once("report, <tspan font-weight=\"600\" fill=\"#0e1530\">").unwrap();
+        let card_day = NaiveDate::parse_from_str(stamp.split('<').next().unwrap(), "%b %-d, %Y").unwrap();
+        let covered = (card_day - today).num_days() + 1;
+        assert!(svg.contains(&format!(">399%</tspan> {covered}-day APR<")), "{svg}");
         assert!(svg.contains(">1,284</tspan>") && svg.contains(">Top 1%<") && svg.contains(">of 171,709 LPs<"));
         assert!(svg.contains(">—</text>"), "today is unknown: no engine and nothing cached");
     }
@@ -1530,13 +1524,16 @@ mod tests {
         let mut card = Card::new(&sample());
         card.date = "<b>Dec & 3</b>".into();
         card.returns =
-            Some(Returns { day: "<script>".into(), apr: Apr { value: "1%".into(), label: "7-day APR".into() } });
+            Some(Returns { day: "<script>".into(), apr: Apr { value: "<em>1%".into(), label: "7-day <u>APR".into() } });
         for style in STYLES {
             let svg = render_svg(style, &card).unwrap();
             let (_, drawing) = svg.split_once("</style>").unwrap();
             assert!(!drawing.contains("<b>") && !drawing.contains("<script>"), "{style:?} {drawing}");
             assert!(drawing.contains("&#60;b&#62;Dec &#38; 3&#60;/b&#62;"), "{style:?} {drawing}");
             assert!(drawing.contains("&#60;script&#62;"), "{style:?} {drawing}");
+            assert!(!drawing.contains("<em>") && !drawing.contains("<u>"), "{style:?} {drawing}");
+            assert!(drawing.contains("&#60;em&#62;1%"), "{style:?} {drawing}");
+            assert!(drawing.contains("&#60;u&#62;APR"), "{style:?} {drawing}");
         }
     }
 
@@ -1830,8 +1827,7 @@ mod tests {
                 .stats
                 .iter()
                 .map(|s| {
-                    let note = s.note.as_ref().map_or(0.0, |n| 8.0 + text_width(n, size * 0.63, 450.0));
-                    let w = text_width(&s.label, 17.0, 400.0).max(text_width(&s.value, size, 600.0) + note);
+                    let w = text_width(&s.label, 17.0, 400.0).max(text_width(&s.value, size, 600.0));
                     (s.x.0, s.x.0 + w)
                 })
                 .collect();
