@@ -117,6 +117,10 @@ anything may change between releases.
 
 ### Changed
 
+- **A Start wakes the bot at once.** Saving a new leg on a market whose book was already watched didn't wake the
+  quote loop, so the first order waited for the next book update, nudge or 30 s timer. Start now wakes it, as Edit
+  and Resume already did.
+
 - **The first market's feed starts at once.** With no market farmed, the order-book feed checked for one every
   3 s, so the first Start could wait up to 3 s before the bot saw its book. It now wakes as soon as a market is
   added. It still never connects with no markets.
