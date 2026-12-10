@@ -469,6 +469,9 @@ anything may change between releases.
   looked like a plain cancel, so the leg could buy again. After a reconnect, recent orders are checked, so a fill missed
   while the feed was down still pauses its leg. Your Polymarket API credentials are sent only to Polymarket's private
   feed, over an encrypted connection, and never logged.
+- **Dependency check passes again (serde).** serde, serde_core and serde_derive 1.0.229 were yanked from crates.io,
+  so cargo-deny refused them. The lockfile goes back to 1.0.228 (September 2025). 1.0.230 is younger than the
+  7-day minimum until 2026-12-15. No code changes.
 
 ### Security
 
