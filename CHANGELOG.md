@@ -9,6 +9,13 @@ anything may change between releases.
 
 ### Changed
 
+- **The share card's APR uses the capital you actually held.** The 7-day (or N-day) APR divided the window's
+  payouts by today's balance, so a deposit or withdrawal moved it. The bot now records the wallet's balance every
+  hour and keeps a daily average in `capital.json` in the data folder (last 40 days, per wallet). The APR divides the
+  window's payouts by those daily averages; a day with no record uses today's balance, so the number is unchanged
+  until history builds up. The Discord daily summary uses the same APR. Yesterday's return still divides by today's
+  balance, and it now shows even when the APR can't be worked out.
+
 - **A tick-size change on one market no longer slows every other market's next order.** When Polymarket rejected
   an order for a changed tick, the bot cleared the cached tick size, neg-risk flag and fee rate of every market, so
   each market's next order made extra reads. Now only that token's tick is read again. While that read is out,
@@ -16,6 +23,12 @@ anything may change between releases.
   the read fails, every cache is cleared as before.
 
 ### Fixed
+
+- **No hours-old money in the three places that could still show it.** After hours away, the Overview's Positions
+  value, its payouts panel (Yesterday, Last 7 days, Last 30 days) and the share card could show an old number as
+  current. The Positions value and the payouts panel now show "—" and fill in by themselves, like the other tiles;
+  the payouts panel also refreshes every 30 s, so it never contradicts the Yesterday tile. The share card waits at
+  most 5 s for a new value (before: up to 30 s), then shows "—" instead of an old one.
 
 - **Settings > Top bar boxes no longer stay hidden when a page script step fails.** The boxes were shown by the last
   startup step, so an error in any earlier step left the panel empty. They are now shown first.

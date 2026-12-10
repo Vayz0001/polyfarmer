@@ -175,6 +175,9 @@ pub async fn run() -> Result<()> {
         // After the wallet address, as it reads its payouts; and with or
         // without a dashboard, whose caches it shares.
         crate::web::spawn_daily_summary(web_state.clone());
+        // The capital held, for the share card's APR: from the same balance
+        // read, so after the wallet address too.
+        crate::web::capital::spawn_sampler(web_state.clone());
         let bind = config.dashboard_bind.clone();
         match tokio::net::TcpListener::bind(&bind).await {
             Ok(listener) => {

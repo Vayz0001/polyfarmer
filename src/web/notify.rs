@@ -501,10 +501,11 @@ pub(super) async fn daily_summary_tick(
     };
     // Until the day is paid there is nothing to send, so nothing to look up.
     amount_earned_on(&payouts, day)?;
-    let balance = balance_swr(state).await;
+    let wallet = state.wallet_address();
+    let (balance, held) = tokio::join!(balance_swr(state), super::capital::read(state.store.dir(), wallet.as_deref()));
     let rank = state.wallet_address().and_then(|user| cached_rank(state, &user));
-    let text = super::share_card::daily_summary(&payouts, day, balance, rank.as_ref())?;
-    let (title, fields) = super::share_card::daily_summary_fields(&payouts, day, balance, rank.as_ref())?;
+    let text = super::share_card::daily_summary_held(&payouts, day, balance, &held, rank.as_ref())?;
+    let (title, fields) = super::share_card::daily_summary_fields_held(&payouts, day, balance, &held, rank.as_ref())?;
     if (balance.is_none() || rank.is_none()) && *waited != Some(day) {
         *waited = Some(day);
         return None;
@@ -630,6 +631,22 @@ mod tests {
         let next = daily_summary_tick(&state, at(4), &mut waited).await.unwrap();
         assert!(next.starts_with("Daily rewards · Dec 3: $1.00 ·"), "{next}");
         assert_eq!(sent_on(&state), NaiveDate::from_ymd_opt(2026, 12, 3));
+    }
+
+    /// The summary's APR is on the capital held each day, from the capital
+    /// file in the data directory; its return stays on today's balance.
+    #[tokio::test]
+    async fn the_daily_summary_apr_is_on_the_capital_held() {
+        let (_env, state, _rx) = state(&on(), WALLET);
+        paid(&state, WALLET, &[(1, "9"), (2, "14.79")]);
+        let held = format!(
+            r#"{{"wallet":"{WALLET}","days":[{{"day":"2026-12-01","sum":"24000","samples":24}},{{"day":"2026-12-02","sum":"48000","samples":24}}]}}"#
+        );
+        crate::fsutil::write_private_atomic(&state.store.dir().join(super::super::capital::FILE), held.as_bytes())
+            .unwrap();
+        let text = daily_summary_tick(&state, at(3), &mut None).await.unwrap();
+        // 23.79 / (1,000 + 2,000) x 365 = 289.4%; 14.79 / 4,460 = 0.33%.
+        assert!(text.contains(" · 0.33% return on capital (289% 2-day APR) · "), "{text}");
     }
 
     /// The summary goes to Discord as one embed: its title and a field per

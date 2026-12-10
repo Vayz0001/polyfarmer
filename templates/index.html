@@ -45,7 +45,7 @@
             <a class="meta" href="/rewards">Details →</a>
           </div>
         </div>
-        <div class="panel-body ov-rewards" hx-get="/overview/rewards" hx-trigger="load" hx-swap="innerHTML">
+        <div class="panel-body ov-rewards" hx-get="/overview/rewards" hx-trigger="load, every 30s" hx-swap="innerHTML">
           <div class="skel-rows"><span class="skel"></span><span class="skel"></span></div>
         </div>
       </section>

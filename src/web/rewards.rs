@@ -98,7 +98,7 @@ pub(super) async fn fetch_today_entries(executor: Arc<Executor>) -> eyre::Result
 }
 
 /// [`fetch_today_entries`] for the UTC day `day`.
-async fn fetch_entries_on(
+pub(super) async fn fetch_entries_on(
     executor: Arc<Executor>,
     day: NaiveDate,
 ) -> eyre::Result<Arc<Vec<UserRewardsEarningResponse>>> {
@@ -157,20 +157,39 @@ pub(super) fn total_earned(entries: &[UserRewardsEarningResponse]) -> Decimal {
 
 const PAYOUTS_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// What a payouts panel says without a wallet.
+pub(super) const NO_WALLET_PAYOUTS: &str = "Configure your wallet in Settings to see payouts.";
+
+/// `user`'s reward payouts from Polymarket's public activity feed, within the
+/// time limit.
+pub(super) async fn fetch_payouts(user: String) -> eyre::Result<Vec<Activity>> {
+    tokio::time::timeout(PAYOUTS_TIMEOUT, portfolio::reward_payouts(&user))
+        .await
+        .map_err(|_| eyre::eyre!("Polymarket took too long to answer"))?
+}
+
 /// Daily payouts for the configured wallet, newest first, from Polymarket's
 /// public activity feed (cached). `Err` is a message for the page.
 pub(super) async fn load_payouts(state: &WebState) -> Result<Vec<DailyPayout>, String> {
     let Some(user) = state.wallet_address() else {
-        return Err("Configure your wallet in Settings to see payouts.".into());
+        return Err(NO_WALLET_PAYOUTS.into());
     };
-    state
-        .caches
-        .reward_payouts
-        .get_or_fetch(&user, || async {
-            tokio::time::timeout(PAYOUTS_TIMEOUT, portfolio::reward_payouts(&user))
-                .await
-                .map_err(|_| eyre::eyre!("Polymarket took too long to answer"))?
-        })
+    let owner = user.clone();
+    payouts_awaited(&state.caches.reward_payouts, &user, move || fetch_payouts(owner)).await
+}
+
+/// [`load_payouts`] from `cache`, reading `user`'s payouts with `fetch`.
+async fn payouts_awaited<F, Fut>(
+    cache: &TtlCache<Vec<Activity>>,
+    user: &str,
+    fetch: F,
+) -> Result<Vec<DailyPayout>, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = eyre::Result<Vec<Activity>>>,
+{
+    cache
+        .get_or_fetch(user, fetch)
         .await
         .map(|p| portfolio::daily_payouts(&p))
         .map_err(|e| load_failed("Couldn't load payouts", &e))
@@ -193,12 +212,8 @@ pub(super) fn yesterday_payout_swr(state: &WebState) -> Capped<Decimal> {
     let Some(user) = state.wallet_address() else {
         return Capped::Unavailable;
     };
-    let fetch_user = user.clone();
-    yesterday_payout(&state.caches.reward_payouts, &user, move || async move {
-        tokio::time::timeout(PAYOUTS_TIMEOUT, portfolio::reward_payouts(&fetch_user))
-            .await
-            .map_err(|_| eyre::eyre!("Polymarket took too long to answer"))?
-    })
+    let owner = user.clone();
+    yesterday_payout(&state.caches.reward_payouts, &user, move || fetch_payouts(owner))
 }
 
 /// [`yesterday_payout_swr`] from `cache`, reading `user`'s payouts with `fetch`.
@@ -207,7 +222,22 @@ where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: Future<Output = eyre::Result<Vec<Activity>>> + Send + 'static,
 {
-    cache.get_swr_capped(user, fetch).map(|raw| yesterday_amount(&portfolio::daily_payouts(&raw)))
+    payouts_read(cache, user, fetch).map(|days| yesterday_amount(&days))
+}
+
+/// `user`'s daily payouts from `cache` without waiting, refreshed with `fetch`
+/// in the background; payouts read too long ago to show (they may predate
+/// yesterday's) are not shown: see [`Capped`].
+pub(super) fn payouts_read<F, Fut>(
+    cache: &Arc<TtlCache<Vec<Activity>>>,
+    user: &str,
+    fetch: F,
+) -> Capped<Vec<DailyPayout>>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = eyre::Result<Vec<Activity>>> + Send + 'static,
+{
+    cache.get_swr_capped(user, fetch).map(|raw| portfolio::daily_payouts(&raw))
 }
 
 /// "1,234,567".

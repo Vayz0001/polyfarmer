@@ -34,8 +34,8 @@ use crate::types::{MarketConfig, OrderStatus};
 use super::activity::{recent_views, AlertView};
 use super::auth::csrf_token;
 use super::rewards::{
-    earned, fetch_today_entries, history_series, load_payouts, rewards_chart_svg, sum_last_days, today_entries_cached,
-    today_key, total_earned, yesterday_amount, yesterday_payout_swr,
+    earned, fetch_payouts, fetch_today_entries, history_series, payouts_read, rewards_chart_svg, sum_last_days,
+    today_entries_cached, today_key, total_earned, yesterday_amount, yesterday_payout_swr, NO_WALLET_PAYOUTS,
 };
 use super::shell::{balance_read, engine_status, render, shell, EngineStatus, Shell};
 use super::state::WebState;
@@ -849,28 +849,78 @@ struct OverviewRewardsTemplate {
     rewards_yesterday: String,
     rewards_7d: String,
     rewards_30d: String,
+    /// The payouts show "—" while new ones are on their way: look again soon
+    /// rather than at the next 30 s poll.
+    repoll: bool,
 }
 
 /// GET /overview/rewards — last 7 / 30 days of payouts and the daily chart.
+/// Polled every 30 s, as the Yesterday tile is (it costs no extra request:
+/// both read the same cache, which asks Polymarket at most once a TTL), so a
+/// stale value it showed is replaced once its refresh lands, and the poll
+/// (re-fired on return to a hidden tab) recovers a missed quick re-look.
 pub async fn overview_rewards(State(state): State<WebState>) -> Html<String> {
-    match load_payouts(&state).await {
-        Ok(days) => {
+    let payouts = state.wallet_address().map(|user| {
+        let owner = user.clone();
+        (user, move || fetch_payouts(owner))
+    });
+    overview_rewards_from(&state.caches.reward_payouts, payouts).await
+}
+
+/// [`overview_rewards`] from `cache`, reading the payouts of the wallet
+/// `payouts` names with its fetch: `None` without a wallet.
+async fn overview_rewards_from<F, Fut>(
+    cache: &Arc<TtlCache<Vec<portfolio::Activity>>>,
+    payouts: Option<(String, F)>,
+) -> Html<String>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = eyre::Result<Vec<portfolio::Activity>>> + Send + 'static,
+{
+    // As the Yesterday tile reads them, so the two never disagree: never
+    // payouts too old to show, even when their refresh fails, and never
+    // waiting for them.
+    let read = match payouts {
+        Some((user, fetch)) => payouts_read(cache, &user, fetch),
+        None => return render(&OverviewRewardsTemplate::failed(NO_WALLET_PAYOUTS.to_string())),
+    };
+    let dash = || "—".to_string();
+    render(&match read {
+        Capped::Value(days) => {
             let series = history_series(&days, 30);
-            render(&OverviewRewardsTemplate {
+            OverviewRewardsTemplate {
                 error: None,
                 chart_svg: rewards_chart_svg(&series),
                 rewards_yesterday: usd(yesterday_amount(&days)),
                 rewards_7d: usd(sum_last_days(&series, 7)),
                 rewards_30d: usd(sum_last_days(&series, 30)),
-            })
+                repoll: false,
+            }
         }
-        Err(e) => render(&OverviewRewardsTemplate {
-            error: Some(e),
+        Capped::Pending => OverviewRewardsTemplate {
+            error: None,
+            chart_svg: String::new(),
+            rewards_yesterday: dash(),
+            rewards_7d: dash(),
+            rewards_30d: dash(),
+            repoll: true,
+        },
+        Capped::Unavailable => {
+            OverviewRewardsTemplate::failed("Couldn't load payouts: Polymarket didn't answer.".to_string())
+        }
+    })
+}
+
+impl OverviewRewardsTemplate {
+    fn failed(error: String) -> Self {
+        OverviewRewardsTemplate {
+            error: Some(error),
             chart_svg: String::new(),
             rewards_yesterday: String::new(),
             rewards_7d: String::new(),
             rewards_30d: String::new(),
-        }),
+            repoll: false,
+        }
     }
 }
 
@@ -964,11 +1014,21 @@ where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: Future<Output = eyre::Result<Arc<Vec<UserRewardsEarningResponse>>>> + Send + 'static,
 {
+    rewards_read_on(state, &today_key(), fetch_today)
+}
+
+/// [`rewards_today_read`] for the UTC day whose cache key is `key` (the
+/// date), reading its entries with `fetch`.
+pub(super) fn rewards_read_on<F, Fut>(state: &WebState, key: &str, fetch: Option<F>) -> Capped<Decimal>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = eyre::Result<Arc<Vec<UserRewardsEarningResponse>>>> + Send + 'static,
+{
     let cache = &state.caches.reward_markets;
-    match fetch_today {
-        Some(fetch) => cache.get_swr_capped(&today_key(), fetch),
+    match fetch {
+        Some(fetch) => cache.get_swr_capped(key, fetch),
         // The engine has never run in this process, so nothing old is cached.
-        None => cache.peek(&today_key()).map_or(Capped::Unavailable, |(v, _)| Capped::Value(v)),
+        None => cache.peek(key).map_or(Capped::Unavailable, |(v, _)| Capped::Value(v)),
     }
     .map(|entries| total_earned(&entries))
 }
@@ -980,19 +1040,36 @@ where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: Future<Output = eyre::Result<Arc<Vec<UserRewardsEarningResponse>>>> + Send + 'static,
 {
+    let value = state.wallet_address().map(|user| {
+        let owner = user.clone();
+        (user, move || positions_value(owner))
+    });
+    kpis_with(state, fetch_today, value).await
+}
+
+/// [`kpis`], reading the positions value of the wallet `value` names with its
+/// fetch: `None` without a wallet.
+async fn kpis_with<F, Fut, V, VFut>(
+    state: &WebState,
+    fetch_today: Option<F>,
+    value: Option<(String, V)>,
+) -> Html<String>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = eyre::Result<Arc<Vec<UserRewardsEarningResponse>>>> + Send + 'static,
+    V: FnOnce() -> VFut + Send + 'static,
+    VFut: Future<Output = eyre::Result<Decimal>> + Send + 'static,
+{
     let resting = resting_bids(&*state.engine.read().await);
     let running = fetch_today.is_some();
     let balance = balance_read(state).await;
 
-    let value_fut = async {
-        let user = state.wallet_address()?;
-        let owner = user.clone();
-        state.caches.value.get_swr_or_fetch(&user, move || positions_value(owner)).await.ok()
-    };
+    // As the status strip reads it: never a value too old to show, even when
+    // its refresh fails, and never waiting for one.
+    let value = value.map_or(Capped::Unavailable, |(user, fetch)| state.caches.value.get_swr_capped(&user, fetch));
     let today = rewards_today_read(state, fetch_today);
     let yesterday = yesterday_payout_swr(state);
-    let repoll = balance.is_pending() || today.is_pending() || yesterday.is_pending();
-    let value = value_fut.await;
+    let repoll = balance.is_pending() || today.is_pending() || yesterday.is_pending() || value.is_pending();
     let st = engine_status(state).await;
 
     render(&KpisTemplate {
@@ -1001,7 +1078,7 @@ where
         in_orders: usd(resting.usd),
         bids: resting.bids,
         cancelling: resting.cancelling,
-        portfolio_value: value.map(usd),
+        portfolio_value: value.value().map(usd),
         rewards_today: today.value().map(money),
         rewards_yesterday: yesterday.value().map(money),
         markets: st.markets,
@@ -2715,5 +2792,178 @@ mod tests {
         };
         assert!(html.contains("Resting in orders") && html.contains("Markets"), "{html}");
         assert_eq!(rewards_today_tile(&html), "<div class=\"v pos\">—");
+    }
+
+    // ── Positions value ──────────────────────────────────────────────────────
+
+    /// What the Positions value tile shows, whitespace collapsed.
+    fn positions_tile(html: &str) -> String {
+        let html = html.split_whitespace().collect::<Vec<_>>().join(" ");
+        let tile = html.split("Positions value</div>").nth(1).unwrap();
+        tile.split("</div>").next().unwrap().trim().to_string()
+    }
+
+    type TodayRead = eyre::Result<Arc<Vec<UserRewardsEarningResponse>>>;
+
+    /// The KPI tiles with the engine stopped and the positions value of
+    /// `0xabc` read with `fetch`.
+    async fn kpis_valued<V, VFut>(state: &WebState, fetch: V) -> String
+    where
+        V: FnOnce() -> VFut + Send + 'static,
+        VFut: Future<Output = eyre::Result<Decimal>> + Send + 'static,
+    {
+        let no_engine: Option<fn() -> std::future::Ready<TodayRead>> = None;
+        let Html(html) = kpis_with(state, no_engine, Some(("0xabc".to_string(), fetch))).await;
+        html
+    }
+
+    /// An Overview whose positions value of `0xabc` is `old`, read long enough
+    /// ago (past 4 TTLs) that it is too old to show, as after hours away.
+    fn kpis_state_with_old_value(old: Decimal, ttl: Duration) -> (crate::engine::test_support::Env, WebState) {
+        let e = crate::engine::test_support::env(Vec::new());
+        let store = crate::creds::CredentialStore::open(e.dir.join("data")).unwrap();
+        let mut state = WebState::new(Arc::new(store), Arc::clone(&e.state));
+        state.caches =
+            Arc::new(super::super::state::Caches { value: Arc::new(TtlCache::new(ttl)), ..Default::default() });
+        state.caches.value.put_at("0xabc", old, Instant::now().checked_sub(ttl * 5).unwrap());
+        (e, state)
+    }
+
+    /// Hours away, then the Data API fails: the tile never shows the old
+    /// value as current. It shows "—" while the read is out (and looks again
+    /// soon), and "—" once the read has failed (back to the normal poll).
+    #[tokio::test]
+    async fn a_positions_value_too_old_to_show_is_a_dash_when_its_read_fails() {
+        let (_e, state) = kpis_state_with_old_value(dec!(987.65), REWARDS_TTL);
+        let html = kpis_valued(&state, || async { Err(eyre::eyre!("Data API is down")) }).await;
+        assert_eq!(positions_tile(&html), "<div class=\"v\">—", "{html}");
+        assert!(html.contains(REPOLL), "the read is on its way: look again soon: {html}");
+        settle().await;
+        let html = kpis_valued(&state, || async { Err(eyre::eyre!("cooling down: not asked")) }).await;
+        assert_eq!(positions_tile(&html), "<div class=\"v\">—", "{html}");
+        assert!(!html.contains(REPOLL), "no quick look after a failure: {html}");
+    }
+
+    /// Hours away: the tile shows "—" until the new value lands, never the
+    /// old one, without holding up the other tiles, and shows the new one at
+    /// the next look.
+    #[tokio::test]
+    async fn a_positions_value_too_old_to_show_is_a_dash_until_the_new_one_lands() {
+        let (_e, state) = kpis_state_with_old_value(dec!(987.65), REWARDS_TTL);
+        use futures_util::FutureExt;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let read = kpis_valued(&state, move || async move { rx.await.map_err(|_| eyre::eyre!("dropped")) });
+        let Some(html) = read.now_or_never() else {
+            panic!("the tiles waited for the positions read");
+        };
+        assert_eq!(positions_tile(&html), "<div class=\"v\">—", "{html}");
+        assert!(html.contains(REPOLL), "{html}");
+        tx.send(dec!(12)).unwrap();
+        settle().await;
+        let html = kpis_valued(&state, || async { Err(eyre::eyre!("fresh: not asked")) }).await;
+        assert_eq!(positions_tile(&html), "<div class=\"v\">$12.00", "{html}");
+        assert!(!html.contains(REPOLL), "{html}");
+    }
+
+    // ── Overview payouts panel ───────────────────────────────────────────────
+
+    const PAYOUTS_REPOLL: &str = "hx-get=\"/overview/rewards\" hx-trigger=\"load delay:2s\"";
+
+    /// A payout of `amount` for the day before `landed_on`, landing just after
+    /// that midnight UTC.
+    fn payout_activity(landed_on: chrono::NaiveDate, amount: Decimal) -> portfolio::Activity {
+        let at = landed_on.and_hms_opt(0, 0, 10).unwrap().and_utc().timestamp();
+        serde_json::from_value(serde_json::json!({ "timestamp": at, "type": "REWARD", "usdc_size": amount })).unwrap()
+    }
+
+    /// Yesterday's payout of `amount` (landed today) and one of 1 the day before.
+    fn payouts_paying(amount: Decimal) -> Vec<portfolio::Activity> {
+        let today = Utc::now().date_naive();
+        vec![payout_activity(today, amount), payout_activity(today - chrono::Duration::days(1), dec!(1))]
+    }
+
+    /// A payouts cache holding `0xabc`'s payouts of `old` yesterday, read long
+    /// enough ago (past 4 TTLs) that they are too old to show.
+    fn payouts_cache_with_old(old: Decimal) -> Arc<TtlCache<Vec<portfolio::Activity>>> {
+        let cache = Arc::new(TtlCache::new(REWARDS_TTL));
+        cache.put_at("0xabc", payouts_paying(old), Instant::now().checked_sub(REWARDS_TTL * 5).unwrap());
+        cache
+    }
+
+    /// The Overview's payouts panel for `0xabc`, read with `fetch`, whitespace
+    /// collapsed.
+    async fn payouts_panel<F, Fut>(cache: &Arc<TtlCache<Vec<portfolio::Activity>>>, fetch: F) -> String
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = eyre::Result<Vec<portfolio::Activity>>> + Send + 'static,
+    {
+        let Html(html) = overview_rewards_from(cache, Some(("0xabc".to_string(), fetch))).await;
+        html.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// Hours away, then Polymarket fails: the panel never shows the old
+    /// payouts as current (they may predate yesterday's, and the Yesterday
+    /// tile shows "—"). "—" while the read is out, with a quick re-look; then
+    /// it says the payouts couldn't be loaded.
+    #[tokio::test]
+    async fn payouts_too_old_to_show_are_not_shown_when_their_read_fails() {
+        let cache = payouts_cache_with_old(dec!(7.77));
+        let html = payouts_panel(&cache, || async { Err(eyre::eyre!("Polymarket is down")) }).await;
+        assert!(!html.contains("$7.77") && !html.contains("$8.77"), "{html}");
+        assert!(html.contains("<span class=\"k\">Yesterday</span><span class=\"v\">—</span>"), "{html}");
+        assert!(html.contains(PAYOUTS_REPOLL), "the read is on its way: look again soon: {html}");
+        settle().await;
+        let html = payouts_panel(&cache, || async { Err(eyre::eyre!("cooling down: not asked")) }).await;
+        assert!(!html.contains("$7.77") && !html.contains("$8.77"), "{html}");
+        assert!(html.contains("Couldn&#39;t load payouts"), "{html}");
+        assert!(!html.contains(PAYOUTS_REPOLL), "no quick look after a failure: {html}");
+    }
+
+    /// Hours away: the panel shows "—" at once rather than the old payouts
+    /// or waiting, and the new ones at the next look.
+    #[tokio::test]
+    async fn payouts_too_old_to_show_are_a_dash_until_the_new_ones_land() {
+        use futures_util::FutureExt;
+        let cache = payouts_cache_with_old(dec!(7.77));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let read = payouts_panel(&cache, move || async move { rx.await.map_err(|_| eyre::eyre!("dropped")) });
+        let Some(html) = read.now_or_never() else {
+            panic!("the panel waited for the payouts read");
+        };
+        assert!(!html.contains("$7.77"), "{html}");
+        assert!(html.contains(PAYOUTS_REPOLL), "{html}");
+        tx.send(payouts_paying(dec!(3.5))).unwrap();
+        settle().await;
+        let html = payouts_panel(&cache, || async { Err(eyre::eyre!("fresh: not asked")) }).await;
+        assert!(html.contains("<span class=\"k\">Yesterday</span><span class=\"v\">$3.50</span>"), "{html}");
+        assert!(html.contains("<span class=\"k\">Last 7 days</span><span class=\"v\">$4.50</span>"), "{html}");
+        assert!(!html.contains(PAYOUTS_REPOLL), "{html}");
+    }
+
+    /// The panel polls like the other Overview panels, so a tab hidden
+    /// through its one-shot re-look (app.js skips background refreshes in a
+    /// hidden tab, and re-fires polls on return) still fills in.
+    #[test]
+    fn the_payouts_panel_polls_and_is_asked_again_on_return() {
+        let page = include_str!("../../templates/index.html");
+        assert!(
+            page.contains(r#"hx-get="/overview/rewards" hx-trigger="load, every 30s""#),
+            "the payouts panel needs a poll for app.js to re-fire on return"
+        );
+    }
+
+    /// Payouts a few TTLs old are shown (as the Yesterday tile shows them)
+    /// while their refresh runs; the next poll shows what it brought, e.g. a
+    /// payout that landed since.
+    #[tokio::test]
+    async fn stale_payouts_shown_are_replaced_at_the_next_poll() {
+        let cache = Arc::new(TtlCache::new(REWARDS_TTL));
+        cache.put_at("0xabc", payouts_paying(dec!(0)), Instant::now().checked_sub(REWARDS_TTL * 2).unwrap());
+        let fresh = payouts_paying(dec!(3.5));
+        let html = payouts_panel(&cache, move || async move { Ok(fresh) }).await;
+        assert!(html.contains("<span class=\"k\">Yesterday</span><span class=\"v\">$0.00</span>"), "{html}");
+        settle().await;
+        let html = payouts_panel(&cache, || async { Err(eyre::eyre!("fresh: not asked")) }).await;
+        assert!(html.contains("<span class=\"k\">Yesterday</span><span class=\"v\">$3.50</span>"), "{html}");
     }
 }
