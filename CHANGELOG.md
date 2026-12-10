@@ -156,6 +156,12 @@ anything may change between releases.
 
 ### Fixed
 
+- **No hours-old money numbers after a long absence.** Coming back to the Overview after hours away showed the
+  Rewards today total (and yesterday's payout and the balance) from the last visit until a reload. A number older
+  than 4 cache lifetimes is no longer shown: the tile shows "—" and fills in by itself about 2 s later, without a
+  reload. A failed read stays "—" (never $0 or the old number) and is retried after a short cooldown. The other
+  tiles and the status strip never wait for these reads.
+
 - **Last plain-error and edge-case fixes.** Positions, Rewards, payouts, Activity and the heartbeat alert no longer show
   raw upstream errors, and error text is shown without order hashes, at most 300 characters, with "<" kept as text. A
   live order that earns nothing under Polymarket's two-sided rule shows "Live · not earning" with the reason. A market
