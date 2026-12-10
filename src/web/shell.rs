@@ -459,4 +459,21 @@ mod tests {
             "{farms}"
         );
     }
+
+    /// A balance read long ago (past 4 TTLs, as after hours away) is not shown
+    /// as the balance now, in the KPI tile or the status strip: they wait for a
+    /// new read, and a failed one shows no balance, not the old one or $0.
+    #[tokio::test]
+    async fn a_balance_too_old_to_show_waits_for_a_new_read() {
+        use rust_decimal_macros::dec;
+
+        let ttl = Duration::from_secs(10);
+        let cache = Arc::new(TtlCache::new(ttl));
+        let long_ago = || std::time::Instant::now().checked_sub(ttl * 5).unwrap();
+        cache.put_at("balance", dec!(1.25), long_ago());
+        assert_eq!(balance_from(&cache, || async { Ok(dec!(3.5)) }).await, Some(dec!(3.5)));
+        cache.put_at("balance", dec!(1.25), long_ago());
+        let failing = || async { Err(eyre::eyre!("every RPC is down")) };
+        assert_eq!(balance_from(&cache, failing).await, None);
+    }
 }
