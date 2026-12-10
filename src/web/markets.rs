@@ -1845,17 +1845,44 @@ fn render_start_error(message: &str) -> Response {
     render(&StartFarmingResultTemplate { error: Some(message.to_string()) }).into_response()
 }
 
+/// The Polymarket reads behind a Start, each within [`NETWORK_TIMEOUT`]:
+/// [`Polymarket`] makes them, tests stand in for them.
+trait StartReads {
+    /// The market by slug ([`load_market`]).
+    fn market(&self, slug: &str) -> impl Future<Output = Result<MarketRef, String>> + Send;
+    /// A fresh REST book for `token`; `None` if it failed or timed out.
+    fn book(&self, token: &str) -> impl Future<Output = Option<market_data::BookSnapshot>> + Send;
+}
+
+/// Polymarket itself, for [`StartReads`].
+struct Polymarket;
+
+impl StartReads for Polymarket {
+    async fn market(&self, slug: &str) -> Result<MarketRef, String> {
+        load_market(slug).await
+    }
+
+    async fn book(&self, token: &str) -> Option<market_data::BookSnapshot> {
+        tokio::time::timeout(NETWORK_TIMEOUT, market_data::fetch_book(token)).await.ok().and_then(Result::ok)
+    }
+}
+
 /// POST /markets/start — turns the visual placement into 1 (one side) or 2
 /// (both sides, sharing `condition_id`, size split in half) `MarketConfig`s.
 pub async fn start_farming(State(state): State<WebState>, session: Session, RawForm(body): RawForm) -> Response {
+    start_farming_via(&state, &Polymarket, &session, &body).await
+}
+
+/// [`start_farming`] with its Polymarket reads made through `up`.
+async fn start_farming_via(state: &WebState, up: &impl StartReads, session: &Session, body: &Bytes) -> Response {
     // The trading fields are read strictly, as by `Form`; the alert fields
     // apart and leniently, so they can never fail a Start.
-    let form = match read_form::<StartFarmingForm>(&body).await {
+    let form = match read_form::<StartFarmingForm>(body).await {
         Ok(form) => form,
         Err(rejection) => return rejection.into_response(),
     };
-    let alerts = read_alert_fields(&body).await;
-    if !verify_csrf(&session, &form.csrf).await {
+    let alerts = read_alert_fields(body).await;
+    if !verify_csrf(session, &form.csrf).await {
         return render_start_error("Invalid session — reload the page.");
     }
     let price = match input::price_cents(&form.price_cents) {
@@ -1888,7 +1915,7 @@ pub async fn start_farming(State(state): State<WebState>, session: Session, RawF
         ));
     }
 
-    let mr = match load_market(&form.slug).await {
+    let mr = match up.market(&form.slug).await {
         Ok(m) => m,
         Err(e) => return render_start_error(&e),
     };
@@ -1899,9 +1926,9 @@ pub async fn start_farming(State(state): State<WebState>, session: Session, RawF
     let side = form.side.min(mr.outcomes.len().saturating_sub(1));
 
     // Money path: always read a fresh REST book for the benchmark.
-    let book_a = match tokio::time::timeout(NETWORK_TIMEOUT, market_data::fetch_book(&mr.token_ids[side])).await {
-        Ok(Ok(b)) => b,
-        _ => return render_start_error("Could not load the order book — try again."),
+    let book_a = match up.book(&mr.token_ids[side]).await {
+        Some(b) => b,
+        None => return render_start_error("Could not load the order book — try again."),
     };
     state.caches.min_order_size.put(&mr.token_ids[side], book_a.min_order_size);
     let Some(best_bid_a) = book_a.best_bid else {
@@ -1914,12 +1941,12 @@ pub async fn start_farming(State(state): State<WebState>, session: Session, RawF
     };
     let per_side_size = if both_sides { order_size / dec!(2) } else { order_size };
     let book_b = if both_sides {
-        match tokio::time::timeout(NETWORK_TIMEOUT, market_data::fetch_book(&mr.token_ids[1 - side])).await {
-            Ok(Ok(b)) => {
+        match up.book(&mr.token_ids[1 - side]).await {
+            Some(b) => {
                 state.caches.min_order_size.put(&mr.token_ids[1 - side], b.min_order_size);
                 Some(b)
             }
-            _ => return render_start_error("Could not load the order book for the other side — try again."),
+            None => return render_start_error("Could not load the order book for the other side — try again."),
         }
     } else {
         None
@@ -1931,7 +1958,7 @@ pub async fn start_farming(State(state): State<WebState>, session: Session, RawF
     };
 
     let zone = zone_choice(form.zone_shown, form.zone_on, form.zone_revision);
-    commit_start(&state, &new_configs, zone, alerts).await
+    commit_start(state, &new_configs, zone, alerts).await
 }
 
 /// Save a Start's legs and subscribe to their books, then its zone switch
