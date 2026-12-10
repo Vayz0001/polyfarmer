@@ -9,6 +9,10 @@ anything may change between releases.
 
 ### Added
 
+- **Collapsible sidebar.** A "Collapse sidebar" row above Toggle theme folds the sidebar to its icons; » opens it
+  again. Folded, hovering or tabbing to an icon shows its name. The choice is kept across pages and reloads, with no
+  flash on load, and folding the sidebar in one tab no longer undoes a panel folded in another tab.
+
 - **Filters on Find Markets.** A Filters button next to search and sort (with a count of the filters set) opens a
   panel: categories (any of crypto, politics, sports, finance, geopolitics, tech, economy, elections, world, weather,
   pop culture), the Yes price in cents (the first outcome's price, "Yes" on most markets), minimum 24h volume,
