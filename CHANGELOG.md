@@ -7,6 +7,14 @@ anything may change between releases.
 
 ## [Unreleased]
 
+### Changed
+
+- **A tick-size change on one market no longer slows every other market's next order.** When Polymarket rejected
+  an order for a changed tick, the bot cleared the cached tick size, neg-risk flag and fee rate of every market, so
+  each market's next order made extra reads. Now only that token's tick is read again. While that read is out,
+  no order, price check or re-peg on the token uses its old tick: an order built during it is built again. If
+  the read fails, every cache is cleared as before.
+
 ### Fixed
 
 - **Settings > Top bar boxes no longer stay hidden when a page script step fails.** The boxes were shown by the last
