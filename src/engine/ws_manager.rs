@@ -332,31 +332,10 @@ pub fn spawn(
         let mut disconnect_alerted = false;
 
         loop {
-            if *stop_rx.borrow() {
+            let Some(token_ids) = wait_for_markets(&state, &mut cmd_rx, &mut stop_rx).await else {
                 info!("WS manager stopping");
                 break;
-            }
-
-            let token_ids: Vec<String> = state.read().await.farmed_tokens();
-
-            // Don't connect until we have at least one market — the server
-            // immediately drops connections that send no subscription.
-            if token_ids.is_empty() {
-                // Drain any pending Subscribe commands (they'll be replayed from
-                // state on the first real connect).
-                while cmd_rx.try_recv().is_ok() {}
-                // Log once every ~30s so the operator knows the bot is alive but idle
-                static IDLE_LOG_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                let count = IDLE_LOG_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if count.is_multiple_of(10) {
-                    info!("WS manager: no markets configured, waiting... (add one from the dashboard)");
-                }
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(3)) => {}
-                    _ = stop_rx.changed() => { if *stop_rx.borrow() { break; } }
-                }
-                continue;
-            }
+            };
 
             info!("WS connecting ({} tokens)...", token_ids.len());
 
@@ -503,6 +482,38 @@ pub fn spawn(
             tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
         }
     });
+}
+
+/// The tokens the legs farm, once there is at least one; `None` once told to
+/// stop. The server drops a connection that subscribes to nothing, so the
+/// feed never connects without one.
+async fn wait_for_markets(
+    state: &RwLock<AppState>,
+    cmd_rx: &mut mpsc::Receiver<WsCommand>,
+    stop_rx: &mut watch::Receiver<bool>,
+) -> Option<Vec<String>> {
+    loop {
+        if *stop_rx.borrow() {
+            return None;
+        }
+        let token_ids = state.read().await.farmed_tokens();
+        if !token_ids.is_empty() {
+            return Some(token_ids);
+        }
+        // Drain any pending Subscribe commands (they'll be replayed from
+        // state on the first real connect).
+        while cmd_rx.try_recv().is_ok() {}
+        // Log once every ~30s so the operator knows the bot is alive but idle
+        static IDLE_LOG_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let count = IDLE_LOG_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if count.is_multiple_of(10) {
+            info!("WS manager: no markets configured, waiting... (add one from the dashboard)");
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+            _ = stop_rx.changed() => { if *stop_rx.borrow() { return None; } }
+        }
+    }
 }
 
 /// Carry out one Subscribe/Unsubscribe from the dashboard on this connection.
