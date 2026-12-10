@@ -3356,8 +3356,9 @@ pub struct EditForm {
 }
 
 /// POST /markets/{id}/edit — write-through update of one leg. Size/distance
-/// changes on a live order cancel it via the same path as pause, then nudge
-/// the (unchanged) quoter, which re-places with the new parameters.
+/// changes on a live order cancel it via the same path as pause (the cancel
+/// sent before the save), then nudge the (unchanged) quoter, which re-places
+/// with the new parameters.
 pub async fn edit_submit(
     State(state): State<WebState>,
     session: Session,
@@ -3457,10 +3458,11 @@ pub async fn edit_submit(
     resp
 }
 
-/// The commit of an Edit of leg `id`, read as `leg` ([`commit_edit`], then
+/// The commit of an Edit of leg `id`, read as `leg` ([`begin_edit`], then
 /// its reward-zone `choice`), then the cancel of the order it claimed, with
 /// the executor and alerter found through `engine`, so tests can stand in
-/// for Polymarket. `Err` is what to tell the owner.
+/// for Polymarket. A live order's cancel goes out while markets.json is
+/// written ([`spawn_save`]). `Err` is what to tell the owner.
 async fn edit_leg<E: EngineApi>(
     state: &WebState,
     engine: &E,
@@ -3469,19 +3471,79 @@ async fn edit_leg<E: EngineApi>(
     values: &EditValues,
     choice: ZoneChoice,
 ) -> Result<(), String> {
-    let (claimed, zone) = {
-        let mut s = state.engine.write().await;
-        let claimed = commit_edit(&mut s, id, leg, values)?;
-        (claimed, save_zone_choice(&mut s, &leg.condition_id, choice, &state.zone_revision))
-    };
-    let zone = notify_zone_save(state, zone);
-    if let Some(order_id) = &claimed {
-        cancel_claimed(state, engine, id, order_id).await;
+    let mut s = state.engine.write().await;
+    match begin_edit(&mut s, id, leg, values)? {
+        EditCommit::Saved(claimed) => {
+            let zone = save_zone_choice(&mut s, &leg.condition_id, choice, &state.zone_revision);
+            drop(s);
+            let zone = notify_zone_save(state, zone);
+            if let Some(order_id) = &claimed {
+                cancel_claimed(state, engine, id, order_id).await;
+            }
+            if claimed.is_some() || !matches!(zone, Ok(true)) {
+                state.quote_nudge.notify_one();
+            }
+            zone.map(|_| ())
+        }
+        EditCommit::Unsaved(order_id) => {
+            drop(s);
+            // The switch only once markets.json is saved, as when an Edit
+            // saves first: a failed save leaves it as it was. Woken by the
+            // save's task, with the quoter (as `notify_zone_save` does), so a
+            // closed tab doesn't keep it from taking effect.
+            let (cid, revision) = (leg.condition_id.clone(), Arc::clone(&state.zone_revision));
+            let nudge = Arc::clone(&state.quote_nudge);
+            let saved = spawn_save(&state.engine, move |s| {
+                let zone = save_zone_choice(s, &cid, choice, &revision);
+                if let Ok(Some(wake)) = &zone {
+                    wake.notify_one();
+                    nudge.notify_one();
+                }
+                zone
+            });
+            cancel_claimed(state, engine, id, &order_id).await;
+            let saved = saved.await;
+            // Re-quote with the new values, now that the old order is settled.
+            state.quote_nudge.notify_one();
+            match saved {
+                Ok(zone) => zone.map(|_| ()),
+                Err(e) => {
+                    // No undo: the order was cancelled for the new values. They
+                    // stay in memory, and the next save of markets.json writes them.
+                    tracing::error!("Failed to save markets.json after an Edit of {id}: {e}");
+                    Err(format!("Failed to save markets.json: {e}"))
+                }
+            }
+        }
     }
-    if claimed.is_some() || !matches!(zone, Ok(true)) {
-        state.quote_nudge.notify_one();
+}
+
+/// How an Edit's commit under the lock ([`begin_edit`]) left its leg.
+#[derive(Debug)]
+enum EditCommit {
+    /// Saved, as [`commit_edit`] does; `Some` is a live order claimed once saved.
+    Saved(Option<String>),
+    /// A new size or distance applied, and the leg's live order claimed for
+    /// cancelling, not saved yet: the caller sends the cancel, then saves.
+    Unsaved(String),
+}
+
+/// [`commit_edit`], except for a new size or distance on a leg holding a live
+/// order: that order is claimed for cancelling under the lock and nothing is
+/// saved yet, so its cancel can go out before markets.json is written
+/// ([`edit_leg`]). Any other Edit saves first and is undone if that fails.
+fn begin_edit(s: &mut AppState, id: &str, snapshot: &MarketConfig, v: &EditValues) -> Result<EditCommit, String> {
+    let live = matches!(s.order_status.get(id), Some(OrderStatus::Live { .. }));
+    let requotes =
+        s.configs.iter().find(|c| c.id == id).is_some_and(|c| c.order_size != v.order_size || c.distance != v.distance);
+    if !(live && requotes) {
+        return commit_edit(s, id, snapshot, v).map(EditCommit::Saved);
     }
-    zone.map(|_| ())
+    let old = apply_edit(s, id, snapshot, v)?;
+    match crate::engine::placer::settle_unplaced(s, id) {
+        Some(order_id) => Ok(EditCommit::Unsaved(order_id)),
+        None => save_edit(s, id, old).map(EditCommit::Saved),
+    }
 }
 
 /// What an Edit saves: the form's values, and the best bid it sampled for the
@@ -3506,6 +3568,13 @@ const EDIT_STALE: &str = "This leg changed while you were editing — reload and
 /// past that check has its order cancelled when it lands. `Some` is a live
 /// order it claimed for cancelling.
 fn commit_edit(s: &mut AppState, id: &str, snapshot: &MarketConfig, v: &EditValues) -> Result<Option<String>, String> {
+    let old = apply_edit(s, id, snapshot, v)?;
+    save_edit(s, id, old)
+}
+
+/// Apply `v` to leg `id` as [`commit_edit`] does, unsaved, or change nothing
+/// and say why. Returns the leg as it was.
+fn apply_edit(s: &mut AppState, id: &str, snapshot: &MarketConfig, v: &EditValues) -> Result<MarketConfig, String> {
     let Some(cfg) = s.configs.iter_mut().find(|c| c.id == id) else {
         return Err("This market leg no longer exists.".into());
     };
@@ -3531,7 +3600,17 @@ fn commit_edit(s: &mut AppState, id: &str, snapshot: &MarketConfig, v: &EditValu
         *cfg = old;
         return Err(e);
     }
-    let quote_changed = old.order_size != v.order_size || old.distance != v.distance;
+    Ok(old)
+}
+
+/// Save the Edit [`apply_edit`] made to leg `id`, which was `old`; undone if
+/// the save fails.
+fn save_edit(s: &mut AppState, id: &str, old: MarketConfig) -> Result<Option<String>, String> {
+    let quote_changed = s
+        .configs
+        .iter()
+        .find(|c| c.id == id)
+        .is_some_and(|c| c.order_size != old.order_size || c.distance != old.distance);
     if let Err(e) = save_configs(s) {
         if let Some(cfg) = s.configs.iter_mut().find(|c| c.id == id) {
             *cfg = old;
@@ -3949,6 +4028,31 @@ fn save_configs(s: &mut AppState) -> eyre::Result<()> {
     (s.markets_writer)(&s.markets_file, &s.configs)
 }
 
+/// Save markets.json ([`save_configs`]) in a task of its own, started now,
+/// then run `on_saved` under the same write lock if it saved. For a change
+/// already in effect (a Pause, or an Edit, whose order is claimed): the
+/// request may wait for the result, but a request dropped meanwhile (the tab
+/// closed) can't drop the save. The write runs on a blocking thread holding
+/// the engine's write lock, as ever, so a cancel sent meanwhile goes out
+/// while the disk is written, as for the engine's own pauses
+/// (`placer::auto_pause`).
+fn spawn_save<T: Send + 'static>(
+    engine: &Arc<RwLock<AppState>>,
+    on_saved: impl FnOnce(&mut AppState) -> T + Send + 'static,
+) -> impl Future<Output = eyre::Result<T>> {
+    let engine = Arc::clone(engine);
+    let task = tokio::spawn(async move {
+        let mut s = engine.write_owned().await;
+        tokio::task::spawn_blocking(move || {
+            save_configs(&mut s)?;
+            Ok(on_saved(&mut s))
+        })
+        .await
+        .unwrap_or_else(|e| Err(eyre::eyre!("the save did not finish: {e}")))
+    });
+    async move { task.await.unwrap_or_else(|e| Err(eyre::eyre!("the save did not finish: {e}"))) }
+}
+
 /// The engine's (WS-fed) best bid for `token`, else a fresh REST read.
 async fn best_bid_now(state: &WebState, token: &str) -> Option<Decimal> {
     let engine_bb = state.engine.read().await.books.get(token).and_then(|b| b.best_bid);
@@ -4074,6 +4178,9 @@ enum Toggle {
 struct PausedLegs {
     ids: Vec<String>,
     cancels: Vec<Settled>,
+    /// A pause's save error ("Failed to save: …"): the legs are paused in
+    /// memory only, their orders claimed all the same.
+    unsaved: Option<String>,
 }
 
 /// [`set_paused`] with the engine's executor and alerter found through
@@ -4109,27 +4216,37 @@ async fn set_paused_with<E: EngineApi>(
         if changed.is_empty() {
             return Ok(PausedLegs::default());
         }
-        if let Err(e) = save_configs(&mut s) {
-            // Undo what this call changed to the legs (still under the lock, so
-            // nothing else has changed them since). Newest first: an id listed
-            // twice recorded this call's own change the second time, so only
-            // undoing in reverse ends on the leg's original values.
-            for (id, old, restarted) in changed.iter().rev() {
-                if let Some(c) = s.configs.iter_mut().find(|c| c.id == *id) {
-                    c.paused = old.0;
-                    if *restarted {
-                        c.benchmark_bid = old.1;
-                    }
+        // Pausing settles whatever each leg holds before it is saved (below),
+        // so its cancels go out first: a live order is claimed for cancelling,
+        // a placement still in flight is called off.
+        let mut orders = Vec::new();
+        if pausing {
+            for (id, ..) in &changed {
+                if let Some(order_id) = crate::engine::placer::settle_unplaced(&mut s, id) {
+                    orders.push((id.to_string(), order_id));
                 }
             }
-            return Err(format!("Failed to save: {e}"));
-        }
-        for (id, ..) in &changed {
-            // Only once saved: a failed save leaves the leg as it was, guards included.
-            // A manual pause or resume replaces the "No balance" pause and its retry clock.
-            s.low_balance_paused.remove(*id);
-            s.low_balance_since.remove(*id);
-            if !pausing {
+        } else {
+            if let Err(e) = save_configs(&mut s) {
+                // Undo what this call changed to the legs (still under the lock, so
+                // nothing else has changed them since). Newest first: an id listed
+                // twice recorded this call's own change the second time, so only
+                // undoing in reverse ends on the leg's original values.
+                for (id, old, restarted) in changed.iter().rev() {
+                    if let Some(c) = s.configs.iter_mut().find(|c| c.id == *id) {
+                        c.paused = old.0;
+                        if *restarted {
+                            c.benchmark_bid = old.1;
+                        }
+                    }
+                }
+                return Err(format!("Failed to save: {e}"));
+            }
+            for (id, ..) in &changed {
+                // Only once saved: a failed save leaves the leg as it was, guards included.
+                // A manual resume replaces the "No balance" pause and its retry clock.
+                s.low_balance_paused.remove(*id);
+                s.low_balance_since.remove(*id);
                 // Resuming is a fresh start: no leftover retry delay or failure count,
                 // nor the two-sided rule's back-off (engine::pairing).
                 s.place_retry_at.remove(*id);
@@ -4142,18 +4259,24 @@ async fn set_paused_with<E: EngineApi>(
                 s.fill_pause_unsaved.remove(*id);
             }
         }
-        // Pausing settles whatever each leg holds once saved: a live order is
-        // claimed for cancelling, a placement still in flight is called off.
-        let mut orders = Vec::new();
-        if pausing {
-            for (id, ..) in &changed {
-                if let Some(order_id) = crate::engine::placer::settle_unplaced(&mut s, id) {
-                    orders.push((id.to_string(), order_id));
+        (changed.iter().map(|(id, ..)| id.to_string()).collect::<Vec<_>>(), orders)
+    };
+
+    // The pause's save, started before anything is awaited (see spawn_save):
+    // the pause is in effect, so a closed tab must not drop its save.
+    let save = pausing.then(|| {
+        let paused = ids.clone();
+        spawn_save(&state.engine, move |s| {
+            // A manual pause replaces the "No balance" pause and its retry
+            // clock, once saved, of a leg still paused (not resumed since).
+            for id in &paused {
+                if s.configs.iter().any(|c| c.id == *id && c.paused) {
+                    s.low_balance_paused.remove(id);
+                    s.low_balance_since.remove(id);
                 }
             }
-        }
-        (changed.iter().map(|(id, ..)| id.to_string()).collect(), orders)
-    };
+        })
+    });
 
     // Read only now, with the orders claimed and the lock released (see EngineApi).
     let running = if orders_to_cancel.is_empty() { None } else { engine.running().await };
@@ -4169,7 +4292,33 @@ async fn set_paused_with<E: EngineApi>(
     if !pausing {
         state.quote_nudge.notify_one();
     }
-    Ok(PausedLegs { ids, cancels })
+    let unsaved = match save {
+        Some(save) => save.await.err().map(|e| {
+            // No undo: the orders are already being cancelled, and a leg
+            // unpaused again would place right after. It stays paused in
+            // memory, guards included, and the next save of markets.json
+            // (every save writes every leg) writes its pause.
+            tracing::error!("Failed to save markets.json after a pause: {e}");
+            format!("Failed to save: {e}")
+        }),
+        None => None,
+    };
+    Ok(PausedLegs { ids, cancels, unsaved })
+}
+
+/// What a Pause whose save failed ([`PausedLegs::unsaved`]) tells the owner
+/// after the save error: its `legs` legs are paused now, unsaved, and
+/// `cancelling` of them hold an order still being cancelled.
+fn paused_unsaved(legs: usize, cancelling: usize) -> String {
+    let mut told = format!(
+        "{} paused now, but this wasn't saved: a restart uses the last saved settings.",
+        count(legs, "leg is", "legs are")
+    );
+    if cancelling > 0 {
+        let cancels = count(cancelling, "cancel", "cancels");
+        told.push_str(&format!(" {cancels} still being confirmed (retried automatically)."));
+    }
+    told
 }
 
 async fn pause_resume(
@@ -4193,7 +4342,14 @@ async fn pause_resume(
             Err(Unresumable::NoPrice { why, .. }) => return reply(&state, &session, form, Some(why)).await,
         }
     };
-    let flash = set_paused(&state, &legs, pausing).await.err();
+    let flash = match set_paused(&state, &legs, pausing).await {
+        Err(refused) => Some(refused),
+        Ok(PausedLegs { ids, unsaved: Some(e), .. }) => {
+            let cancelling = cancelling_among(&*state.engine.read().await, ids.iter().map(String::as_str));
+            Some(format!("{e}. {}", paused_unsaved(ids.len(), cancelling)))
+        }
+        Ok(PausedLegs { unsaved: None, .. }) => None,
+    };
     reply(&state, &session, form, flash).await
 }
 
@@ -4324,12 +4480,16 @@ enum Told {
     /// Nothing was changed: refused, or every market skipped. The table's
     /// banner and a "Couldn't do that" toast that stays (`pf-error`).
     Refused(String),
+    /// A Pause (or a Delete's) in effect, but markets.json couldn't be
+    /// saved: the save error first, then what stands. Told as an error, as
+    /// a refusal is, since a restart would undo it.
+    Unsaved(String),
 }
 
 impl Told {
     fn summary_mut(&mut self) -> &mut String {
         match self {
-            Self::Done(summary) | Self::Partly(summary) | Self::Refused(summary) => summary,
+            Self::Done(summary) | Self::Partly(summary) | Self::Refused(summary) | Self::Unsaved(summary) => summary,
         }
     }
 }
@@ -4396,7 +4556,9 @@ pub async fn bulk_markets(
     match task.await {
         Ok(Told::Done(summary)) => with_notice_toast(render_markets_table(&state, &session, None).await, &summary),
         Ok(Told::Partly(summary)) => render_markets_table_partly(&state, &session, summary).await,
-        Ok(Told::Refused(summary)) => render_markets_table(&state, &session, Some(summary)).await,
+        Ok(Told::Refused(summary) | Told::Unsaved(summary)) => {
+            render_markets_table(&state, &session, Some(summary)).await
+        }
         Err(e) => {
             tracing::error!("Bulk {action:?} stopped: {e}");
             let flash = "The bulk action stopped before it finished. The table shows where it got to.";
@@ -4449,8 +4611,9 @@ async fn run_bulk(state: &WebState, action: BulkAction, cids: &[String]) -> Told
 /// farms any more. An action that ran is written to Activity once, as info
 /// when all went as asked and a warning otherwise, about no single market,
 /// which never goes to Discord (`notify::route::wants`); fills and errors met
-/// on the way are told as always. One refused before it ran (over the cap, a
-/// failed save, the startup order check) is not written.
+/// on the way are told as always, and so is a Pause in effect whose save
+/// failed. One refused before it ran (over the cap, a Resume's failed save,
+/// the startup order check) is not written.
 async fn bulk_action<E: EngineApi>(
     state: &WebState,
     engine: &E,
@@ -4485,7 +4648,9 @@ async fn bulk_action<E: EngineApi>(
     if let Some((_, alerter)) = engine.running().await {
         match &told {
             Told::Done(summary) => alerter.info(AlertKind::Other, None, summary.clone()),
-            Told::Partly(summary) | Told::Refused(summary) => alerter.warn(AlertKind::Other, None, summary.clone()),
+            Told::Partly(summary) | Told::Refused(summary) | Told::Unsaved(summary) => {
+                alerter.warn(AlertKind::Other, None, summary.clone())
+            }
         }
     }
     (told, unsubscribe)
@@ -4531,6 +4696,10 @@ async fn bulk_pause<E: EngineApi>(state: &WebState, engine: &E, picked: &[Picked
     let paused = set_paused_with(state, engine, &picked_legs(picked), Toggle::Pause).await?;
     let filled = paused.cancels.iter().filter(|c| **c == Settled::Filled).count();
     let cancelling = still_cancelling(state, picked).await;
+    if let Some(e) = paused.unsaved {
+        let told = Told::Unsaved(format!("{e}. {}", paused_unsaved(paused.ids.len(), cancelling)));
+        return Ok(Ran { told, unsubscribe: Vec::new(), gone: 0 });
+    }
     let markets = markets_with(picked, &paused.ids);
     let mut summary =
         format!("Paused {} in {}", count(paused.ids.len(), "leg", "legs"), count(markets, "market", "markets"));
@@ -4548,9 +4717,14 @@ async fn bulk_pause<E: EngineApi>(state: &WebState, engine: &E, picked: &[Picked
 
 /// How many legs of `picked` hold an order still being cancelled.
 async fn still_cancelling(state: &WebState, picked: &[Picked]) -> usize {
-    let s = state.engine.read().await;
-    let cancelling = |id: &str| matches!(s.order_status.get(id), Some(OrderStatus::Cancelling { .. }));
-    picked.iter().flat_map(|m| &m.legs).filter(|leg| cancelling(&leg.id)).count()
+    let ids = picked.iter().flat_map(|m| &m.legs).map(|leg| leg.id.as_str());
+    cancelling_among(&*state.engine.read().await, ids)
+}
+
+/// How many of legs `ids` hold an order still being cancelled, whichever
+/// action claimed it.
+fn cancelling_among<'a>(s: &AppState, ids: impl Iterator<Item = &'a str>) -> usize {
+    ids.filter(|id| matches!(s.order_status.get(*id), Some(OrderStatus::Cancelling { .. }))).count()
 }
 
 /// Resume the legs of each market picked that were paused when it was
@@ -4633,7 +4807,14 @@ async fn bulk_delete<E: EngineApi>(state: &WebState, engine: &E, picked: &[Picke
             return Err(STARTUP_CHECK_PENDING.into());
         }
     }
-    set_paused_with(state, engine, &picked_legs(picked), Toggle::Pause).await?;
+    let paused = set_paused_with(state, engine, &picked_legs(picked), Toggle::Pause).await?;
+    // Each remove saves markets.json too, which just failed: none is tried.
+    if let Some(e) = paused.unsaved {
+        let cancelling = still_cancelling(state, picked).await;
+        let told =
+            Told::Unsaved(format!("{e}. No legs were removed. {}", paused_unsaved(paused.ids.len(), cancelling)));
+        return Ok(Ran { told, unsubscribe: Vec::new(), gone: 0 });
+    }
     // Read once the pause has claimed the orders, as its cancels read it.
     let running = engine.running().await;
     let api = running.as_ref().map(|(executor, alerter)| (&**executor, &**alerter));
