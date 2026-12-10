@@ -29,6 +29,7 @@ use crate::rewards::portfolio::{Activity, DailyPayout};
 
 use crate::cache::Capped;
 
+use super::capital::{self, CapitalHistory};
 use super::dashboard::rewards_read_on;
 use super::rewards::{
     amount_earned_on, cached_rank, fetch_entries_on, fetch_payouts, history_series_to, payouts_read, sum_last_days,
@@ -73,7 +74,8 @@ pub async fn card(State(state): State<WebState>, Path(file): Path<String>) -> Re
     let Some(style) = Style::from_file(&file) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let card = Card::new(&card_data(&state).await);
+    let (data, held) = tokio::join!(card_data(&state), capital::read(state.store.dir()));
+    let card = Card::with_capital(&data, &held);
     match render_svg(style, &card) {
         Ok(svg) => {
             ([(header::CONTENT_TYPE, "image/svg+xml"), (header::CACHE_CONTROL, "no-store")], svg).into_response()
@@ -117,14 +119,29 @@ impl Paid {
         self.days.iter().rev().take(window).filter(|(day, _)| *day >= start).count()
     }
 
-    /// The APR at the average daily payout of the last `days` days, without
-    /// compounding; `None` over no days.
-    fn apr_over(&self, days: usize, balance: Decimal) -> Option<Apr> {
+    /// The APR the payouts of the last `days` days make on the capital held
+    /// on those days, without compounding: their sum over the sum of each
+    /// day's average balance (`held`), a year of such days. A day with no
+    /// balance sampled counts at `balance`, the current one. `None` over no
+    /// days, or no capital.
+    fn apr_over(&self, days: usize, balance: Decimal, held: &CapitalHistory) -> Option<Apr> {
         if days == 0 {
             return None;
         }
-        let average = sum_last_days(&self.days, days).checked_div(Decimal::from(days))?;
-        let pct = average.checked_div(balance)?.checked_mul(dec!(100))?.checked_mul(dec!(365))?;
+        let (paid, capital) = self.days.iter().rev().take(days).try_fold(
+            (Decimal::ZERO, Decimal::ZERO),
+            |(paid, capital), (day, amount)| {
+                Some((paid.checked_add(*amount)?, capital.checked_add(held.on(*day).unwrap_or(balance))?))
+            },
+        )?;
+        // Both as daily averages: with no balance sampled, the capital is
+        // exactly `balance` and this is the average payout over it.
+        let n = Decimal::from(days);
+        let (average, capital) = (paid.checked_div(n)?, capital.checked_div(n)?);
+        if capital <= Decimal::ZERO {
+            return None;
+        }
+        let pct = average.checked_div(capital)?.checked_mul(dec!(100))?.checked_mul(dec!(365))?;
         Some(Apr { value: apr(pct)?, label: format!("{days}-day APR") })
     }
 }
@@ -213,7 +230,7 @@ const SETTLE_LOOK_EVERY: Duration = Duration::from_millis(100);
 /// The value `read` has to show, looking again while one is on its way for
 /// up to [`SETTLE_WAIT`]: `None` when none lands by then or the read failed.
 /// Each look only asks the cache; it starts no second fetch.
-async fn settled<V, Fut>(mut read: impl FnMut() -> Fut) -> Option<V>
+pub(super) async fn settled<V, Fut>(mut read: impl FnMut() -> Fut) -> Option<V>
 where
     Fut: Future<Output = Capped<V>>,
 {
@@ -283,7 +300,7 @@ struct Apr {
 }
 
 /// Yesterday's payout as a share of the available balance, and the APR the
-/// last week's payouts make on that balance.
+/// last week's payouts make on the capital held over that week.
 struct Returns {
     /// "0.33%".
     day: String,
@@ -292,14 +309,21 @@ struct Returns {
 }
 
 impl Returns {
-    /// `None` until yesterday is paid (no record yet isn't 0%), and for no
-    /// balance.
+    /// [`Self::held`] with no balance sampled: the APR on today's balance.
+    #[cfg(test)]
     fn new(paid: &Paid, balance: Decimal) -> Option<Self> {
+        Self::held(paid, balance, &CapitalHistory::default())
+    }
+
+    /// The return on `balance`, the available balance now, and the APR on
+    /// the capital `held` each day (see [`Paid::apr_over`]). `None` until
+    /// yesterday is paid (no record yet isn't 0%), and for no balance.
+    fn held(paid: &Paid, balance: Decimal, held: &CapitalHistory) -> Option<Self> {
         if balance <= Decimal::ZERO {
             return None;
         }
         let day = paid.yesterday?.checked_div(balance)?.checked_mul(dec!(100))?;
-        let apr = paid.apr_over(paid.covered(APR_DAYS), balance)?;
+        let apr = paid.apr_over(paid.covered(APR_DAYS), balance, held)?;
         Some(Returns { day: percent(day), apr })
     }
 }
@@ -346,7 +370,13 @@ struct DailySummary {
 
 impl DailySummary {
     /// `None` until `day`'s payout has landed.
-    fn new(payouts: &[DailyPayout], day: NaiveDate, balance: Option<Decimal>, rank: Option<&LpRank>) -> Option<Self> {
+    fn new(
+        payouts: &[DailyPayout],
+        day: NaiveDate,
+        balance: Option<Decimal>,
+        held: &CapitalHistory,
+        rank: Option<&LpRank>,
+    ) -> Option<Self> {
         let paid = Paid::from_payouts(payouts, day);
         let amount = paid.yesterday?;
         let rank = match rank {
@@ -361,26 +391,38 @@ impl DailySummary {
             yesterday: dollars(amount),
             last_7: dollars(paid.last_7),
             last_30: dollars(paid.last_30),
-            returns: balance.and_then(|balance| Returns::new(&paid, balance)),
+            returns: balance.and_then(|balance| Returns::held(&paid, balance, held)),
             balance: balance.map(dollars),
             rank,
         })
     }
 }
 
-/// The daily rewards summary sent to Discord, with the cards' numbers and
-/// formats: "Daily rewards · Dec 2: $14.79 · last 7 days $257.07 · last 30
-/// days $386.74 · 0.33% return on capital (301% 7-day APR) · rank #5,893 (Top
-/// 4%)", the APR the cards show.
-/// `None` until `day`'s payout has landed. The return leaves out an unknown
-/// or empty balance, and the rank leaves out an unknown or missing rank.
-pub(super) fn daily_summary(
+/// [`daily_summary_held`] with no balance sampled: the APR on `balance`.
+#[cfg(test)]
+fn daily_summary(
     payouts: &[DailyPayout],
     day: NaiveDate,
     balance: Option<Decimal>,
     rank: Option<&LpRank>,
 ) -> Option<String> {
-    let s = DailySummary::new(payouts, day, balance, rank)?;
+    daily_summary_held(payouts, day, balance, &CapitalHistory::default(), rank)
+}
+
+/// The daily rewards summary sent to Discord, with the cards' numbers and
+/// formats: "Daily rewards · Dec 2: $14.79 · last 7 days $257.07 · last 30
+/// days $386.74 · 0.33% return on capital (301% 7-day APR) · rank #5,893 (Top
+/// 4%)", the APR the cards show, on the capital `held` each day.
+/// `None` until `day`'s payout has landed. The return leaves out an unknown
+/// or empty balance, and the rank leaves out an unknown or missing rank.
+pub(super) fn daily_summary_held(
+    payouts: &[DailyPayout],
+    day: NaiveDate,
+    balance: Option<Decimal>,
+    held: &CapitalHistory,
+    rank: Option<&LpRank>,
+) -> Option<String> {
+    let s = DailySummary::new(payouts, day, balance, held, rank)?;
     let mut parts = vec![
         format!("{}: {}", s.title, s.yesterday),
         format!("last 7 days {}", s.last_7),
@@ -395,17 +437,29 @@ pub(super) fn daily_summary(
     Some(parts.join(" · "))
 }
 
-/// The daily rewards summary as an embed: its title ("Daily rewards · Dec 2")
-/// and fields with the same numbers as [`daily_summary`]: Yesterday, Last 7
-/// days and Last 30 days, then Daily return, Balance and Rank when known.
-/// `None` until `day`'s payout has landed.
-pub(super) fn daily_summary_fields(
+/// [`daily_summary_fields_held`] with no balance sampled: the APR on `balance`.
+#[cfg(test)]
+fn daily_summary_fields(
     payouts: &[DailyPayout],
     day: NaiveDate,
     balance: Option<Decimal>,
     rank: Option<&LpRank>,
 ) -> Option<(String, Vec<(String, String)>)> {
-    let s = DailySummary::new(payouts, day, balance, rank)?;
+    daily_summary_fields_held(payouts, day, balance, &CapitalHistory::default(), rank)
+}
+
+/// The daily rewards summary as an embed: its title ("Daily rewards · Dec 2")
+/// and fields with the same numbers as [`daily_summary_held`]: Yesterday,
+/// Last 7 days and Last 30 days, then Daily return, Balance and Rank when
+/// known. `None` until `day`'s payout has landed.
+pub(super) fn daily_summary_fields_held(
+    payouts: &[DailyPayout],
+    day: NaiveDate,
+    balance: Option<Decimal>,
+    held: &CapitalHistory,
+    rank: Option<&LpRank>,
+) -> Option<(String, Vec<(String, String)>)> {
+    let s = DailySummary::new(payouts, day, balance, held, rank)?;
     let mut fields = vec![
         ("Yesterday".to_string(), s.yesterday),
         ("Last 7 days".to_string(), s.last_7),
@@ -424,7 +478,15 @@ pub(super) fn daily_summary_fields(
 }
 
 impl Card {
+    /// [`Self::with_capital`] with no balance sampled: the APR on today's
+    /// balance.
+    #[cfg(test)]
     fn new(d: &CardData) -> Self {
+        Self::with_capital(d, &CapitalHistory::default())
+    }
+
+    /// The card for `d`, its APR on the capital `held` each day.
+    fn with_capital(d: &CardData, held: &CapitalHistory) -> Self {
         let paid_or_unknown = |f: fn(&Paid) -> Decimal| d.paid.as_ref().map_or(UNKNOWN.to_string(), |p| dollars(f(p)));
         let (bars, bar_max) = match &d.paid {
             Some(p) => {
@@ -450,7 +512,7 @@ impl Card {
             _ => "Not ranked yet",
         };
         let returns = match (&d.paid, d.balance) {
-            (Some(paid), Some(balance)) => Returns::new(paid, balance),
+            (Some(paid), Some(balance)) => Returns::held(paid, balance, held),
             _ => None,
         };
         Card {
@@ -2041,5 +2103,138 @@ mod tests {
             panic!("the card waited 10 s for reads that never answer");
         };
         assert_eq!((card.hero.as_str(), card.yesterday.as_str()), (UNKNOWN, UNKNOWN));
+    }
+    // ── APR on the capital held ──────────────────────────────────────────────
+
+    /// The capital held on days `n` before Dec 2 (0 is Dec 2), as sampled.
+    fn held_ago(days: &[(i64, Decimal)]) -> CapitalHistory {
+        let dec2 = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        let mut held = CapitalHistory::default();
+        for (ago, avg) in days {
+            let day = dec2 - chrono::Duration::days(*ago);
+            held.record(day.and_hms_opt(12, 0, 0).unwrap().and_utc(), *avg);
+        }
+        held
+    }
+
+    /// 10 paid on each of the last 7 days.
+    fn ten_a_day() -> Paid {
+        paid_ago(&(0..7).map(|ago| (ago, dec!(10))).collect::<Vec<_>>())
+    }
+
+    /// A deposit two days ago: 1,000 held for 5 days, then 2,000. The APR is
+    /// the week's payouts over the capital held each day, not over today's
+    /// balance; yesterday's return stays on today's balance.
+    #[test]
+    fn a_deposit_mid_week_counts_only_for_the_days_it_was_held() {
+        let held =
+            held_ago(&(0..7).map(|ago| (ago, if ago < 2 { dec!(2000) } else { dec!(1000) })).collect::<Vec<_>>());
+        let r = Returns::held(&ten_a_day(), dec!(2000), &held).unwrap();
+        // 70 / (5 x 1,000 + 2 x 2,000) x 365 = 283.9%.
+        assert_eq!(values(&r), ("284%", "7-day APR"));
+        assert_eq!(r.day, "0.50%", "10 on today's 2,000");
+        // On today's balance alone it would read 70 / 7 / 2,000 x 365 = 182.5%.
+        assert_eq!(values(&Returns::new(&ten_a_day(), dec!(2000)).unwrap()), ("183%", "7-day APR"));
+    }
+
+    /// A withdrawal moves the APR the other way, again only for its days.
+    #[test]
+    fn a_withdrawal_mid_week_counts_only_for_the_days_after_it() {
+        let held =
+            held_ago(&(0..7).map(|ago| (ago, if ago < 4 { dec!(1000) } else { dec!(4000) })).collect::<Vec<_>>());
+        let r = Returns::held(&ten_a_day(), dec!(1000), &held).unwrap();
+        // 70 / (3 x 4,000 + 4 x 1,000) x 365 = 159.7%.
+        assert_eq!(values(&r), ("160%", "7-day APR"));
+    }
+
+    /// A day of the window with no balance sampled counts at today's balance.
+    #[test]
+    fn a_window_day_without_a_sample_uses_the_current_balance() {
+        let held = held_ago(&[(1, dec!(500)), (0, dec!(500))]);
+        let r = Returns::held(&ten_a_day(), dec!(1000), &held).unwrap();
+        // 70 / (5 x 1,000 + 2 x 500) x 365 = 425.8%.
+        assert_eq!(values(&r), ("426%", "7-day APR"));
+    }
+
+    /// With no day of the window sampled the APR is exactly today's, on the
+    /// current balance: days outside the window don't count.
+    #[test]
+    fn with_no_window_day_sampled_the_apr_is_on_the_current_balance() {
+        let outside = held_ago(&[(7, dec!(1)), (20, dec!(1)), (39, dec!(1))]);
+        for (p, balance) in [(ten_a_day(), dec!(1000)), (paid_ago(&[(3, dec!(1)), (0, dec!(4))]), dec!(365))] {
+            let held = Returns::held(&p, balance, &outside).unwrap();
+            let today = Returns::new(&p, balance).unwrap();
+            assert_eq!((values(&held), held.day.as_str()), (values(&today), today.day.as_str()));
+        }
+    }
+
+    /// A shorter history averages the capital over the days it covers too.
+    #[test]
+    fn a_short_window_counts_the_capital_of_its_days_only() {
+        let p = paid_ago(&[(3, dec!(1)), (2, dec!(2)), (1, dec!(3)), (0, dec!(4))]);
+        let held = held_ago(&[(10, dec!(1)), (3, dec!(250)), (2, dec!(250)), (1, dec!(250)), (0, dec!(250))]);
+        let r = Returns::held(&p, dec!(1000), &held).unwrap();
+        // 10 / (4 x 250) x 365 = 365%.
+        assert_eq!(values(&r), ("365%", "4-day APR"));
+    }
+
+    /// No capital held over the window is no APR (and no return), never a
+    /// division by zero.
+    #[test]
+    fn no_apr_without_capital_held_over_the_window() {
+        let held = held_ago(&(0..7).map(|ago| (ago, Decimal::ZERO)).collect::<Vec<_>>());
+        assert!(Returns::held(&ten_a_day(), dec!(1000), &held).is_none());
+        // No balance now: no return and no APR, whatever was held.
+        let held = held_ago(&[(0, dec!(1000))]);
+        for balance in [dec!(0), dec!(-1)] {
+            assert!(Returns::held(&ten_a_day(), balance, &held).is_none(), "{balance}");
+        }
+    }
+
+    /// The cards and the daily summary show the APR on the capital held.
+    #[test]
+    fn cards_and_the_summary_show_the_apr_on_the_capital_held() {
+        let held = held_ago(&(0..7).map(|ago| (ago, dec!(500))).collect::<Vec<_>>());
+        let d = CardData { paid: Some(ten_a_day()), balance: Some(dec!(1000)), ..sample() };
+        // 70 / (7 x 500) x 365 = 730%.
+        let card = Card::with_capital(&d, &held);
+        for style in STYLES {
+            let svg = render_svg(style, &card).unwrap();
+            assert!(svg.contains("730%") && !svg.contains("365%"), "{style:?} {svg}");
+        }
+        let dec2 = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        let payouts: Vec<DailyPayout> =
+            (0..7).map(|ago| payout(dec2 - chrono::Duration::days(ago), dec!(10))).collect();
+        let text = daily_summary_held(&payouts, dec2, Some(dec!(1000)), &held, None).unwrap();
+        assert!(text.ends_with("1.00% return on capital (730% 7-day APR)"), "{text}");
+        let (_, fields) = daily_summary_fields_held(&payouts, dec2, Some(dec!(1000)), &held, None).unwrap();
+        assert!(fields.contains(&("Daily return".to_string(), "1.00% (730% 7-day APR)".to_string())), "{fields:?}");
+    }
+
+    /// The card served reads the capital file in the data directory.
+    #[tokio::test]
+    async fn the_card_served_uses_the_capital_file() {
+        let (_env, state) = state();
+        let wallet = "0x00000000000000000000000000000000000000de";
+        state.set_wallet_address(Some(wallet.into()));
+        state.caches.lp_rank.put(wallet, LpRank::Ranked { rank: 7, total: 100 });
+        state.caches.balance.put("balance", dec!(1000));
+        let today = Utc::now().date_naive();
+        let landed = |earned: NaiveDate| {
+            let at = earned.succ_opt().unwrap().and_hms_opt(0, 0, 10).unwrap().and_utc().timestamp();
+            serde_json::from_value(serde_json::json!({ "timestamp": at, "type": "REWARD", "usdc_size": "10" })).unwrap()
+        };
+        let (yesterday, before) = (today.pred_opt().unwrap(), today - chrono::Duration::days(2));
+        state.caches.reward_payouts.put(wallet, vec![landed(yesterday), landed(before)]);
+        let (_, _, _, on_balance) = get(&state, "report.svg").await;
+        // 20 / 2 / 1,000 x 365 = 365% on today's balance.
+        assert!(on_balance.contains(">365%</tspan> 2-day APR<"), "{on_balance}");
+        let file = format!(
+            r#"{{"days":[{{"day":"{before}","avg":"500","samples":24}},{{"day":"{yesterday}","avg":"500","samples":24}}]}}"#
+        );
+        crate::fsutil::write_private_atomic(&state.store.dir().join(capital::FILE), file.as_bytes()).unwrap();
+        let (_, _, _, on_held) = get(&state, "report.svg").await;
+        // 20 / (2 x 500) x 365 = 730% on what was held.
+        assert!(on_held.contains(">730%</tspan> 2-day APR<"), "{on_held}");
     }
 }
