@@ -605,7 +605,7 @@ mod tests {
         assert_eq!(
             text,
             "Daily rewards · Dec 2: $14.79 · last 7 days $23.79 · last 30 days $23.79 · \
-             0.33% return on capital (121% APR) · rank #5,893 (Top 4%)"
+             0.33% return on capital (97% 2-day APR) · rank #5,893 (Top 4%)"
         );
         let dec2 = NaiveDate::from_ymd_opt(2026, 12, 2);
         assert_eq!(sent_on(&state), dec2, "saved before it was sent");
@@ -663,7 +663,7 @@ mod tests {
                 ("Yesterday", "$14.79"),
                 ("Last 7 days", "$23.79"),
                 ("Last 30 days", "$23.79"),
-                ("Daily return", r"0.33% \(121% APR\)"),
+                ("Daily return", r"0.33% \(97% 2-day APR\)"),
                 ("Balance", "$4,460.00"),
                 ("Rank", r"\#5,893 \(Top 4%\)"),
             ]
