@@ -7,6 +7,8 @@ anything may change between releases.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-10
+
 ### Added
 
 - **Choose what the top bar shows.** Settings > Top bar has a box for each item, grouped as Health (engine, feed,
@@ -922,6 +924,7 @@ The first public beta.
 - The daily reward snapshot file (`data/reward_history.json`) and its `REWARD_HISTORY_FILE` setting; history comes
   from Polymarket's payout records instead. An existing file is simply no longer read.
 
-[Unreleased]: https://github.com/Vayz0001/polyfarmer/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/Vayz0001/polyfarmer/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/Vayz0001/polyfarmer/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/Vayz0001/polyfarmer/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/Vayz0001/polyfarmer/releases/tag/v0.1.0
