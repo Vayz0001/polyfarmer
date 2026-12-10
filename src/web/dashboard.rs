@@ -980,14 +980,33 @@ where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: Future<Output = eyre::Result<Arc<Vec<UserRewardsEarningResponse>>>> + Send + 'static,
 {
+    let value = state.wallet_address().map(|user| {
+        let owner = user.clone();
+        (user, move || positions_value(owner))
+    });
+    kpis_with(state, fetch_today, value).await
+}
+
+/// [`kpis`], reading the positions value of the wallet `value` names with its
+/// fetch: `None` without a wallet.
+async fn kpis_with<F, Fut, V, VFut>(
+    state: &WebState,
+    fetch_today: Option<F>,
+    value: Option<(String, V)>,
+) -> Html<String>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = eyre::Result<Arc<Vec<UserRewardsEarningResponse>>>> + Send + 'static,
+    V: FnOnce() -> VFut + Send + 'static,
+    VFut: Future<Output = eyre::Result<Decimal>> + Send + 'static,
+{
     let resting = resting_bids(&*state.engine.read().await);
     let running = fetch_today.is_some();
     let balance = balance_read(state).await;
 
     let value_fut = async {
-        let user = state.wallet_address()?;
-        let owner = user.clone();
-        state.caches.value.get_swr_or_fetch(&user, move || positions_value(owner)).await.ok()
+        let (user, fetch) = value?;
+        state.caches.value.get_swr_or_fetch(&user, fetch).await.ok()
     };
     let today = rewards_today_read(state, fetch_today);
     let yesterday = yesterday_payout_swr(state);
