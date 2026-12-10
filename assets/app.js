@@ -437,11 +437,14 @@
   var pollTrigger = /(?:^|,)\s*every\s/;
   var stateTrigger = /(?:^|,)\s*pf:state(?:\s|,|$)/;
   function refreshTriggers(el) { return el.getAttribute("hx-trigger") || ""; }
+  // A panel waiting on a value adds a one-shot look-again (data-pf-repoll,
+  // e.g. the Overview KPIs) that loads into the panel like its own poll.
+  function isRepoll(req) { return !!(req && req.elt && req.elt.hasAttribute && req.elt.hasAttribute("data-pf-repoll")); }
   function isBackgroundRefresh(req) {
     // htmx's timer (and the first load on the same element) has no DOM event.
-    return req && req.verb === "get" && (req.triggeringEvent
+    return req && req.verb === "get" && (isRepoll(req) || (req.triggeringEvent
       ? req.triggeringEvent.type === "pf:state"
-      : pollTrigger.test(refreshTriggers(req.elt)));
+      : pollTrigger.test(refreshTriggers(req.elt))));
   }
   document.addEventListener("htmx:beforeRequest", function (e) {
     if (document.hidden && isBackgroundRefresh(e.detail.requestConfig)) e.preventDefault();
@@ -529,7 +532,9 @@
     if (isBackgroundRefresh(d.requestConfig)) {
       // The menu might have opened after the refresh request went out.
       if ($(".copy-menu:not([hidden])", t)) { d.shouldSwap = false; return; }
-      if (lastRefreshHtml.get(t) === d.serverResponse) {
+      // A response that asks to look again is swapped in even unchanged: the
+      // swap is what re-arms its one-shot look-again.
+      if (lastRefreshHtml.get(t) === d.serverResponse && d.serverResponse.indexOf("data-pf-repoll") === -1) {
         if (d.serverResponse.indexOf("hx-swap-oob") === -1) { d.shouldSwap = false; return; }
         d.swapOverride = "none";
         // The immediate "none" swap still runs OOB swaps, without passing them the XHR.
@@ -1177,7 +1182,7 @@
   }
 
 
-  // ── minimizable panels (market page: Trades, Top holders) ───────────────
+  // ── minimizable panels (market page: Trades, Top holders) and the sidebar ─
   // The set lives in localStorage ("pf-collapsed", space-separated keys) and on
   // <html data-collapsed>, which theme.js restores before first paint and the
   // CSS reads. A minimized panel's first fetch is held until it is opened.
@@ -1190,13 +1195,24 @@
       b.title = (shut ? "Expand " : "Minimize ") + name;
       b.setAttribute("aria-label", b.title);
     });
+    // Its visible label already says Collapse/Expand (CSS), so only the state changes.
+    var side = $("#pf-side-toggle");
+    if (side) side.setAttribute("aria-expanded", String(!isCollapsed("sidebar")));
+    syncSideTip();
+  }
+  function withKey(keys, key, shut) {
+    var rest = keys.filter(function (k) { return k !== key; });
+    return (shut ? rest.concat(key) : rest).join(" ");
   }
   function setCollapsed(key, shut) {
-    var keys = collapsedKeys().filter(function (k) { return k !== key; });
-    if (shut) keys.push(key);
-    var v = keys.join(" ");
+    var v = withKey(collapsedKeys(), key, shut);
     if (v) document.documentElement.dataset.collapsed = v; else delete document.documentElement.dataset.collapsed;
-    try { if (v) localStorage.setItem("pf-collapsed", v); else localStorage.removeItem("pf-collapsed"); } catch (e) {}
+    // Only this key changes in storage, applied to the latest stored set: another
+    // tab may have folded or opened the others since this page loaded.
+    try {
+      var saved = withKey((localStorage.getItem("pf-collapsed") || "").split(" ").filter(Boolean), key, shut);
+      if (saved) localStorage.setItem("pf-collapsed", saved); else localStorage.removeItem("pf-collapsed");
+    } catch (e) {}
     syncCollapseButtons();
     if (!shut) {
       var panel = $('.collapsible[data-key="' + key + '"]');
@@ -1542,6 +1558,39 @@
       if (owner.isConnected) positionTip(); else hide();
     });
   }
+
+  // ── folded sidebar: each entry's name in a bubble beside its icon ───────
+  // Folded, the labels are font-size 0 (still the accessible names), so the
+  // bubble only repeats them visually and stays aria-hidden.
+  var sideTip = null, sideTipOwner = null;
+  function sideEntry(t) { return t && t.closest ? t.closest(".sidebar .brand, .sidebar .nav a, .sidebar .nav-btn") : null; }
+  function showSideTip(el) {
+    if (!isCollapsed("sidebar")) return;
+    if (!sideTip) {
+      sideTip = document.createElement("div");
+      sideTip.id = "pf-side-tip"; sideTip.setAttribute("aria-hidden", "true");
+      document.body.appendChild(sideTip);
+    }
+    sideTipOwner = el;
+    sideTip.textContent = el.innerText.trim();
+    var r = el.getBoundingClientRect();
+    sideTip.style.left = r.right + 10 + "px";
+    sideTip.style.top = r.top + r.height / 2 - sideTip.offsetHeight / 2 + "px";
+    sideTip.classList.add("show");
+  }
+  function hideSideTip() { if (sideTip) sideTip.classList.remove("show"); sideTipOwner = null; }
+  // After a fold or unfold under the pointer or keyboard focus, the toggle's
+  // bubble follows its new name (or goes away once the labels are back).
+  function syncSideTip() {
+    hideSideTip();
+    var t = $("#pf-side-toggle");
+    if (t && t.matches(":hover, :focus-visible")) showSideTip(t);
+  }
+  document.addEventListener("mouseover", function (e) { var el = sideEntry(e.target); if (el && el !== sideTipOwner) showSideTip(el); });
+  document.addEventListener("focusin", function (e) { var el = sideEntry(e.target); if (el) showSideTip(el); });
+  function leaveSide(e) { if (sideTipOwner && sideTipOwner.contains(e.target) && !sideTipOwner.contains(e.relatedTarget)) hideSideTip(); }
+  document.addEventListener("mouseout", leaveSide);
+  document.addEventListener("focusout", leaveSide);
 
   // ── "Expires → Custom…" ──────────────────────────────────────────────────
   // The custom hours/days inputs are only enabled (and so only validated and

@@ -1,11 +1,14 @@
 //! Tiny in-memory TTL cache for dashboard reads of slow / rate-limited
 //! upstreams (Gamma metadata, reward scoring, balance, Data API).
 //!
-//! Three read styles:
+//! Four read styles:
 //!   * [`TtlCache::get_or_fetch`] — await a fresh value (fetches on miss/stale).
 //!   * [`TtlCache::get_swr`] — stale-while-revalidate: return whatever is cached
 //!     *now* (possibly stale or `None`) and refresh in the background, so a
 //!     page or status strip never blocks on the network.
+//!   * [`TtlCache::get_swr_capped`] — `get_swr` that never returns a value too
+//!     old to show, and says whether one is on its way, for money numbers that
+//!     must not show hours-old values as current.
 //!   * [`TtlCache::get_swr_or_fetch`] — like `get_swr` while the value is a
 //!     little stale, but a key never fetched, or one too old to show, waits for
 //!     the fetch instead of showing nothing or something long out of date.
@@ -34,6 +37,42 @@ pub struct TtlCache<V> {
     entries: Mutex<HashMap<String, (Instant, Duration, V)>>,
     /// Keys with a background refresh in flight (dedupes `get_swr` refreshes).
     refreshing: Mutex<HashSet<String>>,
+    /// Keys whose last background refresh ended without a value, until one
+    /// lands: when [`Self::get_swr_capped`] may try the key again.
+    failed: Mutex<HashMap<String, Instant>>,
+}
+
+/// What [`TtlCache::get_swr_capped`] has to show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Capped<V> {
+    /// A value fresh or recent enough to show.
+    Value(V),
+    /// Nothing to show yet: a refresh is on its way.
+    Pending,
+    /// Nothing to show, and nothing expected soon: the last refresh failed
+    /// and the key is cooling down before the next try.
+    Unavailable,
+}
+
+impl<V> Capped<V> {
+    pub fn value(self) -> Option<V> {
+        match self {
+            Capped::Value(v) => Some(v),
+            Capped::Pending | Capped::Unavailable => None,
+        }
+    }
+
+    pub fn is_pending(&self) -> bool {
+        matches!(self, Capped::Pending)
+    }
+
+    pub fn map<U>(self, f: impl FnOnce(V) -> U) -> Capped<U> {
+        match self {
+            Capped::Value(v) => Capped::Value(f(v)),
+            Capped::Pending => Capped::Pending,
+            Capped::Unavailable => Capped::Unavailable,
+        }
+    }
 }
 
 /// Frees a key's `refreshing` slot when the refresh task ends — including when
@@ -41,11 +80,30 @@ pub struct TtlCache<V> {
 struct RefreshGuard<V: Clone + Send + 'static> {
     cache: Arc<TtlCache<V>>,
     key: String,
+    landed: bool,
+}
+
+impl<V: Clone + Send + 'static> RefreshGuard<V> {
+    fn land(&mut self, value: V) {
+        self.cache.put(&self.key, value);
+        self.landed = true;
+    }
 }
 
 impl<V: Clone + Send + 'static> Drop for RefreshGuard<V> {
     fn drop(&mut self) {
         lock(&self.cache.refreshing).remove(&self.key);
+        if !self.landed {
+            let mut failed = lock(&self.cache.failed);
+            // Keys can be user-influenced text: bounded like the entries. Losing
+            // a mark only lets a failing key be tried a little sooner.
+            if failed.len() >= self.cache.capacity {
+                failed.clear();
+            }
+            // One TTL of cooldown: a failing upstream is asked no more often
+            // than a working one.
+            failed.insert(self.key.clone(), Instant::now() + self.cache.ttl);
+        }
     }
 }
 
@@ -61,6 +119,7 @@ impl<V: Clone + Send + 'static> TtlCache<V> {
             capacity: capacity.max(1),
             entries: Mutex::new(HashMap::new()),
             refreshing: Mutex::new(HashSet::new()),
+            failed: Mutex::new(HashMap::new()),
         }
     }
 
@@ -107,7 +166,8 @@ impl<V: Clone + Send + 'static> TtlCache<V> {
     }
 
     /// [`Self::put`] with the time the value was fetched (tests age entries this way).
-    fn put_at(&self, key: &str, value: V, at: Instant) {
+    pub(crate) fn put_at(&self, key: &str, value: V, at: Instant) {
+        lock(&self.failed).remove(key);
         let mut entries = lock(&self.entries);
         if !entries.contains_key(key) && entries.len() >= self.capacity {
             let horizon = self.useless_after();
@@ -159,6 +219,30 @@ impl<V: Clone + Send + 'static> TtlCache<V> {
         current.map(|(v, _)| v)
     }
 
+    /// [`Self::get_swr`], but a value too old to show (4 TTLs or more: nothing
+    /// read it for that long, so it may predate a fill or a payout since) is
+    /// never returned. Without a value to show, the read says whether one is
+    /// on its way (so a page can look again soon) or the last refresh failed
+    /// less than a TTL ago: then no refresh starts, so a failing upstream isn't
+    /// hammered, until the key is due again. Never waits.
+    pub fn get_swr_capped<F, Fut, E>(self: &Arc<Self>, key: &str, fetch: F) -> Capped<V>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<V, E>> + Send + 'static,
+        E: Send + 'static,
+    {
+        let current = self.peek_aged(key);
+        let cooling = lock(&self.failed).get(key).is_some_and(|due| Instant::now() < *due);
+        if !matches!(current, Some((_, true, _))) && !cooling {
+            self.refresh_in_background(key, fetch);
+        }
+        match current {
+            Some((v, _, age)) if age < self.useless_after() => Capped::Value(v),
+            _ if cooling => Capped::Unavailable,
+            _ => Capped::Pending,
+        }
+    }
+
     /// Cached value at once while it is fresh or only a little stale (younger
     /// than 4 TTLs), with a stale one refreshed in the background. A key never
     /// fetched, or one too old to show (it may predate a fill since), awaits
@@ -195,12 +279,13 @@ impl<V: Clone + Send + 'static> TtlCache<V> {
         if !lock(&self.refreshing).insert(key.to_string()) {
             return;
         }
-        let guard = RefreshGuard { cache: Arc::clone(self), key: key.to_string() };
+        let mut guard = RefreshGuard { cache: Arc::clone(self), key: key.to_string(), landed: false };
         tokio::spawn(async move {
             if let Ok(v) = fetch().await {
-                guard.cache.put(&guard.key, v);
+                guard.land(v);
             }
-            // `guard` drops here (or during unwind), releasing the refresh slot.
+            // `guard` drops here (or during unwind), releasing the refresh slot
+            // and marking a refresh that brought no value as failed.
         });
     }
 }
@@ -354,6 +439,70 @@ mod tests {
         assert_eq!(read.await, Ok(4));
         yield_a_while().await;
         assert_eq!(calls.load(SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn swr_capped_serves_a_fresh_or_a_little_stale_value() {
+        let c: Arc<TtlCache<u32>> = Arc::new(TtlCache::new(TTL));
+        c.put("k", 1);
+        assert_eq!(c.get_swr_capped("k", || async { Err::<u32, _>("not asked: fresh") }), Capped::Value(1));
+        let c = stale_cache();
+        assert_eq!(c.get_swr_capped("k", || async { Ok::<_, ()>(2) }), Capped::Value(1), "a little stale");
+        settle(&c, "k", 2).await;
+    }
+
+    /// A value past the useless horizon (4 TTLs) is never served: the read
+    /// says one is on its way, and the refresh lands for a later read.
+    #[tokio::test]
+    async fn swr_capped_never_serves_a_value_too_old_to_show() {
+        let c: Arc<TtlCache<u32>> = Arc::new(TtlCache::new(TTL));
+        c.put_at("k", 1, ago(TTL * 4 - Duration::from_secs(1)));
+        assert_eq!(c.get_swr_capped("k", std::future::pending::<Result<u32, ()>>), Capped::Value(1), "inside");
+        let c: Arc<TtlCache<u32>> = Arc::new(TtlCache::new(TTL));
+        c.put_at("k", 1, ago(TTL * 5));
+        let (tx, rx) = tokio::sync::oneshot::channel::<u32>();
+        let read = c.get_swr_capped("k", move || async move { rx.await.map_err(|_| "dropped") });
+        assert_eq!(read, Capped::Pending, "never the old value");
+        tx.send(2).unwrap();
+        settle(&c, "k", 2).await;
+        assert_eq!(c.get_swr_capped("k", || async { Err::<u32, _>("not asked: fresh") }), Capped::Value(2));
+        // A key never read is on its way too.
+        assert_eq!(c.get_swr_capped("new", std::future::pending::<Result<u32, ()>>), Capped::Pending);
+    }
+
+    /// After a failed refresh the read says so and asks nothing for one TTL
+    /// (a page then stops looking again soon); once due, it tries again, one
+    /// refresh at a time, as on its way, and a landed value clears it.
+    #[tokio::test]
+    async fn swr_capped_cools_down_after_a_failed_refresh_then_tries_again() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let ttl = Duration::from_millis(200);
+        let c: Arc<TtlCache<u32>> = Arc::new(TtlCache::new(ttl));
+        c.put_at("k", 1, ago(ttl * 5));
+        assert_eq!(c.get_swr_capped("k", || async { Err::<u32, _>("down") }), Capped::Pending);
+        yield_a_while().await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = |calls: &Arc<AtomicUsize>, v: Result<u32, &'static str>| {
+            let n = Arc::clone(calls);
+            move || {
+                n.fetch_add(1, SeqCst);
+                async move { v }
+            }
+        };
+        let read = c.get_swr_capped("k", counted(&calls, Ok(9)));
+        assert_eq!(read, Capped::Unavailable, "not the old value, and not pending");
+        yield_a_while().await;
+        assert_eq!(calls.load(SeqCst), 0, "nothing asked while cooling down");
+        tokio::time::sleep(ttl + Duration::from_millis(50)).await;
+        let (tx, rx) = tokio::sync::oneshot::channel::<u32>();
+        let read = c.get_swr_capped("k", move || async move { rx.await.map_err(|_| "dropped") });
+        assert_eq!(read, Capped::Pending, "due again: on its way");
+        assert_eq!(c.get_swr_capped("k", counted(&calls, Ok(9))), Capped::Pending);
+        yield_a_while().await;
+        assert_eq!(calls.load(SeqCst), 0, "no second refresh while one is in flight");
+        tx.send(2).unwrap();
+        settle(&c, "k", 2).await;
+        assert_eq!(c.get_swr_capped("k", || async { Err::<u32, _>("not asked: fresh") }), Capped::Value(2));
     }
 
     #[test]

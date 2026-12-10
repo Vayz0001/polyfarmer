@@ -873,12 +873,15 @@ pub async fn cancel_orphan<A: OrderApi>(
 /// this save. A leg resumed since is neither paused again nor saved: that
 /// would undo the Resume and the benchmark it restarted. Returns the leg's
 /// label and the save result, or `None` if the leg no longer exists or was
-/// resumed.
-pub async fn auto_pause(state: &RwLock<AppState>, config_id: &str) -> Option<(String, Result<()>)> {
-    let s = state.write().await;
+/// resumed. The write runs on a blocking thread, so a cancel the caller
+/// dispatched just before (`runner::deactivate`) goes out while it runs.
+pub async fn auto_pause(state: &Arc<RwLock<AppState>>, config_id: &str) -> Option<(String, Result<()>)> {
+    let s = Arc::clone(state).write_owned().await;
     let cfg = s.configs.iter().find(|c| c.id == config_id).filter(|c| c.paused)?;
     let label = cfg.label.clone();
-    let saved = save_markets(&s.markets_file, &s.configs);
+    let saved = tokio::task::spawn_blocking(move || (s.markets_writer)(&s.markets_file, &s.configs))
+        .await
+        .unwrap_or_else(|e| Err(eyre::eyre!("the save did not finish: {e}")));
     Some((label, saved))
 }
 

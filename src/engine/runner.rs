@@ -254,13 +254,17 @@ async fn repeg<A: OrderApi>(
     }
 }
 
-/// Paused, expired or auto-paused: alert once, then cancel the order the leg
-/// holds (or settle a placement in flight). An auto-pause is saved first, and
-/// only while the leg is still paused. A decision the leg has moved past by the
-/// time its order is claimed (resumed after an auto-pause, extended after an
-/// expiry) only finishes the cancel already claimed for its order: it pauses,
-/// settles and alerts nothing. A Resume that lands after the auto-pause's save
-/// saves again itself, so markets.json still ends as memory does.
+/// Paused, expired or auto-paused: cancel the order the leg holds (or settle
+/// a placement in flight), then alert once. An auto-pause is saved after its
+/// cancel is dispatched, so a slow disk never holds up pulling the order, and
+/// only while the leg is still paused; a crash between the two leaves the
+/// leg unpaused on disk (an accepted trade-off). A decision the leg has moved
+/// past by the time its order is claimed (resumed after an auto-pause,
+/// extended after an expiry) only finishes the cancel already claimed for its
+/// order: it pauses, saves, settles and alerts nothing. An auto-pause resumed
+/// after the claim but before its save is not saved or alerted either. A
+/// Resume that lands after the auto-pause's save saves again itself, so
+/// markets.json still ends as memory does.
 async fn deactivate<A: OrderApi>(
     api: &Arc<A>,
     state: &Arc<RwLock<AppState>>,
@@ -271,11 +275,6 @@ async fn deactivate<A: OrderApi>(
 ) {
     let leg = LegAlert::find(&state.read().await.configs, &config_id, &config_id);
     let label = &leg.label;
-    // Auto-pause so the bot doesn't re-place while the market is swinging.
-    let saved = match reason {
-        DeactivateReason::Volatility => placer::auto_pause(state, &config_id).await,
-        DeactivateReason::Paused | DeactivateReason::Expired => None,
-    };
 
     // Mark Cancelling now, so later book events hold instead of alerting again.
     // Claim the decided order if the leg still holds it; otherwise settle what
@@ -300,6 +299,24 @@ async fn deactivate<A: OrderApi>(
             };
             (true, target)
         }
+    };
+    if let Some(oid) = target {
+        let (api, state, alerter) = (Arc::clone(api), Arc::clone(state), Arc::clone(alerter));
+        let config_id = config_id.clone();
+        tokio::spawn(async move { placer::cancel_deactivated(&*api, &state, &alerter, &config_id, &oid).await });
+    }
+    // Save the auto-pause so the bot doesn't re-place after a restart while
+    // the market is swinging.
+    let saved = match reason {
+        DeactivateReason::Volatility if stands => placer::auto_pause(state, &config_id).await,
+        DeactivateReason::Volatility | DeactivateReason::Paused | DeactivateReason::Expired => None,
+    };
+    // A Resume can take the lock between the claim and the save: the leg is
+    // running again and is told nothing, as when resumed before the claim. A
+    // leg removed meanwhile is not superseded, so its auto-pause is still told.
+    let stands = match reason {
+        DeactivateReason::Volatility if stands => !superseded(&*state.read().await, &config_id, &reason),
+        DeactivateReason::Volatility | DeactivateReason::Paused | DeactivateReason::Expired => stands,
     };
     match reason {
         _ if !stands => info!("{reason:?} of '{label}' not carried out: the leg was resumed or extended since"),
@@ -337,10 +354,6 @@ async fn deactivate<A: OrderApi>(
                 "Order cancelled — edit the leg to extend it",
             );
         }
-    }
-    if let Some(oid) = target {
-        let (api, state, alerter) = (Arc::clone(api), Arc::clone(state), Arc::clone(alerter));
-        tokio::spawn(async move { placer::cancel_deactivated(&*api, &state, &alerter, &config_id, &oid).await });
     }
 }
 
@@ -581,6 +594,89 @@ mod tests {
         assert!(saved[0].paused, "saved");
         assert!(alerts(&e).contains("Auto-paused · leg a"));
         assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
+    }
+
+    /// An auto-pause's cancel goes out before markets.json is written: a slow
+    /// disk never holds up pulling the order. The save waits (up to 2 s) to
+    /// see whether the cancel went out first, and still saves the pause.
+    #[tokio::test]
+    async fn an_auto_pause_cancels_before_it_saves() {
+        let (e, api, n) = setup(vec![leg("a", dec!(0.01))]);
+        e.state.write().await.order_status.insert("a".into(), live("o1", dec!(0.2)));
+        e.state.write().await.configs[0].paused = true; // as the decision step leaves it, in memory only
+        let cancel_first = Arc::new(std::sync::Mutex::new(None));
+        let (exchange, seen) = (Arc::clone(&api), Arc::clone(&cancel_first));
+        e.state.write().await.markets_writer = Arc::new(move |path, configs| {
+            let until = std::time::Instant::now() + Duration::from_secs(2);
+            while exchange.cancelled.lock().unwrap().is_empty() && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            *seen.lock().unwrap() = Some(!exchange.cancelled.lock().unwrap().is_empty());
+            crate::storage::save_markets(path, configs)
+        });
+        let trip = QuoteAction::Deactivate { order_id: Some("o1".into()), reason: DeactivateReason::Volatility };
+        run(&e, &api, &n, vec![d("a", trip)]).await;
+        assert_eq!(*cancel_first.lock().unwrap(), Some(true), "the pause was saved before the cancel went out");
+        assert!(saved_leg(&e).paused, "saved");
+        assert_eq!(*api.cancelled.lock().unwrap(), vec!["o1".to_string()]);
+        assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
+        assert_eq!(alerts(&e).matches("Auto-paused · leg a").count(), 1);
+        assert!(!alerts(&e).contains("could not be saved"));
+    }
+
+    /// A failed auto-pause save is told, and the leg stays paused in memory
+    /// with its order cancelled.
+    #[tokio::test]
+    async fn an_auto_pause_whose_save_fails_is_told_and_stays_paused() {
+        let (e, api, n) = setup(vec![leg("a", dec!(0.01))]);
+        e.state.write().await.order_status.insert("a".into(), live("o1", dec!(0.2)));
+        e.state.write().await.configs[0].paused = true; // as the decision step leaves it, in memory only
+        e.state.write().await.markets_writer = Arc::new(|_, _| Err(eyre::eyre!("disk full")));
+        let trip = QuoteAction::Deactivate { order_id: Some("o1".into()), reason: DeactivateReason::Volatility };
+        run(&e, &api, &n, vec![d("a", trip)]).await;
+        assert!(e.state.read().await.configs[0].paused);
+        assert_eq!(*api.cancelled.lock().unwrap(), vec!["o1".to_string()]);
+        assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
+        assert!(alerts(&e).contains("Auto-pause of 'leg a' could not be saved: disk full"));
+        assert_eq!(alerts(&e).matches("Auto-paused · leg a").count(), 1);
+    }
+
+    /// A Resume that wins the lock between the auto-pause's claim and its
+    /// save stands: the claimed order is cancelled once, nothing is saved
+    /// over the Resume, and no "Auto-paused" alert or save warning goes out.
+    /// The engine lock is fair, so a Resume queued while the claim waits
+    /// takes the lock right after it, ahead of the save.
+    #[tokio::test]
+    async fn a_resume_between_the_auto_pause_claim_and_its_save_stands() {
+        let (e, api, n) = setup(vec![leg("a", dec!(0.01))]);
+        e.state.write().await.order_status.insert("a".into(), live("o1", dec!(0.2)));
+        e.state.write().await.configs[0].paused = true; // as the decision step leaves it, in memory only
+        let held = e.state.read().await; // holds up the claim
+        let trip = QuoteAction::Deactivate { order_id: Some("o1".into()), reason: DeactivateReason::Volatility };
+        let runner = {
+            let (api, state, alerter, n) =
+                (Arc::clone(&api), Arc::clone(&e.state), Arc::clone(&e.alerter), Arc::clone(&n));
+            tokio::spawn(async move { execute(vec![d("a", trip)], &api, &state, &alerter, &n).await })
+        };
+        settle().await; // the claim now waits for the lock
+        let resumed = {
+            let state = Arc::clone(&e.state);
+            tokio::spawn(async move {
+                let mut s = state.write().await;
+                s.configs[0].paused = false;
+                crate::storage::save_markets(&s.markets_file, &s.configs).unwrap();
+            })
+        };
+        settle().await; // the Resume now waits behind the claim
+        drop(held);
+        runner.await.unwrap();
+        resumed.await.unwrap();
+        settle().await;
+        assert_eq!(*api.cancelled.lock().unwrap(), vec!["o1".to_string()], "the order the trip claimed");
+        assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
+        assert!(!e.state.read().await.configs[0].paused && !saved_leg(&e).paused, "the Resume was undone");
+        assert!(!alerts(&e).contains("Auto-paused · leg a"), "the leg is running");
+        assert!(!alerts(&e).contains("could not be saved"));
     }
 
     fn decide_now(s: &mut AppState) -> Vec<Decision> {

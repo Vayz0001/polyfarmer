@@ -1640,7 +1640,7 @@ async fn a_failed_save_keeps_the_legs_retry_and_balance_guards() {
         assert!(body.contains("Failed to save"), "{uri}: {body}");
     }
     let s = engine.read().await;
-    assert!(!leg_of(&s, "mar_leg").paused && leg_of(&s, "mar_paused").paused, "nothing changed");
+    assert!(leg_of(&s, "mar_leg").paused && leg_of(&s, "mar_paused").paused, "the pause stands, the resumes undone");
     assert!(
         s.low_balance_paused.contains("mar_leg") && s.low_balance_since.contains_key("mar_leg"),
         "balance hold kept"
@@ -2474,8 +2474,12 @@ async fn a_failed_save_changes_neither_leg_of_a_group() {
     assert!(body.contains("Failed to save"), "{body}");
     {
         let s = engine.read().await;
-        assert!(s.configs.iter().all(|c| !c.paused), "neither paused");
-        assert_eq!(s.order_status.get("mar_leg"), Some(&live), "its order not claimed");
+        assert!(s.configs.iter().all(|c| c.paused), "both stay paused");
+        assert!(
+            matches!(s.order_status.get("mar_leg"), Some(OrderStatus::Cancelling { order_id, .. }) if order_id == "ord-yes"),
+            "its order claimed for cancelling: {:?}",
+            s.order_status.get("mar_leg")
+        );
     }
     {
         let mut s = engine.write().await;
@@ -2484,6 +2488,59 @@ async fn a_failed_save_changes_neither_leg_of_a_group() {
     let (_, body) = post_form(&app, &cookie, "/markets/group/0xabc/resume", format!("csrf={csrf}")).await;
     assert!(body.contains("Failed to save"), "{body}");
     assert!(engine.read().await.configs.iter().all(|c| c.paused), "neither resumed");
+}
+
+/// A row's Pause whose save fails once its order's cancel went out leaves the
+/// leg paused. The error says so after the save failure, in memory only, and
+/// names the cancel not confirmed yet (no engine runs here).
+#[tokio::test]
+async fn a_failed_pause_save_says_the_leg_stays_paused_in_memory() {
+    use polyfarmer::types::OrderStatus;
+    use rust_decimal_macros::dec;
+    let (app, pw, engine, markets_file) =
+        app_with_leg(OrderStatus::Live { order_id: "ord-yes".into(), price: dec!(0.3) });
+    {
+        let mut s = engine.write().await;
+        // A directory where the file should be: every save fails.
+        std::fs::create_dir_all(markets_file.with_extension("dir")).unwrap();
+        s.markets_file = markets_file.with_extension("dir");
+    }
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    let (status, body) = post_form(&app, &cookie, "/markets/mar_leg/pause", format!("csrf={csrf}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Failed to save"), "{body}");
+    assert!(body.contains("1 leg is paused now, but this wasn"), "{body}");
+    assert!(body.contains("1 cancel still being confirmed"), "{body}");
+    assert!(engine.read().await.configs[0].paused);
+}
+
+/// A group Pause whose save fails counts every leg of it still being
+/// cancelled, one an earlier action claimed included: that order may still
+/// rest. It isn't cancelled twice.
+#[tokio::test]
+async fn a_failed_group_pause_save_counts_a_cancel_claimed_before_it() {
+    use polyfarmer::types::OrderStatus;
+    use rust_decimal_macros::dec;
+    let (app, pw, engine, markets_file) =
+        app_with_leg(OrderStatus::Live { order_id: "ord-yes".into(), price: dec!(0.3) });
+    let earlier = OrderStatus::Cancelling { order_id: "ord-no".into(), since: std::time::Instant::now() };
+    {
+        let mut s = engine.write().await;
+        let mut no = s.configs[0].clone();
+        no.id = "mar_no".into();
+        no.token_id = "456".into();
+        s.configs.push(no);
+        s.order_status.insert("mar_no".into(), earlier.clone());
+        std::fs::create_dir_all(markets_file.with_extension("dir")).unwrap();
+        s.markets_file = markets_file.with_extension("dir");
+    }
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    let (_, body) = post_form(&app, &cookie, "/markets/group/0xabc/pause", format!("csrf={csrf}")).await;
+    assert!(body.contains("2 legs are paused now, but this wasn"), "{body}");
+    assert!(body.contains("2 cancels still being confirmed"), "{body}");
+    let s = engine.read().await;
+    assert!(s.configs.iter().all(|c| c.paused));
+    assert_eq!(s.order_status.get("mar_no"), Some(&earlier), "its claim left as it was");
 }
 
 /// Two legs of a market sharing an id (ids are random, so a clash is rare but
@@ -5343,7 +5400,11 @@ async fn bulk_actions_tell_a_partial_result_apart_from_a_refusal() {
     assert_eq!(event, "pf-error", "{text}");
     assert!(text.starts_with("Failed to save: "), "{text}");
     assert!(reply.body.contains("Failed to save"), "the banner too: {}", reply.body);
-    assert!(engine.read().await.configs.iter().all(|c| !c.paused), "nothing paused");
+    {
+        let s = engine.read().await;
+        assert!(s.configs.iter().all(|c| c.paused), "both stay paused");
+        assert!(matches!(s.order_status.get("m0-yes"), Some(OrderStatus::Cancelling { .. })), "its order claimed");
+    }
     std::fs::remove_dir(&markets_file).unwrap();
 
     // Both paused, but the cancel isn't confirmed (no running engine): done in part.
@@ -5411,4 +5472,57 @@ async fn bulk_resume_skips_a_market_whose_restart_price_cannot_be_read() {
     let saved = polyfarmer::storage::load_markets(&markets_file).unwrap();
     let paused: Vec<_> = saved.iter().filter(|c| c.paused).map(|c| c.id.as_str()).collect();
     assert_eq!(paused, ["m0-yes"]);
+}
+
+// ── Collapsible sidebar ─────────────────────────────────────────────────────────
+
+/// The sidebar folds to icons from a real button wired to it, placed above Toggle
+/// theme, and named by its visible label in both states. Every entry keeps a text
+/// name right after its icon: folded, that text is only shrunk to nothing by CSS,
+/// so it stays the accessible name and app.js reads it for the tooltip.
+#[tokio::test]
+async fn sidebar_has_a_collapse_toggle_and_named_entries() {
+    let (app, pw) = test_app();
+    let cookie = login(&app, &pw).await;
+    let (status, html, _) = get_authed(&app, &cookie, "/").await;
+    assert_eq!(status, StatusCode::OK);
+
+    let start =
+        html.find(r#"<aside class="sidebar" id="pf-sidebar">"#).expect("sidebar with the id the toggle controls");
+    let side = &html[start..start + html[start..].find("</aside>").unwrap()];
+
+    let at = side.find(r#"id="pf-side-toggle""#).expect("toggle in the sidebar");
+    let open = side[..at].rfind('<').unwrap();
+    let tag = &side[open..at + side[at..].find('>').unwrap()];
+    let button = &side[open..at + side[at..].find("</button>").unwrap()];
+    assert!(tag.starts_with("<button"), "{tag}");
+    for attr in
+        [r#"type="button""#, r#"aria-controls="pf-sidebar""#, r#"aria-expanded="true""#, r#"data-key="sidebar""#]
+    {
+        assert!(tag.contains(attr), "toggle lacks {attr}: {tag}");
+    }
+    assert!(button.contains(r#"<span class="when-open">Collapse sidebar</span>"#), "{button}");
+    assert!(button.contains(r#"<span class="when-shut">Expand sidebar</span>"#), "{button}");
+    assert!(!tag.contains("aria-label"), "named by its visible label, which CSS switches: {tag}");
+    assert!(at < side.find(r#"data-action="theme""#).unwrap(), "toggle sits above Toggle theme");
+
+    let icons = side.match_indices("</svg>").count();
+    assert_eq!(icons, 11, "brand, 7 links, 3 footer buttons");
+    for (i, _) in side.match_indices("</svg>") {
+        let rest = &side[i + 6..];
+        let text = rest.strip_prefix("<span").and_then(|r| r.split_once('>')).map_or(rest, |(_, r)| r);
+        let name = &text[..text.find('<').unwrap()];
+        assert!(!name.trim().is_empty(), "icon without a text name: {}", &side[i..i + 60]);
+    }
+}
+
+/// The folded state is restored before first paint by the synchronous head
+/// script, so a reload never flashes the open sidebar.
+#[tokio::test]
+async fn folded_sidebar_state_is_restored_before_first_paint() {
+    let (app, _) = test_app();
+    let res = app.oneshot(Request::builder().uri("/assets/theme.js").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let js = body_string(res).await;
+    assert!(js.contains(r#"localStorage.getItem("pf-collapsed")"#) && js.contains("dataset.collapsed"), "{js}");
 }

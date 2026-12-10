@@ -9,6 +9,10 @@ anything may change between releases.
 
 ### Added
 
+- **Collapsible sidebar.** A "Collapse sidebar" row above Toggle theme folds the sidebar to its icons; » opens it
+  again. Folded, hovering or tabbing to an icon shows its name. The choice is kept across pages and reloads, with no
+  flash on load, and folding the sidebar in one tab no longer undoes a panel folded in another tab.
+
 - **Filters on Find Markets.** A Filters button next to search and sort (with a count of the filters set) opens a
   panel: categories (any of crypto, politics, sports, finance, geopolitics, tech, economy, elections, world, weather,
   pop culture), the Yes price in cents (the first outcome's price, "Yes" on most markets), minimum 24h volume,
@@ -113,6 +117,30 @@ anything may change between releases.
 
 ### Changed
 
+- **Pause and a live Edit send the cancel before the save.** Pause (row, group, bulk) and an Edit that cancels a
+  live order used to save markets.json first and cancel after; now the cancel goes out while the file is written.
+  If the save fails, the legs stay paused (an Edit keeps its new values and is paused too, so nothing is placed on
+  settings that weren't saved), and the message says so: "N legs are paused now, but this wasn't saved: a restart
+  uses the last saved settings.", with any cancels still being confirmed and orders that had filled. It is also
+  written to Activity. The next save writes it. Resume and other Edits still save first and undo on failure.
+
+- **A both-sides Start reads its two books at once.** It read the Yes and No books one after the other, each with an
+  8 s limit; now both at the same time, so a Start answers about twice as fast. A refusal on the chosen side answers
+  without waiting for the other book. Messages and checks are unchanged.
+
+- **A Start wakes the bot at once.** Saving a new leg on a market whose book was already watched didn't wake the
+  quote loop, so the first order waited for the next book update, nudge or 30 s timer. Start now wakes it, as Edit
+  and Resume already did.
+
+- **The first market's feed starts at once.** With no market farmed, the order-book feed checked for one every
+  3 s, so the first Start could wait up to 3 s before the bot saw its book. It now wakes as soon as a market is
+  added. It still never connects with no markets.
+
+- **An auto-pause sends its cancel before it saves.** When a leg auto-pauses (best bid moved past its volatility
+  limit), its order is now claimed and cancelled first and markets.json is saved after, instead of waiting for the
+  save before cancelling. A Resume that wins in between gets no "Auto-paused" alert. If the bot crashes between
+  the cancel and the save, the leg is unpaused on disk.
+
 - **Every alert knows its type and market.** Each alert now records what it is about (a fill, an order placed or
   cancelled, a pause, an expiry, a rejection, a connection problem, the engine, a summary) and, when it concerns one
   market, that market's condition id. Activity sorts alerts by that type instead of guessing from the text. Lines
@@ -127,6 +155,12 @@ anything may change between releases.
   thousands separators, and cents only when there are some: "$1,000", "$1,325.35", not "$1.3k".
 
 ### Fixed
+
+- **No hours-old money numbers after a long absence.** Coming back to the Overview after hours away showed the
+  Rewards today total (and yesterday's payout and the balance) from the last visit until a reload. A number older
+  than 4 cache lifetimes is no longer shown: the tile shows "—" and fills in by itself about 2 s later, without a
+  reload. A failed read stays "—" (never $0 or the old number) and is retried after a short cooldown. The other
+  tiles and the status strip never wait for these reads.
 
 - **Last plain-error and edge-case fixes.** Positions, Rewards, payouts, Activity and the heartbeat alert no longer show
   raw upstream errors, and error text is shown without order hashes, at most 300 characters, with "<" kept as text. A

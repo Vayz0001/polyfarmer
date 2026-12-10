@@ -2,13 +2,17 @@
 //! shell-level actions, and the live status strip (engine phase, market WS,
 //! heartbeat, live orders, pUSD balance).
 
+use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use askama::Template;
 use axum::extract::State;
 use axum::response::Html;
+use rust_decimal::Decimal;
 use tower_sessions::Session;
 
+use crate::cache::{Capped, TtlCache};
 use crate::types::{EnginePhase, OrderStatus};
 
 use super::auth::csrf_token;
@@ -153,12 +157,21 @@ pub async fn engine_status(state: &WebState) -> EngineStatus {
 /// pUSD balance of the **Polymarket wallet** (the funder address you trade
 /// from — not the signer/EOA key's own address), stale-while-revalidate so it
 /// never blocks a render. Read on-chain (`balanceOf`); the CLOB's cached view is
-/// only a fallback if every RPC fails. `None` until the first read lands.
-pub async fn balance_swr(state: &WebState) -> Option<rust_decimal::Decimal> {
-    let wallet: alloy::primitives::Address = state.wallet_address()?.parse().ok()?;
+/// only a fallback if every RPC fails. `None` until a read lands, and while the
+/// last one is too old to show (after hours with nothing reading it).
+pub async fn balance_swr(state: &WebState) -> Option<Decimal> {
+    balance_read(state).await.value()
+}
+
+/// [`balance_swr`], saying whether a balance is on its way when there is none
+/// to show (see [`Capped`]).
+pub(super) async fn balance_read(state: &WebState) -> Capped<Decimal> {
+    let Some(wallet) = state.wallet_address().and_then(|w| w.parse::<alloy::primitives::Address>().ok()) else {
+        return Capped::Unavailable;
+    };
     let rpc = state.polygon_rpc_url.clone();
     let executor = state.engine_handle.get().await.map(|(e, _)| e);
-    state.caches.balance.get_swr("balance", move || async move {
+    balance_from(&state.caches.balance, move || async move {
         match crate::wallet_detect::pusd_balance(wallet, rpc.as_deref()).await {
             Ok(v) => Ok(v),
             Err(e) => match executor {
@@ -172,18 +185,30 @@ pub async fn balance_swr(state: &WebState) -> Option<rust_decimal::Decimal> {
     })
 }
 
+/// [`balance_read`] from `cache`, reading the balance with `fetch`.
+fn balance_from<F, Fut>(cache: &Arc<TtlCache<Decimal>>, fetch: F) -> Capped<Decimal>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = eyre::Result<Decimal>> + Send + 'static,
+{
+    cache.get_swr_capped("balance", fetch)
+}
+
 #[derive(Template)]
 #[template(path = "_status_strip.html")]
 struct StatusStripTemplate {
     st: EngineStatus,
     balance: Option<String>,
+    /// The balance shows "—" while a new one is on its way: look again soon
+    /// rather than at the next 10 s poll.
+    repoll: bool,
 }
 
 /// GET /status/strip — the shell's live status bar (refreshed on state events).
 pub async fn status_strip(State(state): State<WebState>) -> Html<String> {
     let st = engine_status(&state).await;
-    let balance = balance_swr(&state).await.map(usd_exact);
-    render(&StatusStripTemplate { st, balance })
+    let balance = balance_read(&state).await;
+    render(&StatusStripTemplate { st, repoll: balance.is_pending(), balance: balance.value().map(usd_exact) })
 }
 
 #[cfg(test)]
@@ -444,5 +469,60 @@ mod tests {
             ),
             "{farms}"
         );
+    }
+
+    /// A balance read long ago (past 4 TTLs, as after hours away) is not shown
+    /// as the balance now, in the KPI tile or the status strip: none until a
+    /// new read lands, and none (not the old one, not $0) when that read fails.
+    #[tokio::test]
+    async fn a_balance_too_old_to_show_is_not_shown() {
+        use rust_decimal_macros::dec;
+
+        let ttl = Duration::from_secs(10);
+        let cache = Arc::new(TtlCache::new(ttl));
+        let long_ago = || std::time::Instant::now().checked_sub(ttl * 5).unwrap();
+        let settle = || async {
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+        };
+        let not_asked = || async { Err(eyre::eyre!("not asked: fresh")) };
+        cache.put_at("balance", dec!(1.25), long_ago());
+        assert_eq!(balance_from(&cache, || async { Ok(dec!(3.5)) }), Capped::Pending);
+        settle().await;
+        assert_eq!(balance_from(&cache, not_asked), Capped::Value(dec!(3.5)));
+        cache.put_at("balance", dec!(1.25), long_ago());
+        let failing = || async { Err(eyre::eyre!("every RPC is down")) };
+        assert_eq!(balance_from(&cache, failing), Capped::Pending);
+        settle().await;
+        let failing = || async { Err(eyre::eyre!("every RPC is down")) };
+        assert_eq!(balance_from(&cache, failing), Capped::Unavailable);
+    }
+
+    /// The strip's engine status never waits for the balance: with a balance
+    /// too old to show and its read still out, the strip answers at once with
+    /// "—" for the balance and looks again soon.
+    #[tokio::test]
+    async fn the_strip_does_not_wait_for_a_balance_read() {
+        use futures_util::FutureExt;
+        use rust_decimal_macros::dec;
+
+        let ttl = Duration::from_secs(10);
+        let (_env, mut state) = state_with(legs("0xabc", 2, false));
+        state.caches =
+            Arc::new(super::super::state::Caches { balance: Arc::new(TtlCache::new(ttl)), ..Default::default() });
+        state.set_wallet_address(Some("0x0000000000000000000000000000000000000000".into()));
+        state.caches.balance.put_at("balance", dec!(1.25), std::time::Instant::now().checked_sub(ttl * 5).unwrap());
+        // A read that never answers holds the balance's one refresh slot, so
+        // the strip starts no real (network) read of its own.
+        let never = std::future::pending::<eyre::Result<Decimal>>;
+        assert_eq!(balance_from(&state.caches.balance, never), Capped::Pending);
+        let Some(Html(strip)) = status_strip(State(state.clone())).now_or_never() else {
+            panic!("the strip waited for the balance read");
+        };
+        let strip = squash(&strip);
+        assert!(strip.contains("Markets <b class=\"num\">1</b>"), "{strip}");
+        assert!(strip.contains("Balance <b class=\"num\">—</b>"), "{strip}");
+        assert!(strip.contains("hx-get=\"/status/strip\" hx-trigger=\"load delay:2s\""), "{strip}");
     }
 }

@@ -3,6 +3,7 @@
 //! your rewards rank from PolyRewards. Every panel is a lazy fragment.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,9 +17,10 @@ use rust_decimal::{Decimal, RoundingStrategy};
 use rust_decimal_macros::dec;
 use tower_sessions::Session;
 
+use crate::cache::{Capped, TtlCache};
 use crate::engine::executor::Executor;
 use crate::rewards::lp_rank::{self, LpRank};
-use crate::rewards::portfolio::{self, DailyPayout};
+use crate::rewards::portfolio::{self, Activity, DailyPayout};
 use crate::types::{MarketConfig, OrderStatus};
 
 use super::dashboard::{load_failed, money, slug_of};
@@ -185,16 +187,27 @@ pub(super) fn amount_earned_on(days: &[DailyPayout], day: NaiveDate) -> Option<D
 }
 
 /// Yesterday's payout from the cache, refreshed in the background, so a caller
-/// that must not wait (the Overview cards) never does.
-pub(super) fn yesterday_payout_swr(state: &WebState) -> Option<Decimal> {
-    let user = state.wallet_address()?;
+/// that must not wait (the Overview cards) never does. Payouts read too long ago
+/// to show (they may predate yesterday's) are not shown: see [`Capped`].
+pub(super) fn yesterday_payout_swr(state: &WebState) -> Capped<Decimal> {
+    let Some(user) = state.wallet_address() else {
+        return Capped::Unavailable;
+    };
     let fetch_user = user.clone();
-    let raw = state.caches.reward_payouts.get_swr(&user, move || async move {
+    yesterday_payout(&state.caches.reward_payouts, &user, move || async move {
         tokio::time::timeout(PAYOUTS_TIMEOUT, portfolio::reward_payouts(&fetch_user))
             .await
             .map_err(|_| eyre::eyre!("Polymarket took too long to answer"))?
-    })?;
-    Some(yesterday_amount(&portfolio::daily_payouts(&raw)))
+    })
+}
+
+/// [`yesterday_payout_swr`] from `cache`, reading `user`'s payouts with `fetch`.
+fn yesterday_payout<F, Fut>(cache: &Arc<TtlCache<Vec<Activity>>>, user: &str, fetch: F) -> Capped<Decimal>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = eyre::Result<Vec<Activity>>> + Send + 'static,
+{
+    cache.get_swr_capped(user, fetch).map(|raw| yesterday_amount(&portfolio::daily_payouts(&raw)))
 }
 
 /// "1,234,567".
@@ -1052,5 +1065,49 @@ mod tests {
             "{html}"
         );
         assert!(!html.contains("no order"), "{html}");
+    }
+
+    /// Payouts of `amount` landing today and tomorrow, so "yesterday" has one
+    /// whichever side of midnight UTC the test runs.
+    fn payouts_of(amount: Decimal) -> Vec<portfolio::Activity> {
+        let today = Utc::now().date_naive();
+        [today, today.succ_opt().unwrap()]
+            .into_iter()
+            .map(|day| {
+                serde_json::from_value(serde_json::json!({
+                    "timestamp": day.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp(),
+                    "type": "REWARD",
+                    "usdc_size": amount,
+                }))
+                .unwrap()
+            })
+            .collect()
+    }
+
+    /// Payouts read long ago (past 4 TTLs, as after hours away) may predate
+    /// yesterday's: the tile shows none until a new read lands, and none (not
+    /// $0, not the old amount) when that read fails.
+    #[tokio::test]
+    async fn yesterdays_payout_too_old_to_show_is_not_shown() {
+        let ttl = Duration::from_secs(10);
+        let long_ago = || std::time::Instant::now().checked_sub(ttl * 5).unwrap();
+        let cache = Arc::new(TtlCache::new(ttl));
+        let wallet = "0xabc";
+        cache.put_at(wallet, payouts_of(dec!(1.25)), long_ago());
+        let fresh = payouts_of(dec!(3.5));
+        assert_eq!(yesterday_payout(&cache, wallet, move || async move { Ok(fresh) }), Capped::Pending);
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        let not_asked = || async { Err(eyre::eyre!("not asked: fresh")) };
+        assert_eq!(yesterday_payout(&cache, wallet, not_asked), Capped::Value(dec!(3.5)));
+        cache.put_at(wallet, payouts_of(dec!(1.25)), long_ago());
+        let failing = || async { Err(eyre::eyre!("Polymarket is down")) };
+        assert_eq!(yesterday_payout(&cache, wallet, failing), Capped::Pending);
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        let failing = || async { Err(eyre::eyre!("Polymarket is down")) };
+        assert_eq!(yesterday_payout(&cache, wallet, failing), Capped::Unavailable, "a failed read is not $0");
     }
 }

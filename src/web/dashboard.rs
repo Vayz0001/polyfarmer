@@ -22,7 +22,7 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use tower_sessions::Session;
 
-use crate::cache::TtlCache;
+use crate::cache::{Capped, TtlCache};
 use crate::engine::orderbook::TokenBook;
 use crate::engine::pairing::{own_orders, PairWait};
 use crate::engine::placer::readable_error;
@@ -37,7 +37,7 @@ use super::rewards::{
     earned, fetch_today_entries, history_series, load_payouts, rewards_chart_svg, sum_last_days, today_entries_cached,
     today_key, total_earned, yesterday_amount, yesterday_payout_swr,
 };
-use super::shell::{balance_swr, engine_status, render, shell, EngineStatus, Shell};
+use super::shell::{balance_read, engine_status, render, shell, EngineStatus, Shell};
 use super::state::WebState;
 
 const ACCOUNT_TIMEOUT: Duration = Duration::from_secs(8);
@@ -900,6 +900,9 @@ struct KpisTemplate {
     rewards_yesterday: Option<String>,
     markets: usize,
     paused_legs: usize,
+    /// A tile shows "—" while its new value is on its way: look again soon
+    /// rather than at the next 30 s poll.
+    repoll: bool,
 }
 
 /// What our bids may have resting on the book: the live ones, plus those whose
@@ -932,9 +935,20 @@ pub(super) fn resting_bids(s: &AppState) -> RestingBids {
 /// GET /overview/kpis — account numbers (lazy: balance / value / today's
 /// rewards are network reads, each cached).
 pub async fn overview_kpis(State(state): State<WebState>) -> Html<String> {
-    let resting = resting_bids(&*state.engine.read().await);
     let executor = state.engine_handle.get().await.map(|(e, _)| e);
-    let balance = balance_swr(&state).await;
+    kpis(&state, executor.map(|e| move || fetch_today_entries(e))).await
+}
+
+/// The Overview's KPI tiles, reading today's rewards with `fetch_today`:
+/// `None` when the engine isn't running.
+async fn kpis<F, Fut>(state: &WebState, fetch_today: Option<F>) -> Html<String>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = eyre::Result<Arc<Vec<UserRewardsEarningResponse>>>> + Send + 'static,
+{
+    let resting = resting_bids(&*state.engine.read().await);
+    let running = fetch_today.is_some();
+    let balance = balance_read(state).await;
 
     let value_fut = async {
         let user = state.wallet_address()?;
@@ -951,27 +965,33 @@ pub async fn overview_kpis(State(state): State<WebState>) -> Html<String> {
             .ok()
     };
     // Today's rewards come from a slow call: show the cached total and refresh
-    // it in the background so the other numbers never wait for it.
+    // it in the background so the other numbers never wait for it. A total too
+    // old to show (after hours away, nothing refreshed it) shows as "—" until
+    // the new one lands.
     let cache = &state.caches.reward_markets;
-    let today = match executor.clone() {
-        Some(executor) => cache.get_swr(&today_key(), move || fetch_today_entries(executor)),
-        None => cache.peek(&today_key()).map(|(v, _)| v),
+    let today = match fetch_today {
+        Some(fetch) => cache.get_swr_capped(&today_key(), fetch),
+        // The engine has never run in this process, so nothing old is cached.
+        None => cache.peek(&today_key()).map_or(Capped::Unavailable, |(v, _)| Capped::Value(v)),
     }
     .map(|entries| total_earned(&entries));
+    let yesterday = yesterday_payout_swr(state);
+    let repoll = balance.is_pending() || today.is_pending() || yesterday.is_pending();
     let value = value_fut.await;
-    let st = engine_status(&state).await;
+    let st = engine_status(state).await;
 
     render(&KpisTemplate {
-        running: executor.is_some(),
-        balance: balance.map(usd_exact),
+        running,
+        balance: balance.value().map(usd_exact),
         in_orders: usd(resting.usd),
         bids: resting.bids,
         cancelling: resting.cancelling,
         portfolio_value: value.map(usd),
-        rewards_today: today.map(money),
-        rewards_yesterday: yesterday_payout_swr(&state).map(money),
+        rewards_today: today.value().map(money),
+        rewards_yesterday: yesterday.value().map(money),
         markets: st.markets,
         paused_legs: st.paused_legs,
+        repoll,
     })
 }
 
@@ -2563,5 +2583,122 @@ mod tests {
         assert!(scoring_swr(&state, Vec::new()).await.is_empty());
         settle().await;
         assert_eq!(stored(&state.caches.scoring), HashMap::new());
+    }
+
+    /// Short, so `ago` never reaches back past boot (Windows counts an
+    /// `Instant` from boot, and a fresh CI runner may not be up for long).
+    const REWARDS_TTL: Duration = Duration::from_secs(10);
+
+    /// An Overview whose cache holds a total for today of `old`, read long
+    /// enough ago (past 4 TTLs) that it is too old to show, as after hours away.
+    fn kpis_state_with_old_rewards(old: Decimal) -> (crate::engine::test_support::Env, WebState) {
+        kpis_state_with_old_rewards_ttl(old, REWARDS_TTL)
+    }
+
+    /// [`kpis_state_with_old_rewards`] with rewards fresh for `ttl`.
+    fn kpis_state_with_old_rewards_ttl(old: Decimal, ttl: Duration) -> (crate::engine::test_support::Env, WebState) {
+        let e = crate::engine::test_support::env(Vec::new());
+        let store = crate::creds::CredentialStore::open(e.dir.join("data")).unwrap();
+        let mut state = WebState::new(Arc::new(store), Arc::clone(&e.state));
+        state.caches = Arc::new(super::super::state::Caches {
+            reward_markets: Arc::new(TtlCache::new(ttl)),
+            ..Default::default()
+        });
+        let read_at = Instant::now().checked_sub(ttl * 5).unwrap();
+        state.caches.reward_markets.put_at(&today_key(), Arc::new(vec![earning(old)]), read_at);
+        (e, state)
+    }
+
+    fn earning(amount: Decimal) -> UserRewardsEarningResponse {
+        let zero = format!("0x{}", "0".repeat(40));
+        serde_json::from_value(serde_json::json!({
+            "condition_id": format!("0x{}", "1".repeat(64)),
+            "question": "Q", "market_slug": "m", "event_slug": "e", "image": "",
+            "rewards_max_spread": "3", "rewards_min_size": "50", "market_competitiveness": "1",
+            "maker_address": zero, "earning_percentage": "1.5",
+            "earnings": [{ "asset_address": zero, "earnings": amount, "asset_rate": "1" }],
+        }))
+        .unwrap()
+    }
+
+    /// What the Rewards today tile shows (line endings differ by checkout, so
+    /// whitespace is collapsed).
+    fn rewards_today_tile(html: &str) -> String {
+        let html = html.split_whitespace().collect::<Vec<_>>().join(" ");
+        let tile = html.split("Rewards today</div>").nth(1).unwrap();
+        tile.split("</div>").next().unwrap().trim().to_string()
+    }
+
+    const REPOLL: &str = "hx-get=\"/overview/kpis\" hx-trigger=\"load delay:2s\"";
+
+    /// Hours away: the tile shows "—", not the old total, and the fragment
+    /// looks again soon; that next render shows the new total and stops.
+    #[tokio::test]
+    async fn rewards_today_too_old_to_show_is_a_dash_until_the_new_total_lands() {
+        let (_e, state) = kpis_state_with_old_rewards(dec!(1.25));
+        let fresh = Arc::new(vec![earning(dec!(3.5))]);
+        let Html(html) = kpis(&state, Some(move || async move { Ok(fresh) })).await;
+        assert_eq!(rewards_today_tile(&html), "<div class=\"v pos\">—");
+        assert!(html.contains(REPOLL), "looks again soon: {html}");
+        settle().await;
+        let not_asked = || async { Err(eyre::eyre!("the total is fresh: not asked")) };
+        let Html(html) = kpis(&state, Some(not_asked)).await;
+        assert_eq!(rewards_today_tile(&html), "<div class=\"v pos\">$3.50");
+        assert!(!html.contains(REPOLL), "stops looking again soon: {html}");
+    }
+
+    /// A failed read is not a total: neither $0 nor the total too old to show.
+    /// Once it has failed, the fragment goes back to its normal poll rather
+    /// than asking a failing Polymarket every few seconds.
+    #[tokio::test]
+    async fn rewards_today_too_old_to_show_with_a_failed_read_shows_a_dash() {
+        let (_e, state) = kpis_state_with_old_rewards(dec!(1.25));
+        let failing = || async { Err(eyre::eyre!("Polymarket is down")) };
+        let Html(html) = kpis(&state, Some(failing)).await;
+        assert_eq!(rewards_today_tile(&html), "<div class=\"v pos\">—");
+        settle().await;
+        let failing = || async { Err(eyre::eyre!("Polymarket is down")) };
+        let Html(html) = kpis(&state, Some(failing)).await;
+        assert_eq!(rewards_today_tile(&html), "<div class=\"v pos\">—");
+        assert!(!html.contains(REPOLL), "no quick re-poll after a failure: {html}");
+    }
+
+    /// After a failed read the tile shows "—" and asks nothing for a while;
+    /// once a retry is due it is on its way again, so its success shows at
+    /// the next quick look, with no other tile pending.
+    #[tokio::test]
+    async fn a_retry_after_a_failed_rewards_read_shows_at_the_next_quick_look() {
+        let ttl = Duration::from_millis(200);
+        let (_e, state) = kpis_state_with_old_rewards_ttl(dec!(1.25), ttl);
+        let failing = || async { Err(eyre::eyre!("Polymarket is down")) };
+        let Html(_) = kpis(&state, Some(failing)).await;
+        settle().await;
+        let not_asked = || async { Err(eyre::eyre!("cooling down: not asked")) };
+        let Html(html) = kpis(&state, Some(not_asked)).await;
+        assert_eq!(rewards_today_tile(&html), "<div class=\"v pos\">—");
+        assert!(!html.contains(REPOLL), "no quick look while cooling down: {html}");
+        tokio::time::sleep(ttl + Duration::from_millis(50)).await;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let retry = move || async move { rx.await.map_err(|_| eyre::eyre!("dropped")) };
+        let Html(html) = kpis(&state, Some(retry)).await;
+        assert_eq!(rewards_today_tile(&html), "<div class=\"v pos\">—");
+        assert!(html.contains(REPOLL), "the retry is on its way: look again soon: {html}");
+        tx.send(Arc::new(vec![earning(dec!(3.5))])).unwrap();
+        settle().await;
+        let Html(html) = kpis(&state, Some(not_asked)).await;
+        assert_eq!(rewards_today_tile(&html), "<div class=\"v pos\">$3.50");
+    }
+
+    /// A rewards read that hasn't answered never holds up the other tiles.
+    #[tokio::test]
+    async fn a_pending_rewards_read_does_not_delay_the_other_tiles() {
+        use futures_util::FutureExt;
+        let (_e, state) = kpis_state_with_old_rewards(dec!(1.25));
+        let never = std::future::pending::<eyre::Result<Arc<Vec<UserRewardsEarningResponse>>>>;
+        let Some(Html(html)) = kpis(&state, Some(never)).now_or_never() else {
+            panic!("the tiles waited for the rewards read");
+        };
+        assert!(html.contains("Resting in orders") && html.contains("Markets"), "{html}");
+        assert_eq!(rewards_today_tile(&html), "<div class=\"v pos\">—");
     }
 }

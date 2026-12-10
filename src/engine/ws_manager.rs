@@ -332,31 +332,10 @@ pub fn spawn(
         let mut disconnect_alerted = false;
 
         loop {
-            if *stop_rx.borrow() {
+            let Some(token_ids) = wait_for_markets(&state, &mut cmd_rx, &mut stop_rx).await else {
                 info!("WS manager stopping");
                 break;
-            }
-
-            let token_ids: Vec<String> = state.read().await.farmed_tokens();
-
-            // Don't connect until we have at least one market — the server
-            // immediately drops connections that send no subscription.
-            if token_ids.is_empty() {
-                // Drain any pending Subscribe commands (they'll be replayed from
-                // state on the first real connect).
-                while cmd_rx.try_recv().is_ok() {}
-                // Log once every ~30s so the operator knows the bot is alive but idle
-                static IDLE_LOG_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                let count = IDLE_LOG_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if count.is_multiple_of(10) {
-                    info!("WS manager: no markets configured, waiting... (add one from the dashboard)");
-                }
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(3)) => {}
-                    _ = stop_rx.changed() => { if *stop_rx.borrow() { break; } }
-                }
-                continue;
-            }
+            };
 
             info!("WS connecting ({} tokens)...", token_ids.len());
 
@@ -503,6 +482,44 @@ pub fn spawn(
             tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
         }
     });
+}
+
+/// The tokens the legs farm, once there is at least one; `None` once told to
+/// stop. The server drops a connection that subscribes to nothing, so the
+/// feed never connects without one.
+async fn wait_for_markets(
+    state: &RwLock<AppState>,
+    cmd_rx: &mut mpsc::Receiver<WsCommand>,
+    stop_rx: &mut watch::Receiver<bool>,
+) -> Option<Vec<String>> {
+    // Once every ~30s, so the operator knows the bot is alive but idle.
+    const IDLE_LOG_EVERY: Duration = Duration::from_secs(30);
+    let mut last_idle_log: Option<tokio::time::Instant> = None;
+    loop {
+        if *stop_rx.borrow() {
+            return None;
+        }
+        // The state, not the command, says what to subscribe to: a Start
+        // saves its leg there before it sends its Subscribe.
+        let token_ids = state.read().await.farmed_tokens();
+        if !token_ids.is_empty() {
+            return Some(token_ids);
+        }
+        let now = tokio::time::Instant::now();
+        if last_idle_log.is_none_or(|t| now.duration_since(t) >= IDLE_LOG_EVERY) {
+            info!("WS manager: no markets configured, waiting... (add one from the dashboard)");
+            last_idle_log = Some(now);
+        }
+        // A command wakes it at once and is dropped: the state is read
+        // again, and the first connect subscribes to what it holds. One sent
+        // since the read above is still queued, so it can't be lost. The
+        // timer is the fallback for a leg that reaches the state without one.
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+            Some(_) = cmd_rx.recv() => {}
+            _ = stop_rx.changed() => { if *stop_rx.borrow() { return None; } }
+        }
+    }
 }
 
 /// Carry out one Subscribe/Unsubscribe from the dashboard on this connection.
@@ -1071,6 +1088,75 @@ mod farmed_tokens_tests {
         let mut want = vec![TOKEN.to_string(), "456".to_string()];
         want.sort();
         assert_eq!(tokens, want, "each token once, the empty one left out");
+    }
+}
+
+#[cfg(test)]
+mod idle_feed_tests {
+    use super::*;
+    use crate::engine::test_support::{leg, TOKEN};
+    use rust_decimal_macros::dec;
+    use tokio::time::Instant;
+
+    type Waiting = tokio::task::JoinHandle<Option<Vec<String>>>;
+
+    /// The feed with no market, waiting for one, and what tells it of one.
+    fn idle(state: &Arc<RwLock<AppState>>) -> (Waiting, mpsc::Sender<WsCommand>, watch::Sender<bool>) {
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(20);
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let state = Arc::clone(state);
+        let waiting = tokio::spawn(async move { wait_for_markets(&state, &mut cmd_rx, &mut stop_rx).await });
+        (waiting, cmd_tx, stop_tx)
+    }
+
+    fn no_markets() -> Arc<RwLock<AppState>> {
+        Arc::new(RwLock::new(AppState::new("unused.json".into())))
+    }
+
+    /// The first Start sends its Subscribe after it saved the leg: the idle
+    /// feed goes to connect at once, with the token read from the state,
+    /// not seconds later.
+    #[tokio::test(start_paused = true)]
+    async fn the_first_subscribe_wakes_the_idle_feed_at_once() {
+        let state = no_markets();
+        let (waiting, cmd_tx, _stop) = idle(&state);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let started = Instant::now();
+        state.write().await.configs.push(leg("a", dec!(0.01)));
+        cmd_tx.send(WsCommand::Subscribe(vec![TOKEN.into()])).await.unwrap();
+        assert_eq!(waiting.await.unwrap(), Some(vec![TOKEN.to_string()]));
+        assert!(started.elapsed() < Duration::from_millis(50), "waited {:?}", started.elapsed());
+    }
+
+    /// A Subscribe for a token no leg farms (removed meanwhile) doesn't
+    /// connect with nothing to subscribe to; a stop still ends the wait at
+    /// once.
+    #[tokio::test(start_paused = true)]
+    async fn the_idle_feed_never_connects_without_a_market_and_stops_when_told() {
+        let state = no_markets();
+        let (mut waiting, cmd_tx, stop) = idle(&state);
+        cmd_tx.send(WsCommand::Subscribe(vec![TOKEN.into()])).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(60), &mut waiting).await.is_err(), "still waiting");
+
+        let started = Instant::now();
+        stop.send(true).unwrap();
+        assert_eq!(waiting.await.unwrap(), None);
+        assert!(started.elapsed() < Duration::from_millis(50), "waited {:?}", started.elapsed());
+    }
+
+    /// A leg that reaches the state without a Subscribe is still picked up
+    /// by the fallback timer, within a few seconds.
+    #[tokio::test(start_paused = true)]
+    async fn a_leg_without_a_subscribe_is_found_by_the_fallback_timer() {
+        let state = no_markets();
+        let (waiting, _cmd_tx, _stop) = idle(&state);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let started = Instant::now();
+        state.write().await.configs.push(leg("a", dec!(0.01)));
+        assert_eq!(waiting.await.unwrap(), Some(vec![TOKEN.to_string()]));
+        assert!(started.elapsed() <= Duration::from_secs(3), "waited {:?}", started.elapsed());
     }
 }
 

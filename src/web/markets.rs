@@ -27,7 +27,7 @@ use rust_decimal_macros::dec;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::{Notify, RwLock};
+use tokio::sync::{Notify, OwnedRwLockWriteGuard, RwLock};
 use tower_sessions::Session;
 
 use crate::cache::TtlCache;
@@ -1845,17 +1845,44 @@ fn render_start_error(message: &str) -> Response {
     render(&StartFarmingResultTemplate { error: Some(message.to_string()) }).into_response()
 }
 
+/// The Polymarket reads behind a Start, each within [`NETWORK_TIMEOUT`]:
+/// [`Polymarket`] makes them, tests stand in for them.
+trait StartReads {
+    /// The market by slug ([`load_market`]).
+    fn market(&self, slug: &str) -> impl Future<Output = Result<MarketRef, String>> + Send;
+    /// A fresh REST book for `token`; `None` if it failed or timed out.
+    fn book(&self, token: &str) -> impl Future<Output = Option<market_data::BookSnapshot>> + Send;
+}
+
+/// Polymarket itself, for [`StartReads`].
+struct Polymarket;
+
+impl StartReads for Polymarket {
+    async fn market(&self, slug: &str) -> Result<MarketRef, String> {
+        load_market(slug).await
+    }
+
+    async fn book(&self, token: &str) -> Option<market_data::BookSnapshot> {
+        tokio::time::timeout(NETWORK_TIMEOUT, market_data::fetch_book(token)).await.ok().and_then(Result::ok)
+    }
+}
+
 /// POST /markets/start — turns the visual placement into 1 (one side) or 2
 /// (both sides, sharing `condition_id`, size split in half) `MarketConfig`s.
 pub async fn start_farming(State(state): State<WebState>, session: Session, RawForm(body): RawForm) -> Response {
+    start_farming_via(&state, &Polymarket, &session, &body).await
+}
+
+/// [`start_farming`] with its Polymarket reads made through `up`.
+async fn start_farming_via(state: &WebState, up: &impl StartReads, session: &Session, body: &Bytes) -> Response {
     // The trading fields are read strictly, as by `Form`; the alert fields
     // apart and leniently, so they can never fail a Start.
-    let form = match read_form::<StartFarmingForm>(&body).await {
+    let form = match read_form::<StartFarmingForm>(body).await {
         Ok(form) => form,
         Err(rejection) => return rejection.into_response(),
     };
-    let alerts = read_alert_fields(&body).await;
-    if !verify_csrf(&session, &form.csrf).await {
+    let alerts = read_alert_fields(body).await;
+    if !verify_csrf(session, &form.csrf).await {
         return render_start_error("Invalid session — reload the page.");
     }
     let price = match input::price_cents(&form.price_cents) {
@@ -1888,7 +1915,7 @@ pub async fn start_farming(State(state): State<WebState>, session: Session, RawF
         ));
     }
 
-    let mr = match load_market(&form.slug).await {
+    let mr = match up.market(&form.slug).await {
         Ok(m) => m,
         Err(e) => return render_start_error(&e),
     };
@@ -1898,12 +1925,36 @@ pub async fn start_farming(State(state): State<WebState>, session: Session, RawF
     }
     let side = form.side.min(mr.outcomes.len().saturating_sub(1));
 
-    // Money path: always read a fresh REST book for the benchmark.
-    let book_a = match tokio::time::timeout(NETWORK_TIMEOUT, market_data::fetch_book(&mr.token_ids[side])).await {
-        Ok(Ok(b)) => b,
-        _ => return render_start_error("Could not load the order book — try again."),
+    // Money path: always read a fresh REST book for the benchmark. Both sides
+    // read the other side's book while the chosen side's is read, so Start
+    // waits for the slower read, not the sum. The chosen side is checked
+    // first, and a refusal there drops the other read rather than wait for it.
+    let mut read_b = std::pin::pin!(async {
+        if both_sides {
+            Some(up.book(&mr.token_ids[1 - side]).await)
+        } else {
+            None
+        }
+    });
+    let mut read_a = std::pin::pin!(async {
+        let book = up.book(&mr.token_ids[side]).await;
+        // Kept the moment it's read: Edit checks against this cache, and the
+        // other side's read may still be pending.
+        if let Some(b) = &book {
+            state.caches.min_order_size.put(&mr.token_ids[side], b.min_order_size);
+        }
+        book
+    });
+    let mut early_b = None;
+    let book_a = loop {
+        tokio::select! {
+            a = &mut read_a => break a,
+            b = &mut read_b, if early_b.is_none() => early_b = Some(b),
+        }
     };
-    state.caches.min_order_size.put(&mr.token_ids[side], book_a.min_order_size);
+    let Some(book_a) = book_a else {
+        return render_start_error("Could not load the order book — try again.");
+    };
     let Some(best_bid_a) = book_a.best_bid else {
         return render_start_error(NO_LIVE_BIDS);
     };
@@ -1913,16 +1964,17 @@ pub async fn start_farming(State(state): State<WebState>, session: Session, RawF
         Err(e) => return render_start_error(&e),
     };
     let per_side_size = if both_sides { order_size / dec!(2) } else { order_size };
-    let book_b = if both_sides {
-        match tokio::time::timeout(NETWORK_TIMEOUT, market_data::fetch_book(&mr.token_ids[1 - side])).await {
-            Ok(Ok(b)) => {
-                state.caches.min_order_size.put(&mr.token_ids[1 - side], b.min_order_size);
-                Some(b)
-            }
-            _ => return render_start_error("Could not load the order book for the other side — try again."),
+    let book_b = match early_b {
+        Some(b) => b,
+        None => read_b.await,
+    };
+    let book_b = match book_b {
+        Some(Some(b)) => {
+            state.caches.min_order_size.put(&mr.token_ids[1 - side], b.min_order_size);
+            Some(b)
         }
-    } else {
-        None
+        Some(None) => return render_start_error("Could not load the order book for the other side — try again."),
+        None => None,
     };
     let settings = StartSettings { distance, min_depth_between, order_size: per_side_size, expires_at, max_volatility };
     let new_configs = match start_configs(&mr, side, &book_a, book_b.as_ref(), &settings) {
@@ -1931,7 +1983,7 @@ pub async fn start_farming(State(state): State<WebState>, session: Session, RawF
     };
 
     let zone = zone_choice(form.zone_shown, form.zone_on, form.zone_revision);
-    commit_start(&state, &new_configs, zone, alerts).await
+    commit_start(state, &new_configs, zone, alerts).await
 }
 
 /// Save a Start's legs and subscribe to their books, then its zone switch
@@ -1949,6 +2001,10 @@ async fn commit_start(
         Err(e) => return render_start_error(&e),
     };
     let zone = notify_zone_save(state, zone);
+    // A leg on a token the feed already watches gets no new book frame, so
+    // nothing else would decide it before the next frame, nudge or 30 s timer.
+    // A spare poke on a new token costs one quote pass.
+    state.quote_nudge.notify_one();
 
     if !newly_subscribed.is_empty() {
         if let Some((_, ws_cmd_tx)) = state.engine_handle.get().await {
@@ -3300,8 +3356,9 @@ pub struct EditForm {
 }
 
 /// POST /markets/{id}/edit — write-through update of one leg. Size/distance
-/// changes on a live order cancel it via the same path as pause, then nudge
-/// the (unchanged) quoter, which re-places with the new parameters.
+/// changes on a live order cancel it via the same path as pause (the cancel
+/// sent before the save), then nudge the (unchanged) quoter, which re-places
+/// with the new parameters.
 pub async fn edit_submit(
     State(state): State<WebState>,
     session: Session,
@@ -3391,32 +3448,117 @@ pub async fn edit_submit(
     };
 
     let values = EditValues { order_size, distance, min_depth, max_volatility, expires_at, new_benchmark };
-    let committed = {
-        let mut s = state.engine.write().await;
-        commit_edit(&mut s, &id, &leg, &values).map(|claimed| {
-            let choice = zone_choice(form.zone_shown, form.zone_on, form.zone_revision);
-            (claimed, save_zone_choice(&mut s, &leg.condition_id, choice, &state.zone_revision))
-        })
-    };
-    let (claimed, zone) = match committed {
-        Ok(saved) => saved,
-        Err(e) => return fail(e).await,
-    };
-
-    let zone = notify_zone_save(&state, zone);
-    if let Some(order_id) = &claimed {
-        cancel_claimed(&state, &id, order_id).await;
-    }
-    if claimed.is_some() || !matches!(zone, Ok(true)) {
-        state.quote_nudge.notify_one();
-    }
-    if let Err(e) = zone {
+    let choice = zone_choice(form.zone_shown, form.zone_on, form.zone_revision);
+    if let Err(e) = edit_leg(&state, &state.engine_handle, &id, &leg, &values, choice).await {
         return fail(e).await;
     }
 
     let mut resp = Html(String::new()).into_response();
     resp.headers_mut().insert("HX-Trigger", axum::http::HeaderValue::from_static(r#"{"pf-saved":"Changes saved"}"#));
     resp
+}
+
+/// The commit of an Edit of leg `id`, read as `leg` ([`begin_edit`], then
+/// its reward-zone `choice`), then the cancel of the order it claimed, with
+/// the executor and alerter found through `engine`, so tests can stand in
+/// for Polymarket. A live order's cancel goes out while markets.json is
+/// written ([`spawn_save`]), under the lock its order was claimed under, so
+/// the leg can't place on the new values until they are saved; a failed save
+/// leaves it paused. `Err` is what to tell the owner.
+async fn edit_leg<E: EngineApi>(
+    state: &WebState,
+    engine: &E,
+    id: &str,
+    leg: &MarketConfig,
+    values: &EditValues,
+    choice: ZoneChoice,
+) -> Result<(), String> {
+    let mut s = Arc::clone(&state.engine).write_owned().await;
+    match begin_edit(&mut s, id, leg, values)? {
+        EditCommit::Saved(claimed) => {
+            let zone = save_zone_choice(&mut s, &leg.condition_id, choice, &state.zone_revision);
+            drop(s);
+            let zone = notify_zone_save(state, zone);
+            if let Some(order_id) = &claimed {
+                cancel_claimed(state, engine, id, order_id).await;
+            }
+            if claimed.is_some() || !matches!(zone, Ok(true)) {
+                state.quote_nudge.notify_one();
+            }
+            zone.map(|_| ())
+        }
+        EditCommit::Unsaved(order_id) => {
+            // Saved under the lock the order was claimed under, held until the
+            // outcome is known: its cancel, once confirmed, frees the leg only
+            // then, so it never places on values that weren't saved. The
+            // switch only once markets.json is saved, as when an Edit saves
+            // first: a failed save leaves it as it was. Woken by the save's
+            // task, with the quoter (as `notify_zone_save` does), so a closed
+            // tab doesn't keep it from taking effect.
+            let (held, cid, revision) = (id.to_string(), leg.condition_id.clone(), Arc::clone(&state.zone_revision));
+            let nudge = Arc::clone(&state.quote_nudge);
+            let saved = spawn_save(std::future::ready(s), move |s, saved| {
+                if let Err(e) = saved {
+                    // No undo: the order was cancelled for the new values. They
+                    // stay in memory with the leg paused, as a Pause whose save
+                    // failed, and the next save of markets.json writes both.
+                    if let Some(c) = s.configs.iter_mut().find(|c| c.id == held) {
+                        c.paused = true;
+                    }
+                    return Err(e);
+                }
+                let zone = save_zone_choice(s, &cid, choice, &revision);
+                if let Ok(Some(wake)) = &zone {
+                    wake.notify_one();
+                    nudge.notify_one();
+                }
+                Ok(zone)
+            });
+            let settled = cancel_claimed(state, engine, id, &order_id).await;
+            match saved.await {
+                Ok(zone) => {
+                    // Re-quote with the new values, now that the old order is settled.
+                    state.quote_nudge.notify_one();
+                    zone.map(|_| ())
+                }
+                Err(e) => {
+                    tracing::error!("Failed to save markets.json after an Edit of {id}: {e}");
+                    let filled = usize::from(settled == Settled::Filled);
+                    let ids = [id.to_string()];
+                    let told = paused_unsaved(&*state.engine.read().await, &ids, std::iter::once(id), filled);
+                    Err(format!("Failed to save markets.json: {e}. {told}"))
+                }
+            }
+        }
+    }
+}
+
+/// How an Edit's commit under the lock ([`begin_edit`]) left its leg.
+#[derive(Debug)]
+enum EditCommit {
+    /// Saved, as [`commit_edit`] does; `Some` is a live order claimed once saved.
+    Saved(Option<String>),
+    /// A new size or distance applied, and the leg's live order claimed for
+    /// cancelling, not saved yet: the caller sends the cancel, then saves.
+    Unsaved(String),
+}
+
+/// [`commit_edit`], except for a new size or distance on a leg holding a live
+/// order: that order is claimed for cancelling under the lock and nothing is
+/// saved yet, so its cancel can go out before markets.json is written
+/// ([`edit_leg`]). Any other Edit saves first and is undone if that fails.
+fn begin_edit(s: &mut AppState, id: &str, snapshot: &MarketConfig, v: &EditValues) -> Result<EditCommit, String> {
+    let live = matches!(s.order_status.get(id), Some(OrderStatus::Live { .. }));
+    let requotes =
+        s.configs.iter().find(|c| c.id == id).is_some_and(|c| c.order_size != v.order_size || c.distance != v.distance);
+    if !(live && requotes) {
+        return commit_edit(s, id, snapshot, v).map(EditCommit::Saved);
+    }
+    let old = apply_edit(s, id, snapshot, v)?;
+    match crate::engine::placer::settle_unplaced(s, id) {
+        Some(order_id) => Ok(EditCommit::Unsaved(order_id)),
+        None => save_edit(s, id, old).map(EditCommit::Saved),
+    }
 }
 
 /// What an Edit saves: the form's values, and the best bid it sampled for the
@@ -3441,6 +3583,13 @@ const EDIT_STALE: &str = "This leg changed while you were editing — reload and
 /// past that check has its order cancelled when it lands. `Some` is a live
 /// order it claimed for cancelling.
 fn commit_edit(s: &mut AppState, id: &str, snapshot: &MarketConfig, v: &EditValues) -> Result<Option<String>, String> {
+    let old = apply_edit(s, id, snapshot, v)?;
+    save_edit(s, id, old)
+}
+
+/// Apply `v` to leg `id` as [`commit_edit`] does, unsaved, or change nothing
+/// and say why. Returns the leg as it was.
+fn apply_edit(s: &mut AppState, id: &str, snapshot: &MarketConfig, v: &EditValues) -> Result<MarketConfig, String> {
     let Some(cfg) = s.configs.iter_mut().find(|c| c.id == id) else {
         return Err("This market leg no longer exists.".into());
     };
@@ -3466,7 +3615,17 @@ fn commit_edit(s: &mut AppState, id: &str, snapshot: &MarketConfig, v: &EditValu
         *cfg = old;
         return Err(e);
     }
-    let quote_changed = old.order_size != v.order_size || old.distance != v.distance;
+    Ok(old)
+}
+
+/// Save the Edit [`apply_edit`] made to leg `id`, which was `old`; undone if
+/// the save fails.
+fn save_edit(s: &mut AppState, id: &str, old: MarketConfig) -> Result<Option<String>, String> {
+    let quote_changed = s
+        .configs
+        .iter()
+        .find(|c| c.id == id)
+        .is_some_and(|c| c.order_size != old.order_size || c.distance != old.distance);
     if let Err(e) = save_configs(s) {
         if let Some(cfg) = s.configs.iter_mut().find(|c| c.id == id) {
             *cfg = old;
@@ -3503,13 +3662,13 @@ async fn reply(state: &WebState, session: &Session, form: &MarketActionForm, fla
 
 /// Cancel `order_id`, which leg `id` holds as `Cancelling` (claimed by
 /// `placer::settle_unplaced`), with the running engine's executor and
-/// alerter ([`settle_claimed`]). Nothing while the engine isn't running.
-async fn cancel_claimed(state: &WebState, id: &str, order_id: &str) {
-    let (Some((executor, _)), Some(alerter)) = (state.engine_handle.get().await, state.engine_handle.alerter().await)
-    else {
-        return;
+/// alerter found through `engine` ([`settle_claimed`]), and what came of it.
+/// Nothing is sent while the engine isn't running: unconfirmed.
+async fn cancel_claimed<E: EngineApi>(state: &WebState, engine: &E, id: &str, order_id: &str) -> Settled {
+    let Some((executor, alerter)) = engine.running().await else {
+        return Settled::Unconfirmed;
     };
-    settle_claimed(&state.engine, (&*executor, &alerter), id, order_id).await;
+    settle_claimed(&state.engine, (&*executor, &*alerter), id, order_id).await
 }
 
 /// What came of a claimed order's cancel ([`settle_claimed`]).
@@ -3884,6 +4043,30 @@ fn save_configs(s: &mut AppState) -> eyre::Result<()> {
     (s.markets_writer)(&s.markets_file, &s.configs)
 }
 
+/// Save markets.json ([`save_configs`]) in a task of its own, started now,
+/// under the engine's write lock `lock` takes (or already holds), then run
+/// `then` with the outcome under that same lock. For a change already in
+/// effect (a Pause, or an Edit, whose order is claimed): the request may
+/// wait for the result, but a request dropped meanwhile (the tab closed)
+/// can't drop the save. The write runs on a blocking thread holding the
+/// engine's write lock, as ever, so a cancel sent meanwhile goes out while
+/// the disk is written, as for the engine's own pauses (`placer::auto_pause`).
+fn spawn_save<T: Send + 'static>(
+    lock: impl Future<Output = OwnedRwLockWriteGuard<AppState>> + Send + 'static,
+    then: impl FnOnce(&mut AppState, eyre::Result<()>) -> eyre::Result<T> + Send + 'static,
+) -> impl Future<Output = eyre::Result<T>> {
+    let task = tokio::spawn(async move {
+        let mut s = lock.await;
+        tokio::task::spawn_blocking(move || {
+            let saved = save_configs(&mut s);
+            then(&mut s, saved)
+        })
+        .await
+        .unwrap_or_else(|e| Err(eyre::eyre!("the save did not finish: {e}")))
+    });
+    async move { task.await.unwrap_or_else(|e| Err(eyre::eyre!("the save did not finish: {e}"))) }
+}
+
 /// The engine's (WS-fed) best bid for `token`, else a fresh REST read.
 async fn best_bid_now(state: &WebState, token: &str) -> Option<Decimal> {
     let engine_bb = state.engine.read().await.books.get(token).and_then(|b| b.best_bid);
@@ -4009,6 +4192,9 @@ enum Toggle {
 struct PausedLegs {
     ids: Vec<String>,
     cancels: Vec<Settled>,
+    /// A pause's save error ("Failed to save: …"): the legs are paused in
+    /// memory only, their orders claimed all the same.
+    unsaved: Option<String>,
 }
 
 /// [`set_paused`] with the engine's executor and alerter found through
@@ -4044,27 +4230,37 @@ async fn set_paused_with<E: EngineApi>(
         if changed.is_empty() {
             return Ok(PausedLegs::default());
         }
-        if let Err(e) = save_configs(&mut s) {
-            // Undo what this call changed to the legs (still under the lock, so
-            // nothing else has changed them since). Newest first: an id listed
-            // twice recorded this call's own change the second time, so only
-            // undoing in reverse ends on the leg's original values.
-            for (id, old, restarted) in changed.iter().rev() {
-                if let Some(c) = s.configs.iter_mut().find(|c| c.id == *id) {
-                    c.paused = old.0;
-                    if *restarted {
-                        c.benchmark_bid = old.1;
-                    }
+        // Pausing settles whatever each leg holds before it is saved (below),
+        // so its cancels go out first: a live order is claimed for cancelling,
+        // a placement still in flight is called off.
+        let mut orders = Vec::new();
+        if pausing {
+            for (id, ..) in &changed {
+                if let Some(order_id) = crate::engine::placer::settle_unplaced(&mut s, id) {
+                    orders.push((id.to_string(), order_id));
                 }
             }
-            return Err(format!("Failed to save: {e}"));
-        }
-        for (id, ..) in &changed {
-            // Only once saved: a failed save leaves the leg as it was, guards included.
-            // A manual pause or resume replaces the "No balance" pause and its retry clock.
-            s.low_balance_paused.remove(*id);
-            s.low_balance_since.remove(*id);
-            if !pausing {
+        } else {
+            if let Err(e) = save_configs(&mut s) {
+                // Undo what this call changed to the legs (still under the lock, so
+                // nothing else has changed them since). Newest first: an id listed
+                // twice recorded this call's own change the second time, so only
+                // undoing in reverse ends on the leg's original values.
+                for (id, old, restarted) in changed.iter().rev() {
+                    if let Some(c) = s.configs.iter_mut().find(|c| c.id == *id) {
+                        c.paused = old.0;
+                        if *restarted {
+                            c.benchmark_bid = old.1;
+                        }
+                    }
+                }
+                return Err(format!("Failed to save: {e}"));
+            }
+            for (id, ..) in &changed {
+                // Only once saved: a failed save leaves the leg as it was, guards included.
+                // A manual resume replaces the "No balance" pause and its retry clock.
+                s.low_balance_paused.remove(*id);
+                s.low_balance_since.remove(*id);
                 // Resuming is a fresh start: no leftover retry delay or failure count,
                 // nor the two-sided rule's back-off (engine::pairing).
                 s.place_retry_at.remove(*id);
@@ -4077,18 +4273,26 @@ async fn set_paused_with<E: EngineApi>(
                 s.fill_pause_unsaved.remove(*id);
             }
         }
-        // Pausing settles whatever each leg holds once saved: a live order is
-        // claimed for cancelling, a placement still in flight is called off.
-        let mut orders = Vec::new();
-        if pausing {
-            for (id, ..) in &changed {
-                if let Some(order_id) = crate::engine::placer::settle_unplaced(&mut s, id) {
-                    orders.push((id.to_string(), order_id));
+        (changed.iter().map(|(id, ..)| id.to_string()).collect::<Vec<_>>(), orders)
+    };
+
+    // The pause's save, started before anything is awaited (see spawn_save):
+    // the pause is in effect, so a closed tab must not drop its save.
+    let save = pausing.then(|| {
+        let paused = ids.clone();
+        spawn_save(Arc::clone(&state.engine).write_owned(), move |s, saved| {
+            saved?;
+            // A manual pause replaces the "No balance" pause and its retry
+            // clock, once saved, of a leg still paused (not resumed since).
+            for id in &paused {
+                if s.configs.iter().any(|c| c.id == *id && c.paused) {
+                    s.low_balance_paused.remove(id);
+                    s.low_balance_since.remove(id);
                 }
             }
-        }
-        (changed.iter().map(|(id, ..)| id.to_string()).collect(), orders)
-    };
+            Ok(())
+        })
+    });
 
     // Read only now, with the orders claimed and the lock released (see EngineApi).
     let running = if orders_to_cancel.is_empty() { None } else { engine.running().await };
@@ -4104,7 +4308,53 @@ async fn set_paused_with<E: EngineApi>(
     if !pausing {
         state.quote_nudge.notify_one();
     }
-    Ok(PausedLegs { ids, cancels })
+    let unsaved = match save {
+        Some(save) => save.await.err().map(|e| {
+            // No undo: the orders are already being cancelled, and a leg
+            // unpaused again would place right after. It stays paused in
+            // memory, guards included, and the next save of markets.json
+            // (every save writes every leg) writes its pause.
+            tracing::error!("Failed to save markets.json after a pause: {e}");
+            format!("Failed to save: {e}")
+        }),
+        None => None,
+    };
+    Ok(PausedLegs { ids, cancels, unsaved })
+}
+
+/// What a Pause (or a live Edit) whose save failed ([`PausedLegs::unsaved`])
+/// tells the owner after the save error, read from `s` once its cancels are
+/// settled: how many of the legs it `paused` still are, unsaved, and how many
+/// were resumed (say, in another tab) or removed since; how many of the
+/// `selected` legs hold an order still being cancelled; and `filled`, the
+/// orders its cancels found filled.
+fn paused_unsaved<'a>(
+    s: &AppState,
+    paused: &[String],
+    selected: impl Iterator<Item = &'a str>,
+    filled: usize,
+) -> String {
+    let still = paused.iter().filter(|id| s.configs.iter().any(|c| c.id == **id && c.paused)).count();
+    let mut told = Vec::new();
+    if still > 0 {
+        told.push(format!(
+            "{} paused now, but this wasn't saved: a restart uses the last saved settings.",
+            count(still, "leg is", "legs are")
+        ));
+    }
+    let since = paused.len() - still;
+    if since > 0 {
+        told.push(format!("{} resumed or removed since.", count(since, "leg was", "legs were")));
+    }
+    let cancelling = cancelling_among(s, selected);
+    if cancelling > 0 {
+        let cancels = count(cancelling, "cancel", "cancels");
+        told.push(format!("{cancels} still being confirmed (retried automatically)."));
+    }
+    if filled > 0 {
+        told.push(format!("{} had already filled.", count(filled, "order", "orders")));
+    }
+    told.join(" ")
 }
 
 async fn pause_resume(
@@ -4128,7 +4378,15 @@ async fn pause_resume(
             Err(Unresumable::NoPrice { why, .. }) => return reply(&state, &session, form, Some(why)).await,
         }
     };
-    let flash = set_paused(&state, &legs, pausing).await.err();
+    let flash = match set_paused(&state, &legs, pausing).await {
+        Err(refused) => Some(refused),
+        Ok(PausedLegs { ids, cancels, unsaved: Some(e) }) => {
+            let filled = cancels.iter().filter(|c| **c == Settled::Filled).count();
+            let told = paused_unsaved(&*state.engine.read().await, &ids, ids.iter().map(String::as_str), filled);
+            Some(format!("{e}. {told}"))
+        }
+        Ok(PausedLegs { unsaved: None, .. }) => None,
+    };
     reply(&state, &session, form, flash).await
 }
 
@@ -4259,12 +4517,16 @@ enum Told {
     /// Nothing was changed: refused, or every market skipped. The table's
     /// banner and a "Couldn't do that" toast that stays (`pf-error`).
     Refused(String),
+    /// A Pause (or a Delete's) in effect, but markets.json couldn't be
+    /// saved: the save error first, then what stands. Told as an error, as
+    /// a refusal is, since a restart would undo it.
+    Unsaved(String),
 }
 
 impl Told {
     fn summary_mut(&mut self) -> &mut String {
         match self {
-            Self::Done(summary) | Self::Partly(summary) | Self::Refused(summary) => summary,
+            Self::Done(summary) | Self::Partly(summary) | Self::Refused(summary) | Self::Unsaved(summary) => summary,
         }
     }
 }
@@ -4331,7 +4593,9 @@ pub async fn bulk_markets(
     match task.await {
         Ok(Told::Done(summary)) => with_notice_toast(render_markets_table(&state, &session, None).await, &summary),
         Ok(Told::Partly(summary)) => render_markets_table_partly(&state, &session, summary).await,
-        Ok(Told::Refused(summary)) => render_markets_table(&state, &session, Some(summary)).await,
+        Ok(Told::Refused(summary) | Told::Unsaved(summary)) => {
+            render_markets_table(&state, &session, Some(summary)).await
+        }
         Err(e) => {
             tracing::error!("Bulk {action:?} stopped: {e}");
             let flash = "The bulk action stopped before it finished. The table shows where it got to.";
@@ -4384,8 +4648,9 @@ async fn run_bulk(state: &WebState, action: BulkAction, cids: &[String]) -> Told
 /// farms any more. An action that ran is written to Activity once, as info
 /// when all went as asked and a warning otherwise, about no single market,
 /// which never goes to Discord (`notify::route::wants`); fills and errors met
-/// on the way are told as always. One refused before it ran (over the cap, a
-/// failed save, the startup order check) is not written.
+/// on the way are told as always, and so is a Pause in effect whose save
+/// failed. One refused before it ran (over the cap, a Resume's failed save,
+/// the startup order check) is not written.
 async fn bulk_action<E: EngineApi>(
     state: &WebState,
     engine: &E,
@@ -4420,7 +4685,9 @@ async fn bulk_action<E: EngineApi>(
     if let Some((_, alerter)) = engine.running().await {
         match &told {
             Told::Done(summary) => alerter.info(AlertKind::Other, None, summary.clone()),
-            Told::Partly(summary) | Told::Refused(summary) => alerter.warn(AlertKind::Other, None, summary.clone()),
+            Told::Partly(summary) | Told::Refused(summary) | Told::Unsaved(summary) => {
+                alerter.warn(AlertKind::Other, None, summary.clone())
+            }
         }
     }
     (told, unsubscribe)
@@ -4465,6 +4732,10 @@ fn markets_with(picked: &[Picked], ids: &[String]) -> usize {
 async fn bulk_pause<E: EngineApi>(state: &WebState, engine: &E, picked: &[Picked]) -> Result<Ran, String> {
     let paused = set_paused_with(state, engine, &picked_legs(picked), Toggle::Pause).await?;
     let filled = paused.cancels.iter().filter(|c| **c == Settled::Filled).count();
+    if let Some(e) = &paused.unsaved {
+        let told = paused_unsaved(&*state.engine.read().await, &paused.ids, picked_ids(picked), filled);
+        return Ok(Ran { told: Told::Unsaved(format!("{e}. {told}")), unsubscribe: Vec::new(), gone: 0 });
+    }
     let cancelling = still_cancelling(state, picked).await;
     let markets = markets_with(picked, &paused.ids);
     let mut summary =
@@ -4483,9 +4754,18 @@ async fn bulk_pause<E: EngineApi>(state: &WebState, engine: &E, picked: &[Picked
 
 /// How many legs of `picked` hold an order still being cancelled.
 async fn still_cancelling(state: &WebState, picked: &[Picked]) -> usize {
-    let s = state.engine.read().await;
-    let cancelling = |id: &str| matches!(s.order_status.get(id), Some(OrderStatus::Cancelling { .. }));
-    picked.iter().flat_map(|m| &m.legs).filter(|leg| cancelling(&leg.id)).count()
+    cancelling_among(&*state.engine.read().await, picked_ids(picked))
+}
+
+/// The ids of every leg of `picked`.
+fn picked_ids(picked: &[Picked]) -> impl Iterator<Item = &str> {
+    picked.iter().flat_map(|m| &m.legs).map(|leg| leg.id.as_str())
+}
+
+/// How many of legs `ids` hold an order still being cancelled, whichever
+/// action claimed it.
+fn cancelling_among<'a>(s: &AppState, ids: impl Iterator<Item = &'a str>) -> usize {
+    ids.filter(|id| matches!(s.order_status.get(*id), Some(OrderStatus::Cancelling { .. }))).count()
 }
 
 /// Resume the legs of each market picked that were paused when it was
@@ -4568,7 +4848,14 @@ async fn bulk_delete<E: EngineApi>(state: &WebState, engine: &E, picked: &[Picke
             return Err(STARTUP_CHECK_PENDING.into());
         }
     }
-    set_paused_with(state, engine, &picked_legs(picked), Toggle::Pause).await?;
+    let paused = set_paused_with(state, engine, &picked_legs(picked), Toggle::Pause).await?;
+    // Each remove saves markets.json too, which just failed: none is tried.
+    if let Some(e) = &paused.unsaved {
+        let filled = paused.cancels.iter().filter(|c| **c == Settled::Filled).count();
+        let told = paused_unsaved(&*state.engine.read().await, &paused.ids, picked_ids(picked), filled);
+        let told = Told::Unsaved(format!("{e}. No legs were removed. {told}"));
+        return Ok(Ran { told, unsubscribe: Vec::new(), gone: 0 });
+    }
     // Read once the pause has claimed the orders, as its cancels read it.
     let running = engine.running().await;
     let api = running.as_ref().map(|(executor, alerter)| (&**executor, &**alerter));
@@ -6581,6 +6868,7 @@ mod tests {
     /// it under the lock that saves the change, then cancel it
     /// (`cancel_claimed`, here against the fake exchange).
     mod settle {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
         use std::sync::Arc;
 
         use rust_decimal_macros::dec;
@@ -6588,7 +6876,8 @@ mod tests {
         use tokio::sync::RwLock;
 
         use super::super::{
-            commit_edit, save_configs, set_paused_with, settle_claimed, EditValues, EngineApi, Settled, Toggle,
+            commit_edit, edit_leg, save_configs, set_paused_with, settle_claimed, EditValues, EngineApi, Settled,
+            Toggle,
         };
         use crate::creds::CredentialStore;
         use crate::engine::alerts::Alerter;
@@ -6818,6 +7107,307 @@ mod tests {
             assert_eq!(*api.cancelled.lock().unwrap(), ["o-a"], "cancelled at once");
             assert_eq!(paused.cancels, [Settled::Gone]);
             assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
+        }
+
+        /// The web state over `e`'s engine.
+        fn web_of(e: &Env) -> WebState {
+            WebState::new(Arc::new(CredentialStore::open(e.dir.join("data")).unwrap()), Arc::clone(&e.state))
+        }
+
+        /// An Edit of `was` to $100, all else kept.
+        fn to_100(was: &MarketConfig) -> EditValues {
+            EditValues {
+                order_size: dec!(100),
+                distance: was.distance,
+                min_depth: was.min_depth_between,
+                max_volatility: was.max_volatility,
+                expires_at: None,
+                new_benchmark: None,
+            }
+        }
+
+        /// Make markets.json's writes wait (up to 2 s) for `api` to be asked
+        /// to cancel, then save. The slot says, once a save ran, whether the
+        /// cancel went out first.
+        async fn save_after_a_cancel(e: &Env, api: &Arc<Fake>) -> Arc<std::sync::Mutex<Option<bool>>> {
+            let cancel_first = Arc::new(std::sync::Mutex::new(None));
+            let (exchange, seen) = (Arc::clone(api), Arc::clone(&cancel_first));
+            e.state.write().await.markets_writer = Arc::new(move |path, configs| {
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                while exchange.cancelled.lock().unwrap().is_empty() && std::time::Instant::now() < until {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                *seen.lock().unwrap() = Some(!exchange.cancelled.lock().unwrap().is_empty());
+                crate::storage::save_markets(path, configs)
+            });
+            cancel_first
+        }
+
+        /// Every write of markets.json fails.
+        async fn saves_fail(e: &Env) {
+            e.state.write().await.markets_writer = Arc::new(|_, _| Err(eyre::eyre!("disk full")));
+        }
+
+        /// A Pause sends its cancel before markets.json is written, so a slow
+        /// disk never holds up pulling the order. The pause is still saved.
+        #[tokio::test]
+        async fn a_pause_cancels_before_it_saves() {
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            let e = live(&["a"]).await;
+            let cancel_first = save_after_a_cancel(&e, &api).await;
+            let running = Some((Arc::clone(&api), Arc::clone(&e.alerter)));
+            let paused =
+                set_paused_with(&web_of(&e), &running, &[("a".to_string(), None)], Toggle::Pause).await.unwrap();
+            assert_eq!(*cancel_first.lock().unwrap(), Some(true), "the pause was saved before the cancel went out");
+            assert_eq!(paused.cancels, [Settled::Gone]);
+            assert!(saved(&e)[0].paused, "saved");
+            assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
+        }
+
+        /// An Edit of a live order's size sends its cancel before markets.json
+        /// is written. The new size is still saved.
+        #[tokio::test]
+        async fn an_edit_of_a_live_order_cancels_before_it_saves() {
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            let e = live(&["a"]).await;
+            let cancel_first = save_after_a_cancel(&e, &api).await;
+            let running = Some((Arc::clone(&api), Arc::clone(&e.alerter)));
+            let was = e.state.read().await.configs[0].clone();
+            edit_leg(&web_of(&e), &running, "a", &was, &to_100(&was), None).await.unwrap();
+            assert_eq!(*cancel_first.lock().unwrap(), Some(true), "the Edit was saved before the cancel went out");
+            assert_eq!(*api.cancelled.lock().unwrap(), ["o-a"]);
+            assert_eq!(saved(&e)[0].order_size, dec!(100), "saved");
+            assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
+        }
+
+        /// A Pause whose save fails once its cancel went out keeps the leg
+        /// paused, so it can't place again; the pause stands, its failed save
+        /// told apart from a refusal. The next save of markets.json writes it.
+        #[tokio::test]
+        async fn a_pause_whose_save_fails_stays_paused_and_the_next_save_keeps_it() {
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            let e = live(&["a"]).await;
+            saves_fail(&e).await;
+            let running = Some((Arc::clone(&api), Arc::clone(&e.alerter)));
+            let paused = set_paused_with(&web_of(&e), &running, &[("a".to_string(), None)], Toggle::Pause).await;
+            assert!(paused.is_ok(), "refused though the pause stands: {paused:?}");
+            assert_eq!(*api.cancelled.lock().unwrap(), ["o-a"]);
+            let mut s = e.state.write().await;
+            assert!(s.configs[0].paused, "rolled back to running after its order was cancelled");
+            assert_eq!(s.order_status.get("a"), Some(&OrderStatus::Idle));
+            let placed = crate::engine::placer::begin_place(&mut s, "a", dec!(0.4), tokio::time::Instant::now());
+            assert!(placed.is_none(), "placed again: {placed:?}");
+            assert!(!saved(&e)[0].paused, "not on disk yet");
+            s.markets_writer = Arc::new(crate::storage::save_markets);
+            save_configs(&mut s).unwrap();
+            assert!(saved(&e)[0].paused, "the next save wrote the pause");
+        }
+
+        /// What a live Edit whose save failed says: the save error, then that
+        /// its leg is paused now, unsaved, as a failed Pause does.
+        const EDIT_UNSAVED: &str = "Failed to save markets.json: disk full. 1 leg is paused now, but this wasn't \
+                                    saved: a restart uses the last saved settings.";
+
+        /// An Edit of a live order whose save fails once its cancel went out
+        /// keeps its new values (the order was pulled for them) and pauses
+        /// the leg, so it can't place with values that weren't saved, and
+        /// says so. The next save of markets.json writes both.
+        #[tokio::test]
+        async fn an_edit_whose_save_fails_after_its_cancel_keeps_its_values_for_the_next_save() {
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            let e = live(&["a"]).await;
+            saves_fail(&e).await;
+            let running = Some((Arc::clone(&api), Arc::clone(&e.alerter)));
+            let was = e.state.read().await.configs[0].clone();
+            let failed = edit_leg(&web_of(&e), &running, "a", &was, &to_100(&was), None).await;
+            assert_eq!(failed.unwrap_err(), EDIT_UNSAVED);
+            assert_eq!(*api.cancelled.lock().unwrap(), ["o-a"]);
+            let mut s = e.state.write().await;
+            assert_eq!(s.configs[0].order_size, dec!(100), "the Edit its order was cancelled for was undone");
+            assert!(s.configs[0].paused, "left running on values that weren't saved");
+            assert_eq!(s.order_status.get("a"), Some(&OrderStatus::Idle));
+            let placed = crate::engine::placer::begin_place(&mut s, "a", dec!(0.4), tokio::time::Instant::now());
+            assert!(placed.is_none(), "placed on values that weren't saved: {placed:?}");
+            assert_eq!(saved(&e)[0].order_size, was.order_size, "not on disk yet");
+            s.markets_writer = Arc::new(crate::storage::save_markets);
+            save_configs(&mut s).unwrap();
+            assert_eq!((saved(&e)[0].order_size, saved(&e)[0].paused), (dec!(100), true), "the next save wrote both");
+        }
+
+        /// Whether the quote loop was poked: a poke not yet taken is kept.
+        async fn poked(web: &WebState) -> bool {
+            tokio::time::timeout(std::time::Duration::from_millis(200), web.quote_nudge.notified()).await.is_ok()
+        }
+
+        /// From the claim of its order until its save's outcome is known, a
+        /// live Edit's leg can't place, even once the cancel is confirmed;
+        /// after a failed save it still can't, and the quoter isn't poked.
+        #[tokio::test]
+        async fn an_edit_whose_save_fails_never_lets_its_leg_place() {
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            let e = live(&["a"]).await;
+            let web = web_of(&e);
+            // The save fails once the cancel went out and had time to be confirmed.
+            let exchange = Arc::clone(&api);
+            e.state.write().await.markets_writer = Arc::new(move |_, _| {
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                while exchange.cancelled.lock().unwrap().is_empty() && std::time::Instant::now() < until {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                Err(eyre::eyre!("disk full"))
+            });
+            let (placed, stop) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+            let quoter = tokio::spawn({
+                let (engine, placed, stop) = (Arc::clone(&e.state), Arc::clone(&placed), Arc::clone(&stop));
+                async move {
+                    while !stop.load(SeqCst) {
+                        let mut s = engine.write().await;
+                        let now = tokio::time::Instant::now();
+                        if crate::engine::placer::begin_place(&mut s, "a", dec!(0.4), now).is_some() {
+                            placed.store(true, SeqCst);
+                            return;
+                        }
+                        drop(s);
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                }
+            });
+            let running = Some((Arc::clone(&api), Arc::clone(&e.alerter)));
+            let was = e.state.read().await.configs[0].clone();
+            let failed = edit_leg(&web, &running, "a", &was, &to_100(&was), None).await;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            stop.store(true, SeqCst);
+            quoter.await.unwrap();
+            assert!(!placed.load(SeqCst), "placed on values that weren't saved");
+            assert!(!poked(&web).await, "the quoter was poked to place");
+            assert_eq!(failed.unwrap_err(), EDIT_UNSAVED);
+        }
+
+        /// Leg a's market under a real condition id (a reward-zone switch
+        /// needs one), and the Edit form's choice to turn its switch on.
+        async fn zone_on_choice(e: &Env, web: &WebState) -> (String, Option<(bool, Option<u64>)>) {
+            let cid = format!("0x{:064x}", 7);
+            e.state.write().await.configs[0].condition_id = cid.clone();
+            (cid, Some((true, Some(web.zone_revision.load(std::sync::atomic::Ordering::Relaxed)))))
+        }
+
+        /// An Edit of a live order's size that also turns the market's
+        /// reward-zone switch on, whose markets.json save fails once the
+        /// cancel went out: the switch is left as it was, in memory and on
+        /// disk, as when a save failed before the cancel was sent first.
+        #[tokio::test]
+        async fn an_edit_whose_save_fails_leaves_the_zone_switch_as_it_was() {
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            let e = live(&["a"]).await;
+            let web = web_of(&e);
+            let (cid, choice) = zone_on_choice(&e, &web).await;
+            saves_fail(&e).await;
+            let running = Some((Arc::clone(&api), Arc::clone(&e.alerter)));
+            let was = e.state.read().await.configs[0].clone();
+            let failed = edit_leg(&web, &running, "a", &was, &to_100(&was), choice).await;
+            assert_eq!(failed.unwrap_err(), EDIT_UNSAVED);
+            let s = e.state.read().await;
+            assert!(!s.zone_fallback.contains(&cid), "the switch took effect though the Edit wasn't saved");
+            assert!(!s.zone_file.exists(), "zone.json written");
+        }
+
+        /// The same Edit, saved: its order is cancelled, then markets.json
+        /// and the switch are saved.
+        #[tokio::test]
+        async fn an_edit_of_a_live_order_with_a_zone_switch_saves_both() {
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            let e = live(&["a"]).await;
+            let web = web_of(&e);
+            let (cid, choice) = zone_on_choice(&e, &web).await;
+            let running = Some((Arc::clone(&api), Arc::clone(&e.alerter)));
+            let was = e.state.read().await.configs[0].clone();
+            edit_leg(&web, &running, "a", &was, &to_100(&was), choice).await.unwrap();
+            assert_eq!(*api.cancelled.lock().unwrap(), ["o-a"]);
+            assert_eq!(saved(&e)[0].order_size, dec!(100));
+            let s = e.state.read().await;
+            assert!(s.zone_fallback.contains(&cid), "switch on");
+            assert!(crate::storage::load_zone_markets(&s.zone_file).unwrap().contains(&cid), "switch saved");
+        }
+
+        /// The engine as found while another engine step holds its write
+        /// lock: the lookup takes the lock, keeps it in a task of its own
+        /// until `release` is notified, and finds no engine running.
+        struct HoldsTheLock {
+            engine: Arc<RwLock<AppState>>,
+            release: Arc<tokio::sync::Notify>,
+        }
+
+        impl EngineApi for HoldsTheLock {
+            type Api = Fake;
+            async fn running(&self) -> Option<(Arc<Fake>, Arc<Alerter>)> {
+                let held = Arc::clone(&self.engine).write_owned().await;
+                let release = Arc::clone(&self.release);
+                tokio::spawn(async move {
+                    release.notified().await;
+                    drop(held);
+                });
+                None
+            }
+        }
+
+        /// Run `request` until it waits on the engine's lock, then drop it, as
+        /// when the owner closes the tab; then free the lock.
+        async fn drop_while_the_lock_is_held(request: impl std::future::Future, engine: &HoldsTheLock) {
+            let dropped = tokio::time::timeout(std::time::Duration::from_millis(100), request).await;
+            assert!(dropped.is_err(), "it finished while the engine held the lock");
+            engine.release.notify_one();
+        }
+
+        /// Wait (up to 5 s) until `done`.
+        async fn eventually(what: &str, done: impl Fn() -> bool) {
+            let waited = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !done() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            });
+            assert!(waited.await.is_ok(), "{what}");
+        }
+
+        /// A Pause whose request is dropped (the tab closed) while its save
+        /// waits for the engine's lock is still saved once the lock is free:
+        /// the leg is paused in memory and its order claimed by then.
+        #[tokio::test]
+        async fn a_pause_dropped_while_its_save_waits_for_the_lock_is_still_saved() {
+            let e = live(&["a"]).await;
+            let web = web_of(&e);
+            let engine = HoldsTheLock { engine: Arc::clone(&e.state), release: Arc::new(tokio::sync::Notify::new()) };
+            let legs = [("a".to_string(), None)];
+            drop_while_the_lock_is_held(set_paused_with(&web, &engine, &legs, Toggle::Pause), &engine).await;
+            eventually("the pause was never saved", || saved(&e)[0].paused).await;
+            assert!(e.state.read().await.configs[0].paused);
+        }
+
+        /// The engine as found when its lookup never answers: a request
+        /// waits there until it is dropped.
+        struct NeverAnswers;
+
+        impl EngineApi for NeverAnswers {
+            type Api = Fake;
+            async fn running(&self) -> Option<(Arc<Fake>, Arc<Alerter>)> {
+                std::future::pending().await
+            }
+        }
+
+        /// An Edit of a live order whose request is dropped (the tab closed)
+        /// before its cancel is settled is still saved: its new size is
+        /// written all the same. (Its save holds the lock its order was
+        /// claimed under, so it never waits for another engine step.)
+        #[tokio::test]
+        async fn an_edit_dropped_before_its_cancel_is_settled_is_still_saved() {
+            let e = live(&["a"]).await;
+            let web = web_of(&e);
+            let was = e.state.read().await.configs[0].clone();
+            let values = to_100(&was);
+            let request = edit_leg(&web, &NeverAnswers, "a", &was, &values, None);
+            let dropped = tokio::time::timeout(std::time::Duration::from_millis(100), request).await;
+            assert!(dropped.is_err(), "it finished without settling its cancel");
+            eventually("the Edit was never saved", || saved(&e)[0].order_size == dec!(100)).await;
         }
     }
 
@@ -8395,7 +8985,9 @@ mod tests {
 
         use rust_decimal_macros::dec;
 
-        use super::super::{bulk_action, bulk_resume, pick_markets, BulkAction, Told};
+        use tokio::sync::Notify;
+
+        use super::super::{bulk_action, bulk_resume, pick_markets, set_paused_with, BulkAction, Toggle, Told};
         use crate::creds::CredentialStore;
         use crate::engine::alerts::Alerter;
         use crate::engine::orderbook::TokenBook;
@@ -8515,6 +9107,86 @@ mod tests {
             let line: Vec<_> =
                 lines.iter().map(|a| (a.level, a.kind, a.market.as_deref(), a.message.as_str())).collect();
             assert_eq!(line, [(AlertLevel::Warn, AlertKind::Other, None, said)]);
+        }
+
+        /// A bulk Pause or Delete whose save fails once its cancels went out
+        /// leaves every leg paused (unpaused again, it would place right after
+        /// its order was pulled). The owner is told so after the save error,
+        /// with the cancel not confirmed yet and, for a Delete, that nothing
+        /// was removed. Activity gets the same line, as a warning.
+        #[tokio::test]
+        async fn a_bulk_pause_or_delete_whose_save_fails_says_the_legs_stay_paused() {
+            let paused = "2 legs are paused now, but this wasn't saved: a restart uses the last saved settings. 1 \
+                          cancel still being confirmed (retried automatically).";
+            for (action, said) in [
+                (BulkAction::Pause, format!("Failed to save: disk full. {paused}")),
+                (BulkAction::Delete, format!("Failed to save: disk full. No legs were removed. {paused}")),
+            ] {
+                let (e, web, _) = farming(2).await;
+                e.state.write().await.markets_writer = Arc::new(|_, _| Err(eyre::eyre!("disk full")));
+                let api = Fake::new(dec!(0.01), dec!(0.01));
+                api.verify.lock().unwrap().push_back(Ok(false));
+                let (mut told, unsubscribe) = run(&e, &web, &api, action, 2).await;
+                assert_eq!(told.summary_mut().as_str(), said, "{action:?}");
+                assert!(unsubscribe.is_empty(), "{action:?}");
+                let s = e.state.read().await;
+                assert!(s.configs.len() == 2 && s.configs.iter().all(|c| c.paused), "{action:?}: {:?}", s.configs);
+                drop(s);
+                assert_eq!(held(&e).await, (1, 1, 0), "{action:?}");
+                let lines = activity(&e.dir.join("alerts.json"));
+                let line: Vec<_> =
+                    lines.iter().map(|a| (a.level, a.kind, a.market.as_deref(), a.message.as_str())).collect();
+                assert_eq!(line, [(AlertLevel::Warn, AlertKind::Other, None, said.as_str())], "{action:?}");
+            }
+        }
+
+        /// A Pause whose save failed is told from its legs as they are once
+        /// its cancels are settled: one resumed meanwhile (in another tab) is
+        /// not said to be paused.
+        #[tokio::test]
+        async fn a_failed_pause_save_does_not_call_a_leg_resumed_since_paused() {
+            let (e, web, _) = farming(1).await;
+            // The Pause's save fails; later ones are written.
+            let writes = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&writes);
+            e.state.write().await.markets_writer = Arc::new(move |path, configs| {
+                if count.fetch_add(1, SeqCst) == 0 {
+                    return Err(eyre::eyre!("disk full"));
+                }
+                crate::storage::save_markets(path, configs)
+            });
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            let gate = Arc::new(Notify::new());
+            *api.verify_gate.lock().unwrap() = Some(Arc::clone(&gate));
+            let resume_meanwhile = async {
+                let waited = tokio::time::timeout(Duration::from_secs(5), async {
+                    while writes.load(SeqCst) == 0 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                });
+                assert!(waited.await.is_ok(), "the Pause never saved");
+                let stopped = None::<(Arc<Fake>, Arc<Alerter>)>;
+                set_paused_with(&web, &stopped, &[("m0".to_string(), None)], Toggle::Resume).await.unwrap();
+                gate.notify_one();
+            };
+            let ((mut told, _), ()) = tokio::join!(run(&e, &web, &api, BulkAction::Pause, 1), resume_meanwhile);
+            assert_eq!(told.summary_mut().as_str(), "Failed to save: disk full. 1 leg was resumed or removed since.");
+            assert!(!e.state.read().await.configs[0].paused, "resumed");
+        }
+
+        /// A bulk Pause whose save failed still says which orders had
+        /// already filled, as one that saved does.
+        #[tokio::test]
+        async fn a_failed_bulk_pause_save_still_tells_of_a_fill() {
+            let (e, web, _) = farming(1).await;
+            e.state.write().await.markets_writer = Arc::new(|_, _| Err(eyre::eyre!("disk full")));
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            api.fill("o-0");
+            let (mut told, _) = run(&e, &web, &api, BulkAction::Pause, 1).await;
+            let said =
+                "Failed to save: disk full. 1 leg is paused now, but this wasn't saved: a restart uses the last \
+                        saved settings. 1 order had already filled.";
+            assert_eq!(told.summary_mut().as_str(), said);
         }
 
         /// 100 auto-paused markets resumed in one action: every limit
@@ -8783,6 +9455,204 @@ mod tests {
             }
             assert_eq!(*api.cancelled.lock().unwrap(), ["o-0"], "cancelled once");
             assert_eq!(held(&e).await, (0, 1, 0));
+        }
+    }
+
+    /// Start's own waits before a new leg's first decision.
+    mod start_waits {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use axum::body::Bytes;
+        use axum::response::Response;
+        use rust_decimal_macros::dec;
+        use tokio::sync::Notify;
+        use tower_sessions::Session;
+
+        use super::super::{commit_start, start_farming_via, StartReads};
+        use super::{book_at, two_outcome_market};
+        use crate::creds::CredentialStore;
+        use crate::engine::test_support::{env, leg, Env};
+        use crate::rewards::gamma_resolve::MarketRef;
+        use crate::rewards::market_data;
+        use crate::web::auth::csrf_token;
+        use crate::web::WebState;
+
+        /// The web state over `e`'s engine.
+        fn web_of(e: &Env) -> WebState {
+            WebState::new(Arc::new(CredentialStore::open(e.dir.join("data")).unwrap()), Arc::clone(&e.state))
+        }
+
+        /// Whether the quote loop was poked: a poke not yet taken is kept.
+        async fn poked(state: &WebState) -> bool {
+            tokio::time::timeout(Duration::from_millis(200), state.quote_nudge.notified()).await.is_ok()
+        }
+
+        /// The response as the page sees it: whether it goes to Farms, and its HTML.
+        async fn outcome(resp: Response) -> (bool, String) {
+            let redirect = resp.headers().contains_key("HX-Redirect");
+            let bytes = axum::body::to_bytes(resp.into_body(), 8192).await.unwrap();
+            (redirect, String::from_utf8(bytes.to_vec()).unwrap())
+        }
+
+        /// A Start on a token the feed already watches sends no Subscribe, so
+        /// it pokes the quote loop itself: the new leg is decided at once, not
+        /// at the next book frame, nudge or 30 s timer. A refused Start (its
+        /// save failed, nothing added) pokes nothing.
+        #[tokio::test]
+        async fn a_start_on_a_watched_token_pokes_the_quote_loop() {
+            let e = env(vec![leg("a", dec!(0.01))]);
+            let state = web_of(&e);
+            let new_leg = [leg("b", dec!(0.01))];
+
+            e.state.write().await.markets_file = e.dir.join("missing/markets.json");
+            let (redirect, html) = outcome(commit_start(&state, &new_leg, None, Ok(None)).await).await;
+            assert!(!redirect && html.contains("markets.json"), "{html}");
+            assert_eq!(e.state.read().await.configs.len(), 1, "nothing added");
+            assert!(!poked(&state).await, "a refused Start pokes nothing");
+
+            e.state.write().await.markets_file = e.dir.join("markets.json");
+            let (redirect, html) = outcome(commit_start(&state, &new_leg, None, Ok(None)).await).await;
+            assert!(redirect, "{html}");
+            assert_eq!(e.state.read().await.configs.len(), 2);
+            assert!(poked(&state).await, "poked");
+        }
+
+        /// One fresh REST book read, as long as Start's books take here.
+        const BOOK_READ: Duration = Duration::from_secs(2);
+
+        /// The book every [`SlowBooks`] read returns: best bid 40¢.
+        fn book() -> market_data::BookSnapshot {
+            book_at(dec!(0.40), dec!(5))
+        }
+
+        /// Polymarket as Start sees it: the fixture market on `tokens`, each
+        /// book read taking [`BOOK_READ`]; the tokens in `failing` can't be
+        /// read, and the read of `held`'s token stays pending until its gate opens.
+        struct SlowBooks {
+            mr: MarketRef,
+            failing: Vec<String>,
+            held: Option<(String, Arc<Notify>)>,
+        }
+
+        impl SlowBooks {
+            fn new(tokens: [&str; 2], failing: &[&str]) -> Self {
+                let mr = MarketRef { token_ids: tokens.map(String::from).to_vec(), ..two_outcome_market() };
+                Self { mr, failing: failing.iter().map(|t| t.to_string()).collect(), held: None }
+            }
+
+            /// `tokens` read fine, but `tokens[1]`'s read waits for the gate returned.
+            fn holding_other(tokens: [&str; 2]) -> (Self, Arc<Notify>) {
+                let gate = Arc::new(Notify::new());
+                let up = Self { held: Some((tokens[1].to_string(), Arc::clone(&gate))), ..Self::new(tokens, &[]) };
+                (up, gate)
+            }
+        }
+
+        impl StartReads for SlowBooks {
+            async fn market(&self, _slug: &str) -> Result<MarketRef, String> {
+                Ok(self.mr.clone())
+            }
+
+            async fn book(&self, token: &str) -> Option<market_data::BookSnapshot> {
+                tokio::time::sleep(BOOK_READ).await;
+                if let Some((_, gate)) = self.held.as_ref().filter(|(held, _)| held == token) {
+                    gate.notified().await;
+                }
+                (!self.failing.iter().any(|t| t == token)).then(book)
+            }
+        }
+
+        /// A $100 Start of the first outcome with `fields`, as the page sends it.
+        async fn start(state: &WebState, up: &SlowBooks, fields: &str) -> (bool, String) {
+            let session = Session::new(None, Arc::new(state.sessions.clone()), None);
+            let body = format!(
+                "csrf={}&slug=q&side=0&order_size=100&min_depth_usd=0&expires_in=7d&{fields}",
+                csrf_token(&session).await
+            );
+            outcome(start_farming_via(state, up, &session, &Bytes::from(body)).await).await
+        }
+
+        /// A both-sides Start reads its two fresh books at once: it waits for
+        /// one read, not two. A one-sided Start reads its one book.
+        #[tokio::test(start_paused = true)]
+        async fn a_both_sides_start_waits_for_one_book_read_not_two() {
+            for (sides, legs) in [("one", 1), ("both", 2)] {
+                let e = env(vec![]);
+                let state = web_of(&e);
+                let up = SlowBooks::new(["wm-wait-1", "wm-wait-2"], &[]);
+                let began = tokio::time::Instant::now();
+                let (redirect, html) = start(&state, &up, &format!("price_cents=39&sides={sides}")).await;
+                let took = began.elapsed();
+                assert!(redirect, "{sides}: {html}");
+                assert_eq!(e.state.read().await.configs.len(), legs, "{sides}");
+                assert!(took >= BOOK_READ && took < BOOK_READ * 2, "{sides} took {took:?}");
+            }
+        }
+
+        /// A both-sides Start that can't read a book refuses as before, in
+        /// the same order: the chosen side's book, then the price against
+        /// its best bid, and only then the other side's book. Nothing is
+        /// saved, and a book's minimum is kept only once Start got to it.
+        #[tokio::test(start_paused = true)]
+        async fn a_both_sides_start_that_cannot_read_a_book_says_which_as_before() {
+            let chosen = "Could not load the order book — try again.";
+            let other = "Could not load the order book for the other side — try again.";
+            let at_bid = "Your price must be below the current best bid.";
+            for (n, price, fail_a, fail_b, says, cached_a) in [
+                (1, "39", true, true, chosen, false),
+                (2, "39", true, false, chosen, false),
+                (3, "39", false, true, other, true),
+                (4, "40", false, true, at_bid, true),
+                (5, "40", false, false, at_bid, true),
+            ] {
+                let e = env(vec![]);
+                let state = web_of(&e);
+                let (a, b) = (format!("wm-fail-{n}-a"), format!("wm-fail-{n}-b"));
+                let failing: Vec<&str> = [(fail_a, a.as_str()), (fail_b, b.as_str())]
+                    .into_iter()
+                    .filter_map(|(fails, token)| fails.then_some(token))
+                    .collect();
+                let up = SlowBooks::new([&a, &b], &failing);
+                let (redirect, html) = start(&state, &up, &format!("price_cents={price}&sides=both")).await;
+                assert!(!redirect && html.contains(says), "case {n}: {html}");
+                assert!(e.state.read().await.configs.is_empty(), "case {n}");
+                assert_eq!(state.caches.min_order_size.peek(&a).is_some(), cached_a, "case {n}");
+                assert!(state.caches.min_order_size.peek(&b).is_none(), "case {n}");
+            }
+        }
+
+        /// The chosen side's minimum is kept as soon as its book is read, as
+        /// when the reads ran one after the other: Edit checks against it, so
+        /// a stalled other-side read must not leave an older one in its place.
+        #[tokio::test(start_paused = true)]
+        async fn a_both_sides_start_keeps_the_chosen_minimum_while_the_other_book_is_pending() {
+            let e = env(vec![]);
+            let state = web_of(&e);
+            let (up, gate) = SlowBooks::holding_other(["wm-held-1", "wm-held-2"]);
+            let watch = async {
+                tokio::time::sleep(BOOK_READ * 3).await;
+                let cached = state.caches.min_order_size.peek("wm-held-1").map(|(min, _)| min);
+                gate.notify_one();
+                cached
+            };
+            let ((redirect, html), cached) = tokio::join!(start(&state, &up, "price_cents=39&sides=both"), watch);
+            assert_eq!(cached, Some(book().min_order_size), "kept while the other read waits");
+            assert!(redirect, "{html}");
+            assert_eq!(e.state.read().await.configs.len(), 2);
+        }
+
+        /// A refusal on the chosen side's book doesn't wait for the other
+        /// side's read, which it never needs.
+        #[tokio::test(start_paused = true)]
+        async fn a_chosen_side_refusal_does_not_wait_for_the_other_book() {
+            let e = env(vec![]);
+            let state = web_of(&e);
+            let (up, _gate) = SlowBooks::holding_other(["wm-refuse-1", "wm-refuse-2"]);
+            let refused = tokio::time::timeout(BOOK_READ * 3, start(&state, &up, "price_cents=40&sides=both")).await;
+            let (redirect, html) = refused.expect("answered without the other book");
+            assert!(!redirect && html.contains("Your price must be below the current best bid."), "{html}");
+            assert!(e.state.read().await.configs.is_empty());
         }
     }
 }
