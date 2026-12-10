@@ -939,6 +939,30 @@ pub async fn overview_kpis(State(state): State<WebState>) -> Html<String> {
     kpis(&state, executor.map(|e| move || fetch_today_entries(e))).await
 }
 
+/// The wallet's positions value from the Data API, within the account time limit.
+async fn positions_value(owner: String) -> eyre::Result<Decimal> {
+    tokio::time::timeout(ACCOUNT_TIMEOUT, portfolio::value(&owner)).await.map_err(|_| eyre::eyre!("timeout"))?
+}
+
+/// Today's rewards total, reading today's entries with `fetch_today`: `None`
+/// when the engine isn't running. They come from a slow call: this gives the
+/// cached total and refreshes it in the background, so nothing waits for it.
+/// A total too old to show (after hours away, nothing refreshed it) is none
+/// until the new one lands.
+pub(super) fn rewards_today_read<F, Fut>(state: &WebState, fetch_today: Option<F>) -> Capped<Decimal>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = eyre::Result<Arc<Vec<UserRewardsEarningResponse>>>> + Send + 'static,
+{
+    let cache = &state.caches.reward_markets;
+    match fetch_today {
+        Some(fetch) => cache.get_swr_capped(&today_key(), fetch),
+        // The engine has never run in this process, so nothing old is cached.
+        None => cache.peek(&today_key()).map_or(Capped::Unavailable, |(v, _)| Capped::Value(v)),
+    }
+    .map(|entries| total_earned(&entries))
+}
+
 /// The Overview's KPI tiles, reading today's rewards with `fetch_today`:
 /// `None` when the engine isn't running.
 async fn kpis<F, Fut>(state: &WebState, fetch_today: Option<F>) -> Html<String>
@@ -953,28 +977,9 @@ where
     let value_fut = async {
         let user = state.wallet_address()?;
         let owner = user.clone();
-        state
-            .caches
-            .value
-            .get_swr_or_fetch(&user, move || async move {
-                tokio::time::timeout(ACCOUNT_TIMEOUT, portfolio::value(&owner))
-                    .await
-                    .map_err(|_| eyre::eyre!("timeout"))?
-            })
-            .await
-            .ok()
+        state.caches.value.get_swr_or_fetch(&user, move || positions_value(owner)).await.ok()
     };
-    // Today's rewards come from a slow call: show the cached total and refresh
-    // it in the background so the other numbers never wait for it. A total too
-    // old to show (after hours away, nothing refreshed it) shows as "—" until
-    // the new one lands.
-    let cache = &state.caches.reward_markets;
-    let today = match fetch_today {
-        Some(fetch) => cache.get_swr_capped(&today_key(), fetch),
-        // The engine has never run in this process, so nothing old is cached.
-        None => cache.peek(&today_key()).map_or(Capped::Unavailable, |(v, _)| Capped::Value(v)),
-    }
-    .map(|entries| total_earned(&entries));
+    let today = rewards_today_read(state, fetch_today);
     let yesterday = yesterday_payout_swr(state);
     let repoll = balance.is_pending() || today.is_pending() || yesterday.is_pending();
     let value = value_fut.await;
