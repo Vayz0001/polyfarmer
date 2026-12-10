@@ -878,7 +878,7 @@ pub async fn auto_pause(state: &RwLock<AppState>, config_id: &str) -> Option<(St
     let s = state.write().await;
     let cfg = s.configs.iter().find(|c| c.id == config_id).filter(|c| c.paused)?;
     let label = cfg.label.clone();
-    let saved = save_markets(&s.markets_file, &s.configs);
+    let saved = (s.markets_writer)(&s.markets_file, &s.configs);
     Some((label, saved))
 }
 
