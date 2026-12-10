@@ -26,4 +26,4 @@
   </div>
 </div>
 {#- A tile waits for a new value: look again soon instead of at the next 30 s poll. #}
-{% if repoll %}<div hidden hx-get="/overview/kpis" hx-trigger="load delay:2s" hx-target="#kpis" hx-swap="innerHTML"></div>{% endif %}
+{% if repoll %}<div hidden data-pf-repoll hx-get="/overview/kpis" hx-trigger="load delay:2s" hx-target="#kpis" hx-swap="innerHTML"></div>{% endif %}

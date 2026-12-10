@@ -2592,14 +2592,19 @@ mod tests {
     /// An Overview whose cache holds a total for today of `old`, read long
     /// enough ago (past 4 TTLs) that it is too old to show, as after hours away.
     fn kpis_state_with_old_rewards(old: Decimal) -> (crate::engine::test_support::Env, WebState) {
+        kpis_state_with_old_rewards_ttl(old, REWARDS_TTL)
+    }
+
+    /// [`kpis_state_with_old_rewards`] with rewards fresh for `ttl`.
+    fn kpis_state_with_old_rewards_ttl(old: Decimal, ttl: Duration) -> (crate::engine::test_support::Env, WebState) {
         let e = crate::engine::test_support::env(Vec::new());
         let store = crate::creds::CredentialStore::open(e.dir.join("data")).unwrap();
         let mut state = WebState::new(Arc::new(store), Arc::clone(&e.state));
         state.caches = Arc::new(super::super::state::Caches {
-            reward_markets: Arc::new(TtlCache::new(REWARDS_TTL)),
+            reward_markets: Arc::new(TtlCache::new(ttl)),
             ..Default::default()
         });
-        let read_at = Instant::now().checked_sub(REWARDS_TTL * 5).unwrap();
+        let read_at = Instant::now().checked_sub(ttl * 5).unwrap();
         state.caches.reward_markets.put_at(&today_key(), Arc::new(vec![earning(old)]), read_at);
         (e, state)
     }
@@ -2656,6 +2661,32 @@ mod tests {
         let Html(html) = kpis(&state, Some(failing)).await;
         assert_eq!(rewards_today_tile(&html), "<div class=\"v pos\">—");
         assert!(!html.contains(REPOLL), "no quick re-poll after a failure: {html}");
+    }
+
+    /// After a failed read the tile shows "—" and asks nothing for a while;
+    /// once a retry is due it is on its way again, so its success shows at
+    /// the next quick look, with no other tile pending.
+    #[tokio::test]
+    async fn a_retry_after_a_failed_rewards_read_shows_at_the_next_quick_look() {
+        let ttl = Duration::from_millis(200);
+        let (_e, state) = kpis_state_with_old_rewards_ttl(dec!(1.25), ttl);
+        let failing = || async { Err(eyre::eyre!("Polymarket is down")) };
+        let Html(_) = kpis(&state, Some(failing)).await;
+        settle().await;
+        let not_asked = || async { Err(eyre::eyre!("cooling down: not asked")) };
+        let Html(html) = kpis(&state, Some(not_asked)).await;
+        assert_eq!(rewards_today_tile(&html), "<div class=\"v pos\">—");
+        assert!(!html.contains(REPOLL), "no quick look while cooling down: {html}");
+        tokio::time::sleep(ttl + Duration::from_millis(50)).await;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let retry = move || async move { rx.await.map_err(|_| eyre::eyre!("dropped")) };
+        let Html(html) = kpis(&state, Some(retry)).await;
+        assert_eq!(rewards_today_tile(&html), "<div class=\"v pos\">—");
+        assert!(html.contains(REPOLL), "the retry is on its way: look again soon: {html}");
+        tx.send(Arc::new(vec![earning(dec!(3.5))])).unwrap();
+        settle().await;
+        let Html(html) = kpis(&state, Some(not_asked)).await;
+        assert_eq!(rewards_today_tile(&html), "<div class=\"v pos\">$3.50");
     }
 
     /// A rewards read that hasn't answered never holds up the other tiles.

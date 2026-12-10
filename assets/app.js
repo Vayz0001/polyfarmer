@@ -437,11 +437,14 @@
   var pollTrigger = /(?:^|,)\s*every\s/;
   var stateTrigger = /(?:^|,)\s*pf:state(?:\s|,|$)/;
   function refreshTriggers(el) { return el.getAttribute("hx-trigger") || ""; }
+  // A panel waiting on a value adds a one-shot look-again (data-pf-repoll,
+  // e.g. the Overview KPIs) that loads into the panel like its own poll.
+  function isRepoll(req) { return !!(req && req.elt && req.elt.hasAttribute && req.elt.hasAttribute("data-pf-repoll")); }
   function isBackgroundRefresh(req) {
     // htmx's timer (and the first load on the same element) has no DOM event.
-    return req && req.verb === "get" && (req.triggeringEvent
+    return req && req.verb === "get" && (isRepoll(req) || (req.triggeringEvent
       ? req.triggeringEvent.type === "pf:state"
-      : pollTrigger.test(refreshTriggers(req.elt)));
+      : pollTrigger.test(refreshTriggers(req.elt))));
   }
   document.addEventListener("htmx:beforeRequest", function (e) {
     if (document.hidden && isBackgroundRefresh(e.detail.requestConfig)) e.preventDefault();
@@ -529,7 +532,9 @@
     if (isBackgroundRefresh(d.requestConfig)) {
       // The menu might have opened after the refresh request went out.
       if ($(".copy-menu:not([hidden])", t)) { d.shouldSwap = false; return; }
-      if (lastRefreshHtml.get(t) === d.serverResponse) {
+      // A response that asks to look again is swapped in even unchanged: the
+      // swap is what re-arms its one-shot look-again.
+      if (lastRefreshHtml.get(t) === d.serverResponse && d.serverResponse.indexOf("data-pf-repoll") === -1) {
         if (d.serverResponse.indexOf("hx-swap-oob") === -1) { d.shouldSwap = false; return; }
         d.swapOverride = "none";
         // The immediate "none" swap still runs OOB swaps, without passing them the XHR.

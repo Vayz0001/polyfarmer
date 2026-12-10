@@ -13,4 +13,4 @@
   <span class="strip-item" title="Spendable pUSD in your Polymarket wallet">Balance <b class="num">{% if let Some(b) = balance %}{{ b }}{% else %}—{% endif %}</b></span>
 </div>
 {#- The balance waits for a new read: look again soon instead of at the next 10 s poll. #}
-{% if repoll %}<div hidden hx-get="/status/strip" hx-trigger="load delay:2s" hx-target="#status-strip" hx-swap="innerHTML"></div>{% endif %}
+{% if repoll %}<div hidden data-pf-repoll hx-get="/status/strip" hx-trigger="load delay:2s" hx-target="#status-strip" hx-swap="innerHTML"></div>{% endif %}

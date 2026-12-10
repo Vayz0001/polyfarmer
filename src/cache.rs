@@ -37,8 +37,9 @@ pub struct TtlCache<V> {
     entries: Mutex<HashMap<String, (Instant, Duration, V)>>,
     /// Keys with a background refresh in flight (dedupes `get_swr` refreshes).
     refreshing: Mutex<HashSet<String>>,
-    /// Keys whose last background refresh ended without a value, until one lands.
-    failed: Mutex<HashSet<String>>,
+    /// Keys whose last background refresh ended without a value, until one
+    /// lands: when [`Self::get_swr_capped`] may try the key again.
+    failed: Mutex<HashMap<String, Instant>>,
 }
 
 /// What [`TtlCache::get_swr_capped`] has to show.
@@ -48,7 +49,8 @@ pub enum Capped<V> {
     Value(V),
     /// Nothing to show yet: a refresh is on its way.
     Pending,
-    /// Nothing to show, and nothing expected soon: the last refresh failed.
+    /// Nothing to show, and nothing expected soon: the last refresh failed
+    /// and the key is cooling down before the next try.
     Unavailable,
 }
 
@@ -94,11 +96,13 @@ impl<V: Clone + Send + 'static> Drop for RefreshGuard<V> {
         if !self.landed {
             let mut failed = lock(&self.cache.failed);
             // Keys can be user-influenced text: bounded like the entries. Losing
-            // a mark only lets a page re-poll a failing key a little sooner.
+            // a mark only lets a failing key be tried a little sooner.
             if failed.len() >= self.cache.capacity {
                 failed.clear();
             }
-            failed.insert(self.key.clone());
+            // One TTL of cooldown: a failing upstream is asked no more often
+            // than a working one.
+            failed.insert(self.key.clone(), Instant::now() + self.cache.ttl);
         }
     }
 }
@@ -115,7 +119,7 @@ impl<V: Clone + Send + 'static> TtlCache<V> {
             capacity: capacity.max(1),
             entries: Mutex::new(HashMap::new()),
             refreshing: Mutex::new(HashSet::new()),
-            failed: Mutex::new(HashSet::new()),
+            failed: Mutex::new(HashMap::new()),
         }
     }
 
@@ -219,8 +223,8 @@ impl<V: Clone + Send + 'static> TtlCache<V> {
     /// read it for that long, so it may predate a fill or a payout since) is
     /// never returned. Without a value to show, the read says whether one is
     /// on its way (so a page can look again soon) or the last refresh failed
-    /// (so it doesn't hammer a failing upstream); either way a refresh runs in
-    /// the background for a later read. Never waits.
+    /// less than a TTL ago: then no refresh starts, so a failing upstream isn't
+    /// hammered, until the key is due again. Never waits.
     pub fn get_swr_capped<F, Fut, E>(self: &Arc<Self>, key: &str, fetch: F) -> Capped<V>
     where
         F: FnOnce() -> Fut + Send + 'static,
@@ -228,13 +232,13 @@ impl<V: Clone + Send + 'static> TtlCache<V> {
         E: Send + 'static,
     {
         let current = self.peek_aged(key);
-        let failed = lock(&self.failed).contains(key);
-        if !matches!(current, Some((_, true, _))) {
+        let cooling = lock(&self.failed).get(key).is_some_and(|due| Instant::now() < *due);
+        if !matches!(current, Some((_, true, _))) && !cooling {
             self.refresh_in_background(key, fetch);
         }
         match current {
             Some((v, _, age)) if age < self.useless_after() => Capped::Value(v),
-            _ if failed => Capped::Unavailable,
+            _ if cooling => Capped::Unavailable,
             _ => Capped::Pending,
         }
     }
@@ -466,25 +470,34 @@ mod tests {
         assert_eq!(c.get_swr_capped("new", std::future::pending::<Result<u32, ()>>), Capped::Pending);
     }
 
-    /// After a failed refresh the read says so (a page then stops looking
-    /// again soon), keeps refreshing one at a time, and a landed value clears it.
+    /// After a failed refresh the read says so and asks nothing for one TTL
+    /// (a page then stops looking again soon); once due, it tries again, one
+    /// refresh at a time, as on its way, and a landed value clears it.
     #[tokio::test]
-    async fn swr_capped_says_when_the_last_refresh_failed() {
+    async fn swr_capped_cools_down_after_a_failed_refresh_then_tries_again() {
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-        let c: Arc<TtlCache<u32>> = Arc::new(TtlCache::new(TTL));
-        c.put_at("k", 1, ago(TTL * 5));
+        let ttl = Duration::from_millis(200);
+        let c: Arc<TtlCache<u32>> = Arc::new(TtlCache::new(ttl));
+        c.put_at("k", 1, ago(ttl * 5));
         assert_eq!(c.get_swr_capped("k", || async { Err::<u32, _>("down") }), Capped::Pending);
         yield_a_while().await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = |calls: &Arc<AtomicUsize>, v: Result<u32, &'static str>| {
+            let n = Arc::clone(calls);
+            move || {
+                n.fetch_add(1, SeqCst);
+                async move { v }
+            }
+        };
+        let read = c.get_swr_capped("k", counted(&calls, Ok(9)));
+        assert_eq!(read, Capped::Unavailable, "not the old value, and not pending");
+        yield_a_while().await;
+        assert_eq!(calls.load(SeqCst), 0, "nothing asked while cooling down");
+        tokio::time::sleep(ttl + Duration::from_millis(50)).await;
         let (tx, rx) = tokio::sync::oneshot::channel::<u32>();
         let read = c.get_swr_capped("k", move || async move { rx.await.map_err(|_| "dropped") });
-        assert_eq!(read, Capped::Unavailable, "not the old value, and not pending");
-        let calls = Arc::new(AtomicUsize::new(0));
-        let n = Arc::clone(&calls);
-        let read = c.get_swr_capped("k", move || {
-            n.fetch_add(1, SeqCst);
-            async { Ok::<_, &str>(9) }
-        });
-        assert_eq!(read, Capped::Unavailable);
+        assert_eq!(read, Capped::Pending, "due again: on its way");
+        assert_eq!(c.get_swr_capped("k", counted(&calls, Ok(9))), Capped::Pending);
         yield_a_while().await;
         assert_eq!(calls.load(SeqCst), 0, "no second refresh while one is in flight");
         tx.send(2).unwrap();
