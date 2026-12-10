@@ -8785,4 +8785,58 @@ mod tests {
             assert_eq!(held(&e).await, (0, 1, 0));
         }
     }
+
+    /// Start's own waits before a new leg's first decision.
+    mod start_waits {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use axum::response::Response;
+        use rust_decimal_macros::dec;
+
+        use super::super::commit_start;
+        use crate::creds::CredentialStore;
+        use crate::engine::test_support::{env, leg, Env};
+        use crate::web::WebState;
+
+        /// The web state over `e`'s engine.
+        fn web_of(e: &Env) -> WebState {
+            WebState::new(Arc::new(CredentialStore::open(e.dir.join("data")).unwrap()), Arc::clone(&e.state))
+        }
+
+        /// Whether the quote loop was poked: a poke not yet taken is kept.
+        async fn poked(state: &WebState) -> bool {
+            tokio::time::timeout(Duration::from_millis(200), state.quote_nudge.notified()).await.is_ok()
+        }
+
+        /// The response as the page sees it: whether it goes to Farms, and its HTML.
+        async fn outcome(resp: Response) -> (bool, String) {
+            let redirect = resp.headers().contains_key("HX-Redirect");
+            let bytes = axum::body::to_bytes(resp.into_body(), 8192).await.unwrap();
+            (redirect, String::from_utf8(bytes.to_vec()).unwrap())
+        }
+
+        /// A Start on a token the feed already watches sends no Subscribe, so
+        /// it pokes the quote loop itself: the new leg is decided at once, not
+        /// at the next book frame, nudge or 30 s timer. A refused Start (its
+        /// save failed, nothing added) pokes nothing.
+        #[tokio::test]
+        async fn a_start_on_a_watched_token_pokes_the_quote_loop() {
+            let e = env(vec![leg("a", dec!(0.01))]);
+            let state = web_of(&e);
+            let new_leg = [leg("b", dec!(0.01))];
+
+            e.state.write().await.markets_file = e.dir.join("missing/markets.json");
+            let (redirect, html) = outcome(commit_start(&state, &new_leg, None, Ok(None)).await).await;
+            assert!(!redirect && html.contains("markets.json"), "{html}");
+            assert_eq!(e.state.read().await.configs.len(), 1, "nothing added");
+            assert!(!poked(&state).await, "a refused Start pokes nothing");
+
+            e.state.write().await.markets_file = e.dir.join("markets.json");
+            let (redirect, html) = outcome(commit_start(&state, &new_leg, None, Ok(None)).await).await;
+            assert!(redirect, "{html}");
+            assert_eq!(e.state.read().await.configs.len(), 2);
+            assert!(poked(&state).await, "poked");
+        }
+    }
 }
