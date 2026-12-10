@@ -1004,14 +1004,12 @@ where
     let running = fetch_today.is_some();
     let balance = balance_read(state).await;
 
-    let value_fut = async {
-        let (user, fetch) = value?;
-        state.caches.value.get_swr_or_fetch(&user, fetch).await.ok()
-    };
+    // As the status strip reads it: never a value too old to show, even when
+    // its refresh fails, and never waiting for one.
+    let value = value.map_or(Capped::Unavailable, |(user, fetch)| state.caches.value.get_swr_capped(&user, fetch));
     let today = rewards_today_read(state, fetch_today);
     let yesterday = yesterday_payout_swr(state);
-    let repoll = balance.is_pending() || today.is_pending() || yesterday.is_pending();
-    let value = value_fut.await;
+    let repoll = balance.is_pending() || today.is_pending() || yesterday.is_pending() || value.is_pending();
     let st = engine_status(state).await;
 
     render(&KpisTemplate {
@@ -1020,7 +1018,7 @@ where
         in_orders: usd(resting.usd),
         bids: resting.bids,
         cancelling: resting.cancelling,
-        portfolio_value: value.map(usd),
+        portfolio_value: value.value().map(usd),
         rewards_today: today.value().map(money),
         rewards_yesterday: yesterday.value().map(money),
         markets: st.markets,
@@ -2734,5 +2732,76 @@ mod tests {
         };
         assert!(html.contains("Resting in orders") && html.contains("Markets"), "{html}");
         assert_eq!(rewards_today_tile(&html), "<div class=\"v pos\">—");
+    }
+
+    // ── Positions value ──────────────────────────────────────────────────────
+
+    /// What the Positions value tile shows, whitespace collapsed.
+    fn positions_tile(html: &str) -> String {
+        let html = html.split_whitespace().collect::<Vec<_>>().join(" ");
+        let tile = html.split("Positions value</div>").nth(1).unwrap();
+        tile.split("</div>").next().unwrap().trim().to_string()
+    }
+
+    type TodayRead = eyre::Result<Arc<Vec<UserRewardsEarningResponse>>>;
+
+    /// The KPI tiles with the engine stopped and the positions value of
+    /// `0xabc` read with `fetch`.
+    async fn kpis_valued<V, VFut>(state: &WebState, fetch: V) -> String
+    where
+        V: FnOnce() -> VFut + Send + 'static,
+        VFut: Future<Output = eyre::Result<Decimal>> + Send + 'static,
+    {
+        let no_engine: Option<fn() -> std::future::Ready<TodayRead>> = None;
+        let Html(html) = kpis_with(state, no_engine, Some(("0xabc".to_string(), fetch))).await;
+        html
+    }
+
+    /// An Overview whose positions value of `0xabc` is `old`, read long enough
+    /// ago (past 4 TTLs) that it is too old to show, as after hours away.
+    fn kpis_state_with_old_value(old: Decimal, ttl: Duration) -> (crate::engine::test_support::Env, WebState) {
+        let e = crate::engine::test_support::env(Vec::new());
+        let store = crate::creds::CredentialStore::open(e.dir.join("data")).unwrap();
+        let mut state = WebState::new(Arc::new(store), Arc::clone(&e.state));
+        state.caches =
+            Arc::new(super::super::state::Caches { value: Arc::new(TtlCache::new(ttl)), ..Default::default() });
+        state.caches.value.put_at("0xabc", old, Instant::now().checked_sub(ttl * 5).unwrap());
+        (e, state)
+    }
+
+    /// Hours away, then the Data API fails: the tile never shows the old
+    /// value as current. It shows "—" while the read is out (and looks again
+    /// soon), and "—" once the read has failed (back to the normal poll).
+    #[tokio::test]
+    async fn a_positions_value_too_old_to_show_is_a_dash_when_its_read_fails() {
+        let (_e, state) = kpis_state_with_old_value(dec!(987.65), REWARDS_TTL);
+        let html = kpis_valued(&state, || async { Err(eyre::eyre!("Data API is down")) }).await;
+        assert_eq!(positions_tile(&html), "<div class=\"v\">—", "{html}");
+        assert!(html.contains(REPOLL), "the read is on its way: look again soon: {html}");
+        settle().await;
+        let html = kpis_valued(&state, || async { Err(eyre::eyre!("cooling down: not asked")) }).await;
+        assert_eq!(positions_tile(&html), "<div class=\"v\">—", "{html}");
+        assert!(!html.contains(REPOLL), "no quick look after a failure: {html}");
+    }
+
+    /// Hours away: the tile shows "—" until the new value lands, never the
+    /// old one, without holding up the other tiles, and shows the new one at
+    /// the next look.
+    #[tokio::test]
+    async fn a_positions_value_too_old_to_show_is_a_dash_until_the_new_one_lands() {
+        let (_e, state) = kpis_state_with_old_value(dec!(987.65), REWARDS_TTL);
+        use futures_util::FutureExt;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let read = kpis_valued(&state, move || async move { rx.await.map_err(|_| eyre::eyre!("dropped")) });
+        let Some(html) = read.now_or_never() else {
+            panic!("the tiles waited for the positions read");
+        };
+        assert_eq!(positions_tile(&html), "<div class=\"v\">—", "{html}");
+        assert!(html.contains(REPOLL), "{html}");
+        tx.send(dec!(12)).unwrap();
+        settle().await;
+        let html = kpis_valued(&state, || async { Err(eyre::eyre!("fresh: not asked")) }).await;
+        assert_eq!(positions_tile(&html), "<div class=\"v\">$12.00", "{html}");
+        assert!(!html.contains(REPOLL), "{html}");
     }
 }
