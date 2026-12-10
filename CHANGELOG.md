@@ -117,6 +117,13 @@ anything may change between releases.
 
 ### Changed
 
+- **Pause and a live Edit send the cancel before the save.** Pause (row, group, bulk) and an Edit that cancels a
+  live order used to save markets.json first and cancel after; now the cancel goes out while the file is written.
+  If the save fails, the legs stay paused (an Edit keeps its new values and is paused too, so nothing is placed on
+  settings that weren't saved), and the message says so: "N legs are paused now, but this wasn't saved: a restart
+  uses the last saved settings.", with any cancels still being confirmed and orders that had filled. It is also
+  written to Activity. The next save writes it. Resume and other Edits still save first and undo on failure.
+
 - **A both-sides Start reads its two books at once.** It read the Yes and No books one after the other, each with an
   8 s limit; now both at the same time, so a Start answers about twice as fast. A refusal on the chosen side answers
   without waiting for the other book. Messages and checks are unchanged.
