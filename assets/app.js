@@ -1195,12 +1195,19 @@
     if (side) side.setAttribute("aria-expanded", String(!isCollapsed("sidebar")));
     syncSideTip();
   }
+  function withKey(keys, key, shut) {
+    var rest = keys.filter(function (k) { return k !== key; });
+    return (shut ? rest.concat(key) : rest).join(" ");
+  }
   function setCollapsed(key, shut) {
-    var keys = collapsedKeys().filter(function (k) { return k !== key; });
-    if (shut) keys.push(key);
-    var v = keys.join(" ");
+    var v = withKey(collapsedKeys(), key, shut);
     if (v) document.documentElement.dataset.collapsed = v; else delete document.documentElement.dataset.collapsed;
-    try { if (v) localStorage.setItem("pf-collapsed", v); else localStorage.removeItem("pf-collapsed"); } catch (e) {}
+    // Only this key changes in storage, applied to the latest stored set: another
+    // tab may have folded or opened the others since this page loaded.
+    try {
+      var saved = withKey((localStorage.getItem("pf-collapsed") || "").split(" ").filter(Boolean), key, shut);
+      if (saved) localStorage.setItem("pf-collapsed", saved); else localStorage.removeItem("pf-collapsed");
+    } catch (e) {}
     syncCollapseButtons();
     if (!shut) {
       var panel = $('.collapsible[data-key="' + key + '"]');
@@ -1551,7 +1558,7 @@
   // Folded, the labels are font-size 0 (still the accessible names), so the
   // bubble only repeats them visually and stays aria-hidden.
   var sideTip = null, sideTipOwner = null;
-  function sideEntry(t) { return t && t.closest ? t.closest(".sidebar .nav a, .sidebar .nav-btn") : null; }
+  function sideEntry(t) { return t && t.closest ? t.closest(".sidebar .brand, .sidebar .nav a, .sidebar .nav-btn") : null; }
   function showSideTip(el) {
     if (!isCollapsed("sidebar")) return;
     if (!sideTip) {

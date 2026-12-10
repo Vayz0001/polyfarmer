@@ -100,7 +100,7 @@ button, input, select { font: inherit; color: inherit; }
    each one in #pf-side-tip on hover or keyboard focus. */
 html[data-collapsed~="sidebar"] .app { --side-w: 60px; }
 html[data-collapsed~="sidebar"] .sidebar { padding: 14px 8px; }
-html[data-collapsed~="sidebar"] .brand { justify-content: center; gap: 0; padding: 4px 0 18px; font-size: 0; }
+html[data-collapsed~="sidebar"] .sidebar .brand { justify-content: center; gap: 0; padding: 4px 0 18px; font-size: 0; }
 html[data-collapsed~="sidebar"] .nav :is(a, .nav-btn) { justify-content: center; gap: 0; padding: 0; font-size: 0; }
 html[data-collapsed~="sidebar"] .side-toggle .when-open { display: none; }
 html[data-collapsed~="sidebar"] .side-toggle .when-shut { display: inline; }
