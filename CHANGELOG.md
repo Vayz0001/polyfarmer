@@ -124,6 +124,11 @@ anything may change between releases.
 
 ### Changed
 
+- **The share image's APR is the 7-day average.** It used to be yesterday's payout over the balance times 365, so
+  one good or bad day swung it. It is now the last 7 whole UTC days' payouts averaged, over the available balance,
+  times 365 ("40% 7-day APR"). With less than a week of payouts it averages the days there are and says so
+  ("4-day APR"). The return on capital yesterday is unchanged, and the daily Discord summary uses the same APR.
+
 - **Pause and a live Edit send the cancel before the save.** Pause (row, group, bulk) and an Edit that cancels a
   live order used to save markets.json first and cancel after; now the cancel goes out while the file is written.
   If the save fails, the legs stay paused (an Edit keeps its new values and is paused too, so nothing is placed on
