@@ -5412,3 +5412,56 @@ async fn bulk_resume_skips_a_market_whose_restart_price_cannot_be_read() {
     let paused: Vec<_> = saved.iter().filter(|c| c.paused).map(|c| c.id.as_str()).collect();
     assert_eq!(paused, ["m0-yes"]);
 }
+
+// ── Collapsible sidebar ─────────────────────────────────────────────────────────
+
+/// The sidebar folds to icons from a real button wired to it, placed above Toggle
+/// theme, and named by its visible label in both states. Every entry keeps a text
+/// name right after its icon: folded, that text is only shrunk to nothing by CSS,
+/// so it stays the accessible name and app.js reads it for the tooltip.
+#[tokio::test]
+async fn sidebar_has_a_collapse_toggle_and_named_entries() {
+    let (app, pw) = test_app();
+    let cookie = login(&app, &pw).await;
+    let (status, html, _) = get_authed(&app, &cookie, "/").await;
+    assert_eq!(status, StatusCode::OK);
+
+    let start =
+        html.find(r#"<aside class="sidebar" id="pf-sidebar">"#).expect("sidebar with the id the toggle controls");
+    let side = &html[start..start + html[start..].find("</aside>").unwrap()];
+
+    let at = side.find(r#"id="pf-side-toggle""#).expect("toggle in the sidebar");
+    let open = side[..at].rfind('<').unwrap();
+    let tag = &side[open..at + side[at..].find('>').unwrap()];
+    let button = &side[open..at + side[at..].find("</button>").unwrap()];
+    assert!(tag.starts_with("<button"), "{tag}");
+    for attr in
+        [r#"type="button""#, r#"aria-controls="pf-sidebar""#, r#"aria-expanded="true""#, r#"data-key="sidebar""#]
+    {
+        assert!(tag.contains(attr), "toggle lacks {attr}: {tag}");
+    }
+    assert!(button.contains(r#"<span class="when-open">Collapse sidebar</span>"#), "{button}");
+    assert!(button.contains(r#"<span class="when-shut">Expand sidebar</span>"#), "{button}");
+    assert!(!tag.contains("aria-label"), "named by its visible label, which CSS switches: {tag}");
+    assert!(at < side.find(r#"data-action="theme""#).unwrap(), "toggle sits above Toggle theme");
+
+    let icons = side.match_indices("</svg>").count();
+    assert_eq!(icons, 11, "brand, 7 links, 3 footer buttons");
+    for (i, _) in side.match_indices("</svg>") {
+        let rest = &side[i + 6..];
+        let text = rest.strip_prefix("<span").and_then(|r| r.split_once('>')).map_or(rest, |(_, r)| r);
+        let name = &text[..text.find('<').unwrap()];
+        assert!(!name.trim().is_empty(), "icon without a text name: {}", &side[i..i + 60]);
+    }
+}
+
+/// The folded state is restored before first paint by the synchronous head
+/// script, so a reload never flashes the open sidebar.
+#[tokio::test]
+async fn folded_sidebar_state_is_restored_before_first_paint() {
+    let (app, _) = test_app();
+    let res = app.oneshot(Request::builder().uri("/assets/theme.js").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let js = body_string(res).await;
+    assert!(js.contains(r#"localStorage.getItem("pf-collapsed")"#) && js.contains("dataset.collapsed"), "{js}");
+}

@@ -1177,7 +1177,7 @@
   }
 
 
-  // ── minimizable panels (market page: Trades, Top holders) ───────────────
+  // ── minimizable panels (market page: Trades, Top holders) and the sidebar ─
   // The set lives in localStorage ("pf-collapsed", space-separated keys) and on
   // <html data-collapsed>, which theme.js restores before first paint and the
   // CSS reads. A minimized panel's first fetch is held until it is opened.
@@ -1190,6 +1190,10 @@
       b.title = (shut ? "Expand " : "Minimize ") + name;
       b.setAttribute("aria-label", b.title);
     });
+    // Its visible label already says Collapse/Expand (CSS), so only the state changes.
+    var side = $("#pf-side-toggle");
+    if (side) side.setAttribute("aria-expanded", String(!isCollapsed("sidebar")));
+    syncSideTip();
   }
   function setCollapsed(key, shut) {
     var keys = collapsedKeys().filter(function (k) { return k !== key; });
@@ -1542,6 +1546,39 @@
       if (owner.isConnected) positionTip(); else hide();
     });
   }
+
+  // ── folded sidebar: each entry's name in a bubble beside its icon ───────
+  // Folded, the labels are font-size 0 (still the accessible names), so the
+  // bubble only repeats them visually and stays aria-hidden.
+  var sideTip = null, sideTipOwner = null;
+  function sideEntry(t) { return t && t.closest ? t.closest(".sidebar .nav a, .sidebar .nav-btn") : null; }
+  function showSideTip(el) {
+    if (!isCollapsed("sidebar")) return;
+    if (!sideTip) {
+      sideTip = document.createElement("div");
+      sideTip.id = "pf-side-tip"; sideTip.setAttribute("aria-hidden", "true");
+      document.body.appendChild(sideTip);
+    }
+    sideTipOwner = el;
+    sideTip.textContent = el.innerText.trim();
+    var r = el.getBoundingClientRect();
+    sideTip.style.left = r.right + 10 + "px";
+    sideTip.style.top = r.top + r.height / 2 - sideTip.offsetHeight / 2 + "px";
+    sideTip.classList.add("show");
+  }
+  function hideSideTip() { if (sideTip) sideTip.classList.remove("show"); sideTipOwner = null; }
+  // After a fold or unfold under the pointer or keyboard focus, the toggle's
+  // bubble follows its new name (or goes away once the labels are back).
+  function syncSideTip() {
+    hideSideTip();
+    var t = $("#pf-side-toggle");
+    if (t && t.matches(":hover, :focus-visible")) showSideTip(t);
+  }
+  document.addEventListener("mouseover", function (e) { var el = sideEntry(e.target); if (el && el !== sideTipOwner) showSideTip(el); });
+  document.addEventListener("focusin", function (e) { var el = sideEntry(e.target); if (el) showSideTip(el); });
+  function leaveSide(e) { if (sideTipOwner && sideTipOwner.contains(e.target) && !sideTipOwner.contains(e.relatedTarget)) hideSideTip(); }
+  document.addEventListener("mouseout", leaveSide);
+  document.addEventListener("focusout", leaveSide);
 
   // ── "Expires → Custom…" ──────────────────────────────────────────────────
   // The custom hours/days inputs are only enabled (and so only validated and

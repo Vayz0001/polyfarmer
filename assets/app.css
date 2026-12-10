@@ -93,6 +93,20 @@ button, input, select { font: inherit; color: inherit; }
 .spacer { flex: 1; }
 .side-foot { display: flex; flex-direction: column; gap: 1px; border-top: 1px solid var(--line); padding-top: 10px; }
 .foot-note { color: var(--muted); font-size: 11px; padding: 8px 10px 0; line-height: 1.4; }
+.side-toggle .when-shut { display: none; }
+/* Folded sidebar: <html data-collapsed~="sidebar"> (theme.js restores it before
+   first paint, app.js toggles it). Icons only. The labels are bare text nodes, so
+   font-size 0 hides them while they stay the accessible names; app.js shows
+   each one in #pf-side-tip on hover or keyboard focus. */
+html[data-collapsed~="sidebar"] .app { --side-w: 60px; }
+html[data-collapsed~="sidebar"] .sidebar { padding: 14px 8px; }
+html[data-collapsed~="sidebar"] .brand { justify-content: center; gap: 0; padding: 4px 0 18px; font-size: 0; }
+html[data-collapsed~="sidebar"] .nav :is(a, .nav-btn) { justify-content: center; gap: 0; padding: 0; font-size: 0; }
+html[data-collapsed~="sidebar"] .side-toggle .when-open { display: none; }
+html[data-collapsed~="sidebar"] .side-toggle .when-shut { display: inline; }
+html[data-collapsed~="sidebar"] .side-toggle .i { transform: rotate(180deg); }
+html[data-collapsed~="sidebar"] .nav-sep { margin: 10px 4px; }
+html[data-collapsed~="sidebar"] .foot-note { display: none; }
 
 .main { min-width: 0; display: flex; flex-direction: column; }
 .strip { position: sticky; top: 0; z-index: 50; height: var(--strip-h); display: flex; align-items: center; gap: 12px; padding: 0 20px; background: color-mix(in srgb, var(--bg) 88%, transparent); backdrop-filter: blur(8px); border-bottom: 1px solid var(--line); }
@@ -497,6 +511,9 @@ body:has(#pf-drawer.open) .toasts { right: 436px; }
    "tooltips"), so no overflow:auto / sticky container can clip it. */
 #pf-tip { position: fixed; z-index: 2000; width: max-content; max-width: 260px; padding: 8px 10px; background: var(--panel-2); color: var(--fg-2); font: 400 11.5px/1.45 var(--sans); text-align: left; border-radius: var(--r-sm); box-shadow: var(--pop); pointer-events: none; opacity: 0; transition: opacity .1s; }
 #pf-tip.show { opacity: 1; }
+/* Folded-sidebar name bubble (app.js "sidebar"); aria-hidden, the entry is already named. */
+#pf-side-tip { position: fixed; z-index: 2000; padding: 5px 9px; white-space: nowrap; background: var(--panel-2); color: var(--fg); border: 1px solid var(--line-2); border-radius: var(--r-sm); font: 500 12px/1.3 var(--sans); box-shadow: 0 4px 14px rgb(0 0 0 / .35); pointer-events: none; opacity: 0; transition: opacity .1s; }
+#pf-side-tip.show { opacity: 1; }
 /* Hidden visually, still read by screen readers. */
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
 
