@@ -7,6 +7,11 @@ anything may change between releases.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Settings > Top bar boxes no longer stay hidden when a page script step fails.** The boxes were shown by the last
+  startup step, so an error in any earlier step left the panel empty. They are now shown first.
+
 ## [0.2.0] - 2026-12-10
 
 ### Added
