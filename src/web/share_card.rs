@@ -11,6 +11,7 @@
 use std::fmt;
 use std::future::Future;
 use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use askama::Template;
 use axum::extract::{Path, State};
@@ -26,11 +27,14 @@ use crate::rewards::lp_rank::LpRank;
 use crate::rewards::market_data::fmt_shares;
 use crate::rewards::portfolio::{Activity, DailyPayout};
 
+use crate::cache::Capped;
+
+use super::dashboard::rewards_read_on;
 use super::rewards::{
-    amount_earned_on, cached_rank, fetch_entries_on, fetch_payouts, history_series_to, payouts_awaited, sum_last_days,
-    thousands, total_earned, NO_WALLET_PAYOUTS,
+    amount_earned_on, cached_rank, fetch_entries_on, fetch_payouts, history_series_to, payouts_read, sum_last_days,
+    thousands,
 };
-use super::shell::{balance_swr, render_failed};
+use super::shell::{balance_read, render_failed};
 use super::state::WebState;
 
 /// Geist, the dashboard's own font, as base64 for the cards' `@font-face`.
@@ -143,8 +147,9 @@ async fn card_data(state: &WebState) -> CardData {
 
 /// The card as of `now`: one instant names its day, its yesterday, its
 /// 30-day window and its timestamp, so a card made at midnight can't mix
-/// two days. Only cached numbers or the cached payouts: the slow calls
-/// refresh in the background, as on the Overview.
+/// two days. Its money is read as the Overview reads it, from the caches and
+/// never too old to show; a value on its way is waited for briefly (see
+/// [`settled`]), as an image can't look again.
 async fn card_data_at(state: &WebState, now: DateTime<Utc>) -> CardData {
     let day = now.date_naive();
     let executor = state.engine_handle.get().await.map(|(e, _)| e);
@@ -173,27 +178,53 @@ where
 {
     let today = now.date_naive();
     let key = today.to_string();
-    let cache = &state.caches.reward_markets;
-    let entries = match &fetch_today {
-        Some(fetch) => {
+    let earned = || {
+        let fetch = fetch_today.as_ref().map(|fetch| {
             let fetching = fetch();
-            cache.get_swr(&key, move || fetching)
-        }
-        None => cache.peek(&key).map(|(v, _)| v),
+            move || fetching
+        });
+        std::future::ready(rewards_read_on(state, &key, fetch))
     };
-    let payouts = async {
-        match &payouts {
-            Some((user, fetch)) => payouts_awaited(&state.caches.reward_payouts, user, fetch).await,
-            None => Err(NO_WALLET_PAYOUTS.to_string()),
-        }
+    let paid = || {
+        std::future::ready(match &payouts {
+            Some((user, fetch)) => {
+                let fetching = fetch();
+                payouts_read(&state.caches.reward_payouts, user, move || fetching)
+            }
+            None => Capped::Unavailable,
+        })
     };
-    let (payouts, balance) = tokio::join!(payouts, balance_swr(state));
+    let (earned, paid, balance) = tokio::join!(settled(earned), settled(paid), settled(|| balance_read(state)));
     CardData {
-        today: entries.map(|entries| total_earned(&entries)),
-        paid: payouts.ok().map(|p| Paid::from_payouts(&p, today - chrono::Duration::days(1))),
+        today: earned,
+        paid: paid.map(|p| Paid::from_payouts(&p, today - chrono::Duration::days(1))),
         rank: state.wallet_address().and_then(|user| cached_rank(state, &user)),
         balance,
         now,
+    }
+}
+
+/// How long a card waits at most for a value on its way.
+const SETTLE_WAIT: Duration = Duration::from_secs(5);
+
+/// How often a card waiting for a value looks again.
+const SETTLE_LOOK_EVERY: Duration = Duration::from_millis(100);
+
+/// The value `read` has to show, looking again while one is on its way for
+/// up to [`SETTLE_WAIT`]: `None` when none lands by then or the read failed.
+/// Each look only asks the cache; it starts no second fetch.
+async fn settled<V, Fut>(mut read: impl FnMut() -> Fut) -> Option<V>
+where
+    Fut: Future<Output = Capped<V>>,
+{
+    let until = tokio::time::Instant::now() + SETTLE_WAIT;
+    loop {
+        match read().await {
+            Capped::Value(v) => return Some(v),
+            Capped::Unavailable => return None,
+            Capped::Pending if tokio::time::Instant::now() >= until => return None,
+            Capped::Pending => tokio::time::sleep(SETTLE_LOOK_EVERY).await,
+        }
     }
 }
 
@@ -1901,5 +1932,114 @@ mod tests {
         let (_, fields) = daily_summary_fields(&payouts, dec2, Some(dec!(1000)), None).unwrap();
         assert!(fields.iter().all(|(name, value)| !name.contains("30-day") && !value.contains("30-day")), "{fields:?}");
         assert!(fields.contains(&("Daily return".to_string(), "0.30% (110% 7-day APR)".to_string())), "{fields:?}");
+    }
+
+    // ── Money too old to show ────────────────────────────────────────────────
+
+    /// Short, so `ago` never reaches back past boot (Windows counts an
+    /// `Instant` from boot, and a fresh CI runner may not be up for long).
+    const TTL: std::time::Duration = std::time::Duration::from_secs(10);
+
+    type Entries = Arc<Vec<polymarket_client_sdk_v2::clob::types::response::UserRewardsEarningResponse>>;
+
+    /// A card's state at `now` whose caches hold today's earnings of 1.25 and
+    /// `0xabc`'s payouts (2.50 yesterday), read long enough ago (past 4 TTLs)
+    /// that they are too old to show, as after hours away.
+    fn state_with_old_money(now: DateTime<Utc>) -> (crate::engine::test_support::Env, WebState) {
+        let (env, mut state) = state();
+        state.caches = Arc::new(super::super::state::Caches {
+            reward_markets: Arc::new(crate::cache::TtlCache::new(TTL)),
+            reward_payouts: Arc::new(crate::cache::TtlCache::new(TTL)),
+            ..Default::default()
+        });
+        let long_ago = std::time::Instant::now().checked_sub(TTL * 5).unwrap();
+        let today = now.date_naive();
+        state.caches.reward_markets.put_at(&today.to_string(), Arc::new(vec![earning("1.25")]), long_ago);
+        state.caches.reward_payouts.put_at("0xabc", payouts_landed(today, "2.50"), long_ago);
+        (env, state)
+    }
+
+    /// Yesterday's payout of `amount`, landed on `today`.
+    fn payouts_landed(today: NaiveDate, amount: &str) -> Vec<Activity> {
+        let at = today.and_hms_opt(0, 0, 10).unwrap().and_utc().timestamp();
+        vec![serde_json::from_value(serde_json::json!({ "timestamp": at, "type": "REWARD", "usdc_size": amount }))
+            .unwrap()]
+    }
+
+    /// The card at `now` with today's entries and `0xabc`'s payouts read
+    /// with these fetches.
+    async fn card_reading<T, TFut, P, PFut>(state: &WebState, now: DateTime<Utc>, today: T, payouts: P) -> Card
+    where
+        T: Fn() -> TFut,
+        TFut: Future<Output = eyre::Result<Entries>> + Send + 'static,
+        P: Fn() -> PFut,
+        PFut: Future<Output = eyre::Result<Vec<Activity>>> + Send + 'static,
+    {
+        Card::new(&card_data_from(state, now, Some(today), Some(("0xabc".to_string(), payouts))).await)
+    }
+
+    /// Hours away, then Polymarket fails: the card shows neither today's
+    /// earnings nor the payouts read hours ago, as the Overview doesn't.
+    #[tokio::test(start_paused = true)]
+    async fn a_card_never_shows_money_too_old_to_show_when_its_reads_fail() {
+        let now = Utc::now();
+        let (_env, state) = state_with_old_money(now);
+        let card = card_reading(
+            &state,
+            now,
+            || async { Err::<Entries, _>(eyre::eyre!("Polymarket is down")) },
+            || async { Err::<Vec<Activity>, _>(eyre::eyre!("Polymarket is down")) },
+        )
+        .await;
+        assert_eq!(card.hero, UNKNOWN, "not the 1.25 read hours ago");
+        assert_eq!((card.yesterday.as_str(), card.last_7.as_str()), (UNKNOWN, UNKNOWN), "not the old payouts");
+        assert!(card.returns.is_none());
+    }
+
+    /// Hours away: a card waits a moment for the new numbers on their way,
+    /// and shows them rather than the old ones.
+    #[tokio::test(start_paused = true)]
+    async fn a_card_waits_briefly_for_new_money_and_shows_it() {
+        let now = Utc::now();
+        let (_env, state) = state_with_old_money(now);
+        let today = now.date_naive();
+        let card = card_reading(
+            &state,
+            now,
+            || async {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                Ok::<Entries, eyre::Report>(Arc::new(vec![earning("3.75")]))
+            },
+            move || async move {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                Ok::<_, eyre::Report>(payouts_landed(today, "4.20"))
+            },
+        )
+        .await;
+        assert_eq!(card.hero, "3.75");
+        assert_eq!(card.yesterday, "$4.20");
+    }
+
+    /// Reads that never answer hold a card up only briefly (today's worst
+    /// case, the payouts' time limit, is 30 s): then it shows "—" for them,
+    /// never the old numbers.
+    #[tokio::test(start_paused = true)]
+    async fn a_card_waits_only_briefly_for_reads_that_never_answer() {
+        let now = Utc::now();
+        let (_env, state) = state_with_old_money(now);
+        let made = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            card_reading(
+                &state,
+                now,
+                std::future::pending::<eyre::Result<Entries>>,
+                std::future::pending::<eyre::Result<Vec<Activity>>>,
+            ),
+        )
+        .await;
+        let Ok(card) = made else {
+            panic!("the card waited 10 s for reads that never answer");
+        };
+        assert_eq!((card.hero.as_str(), card.yesterday.as_str()), (UNKNOWN, UNKNOWN));
     }
 }

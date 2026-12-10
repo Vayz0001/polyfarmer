@@ -1010,11 +1010,21 @@ where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: Future<Output = eyre::Result<Arc<Vec<UserRewardsEarningResponse>>>> + Send + 'static,
 {
+    rewards_read_on(state, &today_key(), fetch_today)
+}
+
+/// [`rewards_today_read`] for the UTC day whose cache key is `key` (the
+/// date), reading its entries with `fetch`.
+pub(super) fn rewards_read_on<F, Fut>(state: &WebState, key: &str, fetch: Option<F>) -> Capped<Decimal>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = eyre::Result<Arc<Vec<UserRewardsEarningResponse>>>> + Send + 'static,
+{
     let cache = &state.caches.reward_markets;
-    match fetch_today {
-        Some(fetch) => cache.get_swr_capped(&today_key(), fetch),
+    match fetch {
+        Some(fetch) => cache.get_swr_capped(key, fetch),
         // The engine has never run in this process, so nothing old is cached.
-        None => cache.peek(&today_key()).map_or(Capped::Unavailable, |(v, _)| Capped::Value(v)),
+        None => cache.peek(key).map_or(Capped::Unavailable, |(v, _)| Capped::Value(v)),
     }
     .map(|entries| total_earned(&entries))
 }

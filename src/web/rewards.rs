@@ -179,7 +179,7 @@ pub(super) async fn load_payouts(state: &WebState) -> Result<Vec<DailyPayout>, S
 }
 
 /// [`load_payouts`] from `cache`, reading `user`'s payouts with `fetch`.
-pub(super) async fn payouts_awaited<F, Fut>(
+async fn payouts_awaited<F, Fut>(
     cache: &TtlCache<Vec<Activity>>,
     user: &str,
     fetch: F,
