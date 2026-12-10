@@ -179,7 +179,7 @@ pub(super) async fn load_payouts(state: &WebState) -> Result<Vec<DailyPayout>, S
 }
 
 /// [`load_payouts`] from `cache`, reading `user`'s payouts with `fetch`.
-pub(super) async fn payouts_awaited<F, Fut>(
+async fn payouts_awaited<F, Fut>(
     cache: &TtlCache<Vec<Activity>>,
     user: &str,
     fetch: F,
@@ -222,7 +222,22 @@ where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: Future<Output = eyre::Result<Vec<Activity>>> + Send + 'static,
 {
-    cache.get_swr_capped(user, fetch).map(|raw| yesterday_amount(&portfolio::daily_payouts(&raw)))
+    payouts_read(cache, user, fetch).map(|days| yesterday_amount(&days))
+}
+
+/// `user`'s daily payouts from `cache` without waiting, refreshed with `fetch`
+/// in the background; payouts read too long ago to show (they may predate
+/// yesterday's) are not shown: see [`Capped`].
+pub(super) fn payouts_read<F, Fut>(
+    cache: &Arc<TtlCache<Vec<Activity>>>,
+    user: &str,
+    fetch: F,
+) -> Capped<Vec<DailyPayout>>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = eyre::Result<Vec<Activity>>> + Send + 'static,
+{
+    cache.get_swr_capped(user, fetch).map(|raw| portfolio::daily_payouts(&raw))
 }
 
 /// "1,234,567".
