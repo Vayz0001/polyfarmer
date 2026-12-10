@@ -2141,6 +2141,8 @@
 
   // ── boot ────────────────────────────────────────────────────────────────
   function boot() {
+    // First, so a failing init below can't leave the Top bar boxes hidden.
+    syncStripBoxes();
     syncPrefSegs();
     initTips();
     initModal();
@@ -2163,7 +2165,7 @@
     setInterval(function () { PF.relTime(); }, 30000);
     document.body.addEventListener("htmx:afterSwap", function (e) { PF.relTime(e.target); PF.localTimes(e.target); applyActivityFilter(); syncExpiry(e.target); chartHover(e.target); syncCopyButtons(e.target); });
     syncCollapseButtons(); chartHover(document); syncCopyButtons(document);
-    syncStripBoxes(); watchStripWidth();
+    watchStripWidth();
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot); else boot();
 })();
