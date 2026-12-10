@@ -1086,6 +1086,75 @@ mod farmed_tokens_tests {
 }
 
 #[cfg(test)]
+mod idle_feed_tests {
+    use super::*;
+    use crate::engine::test_support::{leg, TOKEN};
+    use rust_decimal_macros::dec;
+    use tokio::time::Instant;
+
+    type Waiting = tokio::task::JoinHandle<Option<Vec<String>>>;
+
+    /// The feed with no market, waiting for one, and what tells it of one.
+    fn idle(state: &Arc<RwLock<AppState>>) -> (Waiting, mpsc::Sender<WsCommand>, watch::Sender<bool>) {
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(20);
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let state = Arc::clone(state);
+        let waiting = tokio::spawn(async move { wait_for_markets(&state, &mut cmd_rx, &mut stop_rx).await });
+        (waiting, cmd_tx, stop_tx)
+    }
+
+    fn no_markets() -> Arc<RwLock<AppState>> {
+        Arc::new(RwLock::new(AppState::new("unused.json".into())))
+    }
+
+    /// The first Start sends its Subscribe after it saved the leg: the idle
+    /// feed goes to connect at once, with the token read from the state,
+    /// not seconds later.
+    #[tokio::test(start_paused = true)]
+    async fn the_first_subscribe_wakes_the_idle_feed_at_once() {
+        let state = no_markets();
+        let (waiting, cmd_tx, _stop) = idle(&state);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let started = Instant::now();
+        state.write().await.configs.push(leg("a", dec!(0.01)));
+        cmd_tx.send(WsCommand::Subscribe(vec![TOKEN.into()])).await.unwrap();
+        assert_eq!(waiting.await.unwrap(), Some(vec![TOKEN.to_string()]));
+        assert!(started.elapsed() < Duration::from_millis(50), "waited {:?}", started.elapsed());
+    }
+
+    /// A Subscribe for a token no leg farms (removed meanwhile) doesn't
+    /// connect with nothing to subscribe to; a stop still ends the wait at
+    /// once.
+    #[tokio::test(start_paused = true)]
+    async fn the_idle_feed_never_connects_without_a_market_and_stops_when_told() {
+        let state = no_markets();
+        let (mut waiting, cmd_tx, stop) = idle(&state);
+        cmd_tx.send(WsCommand::Subscribe(vec![TOKEN.into()])).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(60), &mut waiting).await.is_err(), "still waiting");
+
+        let started = Instant::now();
+        stop.send(true).unwrap();
+        assert_eq!(waiting.await.unwrap(), None);
+        assert!(started.elapsed() < Duration::from_millis(50), "waited {:?}", started.elapsed());
+    }
+
+    /// A leg that reaches the state without a Subscribe is still picked up
+    /// by the fallback timer, within a few seconds.
+    #[tokio::test(start_paused = true)]
+    async fn a_leg_without_a_subscribe_is_found_by_the_fallback_timer() {
+        let state = no_markets();
+        let (waiting, _cmd_tx, _stop) = idle(&state);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let started = Instant::now();
+        state.write().await.configs.push(leg("a", dec!(0.01)));
+        assert_eq!(waiting.await.unwrap(), Some(vec![TOKEN.to_string()]));
+        assert!(started.elapsed() <= Duration::from_secs(3), "waited {:?}", started.elapsed());
+    }
+}
+
+#[cfg(test)]
 mod book_message_tests {
     use super::*;
     use crate::engine::placer::Fate;
