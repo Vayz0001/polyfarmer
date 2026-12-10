@@ -34,8 +34,8 @@ use crate::types::{MarketConfig, OrderStatus};
 use super::activity::{recent_views, AlertView};
 use super::auth::csrf_token;
 use super::rewards::{
-    earned, fetch_today_entries, history_series, load_payouts, rewards_chart_svg, sum_last_days, today_entries_cached,
-    today_key, total_earned, yesterday_amount, yesterday_payout_swr,
+    earned, fetch_payouts, fetch_today_entries, history_series, payouts_awaited, rewards_chart_svg, sum_last_days,
+    today_entries_cached, today_key, total_earned, yesterday_amount, yesterday_payout_swr, NO_WALLET_PAYOUTS,
 };
 use super::shell::{balance_read, engine_status, render, shell, EngineStatus, Shell};
 use super::state::WebState;
@@ -853,7 +853,28 @@ struct OverviewRewardsTemplate {
 
 /// GET /overview/rewards — last 7 / 30 days of payouts and the daily chart.
 pub async fn overview_rewards(State(state): State<WebState>) -> Html<String> {
-    match load_payouts(&state).await {
+    let payouts = state.wallet_address().map(|user| {
+        let owner = user.clone();
+        (user, move || fetch_payouts(owner))
+    });
+    overview_rewards_from(&state.caches.reward_payouts, payouts).await
+}
+
+/// [`overview_rewards`] from `cache`, reading the payouts of the wallet
+/// `payouts` names with its fetch: `None` without a wallet.
+async fn overview_rewards_from<F, Fut>(
+    cache: &Arc<TtlCache<Vec<portfolio::Activity>>>,
+    payouts: Option<(String, F)>,
+) -> Html<String>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = eyre::Result<Vec<portfolio::Activity>>> + Send + 'static,
+{
+    let read = match payouts {
+        Some((user, fetch)) => payouts_awaited(cache, &user, fetch).await,
+        None => Err(NO_WALLET_PAYOUTS.to_string()),
+    };
+    match read {
         Ok(days) => {
             let series = history_series(&days, 30);
             render(&OverviewRewardsTemplate {
