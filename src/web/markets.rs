@@ -3447,32 +3447,41 @@ pub async fn edit_submit(
     };
 
     let values = EditValues { order_size, distance, min_depth, max_volatility, expires_at, new_benchmark };
-    let committed = {
-        let mut s = state.engine.write().await;
-        commit_edit(&mut s, &id, &leg, &values).map(|claimed| {
-            let choice = zone_choice(form.zone_shown, form.zone_on, form.zone_revision);
-            (claimed, save_zone_choice(&mut s, &leg.condition_id, choice, &state.zone_revision))
-        })
-    };
-    let (claimed, zone) = match committed {
-        Ok(saved) => saved,
-        Err(e) => return fail(e).await,
-    };
-
-    let zone = notify_zone_save(&state, zone);
-    if let Some(order_id) = &claimed {
-        cancel_claimed(&state, &id, order_id).await;
-    }
-    if claimed.is_some() || !matches!(zone, Ok(true)) {
-        state.quote_nudge.notify_one();
-    }
-    if let Err(e) = zone {
+    let choice = zone_choice(form.zone_shown, form.zone_on, form.zone_revision);
+    if let Err(e) = edit_leg(&state, &state.engine_handle, &id, &leg, &values, choice).await {
         return fail(e).await;
     }
 
     let mut resp = Html(String::new()).into_response();
     resp.headers_mut().insert("HX-Trigger", axum::http::HeaderValue::from_static(r#"{"pf-saved":"Changes saved"}"#));
     resp
+}
+
+/// The commit of an Edit of leg `id`, read as `leg` ([`commit_edit`], then
+/// its reward-zone `choice`), then the cancel of the order it claimed, with
+/// the executor and alerter found through `engine`, so tests can stand in
+/// for Polymarket. `Err` is what to tell the owner.
+async fn edit_leg<E: EngineApi>(
+    state: &WebState,
+    engine: &E,
+    id: &str,
+    leg: &MarketConfig,
+    values: &EditValues,
+    choice: ZoneChoice,
+) -> Result<(), String> {
+    let (claimed, zone) = {
+        let mut s = state.engine.write().await;
+        let claimed = commit_edit(&mut s, id, leg, values)?;
+        (claimed, save_zone_choice(&mut s, &leg.condition_id, choice, &state.zone_revision))
+    };
+    let zone = notify_zone_save(state, zone);
+    if let Some(order_id) = &claimed {
+        cancel_claimed(state, engine, id, order_id).await;
+    }
+    if claimed.is_some() || !matches!(zone, Ok(true)) {
+        state.quote_nudge.notify_one();
+    }
+    zone.map(|_| ())
 }
 
 /// What an Edit saves: the form's values, and the best bid it sampled for the
@@ -3559,13 +3568,13 @@ async fn reply(state: &WebState, session: &Session, form: &MarketActionForm, fla
 
 /// Cancel `order_id`, which leg `id` holds as `Cancelling` (claimed by
 /// `placer::settle_unplaced`), with the running engine's executor and
-/// alerter ([`settle_claimed`]). Nothing while the engine isn't running.
-async fn cancel_claimed(state: &WebState, id: &str, order_id: &str) {
-    let (Some((executor, _)), Some(alerter)) = (state.engine_handle.get().await, state.engine_handle.alerter().await)
-    else {
+/// alerter found through `engine` ([`settle_claimed`]). Nothing while the
+/// engine isn't running.
+async fn cancel_claimed<E: EngineApi>(state: &WebState, engine: &E, id: &str, order_id: &str) {
+    let Some((executor, alerter)) = engine.running().await else {
         return;
     };
-    settle_claimed(&state.engine, (&*executor, &alerter), id, order_id).await;
+    settle_claimed(&state.engine, (&*executor, &*alerter), id, order_id).await;
 }
 
 /// What came of a claimed order's cancel ([`settle_claimed`]).
