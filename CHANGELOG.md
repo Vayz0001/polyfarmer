@@ -117,6 +117,11 @@ anything may change between releases.
 
 ### Changed
 
+- **An auto-pause sends its cancel before it saves.** When a leg auto-pauses (best bid moved past its volatility
+  limit), its order is now claimed and cancelled first and markets.json is saved after, instead of waiting for the
+  save before cancelling. A Resume that wins in between gets no "Auto-paused" alert. If the bot crashes between
+  the cancel and the save, the leg is unpaused on disk.
+
 - **Every alert knows its type and market.** Each alert now records what it is about (a fill, an order placed or
   cancelled, a pause, an expiry, a rejection, a connection problem, the engine, a summary) and, when it concerns one
   market, that market's condition id. Activity sorts alerts by that type instead of guessing from the text. Lines
