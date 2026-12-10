@@ -9,6 +9,13 @@ anything may change between releases.
 
 ### Changed
 
+- **The share card's APR uses the capital you actually held.** The 7-day (or N-day) APR divided the window's
+  payouts by today's balance, so a deposit or withdrawal moved it. The bot now records the wallet's balance every
+  hour and keeps a daily average in `capital.json` in the data folder (last 40 days, per wallet). The APR divides the
+  window's payouts by those daily averages; a day with no record uses today's balance, so the number is unchanged
+  until history builds up. The Discord daily summary uses the same APR. Yesterday's return still divides by today's
+  balance, and it now shows even when the APR can't be worked out.
+
 - **A tick-size change on one market no longer slows every other market's next order.** When Polymarket rejected
   an order for a changed tick, the bot cleared the cached tick size, neg-risk flag and fee rate of every market, so
   each market's next order made extra reads. Now only that token's tick is read again. While that read is out,
