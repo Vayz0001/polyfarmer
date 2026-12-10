@@ -117,6 +117,10 @@ anything may change between releases.
 
 ### Changed
 
+- **The first market's feed starts at once.** With no market farmed, the order-book feed checked for one every
+  3 s, so the first Start could wait up to 3 s before the bot saw its book. It now wakes as soon as a market is
+  added. It still never connects with no markets.
+
 - **An auto-pause sends its cancel before it saves.** When a leg auto-pauses (best bid moved past its volatility
   limit), its order is now claimed and cancelled first and markets.json is saved after, instead of waiting for the
   save before cancelling. A Resume that wins in between gets no "Auto-paused" alert. If the bot crashes between
