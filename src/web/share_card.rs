@@ -9,24 +9,26 @@
 //! shrinks instead of being clipped.
 
 use std::fmt;
-use std::sync::LazyLock;
+use std::future::Future;
+use std::sync::{Arc, LazyLock};
 
 use askama::Template;
 use axum::extract::{Path, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, NaiveDate, Utc};
+use polymarket_client_sdk_v2::clob::types::response::UserRewardsEarningResponse;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::{Decimal, RoundingStrategy};
 use rust_decimal_macros::dec;
 
 use crate::rewards::lp_rank::LpRank;
 use crate::rewards::market_data::fmt_shares;
-use crate::rewards::portfolio::DailyPayout;
+use crate::rewards::portfolio::{Activity, DailyPayout};
 
 use super::rewards::{
-    amount_earned_on, cached_rank, entries_cached_on, history_series_to, load_payouts, sum_last_days, thousands,
-    total_earned,
+    amount_earned_on, cached_rank, fetch_entries_on, fetch_payouts, history_series_to, payouts_awaited, sum_last_days,
+    thousands, total_earned, NO_WALLET_PAYOUTS,
 };
 use super::shell::{balance_swr, render_failed};
 use super::state::WebState;
@@ -144,9 +146,48 @@ async fn card_data(state: &WebState) -> CardData {
 /// two days. Only cached numbers or the cached payouts: the slow calls
 /// refresh in the background, as on the Overview.
 async fn card_data_at(state: &WebState, now: DateTime<Utc>) -> CardData {
+    let day = now.date_naive();
+    let executor = state.engine_handle.get().await.map(|(e, _)| e);
+    let fetch_today = executor.map(|e| move || fetch_entries_on(Arc::clone(&e), day));
+    let payouts = state.wallet_address().map(|user| {
+        let owner = user.clone();
+        (user, move || fetch_payouts(owner.clone()))
+    });
+    card_data_from(state, now, fetch_today, payouts).await
+}
+
+/// [`card_data_at`], reading today's entries with `fetch_today` (`None` when
+/// the engine isn't running) and the payouts of the wallet `payouts` names
+/// with its fetch (`None` without a wallet).
+async fn card_data_from<T, TFut, P, PFut>(
+    state: &WebState,
+    now: DateTime<Utc>,
+    fetch_today: Option<T>,
+    payouts: Option<(String, P)>,
+) -> CardData
+where
+    T: Fn() -> TFut,
+    TFut: Future<Output = eyre::Result<Arc<Vec<UserRewardsEarningResponse>>>> + Send + 'static,
+    P: Fn() -> PFut,
+    PFut: Future<Output = eyre::Result<Vec<Activity>>> + Send + 'static,
+{
     let today = now.date_naive();
-    let (entries, payouts, balance) =
-        tokio::join!(entries_cached_on(state, today), load_payouts(state), balance_swr(state));
+    let key = today.to_string();
+    let cache = &state.caches.reward_markets;
+    let entries = match &fetch_today {
+        Some(fetch) => {
+            let fetching = fetch();
+            cache.get_swr(&key, move || fetching)
+        }
+        None => cache.peek(&key).map(|(v, _)| v),
+    };
+    let payouts = async {
+        match &payouts {
+            Some((user, fetch)) => payouts_awaited(&state.caches.reward_payouts, user, fetch).await,
+            None => Err(NO_WALLET_PAYOUTS.to_string()),
+        }
+    };
+    let (payouts, balance) = tokio::join!(payouts, balance_swr(state));
     CardData {
         today: entries.map(|entries| total_earned(&entries)),
         paid: payouts.ok().map(|p| Paid::from_payouts(&p, today - chrono::Duration::days(1))),

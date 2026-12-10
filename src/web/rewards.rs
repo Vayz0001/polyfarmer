@@ -98,7 +98,7 @@ pub(super) async fn fetch_today_entries(executor: Arc<Executor>) -> eyre::Result
 }
 
 /// [`fetch_today_entries`] for the UTC day `day`.
-async fn fetch_entries_on(
+pub(super) async fn fetch_entries_on(
     executor: Arc<Executor>,
     day: NaiveDate,
 ) -> eyre::Result<Arc<Vec<UserRewardsEarningResponse>>> {
@@ -179,7 +179,7 @@ pub(super) async fn load_payouts(state: &WebState) -> Result<Vec<DailyPayout>, S
 }
 
 /// [`load_payouts`] from `cache`, reading `user`'s payouts with `fetch`.
-async fn payouts_awaited<F, Fut>(
+pub(super) async fn payouts_awaited<F, Fut>(
     cache: &TtlCache<Vec<Activity>>,
     user: &str,
     fetch: F,
