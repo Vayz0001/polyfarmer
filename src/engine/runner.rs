@@ -583,6 +583,51 @@ mod tests {
         assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
     }
 
+    /// An auto-pause's cancel goes out before markets.json is written: a slow
+    /// disk never holds up pulling the order. The save waits (up to 2 s) to
+    /// see whether the cancel went out first, and still saves the pause.
+    #[tokio::test]
+    async fn an_auto_pause_cancels_before_it_saves() {
+        let (e, api, n) = setup(vec![leg("a", dec!(0.01))]);
+        e.state.write().await.order_status.insert("a".into(), live("o1", dec!(0.2)));
+        e.state.write().await.configs[0].paused = true; // as the decision step leaves it, in memory only
+        let cancel_first = Arc::new(std::sync::Mutex::new(None));
+        let (exchange, seen) = (Arc::clone(&api), Arc::clone(&cancel_first));
+        e.state.write().await.markets_writer = Arc::new(move |path, configs| {
+            let until = std::time::Instant::now() + Duration::from_secs(2);
+            while exchange.cancelled.lock().unwrap().is_empty() && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            *seen.lock().unwrap() = Some(!exchange.cancelled.lock().unwrap().is_empty());
+            crate::storage::save_markets(path, configs)
+        });
+        let trip = QuoteAction::Deactivate { order_id: Some("o1".into()), reason: DeactivateReason::Volatility };
+        run(&e, &api, &n, vec![d("a", trip)]).await;
+        assert_eq!(*cancel_first.lock().unwrap(), Some(true), "the pause was saved before the cancel went out");
+        assert!(saved_leg(&e).paused, "saved");
+        assert_eq!(*api.cancelled.lock().unwrap(), vec!["o1".to_string()]);
+        assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
+        assert_eq!(alerts(&e).matches("Auto-paused · leg a").count(), 1);
+        assert!(!alerts(&e).contains("could not be saved"));
+    }
+
+    /// A failed auto-pause save is told, and the leg stays paused in memory
+    /// with its order cancelled.
+    #[tokio::test]
+    async fn an_auto_pause_whose_save_fails_is_told_and_stays_paused() {
+        let (e, api, n) = setup(vec![leg("a", dec!(0.01))]);
+        e.state.write().await.order_status.insert("a".into(), live("o1", dec!(0.2)));
+        e.state.write().await.configs[0].paused = true; // as the decision step leaves it, in memory only
+        e.state.write().await.markets_writer = Arc::new(|_, _| Err(eyre::eyre!("disk full")));
+        let trip = QuoteAction::Deactivate { order_id: Some("o1".into()), reason: DeactivateReason::Volatility };
+        run(&e, &api, &n, vec![d("a", trip)]).await;
+        assert!(e.state.read().await.configs[0].paused);
+        assert_eq!(*api.cancelled.lock().unwrap(), vec!["o1".to_string()]);
+        assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
+        assert!(alerts(&e).contains("Auto-pause of 'leg a' could not be saved: disk full"));
+        assert_eq!(alerts(&e).matches("Auto-paused · leg a").count(), 1);
+    }
+
     fn decide_now(s: &mut AppState) -> Vec<Decision> {
         crate::engine::pairing::decide(s, |_| true, tokio::time::Instant::now())
     }
