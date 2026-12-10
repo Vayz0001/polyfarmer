@@ -8,5 +8,5 @@
 </div>
 {{ chart_svg|safe }}
 {% endif %}
-{#- New payouts are on their way: look again soon (the panel has no poll). #}
+{#- New payouts are on their way: look again soon instead of at the next 30 s poll. #}
 {% if repoll %}<div hidden data-pf-repoll hx-get="/overview/rewards" hx-trigger="load delay:2s" hx-target="closest .ov-rewards" hx-swap="innerHTML"></div>{% endif %}

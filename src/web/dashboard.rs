@@ -850,11 +850,15 @@ struct OverviewRewardsTemplate {
     rewards_7d: String,
     rewards_30d: String,
     /// The payouts show "—" while new ones are on their way: look again soon
-    /// (the panel has no poll of its own).
+    /// rather than at the next 30 s poll.
     repoll: bool,
 }
 
 /// GET /overview/rewards — last 7 / 30 days of payouts and the daily chart.
+/// Polled every 30 s, as the Yesterday tile is (it costs no extra request:
+/// both read the same cache, which asks Polymarket at most once a TTL), so a
+/// stale value it showed is replaced once its refresh lands, and the poll
+/// (re-fired on return to a hidden tab) recovers a missed quick re-look.
 pub async fn overview_rewards(State(state): State<WebState>) -> Html<String> {
     let payouts = state.wallet_address().map(|user| {
         let owner = user.clone();
@@ -2934,5 +2938,32 @@ mod tests {
         assert!(html.contains("<span class=\"k\">Yesterday</span><span class=\"v\">$3.50</span>"), "{html}");
         assert!(html.contains("<span class=\"k\">Last 7 days</span><span class=\"v\">$4.50</span>"), "{html}");
         assert!(!html.contains(PAYOUTS_REPOLL), "{html}");
+    }
+
+    /// The panel polls like the other Overview panels, so a tab hidden
+    /// through its one-shot re-look (app.js skips background refreshes in a
+    /// hidden tab, and re-fires polls on return) still fills in.
+    #[test]
+    fn the_payouts_panel_polls_and_is_asked_again_on_return() {
+        let page = include_str!("../../templates/index.html");
+        assert!(
+            page.contains(r#"hx-get="/overview/rewards" hx-trigger="load, every 30s""#),
+            "the payouts panel needs a poll for app.js to re-fire on return"
+        );
+    }
+
+    /// Payouts a few TTLs old are shown (as the Yesterday tile shows them)
+    /// while their refresh runs; the next poll shows what it brought, e.g. a
+    /// payout that landed since.
+    #[tokio::test]
+    async fn stale_payouts_shown_are_replaced_at_the_next_poll() {
+        let cache = Arc::new(TtlCache::new(REWARDS_TTL));
+        cache.put_at("0xabc", payouts_paying(dec!(0)), Instant::now().checked_sub(REWARDS_TTL * 2).unwrap());
+        let fresh = payouts_paying(dec!(3.5));
+        let html = payouts_panel(&cache, move || async move { Ok(fresh) }).await;
+        assert!(html.contains("<span class=\"k\">Yesterday</span><span class=\"v\">$0.00</span>"), "{html}");
+        settle().await;
+        let html = payouts_panel(&cache, || async { Err(eyre::eyre!("fresh: not asked")) }).await;
+        assert!(html.contains("<span class=\"k\">Yesterday</span><span class=\"v\">$3.50</span>"), "{html}");
     }
 }
