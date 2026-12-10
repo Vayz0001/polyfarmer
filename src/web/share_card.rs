@@ -199,10 +199,8 @@ fn dollars(v: Decimal) -> String {
     format!("${}", fmt_shares(v))
 }
 
-/// The days the headline APR averages over, and the longer window of the
-/// smaller line.
-const HEADLINE_DAYS: usize = 7;
-const LONG_DAYS: usize = 30;
+/// The days the APR averages over.
+const APR_DAYS: usize = 7;
 
 /// An APR and the window it was made over.
 struct Apr {
@@ -212,15 +210,13 @@ struct Apr {
     label: String,
 }
 
-/// Yesterday's payout as a share of the available balance, and the APRs the
-/// recent payouts make on that balance.
+/// Yesterday's payout as a share of the available balance, and the APR the
+/// last week's payouts make on that balance.
 struct Returns {
     /// "0.33%".
     day: String,
     /// Over the last 7 days, or the fewer the history covers ("4-day APR").
-    headline: Apr,
-    /// Over the last 30 days; `None` until the history covers them all.
-    long: Option<Apr>,
+    apr: Apr,
 }
 
 impl Returns {
@@ -231,9 +227,8 @@ impl Returns {
             return None;
         }
         let day = paid.yesterday?.checked_div(balance)?.checked_mul(dec!(100))?;
-        let headline = paid.apr_over(paid.covered(HEADLINE_DAYS), balance)?;
-        let long = if paid.covered(LONG_DAYS) == LONG_DAYS { paid.apr_over(LONG_DAYS, balance) } else { None };
-        Some(Returns { day: percent(day), headline, long })
+        let apr = paid.apr_over(paid.covered(APR_DAYS), balance)?;
+        Some(Returns { day: percent(day), apr })
     }
 }
 
@@ -304,7 +299,7 @@ impl DailySummary {
 /// The daily rewards summary sent to Discord, with the cards' numbers and
 /// formats: "Daily rewards · Dec 2: $14.79 · last 7 days $257.07 · last 30
 /// days $386.74 · 0.33% return on capital (301% 7-day APR) · rank #5,893 (Top
-/// 4%)". The APR is the cards' headline one.
+/// 4%)", the APR the cards show.
 /// `None` until `day`'s payout has landed. The return leaves out an unknown
 /// or empty balance, and the rank leaves out an unknown or missing rank.
 pub(super) fn daily_summary(
@@ -320,7 +315,7 @@ pub(super) fn daily_summary(
         format!("last 30 days {}", s.last_30),
     ];
     if let Some(r) = s.returns {
-        parts.push(format!("{} return on capital ({} {})", r.day, r.headline.value, r.headline.label));
+        parts.push(format!("{} return on capital ({} {})", r.day, r.apr.value, r.apr.label));
     }
     if let Some(rank) = s.rank {
         parts.push(format!("rank {rank}"));
@@ -345,7 +340,7 @@ pub(super) fn daily_summary_fields(
         ("Last 30 days".to_string(), s.last_30),
     ];
     if let Some(r) = s.returns {
-        fields.push(("Daily return".to_string(), format!("{} ({} {})", r.day, r.headline.value, r.headline.label)));
+        fields.push(("Daily return".to_string(), format!("{} ({} {})", r.day, r.apr.value, r.apr.label)));
     }
     if let Some(balance) = s.balance {
         fields.push(("Balance".to_string(), balance));
@@ -595,18 +590,13 @@ fn poster(c: &Card) -> PosterSvg<'_> {
     let rank_size = c.rank.as_ref().map_or(96.0, |r| fit(96.0, 560.0, r.number.chars().count() as f64));
     let rank_y = 160.0 + 0.75 * rank_size;
 
-    // The return on capital, each figure starting its own line, the 30-day
-    // APR last and plain; without it the ledger moves down to the foot.
+    // The return on capital, each figure starting its own line; without it
+    // the ledger moves down to the foot.
     let phrases: Vec<Vec<(String, bool)>> = c.returns.as_ref().map_or_else(Vec::new, |r| {
-        let headline = std::iter::once((r.headline.value.clone(), true)).chain(words(&r.headline.label, false));
-        let long = r.long.iter().map(|l| words(&l.value, false).chain(words(&l.label, false)).collect());
-        [
+        vec![
             std::iter::once((r.day.clone(), true)).chain(words("return on capital yesterday", false)).collect(),
-            headline.collect(),
+            std::iter::once((r.apr.value.clone(), true)).chain(words(&r.apr.label, false)).collect(),
         ]
-        .into_iter()
-        .chain(long)
-        .collect()
     });
     const LINE: f64 = 23.2;
     let lines: Vec<Vec<Seg>> = phrases.iter().flat_map(|p| wrap(p, 16.0, 340.0)).collect();
@@ -673,7 +663,7 @@ struct Guide {
 struct Stat {
     label: String,
     value: String,
-    /// Small text after the value ("106% 30-day APR").
+    /// Small text after the value. No stat has one at present.
     note: Option<String>,
     x: Px,
 }
@@ -841,24 +831,16 @@ fn harvest(c: &Card) -> HarvestSvg<'_> {
         _ => Vec::new(),
     };
 
-    // The return on capital when known, the 30-day APR small beside the
-    // headline one; each column as wide as its label or value, spread across
-    // the card. Values shrink if they would collide.
-    let stat = |label: &str, value: &str, note: Option<String>| Stat {
-        label: label.to_string(),
-        value: value.to_string(),
-        note,
-        x: Px(0.0),
-    };
-    let mut stats = vec![
-        stat("Yesterday", &c.yesterday, None),
-        stat("Last 7 days", &c.last_7, None),
-        stat("Last 30 days", &c.last_30, None),
-    ];
+    // The return on capital and its APR when known; each column as wide as
+    // its label or value, spread across the card. Values shrink if they
+    // would collide.
+    let stat =
+        |label: &str, value: &str| Stat { label: label.to_string(), value: value.to_string(), note: None, x: Px(0.0) };
+    let mut stats =
+        vec![stat("Yesterday", &c.yesterday), stat("Last 7 days", &c.last_7), stat("Last 30 days", &c.last_30)];
     if let Some(r) = &c.returns {
-        stats.push(stat("Return yesterday", &r.day, None));
-        let note = r.long.as_ref().map(|l| format!("{} {}", l.value, l.label));
-        stats.push(stat(&r.headline.label, &r.headline.value, note));
+        stats.push(stat("Return yesterday", &r.day));
+        stats.push(stat(&r.apr.label, &r.apr.value));
     }
     let widths = |stats: &[Stat], value_size: f64| -> Vec<f64> {
         stats
@@ -1449,18 +1431,15 @@ mod tests {
         let card = Card::new(&d);
         let r = card.returns.as_ref().unwrap();
         // 33.20 / 10,000 = 0.332% yesterday. The last 7 days paid 51.20, 7.31
-        // a day: times 365 is 26.7%. The last 30 paid 120.20: 14.6%.
-        assert_eq!((r.day.as_str(), r.headline.value.as_str()), ("0.33%", "27%"));
+        // a day: times 365 is 26.7%.
+        assert_eq!((r.day.as_str(), r.apr.value.as_str()), ("0.33%", "27%"));
         let s = svgs(&d);
         assert!(s[0].contains(">0.33%</tspan><tspan> return on capital yesterday</tspan>"), "{}", s[0]);
         assert!(s[0].contains(">27%</tspan><tspan> 7-day APR</tspan>"), "{}", s[0]);
-        assert!(s[0].contains("<tspan>15% 30-day APR</tspan>"), "{}", s[0]);
         assert!(s[1].contains(">Return yesterday<") && s[1].contains(">0.33%</text>"), "{}", s[1]);
-        assert!(s[1].contains(">7-day APR<") && s[1].contains(">27%<tspan"), "{}", s[1]);
-        assert!(s[1].contains(">15% 30-day APR</tspan>"), "{}", s[1]);
+        assert!(s[1].contains(">7-day APR<") && s[1].contains(">27%</text>"), "{}", s[1]);
         assert!(s[2].contains(">0.33%</tspan> return on capital yesterday<"), "{}", s[2]);
         assert!(s[2].contains(">27%</tspan> 7-day APR<"), "{}", s[2]);
-        assert!(s[2].contains(">15% 30-day APR<"), "{}", s[2]);
     }
 
     #[test]
@@ -1468,7 +1447,7 @@ mod tests {
         let d = CardData { paid: Some(paid_yesterday(dec!(0))), balance: Some(dec!(4512)), ..sample() };
         let r = Card::new(&d).returns.unwrap();
         // The days before it paid 3 each: 18 over 7 days on 4,512 is 20.8%.
-        assert_eq!((r.day.as_str(), r.headline.value.as_str()), ("0.00%", "21%"));
+        assert_eq!((r.day.as_str(), r.apr.value.as_str()), ("0.00%", "21%"));
     }
 
     #[test]
@@ -1520,7 +1499,7 @@ mod tests {
             assert_eq!(apr(pct).as_deref(), Some(want), "{pct}");
         }
         let tiny = Returns::new(&paid(&[dec!(0.01)]), dec!(1000)).unwrap();
-        assert_eq!((tiny.day.as_str(), tiny.headline.value.as_str()), ("<0.01%", "0.4%"));
+        assert_eq!((tiny.day.as_str(), tiny.apr.value.as_str()), ("<0.01%", "0.4%"));
     }
 
     #[test]
@@ -1550,11 +1529,8 @@ mod tests {
     fn every_value_is_escaped() {
         let mut card = Card::new(&sample());
         card.date = "<b>Dec & 3</b>".into();
-        card.returns = Some(Returns {
-            day: "<script>".into(),
-            headline: Apr { value: "1%".into(), label: "7-day APR".into() },
-            long: None,
-        });
+        card.returns =
+            Some(Returns { day: "<script>".into(), apr: Apr { value: "1%".into(), label: "7-day APR".into() } });
         for style in STYLES {
             let svg = render_svg(style, &card).unwrap();
             let (_, drawing) = svg.split_once("</style>").unwrap();
@@ -1643,7 +1619,7 @@ mod tests {
         // A balance of a cent: a return of over a hundred thousand percent.
         let card = Card::new(&CardData { balance: Some(dec!(0.01)), ..sample() });
         let r = card.returns.as_ref().unwrap();
-        assert_eq!((r.day.as_str(), r.headline.value.as_str()), ("109,200.00%", "18,208,286%"));
+        assert_eq!((r.day.as_str(), r.apr.value.as_str()), ("109,200.00%", "18,208,286%"));
         let p = poster(&card);
         assert!(p.foot.len() >= 2, "each figure starts a line");
         for (_, line) in &p.foot {
@@ -1745,20 +1721,19 @@ mod tests {
         Paid::from_payouts(&payouts, dec2)
     }
 
-    fn values(r: &Returns) -> (&str, &str, Option<(&str, &str)>) {
-        let long = r.long.as_ref().map(|l| (l.value.as_str(), l.label.as_str()));
-        (r.headline.value.as_str(), r.headline.label.as_str(), long)
+    fn values(r: &Returns) -> (&str, &str) {
+        (r.apr.value.as_str(), r.apr.label.as_str())
     }
 
     #[test]
-    fn the_aprs_average_the_last_7_and_30_days() {
+    fn the_apr_averages_the_last_7_days() {
         // 10 a day for the last 7 days, 2 a day for the 23 before, and an
         // older payout that starts the history.
         let days: Vec<(i64, Decimal)> =
             (0..30).map(|ago| (ago, if ago < 7 { dec!(10) } else { dec!(2) })).chain([(40, dec!(99))]).collect();
         let r = Returns::new(&paid_ago(&days), dec!(1000)).unwrap();
-        // 70 / 7 / 1,000 x 365 = 365%; (70 + 46) / 30 / 1,000 x 365 = 141.1%.
-        assert_eq!(values(&r), ("365%", "7-day APR", Some(("141%", "30-day APR"))));
+        // 70 / 7 / 1,000 x 365 = 365%; the older days don't count.
+        assert_eq!(values(&r), ("365%", "7-day APR"));
         assert_eq!(r.day, "1.00%", "the daily return stays yesterday's");
     }
 
@@ -1767,7 +1742,7 @@ mod tests {
         let p = paid_ago(&[(3, dec!(1)), (2, dec!(2)), (1, dec!(3)), (0, dec!(4))]);
         let r = Returns::new(&p, dec!(1000)).unwrap();
         // 10 / 4 / 1,000 x 365 = 91.25%.
-        assert_eq!(values(&r), ("91%", "4-day APR", None));
+        assert_eq!(values(&r), ("91%", "4-day APR"));
         let d = CardData { paid: Some(p), balance: Some(dec!(1000)), ..sample() };
         let s = svgs(&d);
         assert!(s[0].contains(">91%</tspan><tspan> 4-day APR</tspan>"), "{}", s[0]);
@@ -1785,9 +1760,7 @@ mod tests {
             let r = Returns::new(&paid_ago(&days), dec!(365)).unwrap();
             // 1 a day on 365 is 100% a year, whatever the window.
             let want_days = covered.min(7);
-            assert_eq!((r.headline.value.as_str(), r.headline.label.clone()), ("100%", format!("{want_days}-day APR")));
-            let long = r.long.as_ref().map(|l| (l.value.as_str(), l.label.as_str()));
-            assert_eq!(long, (covered >= 30).then_some(("100%", "30-day APR")), "{covered} days");
+            assert_eq!((r.apr.value.as_str(), r.apr.label.clone()), ("100%", format!("{want_days}-day APR")));
         }
     }
 
@@ -1795,18 +1768,17 @@ mod tests {
     fn a_day_without_a_payout_inside_the_history_counts_as_zero() {
         // Paid 6 days ago and yesterday only: 14 over 7 days, not over 2.
         let r = Returns::new(&paid_ago(&[(6, dec!(7)), (0, dec!(7))]), dec!(1000)).unwrap();
-        assert_eq!(values(&r), ("73%", "7-day APR", None));
-        // The same over 30 days, the history starting 29 days ago.
+        assert_eq!(values(&r), ("73%", "7-day APR"));
+        // A history that starts earlier changes nothing inside the week.
         let r = Returns::new(&paid_ago(&[(29, dec!(0)), (6, dec!(7)), (0, dec!(7))]), dec!(1000)).unwrap();
-        // 14 / 30 / 1,000 x 365 = 17.03%.
-        assert_eq!(values(&r), ("73%", "7-day APR", Some(("17%", "30-day APR"))));
+        assert_eq!(values(&r), ("73%", "7-day APR"));
     }
 
     #[test]
     fn payouts_of_zero_make_a_zero_apr() {
         let days: Vec<(i64, Decimal)> = (0..30).map(|ago| (ago, dec!(0))).collect();
         let r = Returns::new(&paid_ago(&days), dec!(1000)).unwrap();
-        assert_eq!(values(&r), ("0.0%", "7-day APR", Some(("0.0%", "30-day APR"))));
+        assert_eq!(values(&r), ("0.0%", "7-day APR"));
     }
 
     #[test]
@@ -1825,7 +1797,7 @@ mod tests {
     }
 
     #[test]
-    fn every_card_labels_its_aprs_and_keeps_them_inside() {
+    fn every_card_labels_its_apr_and_keeps_it_inside() {
         let short = paid_ago(&[(3, dec!(1)), (0, dec!(4))]);
         let cases = [
             sample(),
@@ -1837,16 +1809,13 @@ mod tests {
             let card = Card::new(&d);
             let r = card.returns.as_ref().unwrap();
             for svg in svgs(&d) {
-                assert!(svg.contains(&format!("{}<", r.headline.label)), "{svg}");
-                if let Some(l) = &r.long {
-                    assert!(svg.contains(&format!("{} {}<", l.value, l.label)), "{svg}");
-                }
+                assert!(svg.contains(&format!("{}<", r.apr.label)), "{svg}");
                 assert!(!svg.contains("at that rate") && !svg.contains("> APR"), "every APR names its window");
             }
 
             // Poster: each line in the dark panel, and the ledger below the rank.
             let p = poster(&card);
-            assert!(p.foot.len() >= if r.long.is_some() { 3 } else { 2 }, "each figure starts a line");
+            assert!(p.foot.len() >= 2, "each figure starts a line");
             for (y, line) in &p.foot {
                 let width: f64 =
                     line.iter().map(|s| text_width(&s.text, 16.0, if s.bold { 600.0 } else { 400.0 })).sum();
@@ -1873,8 +1842,27 @@ mod tests {
 
             // Report: the footer's two sides don't meet.
             let left = 56.0 + text_width(&format!("{} return on capital yesterday", r.day), 17.0, 450.0);
-            let right = 1144.0 - text_width(&format!("{} {}", r.headline.value, r.headline.label), 17.0, 450.0);
+            let right = 1144.0 - text_width(&format!("{} {}", r.apr.value, r.apr.label), 17.0, 450.0);
             assert!(left + 24.0 <= right, "{left} {right}");
         }
+    }
+
+    /// Only the 7-day APR is shown, even with a longer history.
+    #[test]
+    fn no_card_or_summary_shows_a_30_day_apr() {
+        let days: Vec<(i64, Decimal)> = (0..40).map(|ago| (ago, dec!(3))).collect();
+        let d = CardData { paid: Some(paid_ago(&days)), ..sample() };
+        for svg in svgs(&d).into_iter().chain(svgs(&sample())) {
+            let (_, drawing) = svg.split_once("</style>").unwrap();
+            assert!(drawing.contains("7-day APR") && !drawing.contains("30-day"), "{drawing}");
+        }
+        let dec2 = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        let payouts: Vec<DailyPayout> =
+            (0..40).map(|ago| payout(dec2 - chrono::Duration::days(ago), dec!(3))).collect();
+        let text = daily_summary(&payouts, dec2, Some(dec!(1000)), None).unwrap();
+        assert!(text.contains("(110% 7-day APR)") && !text.contains("30-day"), "{text}");
+        let (_, fields) = daily_summary_fields(&payouts, dec2, Some(dec!(1000)), None).unwrap();
+        assert!(fields.iter().all(|(name, value)| !name.contains("30-day") && !value.contains("30-day")), "{fields:?}");
+        assert!(fields.contains(&("Daily return".to_string(), "0.30% (110% 7-day APR)".to_string())), "{fields:?}");
     }
 }
