@@ -1925,12 +1925,36 @@ async fn start_farming_via(state: &WebState, up: &impl StartReads, session: &Ses
     }
     let side = form.side.min(mr.outcomes.len().saturating_sub(1));
 
-    // Money path: always read a fresh REST book for the benchmark.
-    let book_a = match up.book(&mr.token_ids[side]).await {
-        Some(b) => b,
-        None => return render_start_error("Could not load the order book — try again."),
+    // Money path: always read a fresh REST book for the benchmark. Both sides
+    // read the other side's book while the chosen side's is read, so Start
+    // waits for the slower read, not the sum. The chosen side is checked
+    // first, and a refusal there drops the other read rather than wait for it.
+    let mut read_b = std::pin::pin!(async {
+        if both_sides {
+            Some(up.book(&mr.token_ids[1 - side]).await)
+        } else {
+            None
+        }
+    });
+    let mut read_a = std::pin::pin!(async {
+        let book = up.book(&mr.token_ids[side]).await;
+        // Kept the moment it's read: Edit checks against this cache, and the
+        // other side's read may still be pending.
+        if let Some(b) = &book {
+            state.caches.min_order_size.put(&mr.token_ids[side], b.min_order_size);
+        }
+        book
+    });
+    let mut early_b = None;
+    let book_a = loop {
+        tokio::select! {
+            a = &mut read_a => break a,
+            b = &mut read_b, if early_b.is_none() => early_b = Some(b),
+        }
     };
-    state.caches.min_order_size.put(&mr.token_ids[side], book_a.min_order_size);
+    let Some(book_a) = book_a else {
+        return render_start_error("Could not load the order book — try again.");
+    };
     let Some(best_bid_a) = book_a.best_bid else {
         return render_start_error(NO_LIVE_BIDS);
     };
@@ -1940,16 +1964,17 @@ async fn start_farming_via(state: &WebState, up: &impl StartReads, session: &Ses
         Err(e) => return render_start_error(&e),
     };
     let per_side_size = if both_sides { order_size / dec!(2) } else { order_size };
-    let book_b = if both_sides {
-        match up.book(&mr.token_ids[1 - side]).await {
-            Some(b) => {
-                state.caches.min_order_size.put(&mr.token_ids[1 - side], b.min_order_size);
-                Some(b)
-            }
-            None => return render_start_error("Could not load the order book for the other side — try again."),
+    let book_b = match early_b {
+        Some(b) => b,
+        None => read_b.await,
+    };
+    let book_b = match book_b {
+        Some(Some(b)) => {
+            state.caches.min_order_size.put(&mr.token_ids[1 - side], b.min_order_size);
+            Some(b)
         }
-    } else {
-        None
+        Some(None) => return render_start_error("Could not load the order book for the other side — try again."),
+        None => None,
     };
     let settings = StartSettings { distance, min_depth_between, order_size: per_side_size, expires_at, max_volatility };
     let new_configs = match start_configs(&mr, side, &book_a, book_b.as_ref(), &settings) {
