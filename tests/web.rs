@@ -1640,7 +1640,7 @@ async fn a_failed_save_keeps_the_legs_retry_and_balance_guards() {
         assert!(body.contains("Failed to save"), "{uri}: {body}");
     }
     let s = engine.read().await;
-    assert!(!leg_of(&s, "mar_leg").paused && leg_of(&s, "mar_paused").paused, "nothing changed");
+    assert!(leg_of(&s, "mar_leg").paused && leg_of(&s, "mar_paused").paused, "the pause stands, the resumes undone");
     assert!(
         s.low_balance_paused.contains("mar_leg") && s.low_balance_since.contains_key("mar_leg"),
         "balance hold kept"
@@ -2474,8 +2474,12 @@ async fn a_failed_save_changes_neither_leg_of_a_group() {
     assert!(body.contains("Failed to save"), "{body}");
     {
         let s = engine.read().await;
-        assert!(s.configs.iter().all(|c| !c.paused), "neither paused");
-        assert_eq!(s.order_status.get("mar_leg"), Some(&live), "its order not claimed");
+        assert!(s.configs.iter().all(|c| c.paused), "both stay paused");
+        assert!(
+            matches!(s.order_status.get("mar_leg"), Some(OrderStatus::Cancelling { order_id, .. }) if order_id == "ord-yes"),
+            "its order claimed for cancelling: {:?}",
+            s.order_status.get("mar_leg")
+        );
     }
     {
         let mut s = engine.write().await;
@@ -2484,6 +2488,59 @@ async fn a_failed_save_changes_neither_leg_of_a_group() {
     let (_, body) = post_form(&app, &cookie, "/markets/group/0xabc/resume", format!("csrf={csrf}")).await;
     assert!(body.contains("Failed to save"), "{body}");
     assert!(engine.read().await.configs.iter().all(|c| c.paused), "neither resumed");
+}
+
+/// A row's Pause whose save fails once its order's cancel went out leaves the
+/// leg paused. The error says so after the save failure, in memory only, and
+/// names the cancel not confirmed yet (no engine runs here).
+#[tokio::test]
+async fn a_failed_pause_save_says_the_leg_stays_paused_in_memory() {
+    use polyfarmer::types::OrderStatus;
+    use rust_decimal_macros::dec;
+    let (app, pw, engine, markets_file) =
+        app_with_leg(OrderStatus::Live { order_id: "ord-yes".into(), price: dec!(0.3) });
+    {
+        let mut s = engine.write().await;
+        // A directory where the file should be: every save fails.
+        std::fs::create_dir_all(markets_file.with_extension("dir")).unwrap();
+        s.markets_file = markets_file.with_extension("dir");
+    }
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    let (status, body) = post_form(&app, &cookie, "/markets/mar_leg/pause", format!("csrf={csrf}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Failed to save"), "{body}");
+    assert!(body.contains("1 leg is paused now, but this wasn"), "{body}");
+    assert!(body.contains("1 cancel still being confirmed"), "{body}");
+    assert!(engine.read().await.configs[0].paused);
+}
+
+/// A group Pause whose save fails counts every leg of it still being
+/// cancelled, one an earlier action claimed included: that order may still
+/// rest. It isn't cancelled twice.
+#[tokio::test]
+async fn a_failed_group_pause_save_counts_a_cancel_claimed_before_it() {
+    use polyfarmer::types::OrderStatus;
+    use rust_decimal_macros::dec;
+    let (app, pw, engine, markets_file) =
+        app_with_leg(OrderStatus::Live { order_id: "ord-yes".into(), price: dec!(0.3) });
+    let earlier = OrderStatus::Cancelling { order_id: "ord-no".into(), since: std::time::Instant::now() };
+    {
+        let mut s = engine.write().await;
+        let mut no = s.configs[0].clone();
+        no.id = "mar_no".into();
+        no.token_id = "456".into();
+        s.configs.push(no);
+        s.order_status.insert("mar_no".into(), earlier.clone());
+        std::fs::create_dir_all(markets_file.with_extension("dir")).unwrap();
+        s.markets_file = markets_file.with_extension("dir");
+    }
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    let (_, body) = post_form(&app, &cookie, "/markets/group/0xabc/pause", format!("csrf={csrf}")).await;
+    assert!(body.contains("2 legs are paused now, but this wasn"), "{body}");
+    assert!(body.contains("2 cancels still being confirmed"), "{body}");
+    let s = engine.read().await;
+    assert!(s.configs.iter().all(|c| c.paused));
+    assert_eq!(s.order_status.get("mar_no"), Some(&earlier), "its claim left as it was");
 }
 
 /// Two legs of a market sharing an id (ids are random, so a clash is rare but
@@ -5343,7 +5400,11 @@ async fn bulk_actions_tell_a_partial_result_apart_from_a_refusal() {
     assert_eq!(event, "pf-error", "{text}");
     assert!(text.starts_with("Failed to save: "), "{text}");
     assert!(reply.body.contains("Failed to save"), "the banner too: {}", reply.body);
-    assert!(engine.read().await.configs.iter().all(|c| !c.paused), "nothing paused");
+    {
+        let s = engine.read().await;
+        assert!(s.configs.iter().all(|c| c.paused), "both stay paused");
+        assert!(matches!(s.order_status.get("m0-yes"), Some(OrderStatus::Cancelling { .. })), "its order claimed");
+    }
     std::fs::remove_dir(&markets_file).unwrap();
 
     // Both paused, but the cancel isn't confirmed (no running engine): done in part.

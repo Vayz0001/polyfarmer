@@ -6653,7 +6653,8 @@ mod tests {
         use tokio::sync::RwLock;
 
         use super::super::{
-            commit_edit, save_configs, set_paused_with, settle_claimed, EditValues, EngineApi, Settled, Toggle,
+            commit_edit, edit_leg, save_configs, set_paused_with, settle_claimed, EditValues, EngineApi, Settled,
+            Toggle,
         };
         use crate::creds::CredentialStore;
         use crate::engine::alerts::Alerter;
@@ -6883,6 +6884,233 @@ mod tests {
             assert_eq!(*api.cancelled.lock().unwrap(), ["o-a"], "cancelled at once");
             assert_eq!(paused.cancels, [Settled::Gone]);
             assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
+        }
+
+        /// The web state over `e`'s engine.
+        fn web_of(e: &Env) -> WebState {
+            WebState::new(Arc::new(CredentialStore::open(e.dir.join("data")).unwrap()), Arc::clone(&e.state))
+        }
+
+        /// An Edit of `was` to $100, all else kept.
+        fn to_100(was: &MarketConfig) -> EditValues {
+            EditValues {
+                order_size: dec!(100),
+                distance: was.distance,
+                min_depth: was.min_depth_between,
+                max_volatility: was.max_volatility,
+                expires_at: None,
+                new_benchmark: None,
+            }
+        }
+
+        /// Make markets.json's writes wait (up to 2 s) for `api` to be asked
+        /// to cancel, then save. The slot says, once a save ran, whether the
+        /// cancel went out first.
+        async fn save_after_a_cancel(e: &Env, api: &Arc<Fake>) -> Arc<std::sync::Mutex<Option<bool>>> {
+            let cancel_first = Arc::new(std::sync::Mutex::new(None));
+            let (exchange, seen) = (Arc::clone(api), Arc::clone(&cancel_first));
+            e.state.write().await.markets_writer = Arc::new(move |path, configs| {
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                while exchange.cancelled.lock().unwrap().is_empty() && std::time::Instant::now() < until {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                *seen.lock().unwrap() = Some(!exchange.cancelled.lock().unwrap().is_empty());
+                crate::storage::save_markets(path, configs)
+            });
+            cancel_first
+        }
+
+        /// Every write of markets.json fails.
+        async fn saves_fail(e: &Env) {
+            e.state.write().await.markets_writer = Arc::new(|_, _| Err(eyre::eyre!("disk full")));
+        }
+
+        /// A Pause sends its cancel before markets.json is written, so a slow
+        /// disk never holds up pulling the order. The pause is still saved.
+        #[tokio::test]
+        async fn a_pause_cancels_before_it_saves() {
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            let e = live(&["a"]).await;
+            let cancel_first = save_after_a_cancel(&e, &api).await;
+            let running = Some((Arc::clone(&api), Arc::clone(&e.alerter)));
+            let paused =
+                set_paused_with(&web_of(&e), &running, &[("a".to_string(), None)], Toggle::Pause).await.unwrap();
+            assert_eq!(*cancel_first.lock().unwrap(), Some(true), "the pause was saved before the cancel went out");
+            assert_eq!(paused.cancels, [Settled::Gone]);
+            assert!(saved(&e)[0].paused, "saved");
+            assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
+        }
+
+        /// An Edit of a live order's size sends its cancel before markets.json
+        /// is written. The new size is still saved.
+        #[tokio::test]
+        async fn an_edit_of_a_live_order_cancels_before_it_saves() {
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            let e = live(&["a"]).await;
+            let cancel_first = save_after_a_cancel(&e, &api).await;
+            let running = Some((Arc::clone(&api), Arc::clone(&e.alerter)));
+            let was = e.state.read().await.configs[0].clone();
+            edit_leg(&web_of(&e), &running, "a", &was, &to_100(&was), None).await.unwrap();
+            assert_eq!(*cancel_first.lock().unwrap(), Some(true), "the Edit was saved before the cancel went out");
+            assert_eq!(*api.cancelled.lock().unwrap(), ["o-a"]);
+            assert_eq!(saved(&e)[0].order_size, dec!(100), "saved");
+            assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
+        }
+
+        /// A Pause whose save fails once its cancel went out keeps the leg
+        /// paused, so it can't place again; the pause stands, its failed save
+        /// told apart from a refusal. The next save of markets.json writes it.
+        #[tokio::test]
+        async fn a_pause_whose_save_fails_stays_paused_and_the_next_save_keeps_it() {
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            let e = live(&["a"]).await;
+            saves_fail(&e).await;
+            let running = Some((Arc::clone(&api), Arc::clone(&e.alerter)));
+            let paused = set_paused_with(&web_of(&e), &running, &[("a".to_string(), None)], Toggle::Pause).await;
+            assert!(paused.is_ok(), "refused though the pause stands: {paused:?}");
+            assert_eq!(*api.cancelled.lock().unwrap(), ["o-a"]);
+            let mut s = e.state.write().await;
+            assert!(s.configs[0].paused, "rolled back to running after its order was cancelled");
+            assert_eq!(s.order_status.get("a"), Some(&OrderStatus::Idle));
+            let placed = crate::engine::placer::begin_place(&mut s, "a", dec!(0.4), tokio::time::Instant::now());
+            assert!(placed.is_none(), "placed again: {placed:?}");
+            assert!(!saved(&e)[0].paused, "not on disk yet");
+            s.markets_writer = Arc::new(crate::storage::save_markets);
+            save_configs(&mut s).unwrap();
+            assert!(saved(&e)[0].paused, "the next save wrote the pause");
+        }
+
+        /// An Edit of a live order whose save fails once its cancel went out
+        /// keeps its new values (the order was pulled for them) and says the
+        /// save failed as before. The next save of markets.json writes them.
+        #[tokio::test]
+        async fn an_edit_whose_save_fails_after_its_cancel_keeps_its_values_for_the_next_save() {
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            let e = live(&["a"]).await;
+            saves_fail(&e).await;
+            let running = Some((Arc::clone(&api), Arc::clone(&e.alerter)));
+            let was = e.state.read().await.configs[0].clone();
+            let failed = edit_leg(&web_of(&e), &running, "a", &was, &to_100(&was), None).await;
+            assert_eq!(failed.unwrap_err(), "Failed to save markets.json: disk full");
+            assert_eq!(*api.cancelled.lock().unwrap(), ["o-a"]);
+            let mut s = e.state.write().await;
+            assert_eq!(s.configs[0].order_size, dec!(100), "the Edit its order was cancelled for was undone");
+            assert_eq!(s.order_status.get("a"), Some(&OrderStatus::Idle));
+            assert_eq!(saved(&e)[0].order_size, was.order_size, "not on disk yet");
+            s.markets_writer = Arc::new(crate::storage::save_markets);
+            save_configs(&mut s).unwrap();
+            assert_eq!(saved(&e)[0].order_size, dec!(100), "the next save wrote it");
+        }
+
+        /// Leg a's market under a real condition id (a reward-zone switch
+        /// needs one), and the Edit form's choice to turn its switch on.
+        async fn zone_on_choice(e: &Env, web: &WebState) -> (String, Option<(bool, Option<u64>)>) {
+            let cid = format!("0x{:064x}", 7);
+            e.state.write().await.configs[0].condition_id = cid.clone();
+            (cid, Some((true, Some(web.zone_revision.load(std::sync::atomic::Ordering::Relaxed)))))
+        }
+
+        /// An Edit of a live order's size that also turns the market's
+        /// reward-zone switch on, whose markets.json save fails once the
+        /// cancel went out: the switch is left as it was, in memory and on
+        /// disk, as when a save failed before the cancel was sent first.
+        #[tokio::test]
+        async fn an_edit_whose_save_fails_leaves_the_zone_switch_as_it_was() {
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            let e = live(&["a"]).await;
+            let web = web_of(&e);
+            let (cid, choice) = zone_on_choice(&e, &web).await;
+            saves_fail(&e).await;
+            let running = Some((Arc::clone(&api), Arc::clone(&e.alerter)));
+            let was = e.state.read().await.configs[0].clone();
+            let failed = edit_leg(&web, &running, "a", &was, &to_100(&was), choice).await;
+            assert_eq!(failed.unwrap_err(), "Failed to save markets.json: disk full");
+            let s = e.state.read().await;
+            assert!(!s.zone_fallback.contains(&cid), "the switch took effect though the Edit wasn't saved");
+            assert!(!s.zone_file.exists(), "zone.json written");
+        }
+
+        /// The same Edit, saved: its order is cancelled, then markets.json
+        /// and the switch are saved.
+        #[tokio::test]
+        async fn an_edit_of_a_live_order_with_a_zone_switch_saves_both() {
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            let e = live(&["a"]).await;
+            let web = web_of(&e);
+            let (cid, choice) = zone_on_choice(&e, &web).await;
+            let running = Some((Arc::clone(&api), Arc::clone(&e.alerter)));
+            let was = e.state.read().await.configs[0].clone();
+            edit_leg(&web, &running, "a", &was, &to_100(&was), choice).await.unwrap();
+            assert_eq!(*api.cancelled.lock().unwrap(), ["o-a"]);
+            assert_eq!(saved(&e)[0].order_size, dec!(100));
+            let s = e.state.read().await;
+            assert!(s.zone_fallback.contains(&cid), "switch on");
+            assert!(crate::storage::load_zone_markets(&s.zone_file).unwrap().contains(&cid), "switch saved");
+        }
+
+        /// The engine as found while another engine step holds its write
+        /// lock: the lookup takes the lock, keeps it in a task of its own
+        /// until `release` is notified, and finds no engine running.
+        struct HoldsTheLock {
+            engine: Arc<RwLock<AppState>>,
+            release: Arc<tokio::sync::Notify>,
+        }
+
+        impl EngineApi for HoldsTheLock {
+            type Api = Fake;
+            async fn running(&self) -> Option<(Arc<Fake>, Arc<Alerter>)> {
+                let held = Arc::clone(&self.engine).write_owned().await;
+                let release = Arc::clone(&self.release);
+                tokio::spawn(async move {
+                    release.notified().await;
+                    drop(held);
+                });
+                None
+            }
+        }
+
+        /// Run `request` until it waits on the engine's lock, then drop it, as
+        /// when the owner closes the tab; then free the lock.
+        async fn drop_while_the_lock_is_held(request: impl std::future::Future, engine: &HoldsTheLock) {
+            let dropped = tokio::time::timeout(std::time::Duration::from_millis(100), request).await;
+            assert!(dropped.is_err(), "it finished while the engine held the lock");
+            engine.release.notify_one();
+        }
+
+        /// Wait (up to 5 s) until `done`.
+        async fn eventually(what: &str, done: impl Fn() -> bool) {
+            let waited = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !done() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            });
+            assert!(waited.await.is_ok(), "{what}");
+        }
+
+        /// A Pause whose request is dropped (the tab closed) while its save
+        /// waits for the engine's lock is still saved once the lock is free:
+        /// the leg is paused in memory and its order claimed by then.
+        #[tokio::test]
+        async fn a_pause_dropped_while_its_save_waits_for_the_lock_is_still_saved() {
+            let e = live(&["a"]).await;
+            let web = web_of(&e);
+            let engine = HoldsTheLock { engine: Arc::clone(&e.state), release: Arc::new(tokio::sync::Notify::new()) };
+            let legs = [("a".to_string(), None)];
+            drop_while_the_lock_is_held(set_paused_with(&web, &engine, &legs, Toggle::Pause), &engine).await;
+            eventually("the pause was never saved", || saved(&e)[0].paused).await;
+            assert!(e.state.read().await.configs[0].paused);
+        }
+
+        /// The same for an Edit of a live order: its new size is saved.
+        #[tokio::test]
+        async fn an_edit_dropped_while_its_save_waits_for_the_lock_is_still_saved() {
+            let e = live(&["a"]).await;
+            let web = web_of(&e);
+            let engine = HoldsTheLock { engine: Arc::clone(&e.state), release: Arc::new(tokio::sync::Notify::new()) };
+            let was = e.state.read().await.configs[0].clone();
+            let values = to_100(&was);
+            drop_while_the_lock_is_held(edit_leg(&web, &engine, "a", &was, &values, None), &engine).await;
+            eventually("the Edit was never saved", || saved(&e)[0].order_size == dec!(100)).await;
         }
     }
 
@@ -8580,6 +8808,37 @@ mod tests {
             let line: Vec<_> =
                 lines.iter().map(|a| (a.level, a.kind, a.market.as_deref(), a.message.as_str())).collect();
             assert_eq!(line, [(AlertLevel::Warn, AlertKind::Other, None, said)]);
+        }
+
+        /// A bulk Pause or Delete whose save fails once its cancels went out
+        /// leaves every leg paused (unpaused again, it would place right after
+        /// its order was pulled). The owner is told so after the save error,
+        /// with the cancel not confirmed yet and, for a Delete, that nothing
+        /// was removed. Activity gets the same line, as a warning.
+        #[tokio::test]
+        async fn a_bulk_pause_or_delete_whose_save_fails_says_the_legs_stay_paused() {
+            let paused = "2 legs are paused now, but this wasn't saved: a restart uses the last saved settings. 1 \
+                          cancel still being confirmed (retried automatically).";
+            for (action, said) in [
+                (BulkAction::Pause, format!("Failed to save: disk full. {paused}")),
+                (BulkAction::Delete, format!("Failed to save: disk full. No legs were removed. {paused}")),
+            ] {
+                let (e, web, _) = farming(2).await;
+                e.state.write().await.markets_writer = Arc::new(|_, _| Err(eyre::eyre!("disk full")));
+                let api = Fake::new(dec!(0.01), dec!(0.01));
+                api.verify.lock().unwrap().push_back(Ok(false));
+                let (mut told, unsubscribe) = run(&e, &web, &api, action, 2).await;
+                assert_eq!(told.summary_mut().as_str(), said, "{action:?}");
+                assert!(unsubscribe.is_empty(), "{action:?}");
+                let s = e.state.read().await;
+                assert!(s.configs.len() == 2 && s.configs.iter().all(|c| c.paused), "{action:?}: {:?}", s.configs);
+                drop(s);
+                assert_eq!(held(&e).await, (1, 1, 0), "{action:?}");
+                let lines = activity(&e.dir.join("alerts.json"));
+                let line: Vec<_> =
+                    lines.iter().map(|a| (a.level, a.kind, a.market.as_deref(), a.message.as_str())).collect();
+                assert_eq!(line, [(AlertLevel::Warn, AlertKind::Other, None, said.as_str())], "{action:?}");
+            }
         }
 
         /// 100 auto-paused markets resumed in one action: every limit
