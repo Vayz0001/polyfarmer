@@ -6827,6 +6827,7 @@ mod tests {
     /// it under the lock that saves the change, then cancel it
     /// (`cancel_claimed`, here against the fake exchange).
     mod settle {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
         use std::sync::Arc;
 
         use rust_decimal_macros::dec;
@@ -7161,9 +7162,15 @@ mod tests {
             assert!(saved(&e)[0].paused, "the next save wrote the pause");
         }
 
+        /// What a live Edit whose save failed says: the save error, then that
+        /// its leg is paused now, unsaved, as a failed Pause does.
+        const EDIT_UNSAVED: &str = "Failed to save markets.json: disk full. 1 leg is paused now, but this wasn't \
+                                    saved: a restart uses the last saved settings.";
+
         /// An Edit of a live order whose save fails once its cancel went out
-        /// keeps its new values (the order was pulled for them) and says the
-        /// save failed as before. The next save of markets.json writes them.
+        /// keeps its new values (the order was pulled for them) and pauses
+        /// the leg, so it can't place with values that weren't saved, and
+        /// says so. The next save of markets.json writes both.
         #[tokio::test]
         async fn an_edit_whose_save_fails_after_its_cancel_keeps_its_values_for_the_next_save() {
             let api = Fake::new(dec!(0.01), dec!(0.01));
@@ -7172,15 +7179,68 @@ mod tests {
             let running = Some((Arc::clone(&api), Arc::clone(&e.alerter)));
             let was = e.state.read().await.configs[0].clone();
             let failed = edit_leg(&web_of(&e), &running, "a", &was, &to_100(&was), None).await;
-            assert_eq!(failed.unwrap_err(), "Failed to save markets.json: disk full");
+            assert_eq!(failed.unwrap_err(), EDIT_UNSAVED);
             assert_eq!(*api.cancelled.lock().unwrap(), ["o-a"]);
             let mut s = e.state.write().await;
             assert_eq!(s.configs[0].order_size, dec!(100), "the Edit its order was cancelled for was undone");
+            assert!(s.configs[0].paused, "left running on values that weren't saved");
             assert_eq!(s.order_status.get("a"), Some(&OrderStatus::Idle));
+            let placed = crate::engine::placer::begin_place(&mut s, "a", dec!(0.4), tokio::time::Instant::now());
+            assert!(placed.is_none(), "placed on values that weren't saved: {placed:?}");
             assert_eq!(saved(&e)[0].order_size, was.order_size, "not on disk yet");
             s.markets_writer = Arc::new(crate::storage::save_markets);
             save_configs(&mut s).unwrap();
-            assert_eq!(saved(&e)[0].order_size, dec!(100), "the next save wrote it");
+            assert_eq!((saved(&e)[0].order_size, saved(&e)[0].paused), (dec!(100), true), "the next save wrote both");
+        }
+
+        /// Whether the quote loop was poked: a poke not yet taken is kept.
+        async fn poked(web: &WebState) -> bool {
+            tokio::time::timeout(std::time::Duration::from_millis(200), web.quote_nudge.notified()).await.is_ok()
+        }
+
+        /// From the claim of its order until its save's outcome is known, a
+        /// live Edit's leg can't place, even once the cancel is confirmed;
+        /// after a failed save it still can't, and the quoter isn't poked.
+        #[tokio::test]
+        async fn an_edit_whose_save_fails_never_lets_its_leg_place() {
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            let e = live(&["a"]).await;
+            let web = web_of(&e);
+            // The save fails once the cancel went out and had time to be confirmed.
+            let exchange = Arc::clone(&api);
+            e.state.write().await.markets_writer = Arc::new(move |_, _| {
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                while exchange.cancelled.lock().unwrap().is_empty() && std::time::Instant::now() < until {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                Err(eyre::eyre!("disk full"))
+            });
+            let (placed, stop) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+            let quoter = tokio::spawn({
+                let (engine, placed, stop) = (Arc::clone(&e.state), Arc::clone(&placed), Arc::clone(&stop));
+                async move {
+                    while !stop.load(SeqCst) {
+                        let mut s = engine.write().await;
+                        let now = tokio::time::Instant::now();
+                        if crate::engine::placer::begin_place(&mut s, "a", dec!(0.4), now).is_some() {
+                            placed.store(true, SeqCst);
+                            return;
+                        }
+                        drop(s);
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                }
+            });
+            let running = Some((Arc::clone(&api), Arc::clone(&e.alerter)));
+            let was = e.state.read().await.configs[0].clone();
+            let failed = edit_leg(&web, &running, "a", &was, &to_100(&was), None).await;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            stop.store(true, SeqCst);
+            quoter.await.unwrap();
+            assert!(!placed.load(SeqCst), "placed on values that weren't saved");
+            assert!(!poked(&web).await, "the quoter was poked to place");
+            assert_eq!(failed.unwrap_err(), EDIT_UNSAVED);
         }
 
         /// Leg a's market under a real condition id (a reward-zone switch
@@ -7205,7 +7265,7 @@ mod tests {
             let running = Some((Arc::clone(&api), Arc::clone(&e.alerter)));
             let was = e.state.read().await.configs[0].clone();
             let failed = edit_leg(&web, &running, "a", &was, &to_100(&was), choice).await;
-            assert_eq!(failed.unwrap_err(), "Failed to save markets.json: disk full");
+            assert_eq!(failed.unwrap_err(), EDIT_UNSAVED);
             let s = e.state.read().await;
             assert!(!s.zone_fallback.contains(&cid), "the switch took effect though the Edit wasn't saved");
             assert!(!s.zone_file.exists(), "zone.json written");
@@ -7282,15 +7342,30 @@ mod tests {
             assert!(e.state.read().await.configs[0].paused);
         }
 
-        /// The same for an Edit of a live order: its new size is saved.
+        /// The engine as found when its lookup never answers: a request
+        /// waits there until it is dropped.
+        struct NeverAnswers;
+
+        impl EngineApi for NeverAnswers {
+            type Api = Fake;
+            async fn running(&self) -> Option<(Arc<Fake>, Arc<Alerter>)> {
+                std::future::pending().await
+            }
+        }
+
+        /// An Edit of a live order whose request is dropped (the tab closed)
+        /// before its cancel is settled is still saved: its new size is
+        /// written all the same. (Its save holds the lock its order was
+        /// claimed under, so it never waits for another engine step.)
         #[tokio::test]
-        async fn an_edit_dropped_while_its_save_waits_for_the_lock_is_still_saved() {
+        async fn an_edit_dropped_before_its_cancel_is_settled_is_still_saved() {
             let e = live(&["a"]).await;
             let web = web_of(&e);
-            let engine = HoldsTheLock { engine: Arc::clone(&e.state), release: Arc::new(tokio::sync::Notify::new()) };
             let was = e.state.read().await.configs[0].clone();
             let values = to_100(&was);
-            drop_while_the_lock_is_held(edit_leg(&web, &engine, "a", &was, &values, None), &engine).await;
+            let request = edit_leg(&web, &NeverAnswers, "a", &was, &values, None);
+            let dropped = tokio::time::timeout(std::time::Duration::from_millis(100), request).await;
+            assert!(dropped.is_err(), "it finished without settling its cancel");
             eventually("the Edit was never saved", || saved(&e)[0].order_size == dec!(100)).await;
         }
     }
@@ -8869,7 +8944,9 @@ mod tests {
 
         use rust_decimal_macros::dec;
 
-        use super::super::{bulk_action, bulk_resume, pick_markets, BulkAction, Told};
+        use tokio::sync::Notify;
+
+        use super::super::{bulk_action, bulk_resume, pick_markets, set_paused_with, BulkAction, Toggle, Told};
         use crate::creds::CredentialStore;
         use crate::engine::alerts::Alerter;
         use crate::engine::orderbook::TokenBook;
@@ -9020,6 +9097,55 @@ mod tests {
                     lines.iter().map(|a| (a.level, a.kind, a.market.as_deref(), a.message.as_str())).collect();
                 assert_eq!(line, [(AlertLevel::Warn, AlertKind::Other, None, said.as_str())], "{action:?}");
             }
+        }
+
+        /// A Pause whose save failed is told from its legs as they are once
+        /// its cancels are settled: one resumed meanwhile (in another tab) is
+        /// not said to be paused.
+        #[tokio::test]
+        async fn a_failed_pause_save_does_not_call_a_leg_resumed_since_paused() {
+            let (e, web, _) = farming(1).await;
+            // The Pause's save fails; later ones are written.
+            let writes = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&writes);
+            e.state.write().await.markets_writer = Arc::new(move |path, configs| {
+                if count.fetch_add(1, SeqCst) == 0 {
+                    return Err(eyre::eyre!("disk full"));
+                }
+                crate::storage::save_markets(path, configs)
+            });
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            let gate = Arc::new(Notify::new());
+            *api.verify_gate.lock().unwrap() = Some(Arc::clone(&gate));
+            let resume_meanwhile = async {
+                let waited = tokio::time::timeout(Duration::from_secs(5), async {
+                    while writes.load(SeqCst) == 0 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                });
+                assert!(waited.await.is_ok(), "the Pause never saved");
+                let stopped = None::<(Arc<Fake>, Arc<Alerter>)>;
+                set_paused_with(&web, &stopped, &[("m0".to_string(), None)], Toggle::Resume).await.unwrap();
+                gate.notify_one();
+            };
+            let ((mut told, _), ()) = tokio::join!(run(&e, &web, &api, BulkAction::Pause, 1), resume_meanwhile);
+            assert_eq!(told.summary_mut().as_str(), "Failed to save: disk full. 1 leg was resumed or removed since.");
+            assert!(!e.state.read().await.configs[0].paused, "resumed");
+        }
+
+        /// A bulk Pause whose save failed still says which orders had
+        /// already filled, as one that saved does.
+        #[tokio::test]
+        async fn a_failed_bulk_pause_save_still_tells_of_a_fill() {
+            let (e, web, _) = farming(1).await;
+            e.state.write().await.markets_writer = Arc::new(|_, _| Err(eyre::eyre!("disk full")));
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            api.fill("o-0");
+            let (mut told, _) = run(&e, &web, &api, BulkAction::Pause, 1).await;
+            let said =
+                "Failed to save: disk full. 1 leg is paused now, but this wasn't saved: a restart uses the last \
+                        saved settings. 1 order had already filled.";
+            assert_eq!(told.summary_mut().as_str(), said);
         }
 
         /// 100 auto-paused markets resumed in one action: every limit
