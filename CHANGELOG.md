@@ -17,6 +17,12 @@ anything may change between releases.
 
 ### Fixed
 
+- **No hours-old money in the three places that could still show it.** After hours away, the Overview's Positions
+  value, its payouts panel (Yesterday, Last 7 days, Last 30 days) and the share card could show an old number as
+  current. The Positions value and the payouts panel now show "—" and fill in by themselves, like the other tiles;
+  the payouts panel also refreshes every 30 s, so it never contradicts the Yesterday tile. The share card waits at
+  most 5 s for a new value (before: up to 30 s), then shows "—" instead of an old one.
+
 - **Settings > Top bar boxes no longer stay hidden when a page script step fails.** The boxes were shown by the last
   startup step, so an error in any earlier step left the panel empty. They are now shown first.
 
