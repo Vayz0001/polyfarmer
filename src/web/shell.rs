@@ -16,7 +16,7 @@ use crate::cache::TtlCache;
 use crate::types::{EnginePhase, OrderStatus};
 
 use super::auth::csrf_token;
-use super::dashboard::usd_exact;
+use super::dashboard::{usd_exact, TOO_OLD_WAIT};
 use super::state::WebState;
 
 /// Data `base.html` reads from every page template (`shell.*`).
@@ -155,9 +155,11 @@ pub async fn engine_status(state: &WebState) -> EngineStatus {
 }
 
 /// pUSD balance of the **Polymarket wallet** (the funder address you trade
-/// from — not the signer/EOA key's own address), stale-while-revalidate so it
-/// never blocks a render. Read on-chain (`balanceOf`); the CLOB's cached view is
-/// only a fallback if every RPC fails. `None` until the first read lands.
+/// from — not the signer/EOA key's own address), stale-while-revalidate so a
+/// render waits only for a balance too old to show (after hours with nothing
+/// reading it), and then only for a while (see [`TOO_OLD_WAIT`]). Read on-chain
+/// (`balanceOf`); the CLOB's cached view is only a fallback if every RPC fails.
+/// `None` until a read lands, or when the last one is too old to show.
 pub async fn balance_swr(state: &WebState) -> Option<Decimal> {
     let wallet: alloy::primitives::Address = state.wallet_address()?.parse().ok()?;
     let rpc = state.polygon_rpc_url.clone();
@@ -183,7 +185,7 @@ where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: Future<Output = eyre::Result<Decimal>> + Send + 'static,
 {
-    cache.get_swr("balance", fetch)
+    cache.get_swr_or_wait("balance", fetch, TOO_OLD_WAIT).await
 }
 
 #[derive(Template)]
