@@ -1949,6 +1949,10 @@ async fn commit_start(
         Err(e) => return render_start_error(&e),
     };
     let zone = notify_zone_save(state, zone);
+    // A leg on a token the feed already watches gets no new book frame, so
+    // nothing else would decide it before the next frame, nudge or 30 s timer.
+    // A spare poke on a new token costs one quote pass.
+    state.quote_nudge.notify_one();
 
     if !newly_subscribed.is_empty() {
         if let Some((_, ws_cmd_tx)) = state.engine_handle.get().await {
