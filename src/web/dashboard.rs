@@ -41,6 +41,10 @@ use super::shell::{balance_swr, engine_status, render, shell, EngineStatus, Shel
 use super::state::WebState;
 
 const ACCOUNT_TIMEOUT: Duration = Duration::from_secs(8);
+/// How long a money read waits for a value to replace one too old to show
+/// (see `TtlCache::get_swr_or_wait`): no longer than the Overview's tiles
+/// already wait for an account read, so a slow upstream never holds them longer.
+pub(super) const TOO_OLD_WAIT: Duration = ACCOUNT_TIMEOUT;
 
 // ── Formatting helpers (shared with other web modules) ─────────────────────
 
@@ -945,7 +949,6 @@ where
 {
     let resting = resting_bids(&*state.engine.read().await);
     let running = fetch_today.is_some();
-    let balance = balance_swr(state).await;
 
     let value_fut = async {
         let user = state.wallet_address()?;
@@ -961,15 +964,20 @@ where
             .await
             .ok()
     };
-    // Today's rewards come from a slow call: show the cached total and refresh
-    // it in the background so the other numbers never wait for it.
-    let cache = &state.caches.reward_markets;
-    let today = match fetch_today {
-        Some(fetch) => cache.get_swr(&today_key(), fetch),
-        None => cache.peek(&today_key()).map(|(v, _)| v),
-    }
-    .map(|entries| total_earned(&entries));
-    let value = value_fut.await;
+    // Today's rewards come from a slow call: a cached total is shown while it
+    // is recent enough, and one too old (after hours away, nothing refreshed
+    // it) waits a bounded time for the new one, alongside the other reads.
+    let today_fut = async {
+        let cache = &state.caches.reward_markets;
+        match fetch_today {
+            Some(fetch) => cache.get_swr_or_wait(&today_key(), fetch, TOO_OLD_WAIT).await,
+            // The engine has never run in this process, so nothing old is cached.
+            None => cache.peek(&today_key()).map(|(v, _)| v),
+        }
+        .map(|entries| total_earned(&entries))
+    };
+    let (balance, value, today, yesterday) =
+        tokio::join!(balance_swr(state), value_fut, today_fut, yesterday_payout_swr(state));
     let st = engine_status(state).await;
 
     render(&KpisTemplate {
@@ -980,7 +988,7 @@ where
         cancelling: resting.cancelling,
         portfolio_value: value.map(usd),
         rewards_today: today.map(money),
-        rewards_yesterday: yesterday_payout_swr(state).await.map(money),
+        rewards_yesterday: yesterday.map(money),
         markets: st.markets,
         paused_legs: st.paused_legs,
     })

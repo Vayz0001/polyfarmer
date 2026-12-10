@@ -1,7 +1,7 @@
 //! Tiny in-memory TTL cache for dashboard reads of slow / rate-limited
 //! upstreams (Gamma metadata, reward scoring, balance, Data API).
 //!
-//! Three read styles:
+//! Four read styles:
 //!   * [`TtlCache::get_or_fetch`] — await a fresh value (fetches on miss/stale).
 //!   * [`TtlCache::get_swr`] — stale-while-revalidate: return whatever is cached
 //!     *now* (possibly stale or `None`) and refresh in the background, so a
@@ -9,11 +9,16 @@
 //!   * [`TtlCache::get_swr_or_fetch`] — like `get_swr` while the value is a
 //!     little stale, but a key never fetched, or one too old to show, waits for
 //!     the fetch instead of showing nothing or something long out of date.
+//!   * [`TtlCache::get_swr_or_wait`] — `get_swr_or_fetch` with a cap on that
+//!     wait, for a page that shows "no value" rather than hold up its other
+//!     numbers for a slow upstream.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+use tokio::sync::Notify;
 
 /// Entry cap for caches that don't choose their own. Several caches are keyed by
 /// user-influenced text (search box, slugs), so none may grow without bound.
@@ -34,6 +39,8 @@ pub struct TtlCache<V> {
     entries: Mutex<HashMap<String, (Instant, Duration, V)>>,
     /// Keys with a background refresh in flight (dedupes `get_swr` refreshes).
     refreshing: Mutex<HashSet<String>>,
+    /// Woken whenever a background refresh ends, for reads waiting on one.
+    refresh_ended: Notify,
 }
 
 /// Frees a key's `refreshing` slot when the refresh task ends — including when
@@ -46,6 +53,7 @@ struct RefreshGuard<V: Clone + Send + 'static> {
 impl<V: Clone + Send + 'static> Drop for RefreshGuard<V> {
     fn drop(&mut self) {
         lock(&self.cache.refreshing).remove(&self.key);
+        self.cache.refresh_ended.notify_waiters();
     }
 }
 
@@ -61,6 +69,7 @@ impl<V: Clone + Send + 'static> TtlCache<V> {
             capacity: capacity.max(1),
             entries: Mutex::new(HashMap::new()),
             refreshing: Mutex::new(HashSet::new()),
+            refresh_ended: Notify::new(),
         }
     }
 
@@ -181,6 +190,45 @@ impl<V: Clone + Send + 'static> TtlCache<V> {
                 Ok(v)
             }
             _ => self.get_or_fetch(key, fetch).await,
+        }
+    }
+
+    /// [`Self::get_swr_or_fetch`] for a page that must not wait long: a key
+    /// never fetched, or one too old to show, waits at most `wait` for a
+    /// background refresh, which carries on past that and caches its value for
+    /// later reads. `None` when no value lands in time or the refresh fails:
+    /// never the value too old to show, and never an error passed off as one.
+    ///
+    /// Reads that wait on a key share its one refresh.
+    pub async fn get_swr_or_wait<F, Fut, E>(self: &Arc<Self>, key: &str, fetch: F, wait: Duration) -> Option<V>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<V, E>> + Send + 'static,
+        E: Send + 'static,
+    {
+        match self.peek_aged(key) {
+            Some((v, true, _)) => return Some(v),
+            Some((v, false, age)) if age < self.useless_after() => {
+                self.refresh_in_background(key, fetch);
+                return Some(v);
+            }
+            _ => self.refresh_in_background(key, fetch),
+        }
+        tokio::time::timeout(wait, self.refreshed(key)).await.ok().flatten()
+    }
+
+    /// Wait until no refresh of `key` is in flight, then its value if one young
+    /// enough to show is cached (`None` after a failed refresh).
+    async fn refreshed(&self, key: &str) -> Option<V> {
+        loop {
+            let ended = self.refresh_ended.notified();
+            let mut ended = std::pin::pin!(ended);
+            // Registered before the check, so a refresh ending in between still wakes us.
+            ended.as_mut().enable();
+            if !lock(&self.refreshing).contains(key) {
+                return self.peek_aged(key).filter(|(_, _, age)| *age < self.useless_after()).map(|(v, _, _)| v);
+            }
+            ended.await;
         }
     }
 
@@ -354,6 +402,84 @@ mod tests {
         assert_eq!(read.await, Ok(4));
         yield_a_while().await;
         assert_eq!(calls.load(SeqCst), 0);
+    }
+
+    /// Long enough that a wait for a refresh that lands never runs out.
+    const WAIT: Duration = Duration::from_secs(8);
+
+    #[tokio::test]
+    async fn swr_or_wait_serves_a_fresh_or_a_little_stale_value_at_once() {
+        use futures_util::FutureExt;
+        let c: Arc<TtlCache<u32>> = Arc::new(TtlCache::new(TTL));
+        c.put("k", 1);
+        let read = c.get_swr_or_wait("k", || async { Err::<u32, _>("not asked: fresh") }, WAIT);
+        assert_eq!(read.now_or_never(), Some(Some(1)));
+        let c = stale_cache();
+        let read = c.get_swr_or_wait("k", || async { Ok::<_, ()>(2) }, WAIT);
+        assert_eq!(read.now_or_never(), Some(Some(1)), "a little stale: served at once");
+        settle(&c, "k", 2).await;
+    }
+
+    #[tokio::test]
+    async fn swr_or_wait_waits_for_a_value_too_old_to_show_and_never_shows_it() {
+        let c: Arc<TtlCache<u32>> = Arc::new(TtlCache::new(TTL));
+        c.put_at("k", 1, ago(TTL * 5));
+        assert_eq!(c.get_swr_or_wait("k", || async { Ok::<_, ()>(2) }, WAIT).await, Some(2));
+        assert_eq!(c.peek("k"), Some((2, true)));
+        c.put_at("k", 1, ago(TTL * 5));
+        assert_eq!(c.get_swr_or_wait("k", || async { Err::<u32, _>("down") }, WAIT).await, None, "failed");
+        assert_eq!(c.peek("k"), Some((1, false)), "the error is not cached");
+        // A key never read waits too.
+        assert_eq!(c.get_swr_or_wait("new", || async { Ok::<_, ()>(3) }, WAIT).await, Some(3));
+    }
+
+    /// The wait is bounded, but the refresh isn't cut short by it: its value
+    /// lands for the next read.
+    #[tokio::test(start_paused = true)]
+    async fn swr_or_wait_gives_up_after_the_wait_and_the_refresh_lands_later() {
+        let c: Arc<TtlCache<u32>> = Arc::new(TtlCache::new(TTL));
+        c.put_at("k", 1, ago(TTL * 5));
+        let (tx, rx) = tokio::sync::oneshot::channel::<u32>();
+        let started = tokio::time::Instant::now();
+        let read = c.get_swr_or_wait("k", move || async move { rx.await.map_err(|_| "dropped") }, WAIT).await;
+        assert_eq!(read, None);
+        assert_eq!(started.elapsed(), WAIT);
+        tx.send(2).unwrap();
+        settle(&c, "k", 2).await;
+    }
+
+    #[tokio::test]
+    async fn swr_or_wait_reads_waiting_on_a_key_share_one_refresh() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let c: Arc<TtlCache<u32>> = Arc::new(TtlCache::new(TTL));
+        c.put_at("k", 1, ago(TTL * 5));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = tokio::sync::oneshot::channel::<u32>();
+        let n = Arc::clone(&calls);
+        let first = c.get_swr_or_wait(
+            "k",
+            move || {
+                n.fetch_add(1, SeqCst);
+                async move { rx.await.map_err(|_| ()) }
+            },
+            WAIT,
+        );
+        let n = Arc::clone(&calls);
+        let second = c.get_swr_or_wait(
+            "k",
+            move || {
+                n.fetch_add(1, SeqCst);
+                async { Ok::<_, ()>(9) }
+            },
+            WAIT,
+        );
+        let answer = async {
+            yield_a_while().await;
+            tx.send(2).unwrap();
+        };
+        let (first, second, ()) = tokio::join!(first, second, answer);
+        assert_eq!((first, second), (Some(2), Some(2)));
+        assert_eq!(calls.load(SeqCst), 1);
     }
 
     #[test]

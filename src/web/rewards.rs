@@ -23,7 +23,7 @@ use crate::rewards::lp_rank::{self, LpRank};
 use crate::rewards::portfolio::{self, Activity, DailyPayout};
 use crate::types::{MarketConfig, OrderStatus};
 
-use super::dashboard::{load_failed, money, slug_of};
+use super::dashboard::{load_failed, money, slug_of, TOO_OLD_WAIT};
 use super::shell::{render, shell, Shell};
 use super::state::WebState;
 
@@ -187,7 +187,8 @@ pub(super) fn amount_earned_on(days: &[DailyPayout], day: NaiveDate) -> Option<D
 }
 
 /// Yesterday's payout from the cache, refreshed in the background, so a caller
-/// that must not wait (the Overview cards) never does.
+/// that must not wait long (the Overview cards) doesn't. Payouts read too long
+/// ago to show (they may predate yesterday's) wait a bounded time for a new read.
 pub(super) async fn yesterday_payout_swr(state: &WebState) -> Option<Decimal> {
     let user = state.wallet_address()?;
     let fetch_user = user.clone();
@@ -205,7 +206,7 @@ where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: Future<Output = eyre::Result<Vec<Activity>>> + Send + 'static,
 {
-    let raw = cache.get_swr(user, fetch)?;
+    let raw = cache.get_swr_or_wait(user, fetch, TOO_OLD_WAIT).await?;
     Some(yesterday_amount(&portfolio::daily_payouts(&raw)))
 }
 
