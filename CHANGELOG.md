@@ -117,6 +117,10 @@ anything may change between releases.
 
 ### Changed
 
+- **A both-sides Start reads its two books at once.** It read the Yes and No books one after the other, each with an
+  8 s limit; now both at the same time, so a Start answers about twice as fast. A refusal on the chosen side answers
+  without waiting for the other book. Messages and checks are unchanged.
+
 - **A Start wakes the bot at once.** Saving a new leg on a market whose book was already watched didn't wake the
   quote loop, so the first order waited for the next book update, nudge or 30 s timer. Start now wakes it, as Edit
   and Resume already did.
