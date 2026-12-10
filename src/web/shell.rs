@@ -388,6 +388,12 @@ pub fn strip_default_keys() -> String {
     StripItem::ALL.into_iter().filter(|item| item.on_by_default()).map(StripItem::key).collect::<Vec<_>>().join(" ")
 }
 
+/// Every item's key, space-separated, in the strip's order: the only keys
+/// app.js ever sends (`data-strip-keys` in `base.html`).
+pub fn strip_keys() -> String {
+    StripItem::ALL.map(StripItem::key).join(" ")
+}
+
 /// The strip's money reads that go to the chain or to Polymarket (through
 /// their caches). Each is asked only for a shown item, so a hidden one costs
 /// no request.

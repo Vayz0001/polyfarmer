@@ -5625,3 +5625,23 @@ async fn settings_has_a_top_bar_panel_with_a_box_per_item() {
     let display = page.find("<h2>Display</h2>").unwrap();
     assert!(display < page.find("<h2>Top bar</h2>").unwrap(), "Top bar comes right after Display");
 }
+
+/// app.js builds `items=` only from the keys every page lists, in the strip's
+/// order; the Top bar boxes are held back until it has ticked this browser's
+/// choice, and the stylesheet hides them meanwhile.
+#[tokio::test]
+async fn pages_list_every_strip_key_and_settings_boxes_wait_for_the_choice() {
+    let (app, pw) = test_app();
+    let (cookie, _) = authed_on_settings(&app, &pw).await;
+    let keys = "engine feed heartbeat ping live markets paused expired balance resting today yesterday positions";
+    for uri in ["/", "/setup"] {
+        let (_, page, _) = get_authed(&app, &cookie, uri).await;
+        assert!(page.contains(&format!(r#"data-strip-keys="{keys}""#)), "{uri}: {page}");
+    }
+    let (_, page, _) = get_authed(&app, &cookie, "/setup").await;
+    let panel = page.split(r#"<section class="panel" id="top-bar">"#).nth(1).expect("Top bar panel");
+    assert!(panel.contains(r#"<div class="panel-body stack" data-strip-pending>"#), "{panel}");
+    let res = app.oneshot(Request::builder().uri("/assets/app.css").body(Body::empty()).unwrap()).await.unwrap();
+    let css = body_string(res).await;
+    assert!(css.contains("[data-strip-pending] { visibility: hidden; }"), "the boxes stay hidden until synced");
+}

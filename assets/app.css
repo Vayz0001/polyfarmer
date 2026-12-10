@@ -690,6 +690,8 @@ details.adv summary:hover { color: var(--fg); }
 #wallet-detect-status:empty { display: none; }
 .cand-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
 #top-bar { scroll-margin-top: calc(var(--strip-h) + 14px); }
+/* Until app.js has ticked this browser's choice, the boxes would show the defaults. */
+[data-strip-pending] { visibility: hidden; }
 .strip-prefs { display: flex; flex-direction: column; margin: 0; padding: 0; border: 0; min-width: 0; }
 .strip-prefs legend { padding: 0 0 4px; color: var(--faint); font-size: 11px; font-weight: 550; letter-spacing: .06em; text-transform: uppercase; }
 .strip-pref { display: flex; align-items: center; gap: 10px; padding: 5px 0; font-size: 12.5px; cursor: pointer; }

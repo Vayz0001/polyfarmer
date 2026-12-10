@@ -81,10 +81,10 @@
     </div>
   </section>
 
-  {#- The boxes start at the defaults; app.js ticks this browser's choice and saves each change. #}
+  {#- The boxes start at the defaults, hidden (data-strip-pending) until app.js ticks this browser's choice; it saves each change. #}
   <section class="panel" id="top-bar">
     <div class="panel-head"><h2>Top bar</h2><span class="meta">saved in this browser</span></div>
-    <div class="panel-body stack">
+    <div class="panel-body stack" data-strip-pending>
       {% for group in crate::web::shell::StripGroup::ALL %}
       <fieldset class="strip-prefs">
         <legend>{{ group.title() }}</legend>
