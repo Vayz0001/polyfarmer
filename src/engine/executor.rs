@@ -1149,8 +1149,10 @@ mod tests {
 /// Orders on a "v2" market (a Polymarket V2 position) are signed for Exchange
 /// V3, those on a "v1" market (a CTF token) for Exchange V2 as before, and a
 /// market whose version can't be read gets no order. A token's open orders
-/// are listed with its market, looked up once for both. Run against a CLOB on
-/// loopback, with a throwaway key made up for each test.
+/// are listed with its market, looked up once for both. A tick refresh reads
+/// and sets one token's tick, and no order or tick check uses a tick it holds
+/// in doubt. Run against a CLOB on loopback, with a throwaway key made up for
+/// each test.
 #[cfg(test)]
 mod order_asset_tests {
     use super::*;
@@ -1253,7 +1255,29 @@ mod order_asset_tests {
         info_gate: Mutex<Option<Arc<Notify>>>,
         /// Notified as each `/clob-markets/{cid}` read arrives.
         info_asked: Notify,
+        /// What `/tick-size` answers: a 1¢ tick unless a test changes it.
+        tick: Mutex<Reply>,
+        /// While set, each `/tick-size` read waits for it to be notified
+        /// before it answers.
+        tick_gate: Mutex<Option<Arc<Notify>>>,
+        /// Notified as each `/tick-size` read arrives.
+        tick_asked: Notify,
+        /// While set, each `/version` read waits for it to be notified
+        /// before it answers.
+        version_gate: Mutex<Option<Arc<Notify>>>,
+        /// Notified as each `/version` read arrives.
+        version_asked: Notify,
         seen: Mutex<Seen>,
+    }
+
+    /// Say that a read arrived, then, while `gate` is set, hold it until
+    /// the gate is notified.
+    async fn hold(asked: &Notify, gate: &Mutex<Option<Arc<Notify>>>) {
+        asked.notify_one();
+        let gate = gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
     }
 
     impl FakeClob {
@@ -1266,6 +1290,11 @@ mod order_asset_tests {
                 neg_risk,
                 info_gate: Mutex::new(None),
                 info_asked: Notify::new(),
+                tick: Mutex::new(ok(r#"{"minimum_tick_size":0.01}"#)),
+                tick_gate: Mutex::new(None),
+                tick_asked: Notify::new(),
+                version_gate: Mutex::new(None),
+                version_asked: Notify::new(),
                 seen: Mutex::new(Seen::default()),
             });
             let serving = Arc::clone(&clob);
@@ -1326,9 +1355,15 @@ mod order_asset_tests {
                     }
                     self.info.lock().unwrap().clone()
                 }
-                ("GET", "/tick-size") => ok(r#"{"minimum_tick_size":0.01}"#),
+                ("GET", "/tick-size") => {
+                    hold(&self.tick_asked, &self.tick_gate).await;
+                    self.tick.lock().unwrap().clone()
+                }
                 ("GET", "/neg-risk") => ok(&serde_json::json!({ "neg_risk": self.neg_risk }).to_string()),
-                ("GET", "/version") => ok(r#"{"version":2}"#),
+                ("GET", "/version") => {
+                    hold(&self.version_asked, &self.version_gate).await;
+                    ok(r#"{"version":2}"#)
+                }
                 ("GET", "/data/orders") => {
                     self.seen.lock().unwrap().order_queries.push(query.to_string());
                     open_orders_page(query)
@@ -1697,5 +1732,236 @@ mod order_asset_tests {
         assert_eq!(crate::engine::placer::reconcile(&ex, &e.state, &e.alerter, TOKEN).await, 0);
         assert!(e.state.read().await.reconcile_tokens.is_empty(), "listed, none open: checked clean");
         assert_eq!(clob.seen.lock().unwrap().asked("GET /data/orders"), 1);
+    }
+
+    /// Another market's token, for what a tick refresh must leave alone.
+    const OTHER: &str = "12345678901234567890";
+
+    /// `f`, or the test fails instead of hanging.
+    async fn soon<F: std::future::Future>(f: F) -> F::Output {
+        tokio::time::timeout(Duration::from_secs(5), f).await.expect("still waiting after 5 s")
+    }
+
+    /// A refresh of [`TOKEN`]'s tick, started: polled once, so it has
+    /// marked the token, then left to run.
+    fn started_refresh(ex: &Arc<Executor>) -> tokio::task::JoinHandle<Result<Decimal, String>> {
+        use futures_util::FutureExt as _;
+        let ex = Arc::clone(ex);
+        let mut refresh = Box::pin(async move { ex.refresh_tick(TOKEN).await.map_err(|e| e.to_string()) });
+        assert!((&mut refresh).now_or_never().is_none(), "the refresh is out");
+        tokio::spawn(refresh)
+    }
+
+    /// A tick refresh on one token reads that token's tick from Polymarket
+    /// and sets it, and leaves every other token's cached tick and neg-risk
+    /// flag alone: the next order on another market reads nothing before it
+    /// is posted.
+    #[tokio::test]
+    async fn a_tick_refresh_on_one_token_leaves_other_tokens_cached() {
+        let clob = FakeClob::start(found(), market("v1", false), false).await;
+        let ex = executor(&clob.url).await;
+        for token in [TOKEN, OTHER] {
+            ex.learn_asset(token).await.unwrap();
+            assert_eq!(ex.place_buy_order(token, dec!(0.21), dec!(10)).await.unwrap(), "0xfeed");
+        }
+        ex.set_tick(TOKEN, dec!(0.001)).unwrap();
+        let before = clob.seen.lock().unwrap().requests.len();
+
+        assert_eq!(ex.refresh_tick(TOKEN).await.unwrap(), dec!(0.01), "read from Polymarket");
+        assert_eq!(ex.sdk_tick(TOKEN).await.unwrap(), dec!(0.01), "set in the cache");
+        assert_eq!(ex.place_buy_order(OTHER, dec!(0.22), dec!(10)).await.unwrap(), "0xfeed");
+
+        let seen = clob.seen.lock().unwrap();
+        let after = &seen.requests[before..];
+        assert_eq!(after, ["GET /tick-size", "POST /order"], "only the refreshed token's tick is read");
+    }
+
+    /// A tick refresh that fails reads as the order library's own failure:
+    /// Polymarket down or a reply that can't be read is an outage the placer
+    /// backs off from, a refusal is not. The token's old tick is not kept:
+    /// the next read asks Polymarket.
+    #[tokio::test]
+    async fn a_failed_tick_refresh_is_an_outage_or_a_refusal_and_keeps_no_old_tick() {
+        use crate::engine::placer::is_transient;
+        let cases = [
+            (("503 Service Unavailable", "{}".to_string()), true),
+            (ok("<html>busy</html>"), true),
+            (("400 Bad Request", r#"{"error":"bad token"}"#.to_string()), false),
+            (ok("null"), false),
+        ];
+        for (reply, outage) in cases {
+            let clob = FakeClob::start(found(), market("v1", false), false).await;
+            let ex = executor(&clob.url).await;
+            ex.set_tick(TOKEN, dec!(0.001)).unwrap();
+            *clob.tick.lock().unwrap() = reply.clone();
+            let err = ex.refresh_tick(TOKEN).await.unwrap_err().to_string();
+            assert_eq!(is_transient(&err), outage, "{reply:?}: {err}");
+            *clob.tick.lock().unwrap() = ok(r#"{"minimum_tick_size":0.01}"#);
+            assert_eq!(ex.sdk_tick(TOKEN).await.unwrap(), dec!(0.01), "old tick kept: {reply:?}");
+        }
+    }
+
+    /// While a refresh of a token's tick is out, an order on that token is
+    /// not built on its old tick: it waits for the refresh, then builds on
+    /// what the refresh read (0.215 is off the 1¢ grid, refused before it is
+    /// sent) or, if the refresh failed, reads the tick itself (still down).
+    /// Either way nothing is posted on the old tick. An order on another
+    /// token goes out meanwhile, reading nothing.
+    #[tokio::test]
+    async fn an_order_waits_for_its_tokens_tick_refresh_and_never_posts_on_the_old_tick() {
+        for answer in [ok(r#"{"minimum_tick_size":0.01}"#), ("503 Service Unavailable", "{}".to_string())] {
+            let clob = FakeClob::start(found(), market("v1", false), false).await;
+            let ex = Arc::new(executor(&clob.url).await);
+            for token in [TOKEN, OTHER] {
+                ex.learn_asset(token).await.unwrap();
+                assert_eq!(ex.place_buy_order(token, dec!(0.21), dec!(10)).await.unwrap(), "0xfeed");
+            }
+            ex.set_tick(TOKEN, dec!(0.001)).unwrap(); // the old tick; Polymarket's is now 1¢
+            let held = Arc::new(Notify::new());
+            *clob.tick_gate.lock().unwrap() = Some(Arc::clone(&held));
+            *clob.tick.lock().unwrap() = answer.clone();
+            let refresh = started_refresh(&ex);
+            soon(clob.tick_asked.notified()).await;
+            let posted = clob.seen.lock().unwrap().asked("POST /order");
+
+            let placing = {
+                let ex = Arc::clone(&ex);
+                tokio::spawn(async move { ex.place_buy_order(TOKEN, dec!(0.215), dec!(10)).await })
+            };
+            let other = soon(ex.place_buy_order(OTHER, dec!(0.22), dec!(10))).await;
+            assert_eq!(other.unwrap(), "0xfeed", "{answer:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(!placing.is_finished(), "built while its tick was in doubt: {answer:?}");
+            assert_eq!(clob.seen.lock().unwrap().asked("POST /order"), posted + 1, "{answer:?}");
+
+            *clob.tick_gate.lock().unwrap() = None;
+            held.notify_one();
+            assert_eq!(soon(refresh).await.unwrap().is_ok(), answer.0 == "200 OK", "{answer:?}");
+            assert!(soon(placing).await.unwrap().is_err(), "{answer:?}");
+            let posted_after = clob.seen.lock().unwrap().asked("POST /order");
+            assert_eq!(posted_after, posted + 1, "posted on the old tick: {answer:?}");
+        }
+    }
+
+    /// An order being built when a refresh of its token's tick starts (it
+    /// read the old tick and now waits on the market's version) is not sent
+    /// as built. The refresh reads Polymarket once that build is done, and
+    /// the order is built again on what it read: at 0.215, off the new 1¢
+    /// grid, it is refused before it is sent; at 0.21 it is sent once.
+    #[tokio::test]
+    async fn an_order_built_as_a_tick_refresh_starts_is_built_again_on_the_new_tick() {
+        for (price, sent) in [(dec!(0.215), false), (dec!(0.21), true)] {
+            let clob = FakeClob::start(found(), market("v1", false), false).await;
+            let ex = Arc::new(executor(&clob.url).await);
+            ex.learn_asset(TOKEN).await.unwrap();
+            ex.set_tick(TOKEN, dec!(0.001)).unwrap(); // the old tick; Polymarket's is now 1¢
+            let held = Arc::new(Notify::new());
+            *clob.version_gate.lock().unwrap() = Some(Arc::clone(&held));
+            let placing = {
+                let ex = Arc::clone(&ex);
+                tokio::spawn(async move { ex.place_buy_order(TOKEN, price, dec!(10)).await })
+            };
+            soon(clob.version_asked.notified()).await;
+
+            let refresh = started_refresh(&ex);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let read = clob.seen.lock().unwrap().asked("GET /tick-size");
+            assert_eq!(read, 0, "the refresh reads once the build is done: {price}");
+
+            *clob.version_gate.lock().unwrap() = None;
+            held.notify_one();
+            assert_eq!(soon(refresh).await.unwrap().unwrap(), dec!(0.01), "{price}");
+            let placed = soon(placing).await.unwrap();
+            assert_eq!(placed.is_ok(), sent, "{price}: {placed:?}");
+            assert_eq!(clob.seen.lock().unwrap().asked("POST /order"), usize::from(sent), "{price}");
+        }
+    }
+
+    /// A tick check asked while a refresh of the token's tick is out (a
+    /// re-peg's, before it cancels the working order) waits for the
+    /// refresh, and never approves a price on the old tick: 0.215 doesn't
+    /// fit the new 1¢ tick, so the price is quoted again and nothing is
+    /// cancelled.
+    #[tokio::test]
+    async fn a_tick_check_during_a_tick_refresh_approves_nothing_on_the_old_tick() {
+        use crate::engine::placer::{check_tick, TickCheck};
+        let clob = FakeClob::start(found(), market("v1", false), false).await;
+        let ex = Arc::new(executor(&clob.url).await);
+        ex.set_tick(TOKEN, dec!(0.001)).unwrap(); // the old tick; Polymarket's is now 1¢
+        let held = Arc::new(Notify::new());
+        *clob.tick_gate.lock().unwrap() = Some(Arc::clone(&held));
+        let refresh = started_refresh(&ex);
+        soon(clob.tick_asked.notified()).await;
+
+        let e = one_leg().await;
+        let checking = {
+            let (ex, state, alerter) = (Arc::clone(&ex), Arc::clone(&e.state), Arc::clone(&e.alerter));
+            tokio::spawn(async move { check_tick(&*ex, &state, &alerter, TOKEN, dec!(0.001), dec!(0.215)).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!checking.is_finished(), "checked on the old tick while the refresh was out");
+
+        *clob.tick_gate.lock().unwrap() = None;
+        held.notify_waiters(); // every read held: the refresh's, and any the check sent itself
+        assert_eq!(soon(refresh).await.unwrap().unwrap(), dec!(0.01));
+        assert_eq!(soon(checking).await.unwrap(), TickCheck::Requote);
+        assert_eq!(clob.seen.lock().unwrap().asked("DELETE "), 0, "nothing cancelled");
+    }
+
+    /// A tick read in progress when a refresh of that token starts (here the
+    /// order library's own read: the tick wasn't cached) is not returned.
+    /// The refresh reads Polymarket once that read is done, and the tick is
+    /// read again from what the refresh set. Polymarket said 0.1¢ to the
+    /// first read and 1¢ to the refresh: 1¢ comes back, and stays cached.
+    #[tokio::test]
+    async fn a_tick_read_in_progress_when_a_refresh_starts_is_read_again() {
+        let clob = FakeClob::start(found(), market("v1", false), false).await;
+        let ex = Arc::new(executor(&clob.url).await);
+        *clob.tick.lock().unwrap() = ok(r#"{"minimum_tick_size":0.001}"#);
+        let held = Arc::new(Notify::new());
+        *clob.tick_gate.lock().unwrap() = Some(Arc::clone(&held));
+        let reading = {
+            let ex = Arc::clone(&ex);
+            tokio::spawn(async move { ex.sdk_tick(TOKEN).await.map_err(|e| e.to_string()) })
+        };
+        soon(clob.tick_asked.notified()).await;
+
+        let refresh = started_refresh(&ex);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let read = clob.seen.lock().unwrap().asked("GET /tick-size");
+        assert_eq!(read, 1, "the refresh reads once the read in progress is done");
+        held.notify_one(); // the first read is answered 0.1¢
+        soon(clob.tick_asked.notified()).await;
+        *clob.tick.lock().unwrap() = ok(r#"{"minimum_tick_size":0.01}"#);
+        *clob.tick_gate.lock().unwrap() = None;
+        held.notify_one(); // the refresh's read is answered 1¢
+
+        assert_eq!(soon(refresh).await.unwrap().unwrap(), dec!(0.01));
+        assert_eq!(soon(reading).await.unwrap().unwrap(), dec!(0.01), "read again after the refresh");
+        assert_eq!(ex.sdk_tick(TOKEN).await.unwrap(), dec!(0.01), "the refresh's tick stays cached");
+        assert_eq!(clob.seen.lock().unwrap().asked("GET /tick-size"), 2);
+    }
+
+    /// A refresh dropped while its read is out (its call cancelled) leaves
+    /// no old tick behind, and holds up nothing: the next order on the token
+    /// reads the tick itself, and 0.215 (fine on the old 0.1¢ tick, off
+    /// Polymarket's 1¢ one) is refused before it is sent.
+    #[tokio::test]
+    async fn a_dropped_tick_refresh_leaves_no_old_tick_and_holds_up_nothing() {
+        let clob = FakeClob::start(found(), market("v1", false), false).await;
+        let ex = Arc::new(executor(&clob.url).await);
+        ex.learn_asset(TOKEN).await.unwrap();
+        ex.set_tick(TOKEN, dec!(0.001)).unwrap(); // the old tick; Polymarket's is now 1¢
+        *clob.tick_gate.lock().unwrap() = Some(Arc::new(Notify::new())); // never answers
+        let refresh = started_refresh(&ex);
+        soon(clob.tick_asked.notified()).await;
+        refresh.abort();
+        assert!(refresh.await.unwrap_err().is_cancelled());
+
+        *clob.tick_gate.lock().unwrap() = None;
+        let placed = soon(ex.place_buy_order(TOKEN, dec!(0.215), dec!(10))).await;
+        assert!(placed.is_err(), "{placed:?}");
+        assert_eq!(clob.seen.lock().unwrap().asked("POST /order"), 0, "nothing sent on the old tick");
+        assert_eq!(ex.sdk_tick(TOKEN).await.unwrap(), dec!(0.01));
     }
 }
