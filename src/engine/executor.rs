@@ -4,11 +4,11 @@ use alloy::signers::Signer as _;
 use chrono::NaiveDate;
 use eyre::Result;
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use polymarket_client_sdk_v2::auth::state::Authenticated;
+use polymarket_client_sdk_v2::auth::state::{Authenticated, Unauthenticated};
 use polymarket_client_sdk_v2::auth::Normal;
 use polymarket_client_sdk_v2::clob::types::request::UserRewardsEarningRequest;
 use polymarket_client_sdk_v2::clob::types::response::{OpenOrderResponse, UserRewardsEarningResponse};
-use polymarket_client_sdk_v2::clob::types::{OrderStatusType, SignatureType};
+use polymarket_client_sdk_v2::clob::types::{OrderStatusType, SignatureType, TickSize};
 use polymarket_client_sdk_v2::clob::{Client, Config as ClobConfig};
 use rust_decimal::Decimal;
 use std::collections::{HashMap, HashSet};
@@ -18,6 +18,7 @@ use tracing::{error, info, warn};
 
 use crate::engine::order_asset::{self, OrderAsset};
 use crate::engine::placer::{Bulk, Fate, OrderApi};
+use crate::sync_ext::LockExt as _;
 
 const CLOB_URL: &str = "https://clob.polymarket.com";
 const POLYGON_CHAIN_ID: u64 = 137;
@@ -68,6 +69,177 @@ pub struct Executor {
     markets: order_asset::Learned<B256>,
     /// Whether each token's market takes token or position orders, once learned.
     assets: order_asset::Learned<OrderAsset>,
+    /// Reads a token's tick for [`Executor::refresh_tick`] past `client`'s
+    /// cache, by the order library's own request. Nothing else uses it.
+    tick_reader: Client<Unauthenticated>,
+    /// Keeps the reads of each token's cached tick apart from its refreshes.
+    ticks: TickGate,
+}
+
+/// Keeps the reads of a token's tick from the order library's cache (a tick
+/// check, or an order being built) apart from a refresh of that tick.
+///
+/// The library can only clear its caches for every token at once, so a
+/// refresh reads one token's tick past the cache and then sets it there.
+/// Until then the cached tick is in doubt. Reads and refresh starts happen
+/// under one lock, so they fall in one order:
+/// - A read starts only while no refresh of its token is out. It reads what
+///   the last refresh set or, when that one failed, Polymarket: a refresh
+///   that ends without a tick clears every cache, as all refreshes once did.
+/// - A refresh marks its token as it starts, then reads Polymarket once the
+///   reads already in progress are done, so a tick one of them is fetching
+///   can't land in the cache after the one the refresh sets.
+/// - A read in progress when a refresh starts is void
+///   ([`TickGate::current`]): the tick is read again, the order built again.
+///
+/// Reads of other tokens never wait.
+#[derive(Default)]
+struct TickGate {
+    tokens: std::sync::Mutex<HashMap<U256, TickState>>,
+    /// Woken as a refresh ends, and as the last read a refresh waits on ends.
+    changed: tokio::sync::Notify,
+}
+
+/// One token's reads and refreshes. A token with none in progress and no
+/// refresh ever started has no entry.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct TickState {
+    /// Refreshes started on the token so far: kept for the life of the
+    /// process once one has, so a read can tell whether one started since
+    /// it began.
+    started: u64,
+    /// Refreshes not yet ended.
+    out: usize,
+    /// Reads in progress.
+    reading: usize,
+}
+
+/// What a read saw as it began, for [`TickGate::current`].
+#[derive(Debug, Clone, Copy)]
+struct TickSeen {
+    token: U256,
+    started: u64,
+}
+
+/// A read of a token's cached tick in progress. Dropping it ends the read.
+struct TickRead<'a> {
+    gate: &'a TickGate,
+    seen: TickSeen,
+}
+
+/// A refresh of a token's tick, out. Dropping it ends the refresh, however
+/// it ends (its tick set, failed, timed out or its call dropped). Without a
+/// tick set, every cache is cleared first, so no read after it can find the
+/// old tick.
+struct TickRefresh<'a> {
+    gate: &'a TickGate,
+    client: &'a AuthClient,
+    token: U256,
+    settled: bool,
+}
+
+impl TickGate {
+    /// Begin a read of `token`'s cached tick, once no refresh of it is out.
+    async fn read(&self, token: U256) -> TickRead<'_> {
+        let started = self
+            .when(token, |state| {
+                (state.out == 0).then(|| {
+                    state.reading += 1;
+                    state.started
+                })
+            })
+            .await;
+        TickRead { gate: self, seen: TickSeen { token, started } }
+    }
+
+    /// Whether no refresh of the token started since the read that saw
+    /// `seen` began. When one did, what that read found may be the old tick.
+    fn current(&self, seen: TickSeen) -> bool {
+        self.tokens.lock_or_recover().get(&seen.token).map_or(0, |state| state.started) == seen.started
+    }
+
+    /// Put `token`'s cached tick in doubt until the returned refresh ends.
+    fn start_refresh<'a>(&'a self, client: &'a AuthClient, token: U256) -> TickRefresh<'a> {
+        let mut tokens = self.tokens.lock_or_recover();
+        let state = tokens.entry(token).or_default();
+        state.started += 1;
+        state.out += 1;
+        TickRefresh { gate: self, client, token, settled: false }
+    }
+
+    /// Wait until no read of `token` is in progress.
+    async fn reads_done(&self, token: U256) {
+        self.when(token, |state| (state.reading == 0).then_some(())).await;
+    }
+
+    /// What `ready` returns for `token`'s state once it returns something,
+    /// tried now and after each change.
+    async fn when<T>(&self, token: U256, mut ready: impl FnMut(&mut TickState) -> Option<T>) -> T {
+        loop {
+            let changed = self.changed.notified();
+            let mut changed = std::pin::pin!(changed);
+            // Registered before the state is looked at, so a change between
+            // the two still wakes it.
+            changed.as_mut().enable();
+            {
+                let mut tokens = self.tokens.lock_or_recover();
+                if let Some(value) = ready(tokens.entry(token).or_default()) {
+                    return value;
+                }
+            }
+            changed.await;
+        }
+    }
+}
+
+impl TickRead<'_> {
+    /// End the read; what it saw as it began.
+    fn end(self) -> TickSeen {
+        self.seen
+    }
+}
+
+impl Drop for TickRead<'_> {
+    fn drop(&mut self) {
+        let token = self.seen.token;
+        let refresh_waits = {
+            let mut tokens = self.gate.tokens.lock_or_recover();
+            let Some(state) = tokens.get_mut(&token) else {
+                return;
+            };
+            state.reading = state.reading.saturating_sub(1);
+            let waits = state.reading == 0 && state.out > 0;
+            if *state == TickState::default() {
+                tokens.remove(&token);
+            }
+            waits
+        };
+        if refresh_waits {
+            self.gate.changed.notify_waiters();
+        }
+    }
+}
+
+impl TickRefresh<'_> {
+    /// Set the tick just read from Polymarket in the order library's cache,
+    /// ending the refresh.
+    fn settle(mut self, tick: TickSize) {
+        self.client.set_tick_size(self.token, tick);
+        self.settled = true;
+    }
+}
+
+impl Drop for TickRefresh<'_> {
+    fn drop(&mut self) {
+        // Before the token's reads may start again.
+        if !self.settled {
+            self.client.invalidate_internal_caches();
+        }
+        if let Some(state) = self.gate.tokens.lock_or_recover().get_mut(&self.token) {
+            state.out = state.out.saturating_sub(1);
+        }
+        self.gate.changed.notify_waiters();
+    }
 }
 
 impl Executor {
@@ -133,6 +305,7 @@ impl Executor {
         };
         let client = bounded("signing in to Polymarket", SIGN_IN_LIMIT, auth.authenticate()).await?;
         let http = reqwest::Client::builder().build()?;
+        let tick_reader = Client::new(host, ClobConfig::default())?;
 
         info!("Authenticated with Polymarket CLOB ({sig_type:?})");
         Ok(Self {
@@ -141,6 +314,8 @@ impl Executor {
             http,
             markets: order_asset::Learned::default(),
             assets: order_asset::Learned::default(),
+            tick_reader,
+            ticks: TickGate::default(),
         })
     }
 
@@ -158,32 +333,54 @@ impl Executor {
     }
 
     /// Tick size the order library validates prices against. The SDK caches it
-    /// per token for the life of the process, so it can be stale.
+    /// per token for the life of the process, so it can be stale. Never the
+    /// tick a refresh holds in doubt ([`TickGate`]): read once no refresh of
+    /// the token is out, and again if one started meanwhile.
     pub async fn sdk_tick(&self, token_id: &str) -> Result<Decimal> {
         let token = parse_token(token_id)?;
-        Ok(bounded("reading the tick size", READ_LIMIT, self.client.tick_size(token))
-            .await?
-            .minimum_tick_size
-            .as_decimal())
+        bounded("reading the tick size", READ_LIMIT, async {
+            loop {
+                let read = self.ticks.read(token).await;
+                let tick = self.client.tick_size(token).await?.minimum_tick_size;
+                if self.ticks.current(read.end()) {
+                    return Ok::<_, eyre::Report>(tick.as_decimal());
+                }
+            }
+        })
+        .await
     }
 
-    /// Read the current tick size from Polymarket, replacing the SDK's cached
-    /// value. The SDK only offers clearing its caches together: tick sizes and
-    /// neg-risk flags (and legacy fee rates) are refetched on each market's next
-    /// order. Market fee info is kept.
+    /// Read the current tick size from Polymarket and set it in the order
+    /// library's cache, for this token only. The library can only clear its
+    /// caches for every token at once, which made every other market's next
+    /// order read its tick and neg-risk flag again, so the tick is read past
+    /// the cache instead. Until it is set the token's cached tick is in
+    /// doubt: no read of it starts, and one in progress is void
+    /// ([`TickGate`]). A refresh that ends without a tick (failed, timed out
+    /// or dropped) clears every cache, as before, so the old tick is never
+    /// read again.
     pub async fn refresh_tick(&self, token_id: &str) -> Result<Decimal> {
         let token = parse_token(token_id)?;
-        self.client.invalidate_internal_caches();
-        Ok(bounded("reading the tick size", READ_LIMIT, self.client.tick_size(token))
-            .await?
-            .minimum_tick_size
-            .as_decimal())
+        let refresh = self.ticks.start_refresh(&self.client, token);
+        // Reads in progress began before the doubt. None lasts longer than
+        // an order's build, within PLACE_LIMIT.
+        let reads_done = async {
+            self.ticks.reads_done(token).await;
+            Ok::<_, eyre::Report>(())
+        };
+        bounded("waiting for the token's tick reads", PLACE_LIMIT, reads_done).await?;
+        // Only refreshes use the reader. Its cache is cleared first, so it
+        // asks Polymarket.
+        self.tick_reader.invalidate_internal_caches();
+        let tick =
+            bounded("reading the tick size", READ_LIMIT, self.tick_reader.tick_size(token)).await?.minimum_tick_size;
+        refresh.settle(tick);
+        Ok(tick.as_decimal())
     }
 
     /// Tell the order library about a tick size we learned elsewhere (the
     /// market WebSocket). Only Polymarket's known tick sizes are accepted.
     pub fn set_tick(&self, token_id: &str, tick: Decimal) -> Result<()> {
-        use polymarket_client_sdk_v2::clob::types::TickSize;
         let token = parse_token(token_id)?;
         let tick = TickSize::try_from(tick).map_err(|e| eyre::eyre!("unknown tick size {tick}: {e}"))?;
         self.client.set_tick_size(token, tick);
@@ -210,12 +407,23 @@ impl Executor {
         // One limit over building (may read market info), signing and
         // posting: shutdown waits that long for a placement still out.
         let response = bounded("placing the order", PLACE_LIMIT, async {
-            let order = match kind {
-                OrderAsset::Token => self.client.limit_order().token_id(token_id_u256),
-                OrderAsset::Position => self.client.limit_order().position_id(token_id_u256),
+            let signed = loop {
+                // The builder checks the price against the cached tick: never
+                // one a refresh holds in doubt ([`TickGate`]).
+                let read = self.ticks.read(token_id_u256).await;
+                let order = match kind {
+                    OrderAsset::Token => self.client.limit_order().token_id(token_id_u256),
+                    OrderAsset::Position => self.client.limit_order().position_id(token_id_u256),
+                };
+                let order = order.price(price).size(size).side(Side::Buy).build().await?;
+                let seen = read.end();
+                let signed = self.client.sign(&self.signer, order).await?;
+                if self.ticks.current(seen) {
+                    break signed;
+                }
+                let short = token_id.get(..8).unwrap_or(token_id);
+                info!("Token {short}…: its tick was refreshed while its order was built; building it again");
             };
-            let order = order.price(price).size(size).side(Side::Buy).build().await?;
-            let signed = self.client.sign(&self.signer, order).await?;
             Ok::<_, eyre::Report>(self.client.post_order(signed).await?)
         })
         .await?;
