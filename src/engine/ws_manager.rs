@@ -492,25 +492,31 @@ async fn wait_for_markets(
     cmd_rx: &mut mpsc::Receiver<WsCommand>,
     stop_rx: &mut watch::Receiver<bool>,
 ) -> Option<Vec<String>> {
+    // Once every ~30s, so the operator knows the bot is alive but idle.
+    const IDLE_LOG_EVERY: Duration = Duration::from_secs(30);
+    let mut last_idle_log: Option<tokio::time::Instant> = None;
     loop {
         if *stop_rx.borrow() {
             return None;
         }
+        // The state, not the command, says what to subscribe to: a Start
+        // saves its leg there before it sends its Subscribe.
         let token_ids = state.read().await.farmed_tokens();
         if !token_ids.is_empty() {
             return Some(token_ids);
         }
-        // Drain any pending Subscribe commands (they'll be replayed from
-        // state on the first real connect).
-        while cmd_rx.try_recv().is_ok() {}
-        // Log once every ~30s so the operator knows the bot is alive but idle
-        static IDLE_LOG_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let count = IDLE_LOG_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if count.is_multiple_of(10) {
+        let now = tokio::time::Instant::now();
+        if last_idle_log.is_none_or(|t| now.duration_since(t) >= IDLE_LOG_EVERY) {
             info!("WS manager: no markets configured, waiting... (add one from the dashboard)");
+            last_idle_log = Some(now);
         }
+        // A command wakes it at once and is dropped: the state is read
+        // again, and the first connect subscribes to what it holds. One sent
+        // since the read above is still queued, so it can't be lost. The
+        // timer is the fallback for a leg that reaches the state without one.
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+            Some(_) = cmd_rx.recv() => {}
             _ = stop_rx.changed() => { if *stop_rx.borrow() { return None; } }
         }
     }
