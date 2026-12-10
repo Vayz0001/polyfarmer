@@ -827,7 +827,9 @@ fn leg_row(
         "Live" => "Your order is resting on the book.",
         "Placing" => "Placing the order on Polymarket…",
         "Cancelling" => "Cancelling the order: waiting for Polymarket to confirm it's gone.",
-        "Expired" => "Expired: no order. Set a new expiry in Edit to quote again.",
+        "Expired" => {
+            "Expired: no order. Renew it from the Expires column, or set a new expiry in Edit, to quote again."
+        }
         _ => "No order right now: waiting until your depth and price conditions are met.",
     };
     // Prices in the leg's tick decimals, never cut short.

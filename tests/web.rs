@@ -5838,3 +5838,24 @@ async fn farms_offers_renew_on_an_expired_leg_labelled_with_the_default() {
         assert!(!running.contains("-renew") && running.contains(">6d 23h<"), "{label}: {running}");
     }
 }
+
+/// A renewed leg that was paused stays paused, and the bulk toast counts it
+/// apart; the bulk button doesn't promise paused legs farm again.
+#[tokio::test]
+async fn bulk_renew_counts_the_renewed_legs_that_stay_paused() {
+    let legs = [bulk_market(0, true), bulk_market(1, false)].concat();
+    let mut legs = with_expired(legs, &["m0-yes", "m1-yes"]);
+    legs[0].paused = true;
+    let (app, pw, engine, _, _, saves) = app_with_legs(legs);
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    let reply = post_bulk(&app, &cookie, bulk_body(&csrf, "renew", &["0xb000", "0xb001"]), true).await;
+    let told = "Renewed 2 expired legs (1 stays paused); 1 wasn't expired and was left as it is.";
+    assert_eq!(reply.toast(), notice(told));
+    assert_eq!(saves_of(&saves), 1, "one save");
+    assert!(leg_of(&*engine.read().await, "m0-yes").paused, "stays paused");
+
+    let (_, page, _) = get_authed(&app, &cookie, "/markets").await;
+    let bar = page.split(r#"id="markets-bulk-controls""#).nth(1).expect("bulk bar");
+    let button = bar.split("<button").find(|b| b.contains(r#"{"action":"renew"}"#)).expect("Renew expired");
+    assert!(button.contains("paused ones stay paused") && !button.contains("then farms again"), "{button}");
+}

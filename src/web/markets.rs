@@ -4475,8 +4475,9 @@ pub async fn resume_group(
 /// What a Renew did with one leg ([`renew_expired`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Renewal {
-    /// It had expired, and now expires at the new time.
-    Renewed,
+    /// It had expired, and now expires at the new time. `paused`: it stays
+    /// paused, and farms again only once resumed.
+    Renewed { paused: bool },
     /// It hadn't expired (say, renewed in another tab): left as it was.
     NotExpired,
     /// No such leg (removed meanwhile).
@@ -4528,7 +4529,7 @@ fn renew_expired(
         match apply_edit(s, id, &leg, &values) {
             Ok(old) => {
                 renewed.push(old);
-                outcomes.push((id.clone(), Renewal::Renewed));
+                outcomes.push((id.clone(), Renewal::Renewed { paused: leg.paused }));
             }
             Err(why) => outcomes.push((id.clone(), Renewal::Refused(why))),
         }
@@ -4566,7 +4567,7 @@ pub async fn renew_market(
     let outcome = renew_expired(&mut *state.engine.write().await, std::slice::from_ref(&id), until, Utc::now())
         .map(|mut outcomes| outcomes.pop().map(|(_, renewal)| renewal));
     match outcome {
-        Ok(Some(Renewal::Renewed)) => {
+        Ok(Some(Renewal::Renewed { .. })) => {
             state.quote_nudge.notify_one();
             reply(&state, &session, &form, None).await
         }
@@ -5018,11 +5019,14 @@ async fn bulk_renew(state: &WebState, picked: &[Picked]) -> Result<Ran, String> 
     let ids: Vec<String> = picked_ids(picked).map(str::to_string).collect();
     let outcomes = renew_expired(&mut *state.engine.write().await, &ids, until, Utc::now())?;
     let picked_legs = picked.iter().flat_map(|m| m.legs.iter().map(move |leg| (m, leg)));
-    let (mut renewed, mut not_expired, mut refused) = (0, 0, Vec::new());
+    let (mut renewed, mut stays_paused, mut not_expired, mut refused) = (0, 0, 0, Vec::new());
     let mut gone_legs = HashSet::new();
     for ((m, leg), (_, renewal)) in picked_legs.zip(outcomes) {
         match renewal {
-            Renewal::Renewed => renewed += 1,
+            Renewal::Renewed { paused } => {
+                renewed += 1;
+                stays_paused += usize::from(paused);
+            }
             Renewal::NotExpired => not_expired += 1,
             Renewal::Gone => {
                 gone_legs.insert(leg.id.as_str());
@@ -5039,6 +5043,12 @@ async fn bulk_renew(state: &WebState, picked: &[Picked]) -> Result<Ran, String> 
         "None of the selected legs had expired.".to_string()
     } else {
         let mut summary = format!("Renewed {}", count(renewed, "expired leg", "expired legs"));
+        if stays_paused > 0 {
+            summary.push_str(&format!(
+                " ({stays_paused} {})",
+                if stays_paused == 1 { "stays paused" } else { "stay paused" }
+            ));
+        }
         match not_expired {
             0 => {}
             1 => summary.push_str("; 1 wasn't expired and was left as it is"),
@@ -7074,7 +7084,7 @@ mod tests {
             let mut renewed = engine_with(vec![a.clone()]);
             assert_eq!(decide(&mut renewed), [QuoteAction::Hold], "expired: holds");
             let got = renew_expired(&mut renewed, &["a".into()], until, Utc::now());
-            assert_eq!(got, Ok(vec![("a".to_string(), Renewal::Renewed)]));
+            assert_eq!(got, Ok(vec![("a".to_string(), Renewal::Renewed { paused: false })]));
 
             let mut edited = engine_with(vec![a.clone()]);
             let values = EditValues {
@@ -7107,7 +7117,8 @@ mod tests {
             let got = renew_expired(&mut s, &ids, until, Utc::now());
             let saved = crate::storage::load_markets(&s.markets_file).unwrap();
             let _ = std::fs::remove_file(&s.markets_file);
-            let expected = [("b", Renewal::NotExpired), ("gone", Renewal::Gone), ("a", Renewal::Renewed)];
+            let expected =
+                [("b", Renewal::NotExpired), ("gone", Renewal::Gone), ("a", Renewal::Renewed { paused: false })];
             assert_eq!(got, Ok(expected.map(|(id, r)| (id.to_string(), r)).to_vec()));
             assert_eq!((s.configs[0].expires_at, s.configs[1].expires_at), (until, running.expires_at));
             assert_eq!(saved[0].expires_at, until, "saved");
