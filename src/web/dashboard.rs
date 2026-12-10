@@ -33,6 +33,7 @@ use crate::types::{MarketConfig, OrderStatus};
 
 use super::activity::{recent_views, AlertView};
 use super::auth::csrf_token;
+use super::defaults::FormDefaults;
 use super::rewards::{
     earned, fetch_payouts, fetch_today_entries, history_series, payouts_read, rewards_chart_svg, sum_last_days,
     today_entries_cached, today_key, total_earned, yesterday_amount, yesterday_payout_swr, NO_WALLET_PAYOUTS,
@@ -199,6 +200,9 @@ pub struct LegRow {
     pub min_depth: String,
     pub expires: String,
     pub expires_title: String,
+    /// An Expired leg's Renew button, in place of its "expired" text (set by
+    /// `with_renew` for the Farms table). `None` for any other leg.
+    pub renew: Option<Renew>,
     /// Auto-pause limit ("5¢") and a tooltip naming the prices that trip it.
     pub auto_pause: Option<(String, String)>,
     /// The market's reward-zone fallback switch. It is per market, so every
@@ -289,6 +293,66 @@ impl MarketRow {
         }
         title
     }
+}
+
+/// An expired leg's Renew button: a short label for the default expiry
+/// ("3d", "12h", "∞") and its hover text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Renew {
+    pub label: String,
+    pub title: String,
+}
+
+/// The Renew button for the default expiry in `d` (Settings > Defaults,
+/// "New markets expire"). `None` if that default names no span, which a
+/// loaded default always does ([`super::defaults::load`] checks it).
+pub(super) fn renew_button(d: &FormDefaults) -> Option<Renew> {
+    let (n, unit) = match d.expires.as_str() {
+        "never" => {
+            return Some(Renew { label: "∞".into(), title: "Renew: remove the expiry, then farms again".into() });
+        }
+        "custom" => (d.expires_custom?, if d.expires_custom_unit == "d" { 'd' } else { 'h' }),
+        preset => (preset.strip_suffix('d')?.parse().ok()?, 'd'),
+    };
+    let span = match (unit, n) {
+        ('d', 1) => "1 day".to_string(),
+        ('d', n) => format!("{n} days"),
+        (_, 1) => "1 hour".to_string(),
+        (_, n) => format!("{n} hours"),
+    };
+    Some(Renew {
+        label: format!("{n}{unit}"),
+        title: format!("Renew: expires {span} from now (your default in Settings), then farms again"),
+    })
+}
+
+/// The saved defaults ([`super::defaults::load`]), read off the async runtime.
+pub(super) async fn saved_defaults(state: &WebState) -> Result<FormDefaults, String> {
+    let dir = state.store.dir().to_path_buf();
+    tokio::task::spawn_blocking(move || super::defaults::load(&dir))
+        .await
+        .map_err(|e| format!("Couldn't read your defaults: {e}"))
+}
+
+/// Give every Expired leg of `rows` its Renew button, read from the saved
+/// defaults only when there is one. Unreadable defaults leave the "expired"
+/// text in place.
+async fn with_renew(state: &WebState, mut rows: Vec<MarketRow>) -> Vec<MarketRow> {
+    let expired = |leg: &LegRow| leg.status_class == "expired";
+    if !rows.iter().flat_map(|r| &r.legs).any(expired) {
+        return rows;
+    }
+    let renew = match saved_defaults(state).await {
+        Ok(d) => renew_button(&d),
+        Err(e) => {
+            tracing::warn!("{e}");
+            None
+        }
+    };
+    for leg in rows.iter_mut().flat_map(|r| &mut r.legs).filter(|leg| expired(leg)) {
+        leg.renew.clone_from(&renew);
+    }
+    rows
 }
 
 /// Scoring verdicts for every live order, from a 15s cache — never blocks.
@@ -801,6 +865,7 @@ fn leg_row(
         min_depth: if c.min_depth_between > dec!(0) { usd(c.min_depth_between) } else { "—".to_string() },
         expires,
         expires_title: c.expires_at.format("%b %-d, %Y %H:%M UTC").to_string(),
+        renew: None,
         auto_pause: c.max_volatility.map(|v| {
             let limit = checked_cents(v, c.tick_size).map_or_else(|| "—".to_string(), |l| format!("{l}¢"));
             (limit, auto_pause_title(v, c.benchmark_bid, c.tick_size))
@@ -1178,7 +1243,7 @@ struct MarketsTemplate {
 }
 
 pub async fn markets(State(state): State<WebState>, session: Session) -> Html<String> {
-    let rows = build_rows(&state).await;
+    let rows = with_renew(&state, build_rows(&state).await).await;
     render(&MarketsTemplate {
         shell: shell(&session, "markets").await,
         has_wallet: state.store.has_wallet(),
@@ -1216,7 +1281,7 @@ pub(super) async fn render_markets_table_partly(state: &WebState, session: &Sess
 }
 
 async fn markets_fragment(state: &WebState, session: &Session, flash: Option<String>) -> Response {
-    let rows = build_rows(state).await;
+    let rows = with_renew(state, build_rows(state).await).await;
     render(&MarketsTableTemplate { csrf_token: csrf_token(session).await, rows, flash }).into_response()
 }
 

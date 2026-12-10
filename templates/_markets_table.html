@@ -71,7 +71,7 @@
       <td class="muted">{{ leg.peg }}{% if let Some((v, title)) = leg.auto_pause %} <span class="tag" title="{{ title }}">±{{ v }}</span>{% endif %}{% if row.zone_on %} <span class="tag" title="Reward-zone fallback enabled">zone</span>{% endif %}</td>
       <td class="num"><div class="cell-stack"><span>{{ leg.size }}</span>{% if let Some(s) = leg.shares %}<small>{{ s }}</small>{% endif %}</div></td>
       <td class="num depth">{{ leg.min_depth }}</td>
-      <td class="nowrap"><span class="{% if leg.status_class == "expired" %}neg{% else %}muted{% endif %}" title="{{ leg.expires_title }}">{{ leg.expires }}</span></td>
+      <td class="nowrap">{% if let Some(renew) = leg.renew %}<button class="btn sm" id="leg-{{ leg.id }}-renew" title="{{ renew.title }}" aria-label="{{ renew.title }}" hx-post="/markets/{{ leg.id }}/renew" hx-vals='{"csrf":"{{ csrf_token }}"}' hx-target="#markets-panel"><svg class="i sm"><use href="#i-refresh"/></svg>{{ renew.label }}</button>{% else %}<span class="{% if leg.status_class == "expired" %}neg{% else %}muted{% endif %}" title="{{ leg.expires_title }}">{{ leg.expires }}</span>{% endif %}</td>
       <td class="actions-col">
         <div class="row-actions">
           {% if leg.paused %}

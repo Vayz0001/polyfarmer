@@ -4470,7 +4470,117 @@ pub async fn resume_group(
     pause_resume(state, session, ids, &form, false).await
 }
 
-// ── Bulk pause / resume / delete (Farms) ────────────────────────────────────
+// ── Renew an expired leg ────────────────────────────────────────────────────
+
+/// What a Renew did with one leg ([`renew_expired`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Renewal {
+    /// It had expired, and now expires at the new time.
+    Renewed,
+    /// It hadn't expired (say, renewed in another tab): left as it was.
+    NotExpired,
+    /// No such leg (removed meanwhile).
+    Gone,
+    /// Its saved values don't pass an Edit's checks: left as it was, with why.
+    Refused(String),
+}
+
+/// The expiry a Renew gives: the default from Settings > Defaults ("New
+/// markets expire") counted from now, read as the Edit drawer reads its
+/// Expires choice; "never" is its far-future "no expiry".
+async fn renew_until(state: &WebState) -> Result<chrono::DateTime<Utc>, String> {
+    let d = super::dashboard::saved_defaults(state).await?;
+    input::expiry_choice(&d.expires, &d.custom(), &d.expires_custom_unit)
+        .map_err(|e| format!("Your default expiry in Settings can't be used: {e}"))
+}
+
+/// Renew those of legs `ids` that have expired at `now`, under the engine's
+/// write lock: each expires at `until`, applied as an Edit of its expiry
+/// alone ([`apply_edit`], with its checks), then one save of markets.json for
+/// all, undone if it fails. Nothing else changes, paused included. The
+/// engine farms a renewed leg again on its next pass, as after an Edit that
+/// moves the expiry forward. Each id with what came of it, in order.
+fn renew_expired(
+    s: &mut AppState,
+    ids: &[String],
+    until: chrono::DateTime<Utc>,
+    now: chrono::DateTime<Utc>,
+) -> Result<Vec<(String, Renewal)>, String> {
+    let mut outcomes = Vec::with_capacity(ids.len());
+    let mut renewed = Vec::new();
+    for id in ids {
+        let Some(leg) = s.configs.iter().find(|c| c.id == *id).cloned() else {
+            outcomes.push((id.clone(), Renewal::Gone));
+            continue;
+        };
+        if leg.expires_at > now {
+            outcomes.push((id.clone(), Renewal::NotExpired));
+            continue;
+        }
+        let values = EditValues {
+            order_size: leg.order_size,
+            distance: leg.distance,
+            min_depth: leg.min_depth_between,
+            max_volatility: leg.max_volatility,
+            expires_at: Some(until),
+            new_benchmark: None,
+        };
+        match apply_edit(s, id, &leg, &values) {
+            Ok(old) => {
+                renewed.push(old);
+                outcomes.push((id.clone(), Renewal::Renewed));
+            }
+            Err(why) => outcomes.push((id.clone(), Renewal::Refused(why))),
+        }
+    }
+    if renewed.is_empty() {
+        return Ok(outcomes);
+    }
+    if let Err(e) = save_configs(s) {
+        for old in renewed.into_iter().rev() {
+            if let Some(c) = s.configs.iter_mut().find(|c| c.id == old.id) {
+                *c = old;
+            }
+        }
+        return Err(format!("Failed to save markets.json: {e}"));
+    }
+    Ok(outcomes)
+}
+
+/// POST /markets/{id}/renew — an expired leg's Renew on Farms: it expires
+/// the default from now ([`renew_until`]) and farms again. A leg that hasn't
+/// expired is left as it is, and the toast says so.
+pub async fn renew_market(
+    State(state): State<WebState>,
+    session: Session,
+    Path(id): Path<String>,
+    Form(form): Form<MarketActionForm>,
+) -> Response {
+    if !verify_csrf(&session, &form.csrf).await {
+        return reply(&state, &session, &form, Some("Invalid session — reload the page.".into())).await;
+    }
+    let until = match renew_until(&state).await {
+        Ok(until) => until,
+        Err(e) => return reply(&state, &session, &form, Some(e)).await,
+    };
+    let outcome = renew_expired(&mut *state.engine.write().await, std::slice::from_ref(&id), until, Utc::now())
+        .map(|mut outcomes| outcomes.pop().map(|(_, renewal)| renewal));
+    match outcome {
+        Ok(Some(Renewal::Renewed)) => {
+            state.quote_nudge.notify_one();
+            reply(&state, &session, &form, None).await
+        }
+        Ok(Some(Renewal::NotExpired)) => {
+            with_notice_toast(reply(&state, &session, &form, None).await, "Not expired; nothing changed.")
+        }
+        Ok(Some(Renewal::Refused(e))) | Err(e) => reply(&state, &session, &form, Some(e)).await,
+        Ok(Some(Renewal::Gone) | None) => {
+            reply(&state, &session, &form, Some("This market leg no longer exists.".into())).await
+        }
+    }
+}
+
+// ── Bulk pause / resume / delete / renew (Farms) ────────────────────────────
 
 /// The most legs one bulk action takes. A bigger selection is refused before
 /// anything changes.
@@ -4492,6 +4602,8 @@ enum BulkAction {
     Pause,
     Resume,
     Delete,
+    /// Renew the legs that have expired ([`bulk_renew`]).
+    Renew,
 }
 
 impl BulkAction {
@@ -4500,6 +4612,7 @@ impl BulkAction {
             "pause" => Some(Self::Pause),
             "resume" => Some(Self::Resume),
             "delete" => Some(Self::Delete),
+            "renew" => Some(Self::Renew),
             _ => None,
         }
     }
@@ -4556,10 +4669,11 @@ struct Ran {
 }
 
 /// POST /markets/bulk — Farms' bulk bar: pause, resume or delete every leg
-/// of the markets picked (`cid`, repeated, in any case), at most
-/// [`BULK_MAX_LEGS`] legs. Answers with the Markets table and the summary
-/// as a toast: `pf-notice` when all went as asked, `pf-warn` with the
-/// table's banner when it was done in part, else `pf-error` with the banner.
+/// of the markets picked (`cid`, repeated, in any case), or renew those of
+/// their legs that have expired ([`bulk_renew`]), at most [`BULK_MAX_LEGS`]
+/// legs. Answers with the Markets table and the summary as a toast:
+/// `pf-notice` when all went as asked, `pf-warn` with the table's banner
+/// when it was done in part, else `pf-error` with the banner.
 pub async fn bulk_markets(
     State(state): State<WebState>,
     session: Session,
@@ -4673,6 +4787,7 @@ async fn bulk_action<E: EngineApi>(
         BulkAction::Pause => bulk_pause(state, engine, &picked).await,
         BulkAction::Resume => bulk_resume(state, engine, &picked).await,
         BulkAction::Delete => bulk_delete(state, engine, &picked).await,
+        BulkAction::Renew => bulk_renew(state, &picked).await,
     };
     let Ran { mut told, unsubscribe, gone: gone_meanwhile } = match ran {
         Ok(ran) => ran,
@@ -4893,6 +5008,54 @@ async fn bulk_delete<E: EngineApi>(state: &WebState, engine: &E, picked: &[Picke
     }
     let told = if kept.is_empty() && warnings.is_empty() { Told::Done(summary) } else { Told::Partly(summary) };
     Ok(Ran { told, unsubscribe, gone: 0 })
+}
+
+/// Renew the legs picked that have expired, in one step ([`renew_expired`]):
+/// one lock and one save. The others are left as they are and counted; a
+/// leg whose saved values an Edit would refuse is named with why.
+async fn bulk_renew(state: &WebState, picked: &[Picked]) -> Result<Ran, String> {
+    let until = renew_until(state).await?;
+    let ids: Vec<String> = picked_ids(picked).map(str::to_string).collect();
+    let outcomes = renew_expired(&mut *state.engine.write().await, &ids, until, Utc::now())?;
+    let picked_legs = picked.iter().flat_map(|m| m.legs.iter().map(move |leg| (m, leg)));
+    let (mut renewed, mut not_expired, mut refused) = (0, 0, Vec::new());
+    let mut gone_legs = HashSet::new();
+    for ((m, leg), (_, renewal)) in picked_legs.zip(outcomes) {
+        match renewal {
+            Renewal::Renewed => renewed += 1,
+            Renewal::NotExpired => not_expired += 1,
+            Renewal::Gone => {
+                gone_legs.insert(leg.id.as_str());
+            }
+            Renewal::Refused(why) => refused.push(format!("{} ({}): {why}", m.label, leg.side)),
+        }
+    }
+    if renewed > 0 {
+        state.quote_nudge.notify_one();
+    }
+    // Removed meanwhile, every leg of it.
+    let gone = picked.iter().filter(|m| m.legs.iter().all(|leg| gone_legs.contains(leg.id.as_str()))).count();
+    let mut summary = if renewed == 0 && refused.is_empty() {
+        "None of the selected legs had expired.".to_string()
+    } else {
+        let mut summary = format!("Renewed {}", count(renewed, "expired leg", "expired legs"));
+        match not_expired {
+            0 => {}
+            1 => summary.push_str("; 1 wasn't expired and was left as it is"),
+            n => summary.push_str(&format!("; {n} weren't expired and were left as they are")),
+        }
+        summary.push('.');
+        summary
+    };
+    if !refused.is_empty() {
+        summary.push_str(&format!(" Skipped {}, not renewed: {}.", refused.len(), named(&refused)));
+    }
+    let told = match (refused.is_empty(), renewed) {
+        (true, _) => Told::Done(summary),
+        (false, 0) => Told::Refused(summary),
+        (false, _) => Told::Partly(summary),
+    };
+    Ok(Ran { told, unsubscribe: Vec::new(), gone })
 }
 
 /// `n` and its noun: "1 leg", "2 legs".
@@ -6861,6 +7024,114 @@ mod tests {
             let _ = std::fs::remove_file(&s.markets_file);
             assert_eq!(got, Ok(None));
             assert_eq!((s.configs[0].max_volatility, s.configs[0].benchmark_bid), (Some(dec!(0.05)), Some(dec!(0.32))));
+        }
+    }
+
+    mod renew {
+        use std::sync::Arc;
+
+        use chrono::{Duration, Utc};
+        use rust_decimal_macros::dec;
+
+        use super::super::{commit_edit, renew_expired, EditValues, Renewal};
+        use crate::engine::orderbook::TokenBook;
+        use crate::engine::quoter::QuoteAction;
+        use crate::engine::test_support::{leg, TOKEN};
+        use crate::engine::ws_manager::AppState;
+        use crate::types::MarketConfig;
+
+        /// The engine with `legs`, saving to a fresh file, on a 30¢ best bid
+        /// with $500 ahead: leg a (2¢ below, $400 needed) quotes at 28¢.
+        fn engine_with(legs: Vec<MarketConfig>) -> AppState {
+            let file = std::env::temp_dir().join(format!("pf-renew-{}.json", uuid::Uuid::new_v4()));
+            let mut s = AppState::new(file);
+            s.configs = legs;
+            let mut book = TokenBook { best_bid: Some(dec!(0.30)), best_ask: Some(dec!(0.31)), ..Default::default() };
+            book.bids.insert(dec!(0.30), dec!(500) / dec!(0.30));
+            s.books.insert(TOKEN.into(), book);
+            s
+        }
+
+        fn expired(id: &str) -> MarketConfig {
+            let mut c = leg(id, dec!(0.01));
+            (c.distance, c.min_depth_between) = (dec!(0.02), dec!(400));
+            c.expires_at = Utc::now() - Duration::hours(1);
+            c
+        }
+
+        fn decide(s: &mut AppState) -> Vec<QuoteAction> {
+            let decided = crate::engine::pairing::decide(s, |_| true, tokio::time::Instant::now());
+            decided.into_iter().map(|d| d.action).collect()
+        }
+
+        /// Through the real decision step: an expired leg holds; renewed, it
+        /// is the leg an Edit moving its expiry to the same time leaves, and
+        /// the engine places it exactly as after that Edit.
+        #[tokio::test]
+        async fn the_engine_places_after_a_renew_as_after_an_edit_that_extends_the_leg() {
+            let a = expired("a");
+            let until = Utc::now() + Duration::days(3);
+            let mut renewed = engine_with(vec![a.clone()]);
+            assert_eq!(decide(&mut renewed), [QuoteAction::Hold], "expired: holds");
+            let got = renew_expired(&mut renewed, &["a".into()], until, Utc::now());
+            assert_eq!(got, Ok(vec![("a".to_string(), Renewal::Renewed)]));
+
+            let mut edited = engine_with(vec![a.clone()]);
+            let values = EditValues {
+                order_size: a.order_size,
+                distance: a.distance,
+                min_depth: a.min_depth_between,
+                max_volatility: a.max_volatility,
+                expires_at: Some(until),
+                new_benchmark: None,
+            };
+            assert_eq!(commit_edit(&mut edited, "a", &a, &values), Ok(None));
+            for s in [&renewed, &edited] {
+                let _ = std::fs::remove_file(&s.markets_file);
+            }
+            let as_json = |s: &AppState| serde_json::to_value(&s.configs).unwrap();
+            assert_eq!(as_json(&renewed), as_json(&edited), "the same leg as after the Edit");
+            let (after_renew, after_edit) = (decide(&mut renewed), decide(&mut edited));
+            assert_eq!(after_renew, [QuoteAction::Place { price: dec!(0.28) }]);
+            assert_eq!(after_renew, after_edit);
+        }
+
+        /// Only the legs expired now are renewed, in one save; one not expired
+        /// or gone is left alone and said so, in the order asked.
+        #[test]
+        fn only_expired_legs_are_renewed_and_each_is_accounted_for() {
+            let running = leg("b", dec!(0.01));
+            let mut s = engine_with(vec![expired("a"), running.clone()]);
+            let until = Utc::now() + Duration::days(3);
+            let ids = ["b".to_string(), "gone".to_string(), "a".to_string()];
+            let got = renew_expired(&mut s, &ids, until, Utc::now());
+            let saved = crate::storage::load_markets(&s.markets_file).unwrap();
+            let _ = std::fs::remove_file(&s.markets_file);
+            let expected = [("b", Renewal::NotExpired), ("gone", Renewal::Gone), ("a", Renewal::Renewed)];
+            assert_eq!(got, Ok(expected.map(|(id, r)| (id.to_string(), r)).to_vec()));
+            assert_eq!((s.configs[0].expires_at, s.configs[1].expires_at), (until, running.expires_at));
+            assert_eq!(saved[0].expires_at, until, "saved");
+        }
+
+        /// Nothing expired: nothing is saved.
+        #[test]
+        fn nothing_expired_saves_nothing() {
+            let mut s = engine_with(vec![leg("a", dec!(0.01))]);
+            let got = renew_expired(&mut s, &["a".into()], Utc::now() + Duration::days(3), Utc::now());
+            assert_eq!(got, Ok(vec![("a".to_string(), Renewal::NotExpired)]));
+            assert!(!s.markets_file.exists());
+        }
+
+        /// A failed save undoes every renewal: the legs stay expired.
+        #[test]
+        fn a_failed_save_undoes_every_renewal() {
+            let (a, b) = (expired("a"), expired("b"));
+            let mut s = engine_with(vec![a.clone(), b.clone()]);
+            s.markets_writer = Arc::new(|_, _| Err(eyre::eyre!("disk full")));
+            let got = renew_expired(&mut s, &["a".into(), "b".into()], Utc::now() + Duration::days(3), Utc::now());
+            assert_eq!(got, Err("Failed to save markets.json: disk full".to_string()));
+            let as_json = |c: &[MarketConfig]| serde_json::to_value(c).unwrap();
+            assert_eq!(as_json(&s.configs), as_json(&[a, b]));
         }
     }
 
