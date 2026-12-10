@@ -2575,4 +2575,78 @@ mod tests {
         settle().await;
         assert_eq!(stored(&state.caches.scoring), HashMap::new());
     }
+
+    /// Short, so `ago` never reaches back past boot (Windows counts an
+    /// `Instant` from boot, and a fresh CI runner may not be up for long).
+    const REWARDS_TTL: Duration = Duration::from_secs(10);
+
+    /// An Overview whose cache holds a total for today of `old`, read long
+    /// enough ago (past 4 TTLs) that it is too old to show, as after hours away.
+    fn kpis_state_with_old_rewards(old: Decimal) -> (crate::engine::test_support::Env, WebState) {
+        let e = crate::engine::test_support::env(Vec::new());
+        let store = crate::creds::CredentialStore::open(e.dir.join("data")).unwrap();
+        let mut state = WebState::new(Arc::new(store), Arc::clone(&e.state));
+        state.caches = Arc::new(super::super::state::Caches {
+            reward_markets: Arc::new(TtlCache::new(REWARDS_TTL)),
+            ..Default::default()
+        });
+        let read_at = Instant::now().checked_sub(REWARDS_TTL * 5).unwrap();
+        state.caches.reward_markets.put_at(&today_key(), Arc::new(vec![earning(old)]), read_at);
+        (e, state)
+    }
+
+    fn earning(amount: Decimal) -> UserRewardsEarningResponse {
+        let zero = format!("0x{}", "0".repeat(40));
+        serde_json::from_value(serde_json::json!({
+            "condition_id": format!("0x{}", "1".repeat(64)),
+            "question": "Q", "market_slug": "m", "event_slug": "e", "image": "",
+            "rewards_max_spread": "3", "rewards_min_size": "50", "market_competitiveness": "1",
+            "maker_address": zero, "earning_percentage": "1.5",
+            "earnings": [{ "asset_address": zero, "earnings": amount, "asset_rate": "1" }],
+        }))
+        .unwrap()
+    }
+
+    /// What the Rewards today tile shows (line endings differ by checkout, so
+    /// whitespace is collapsed).
+    fn rewards_today_tile(html: &str) -> String {
+        let html = html.split_whitespace().collect::<Vec<_>>().join(" ");
+        let tile = html.split("Rewards today</div>").nth(1).unwrap();
+        tile.split("</div>").next().unwrap().trim().to_string()
+    }
+
+    #[tokio::test]
+    async fn rewards_today_too_old_to_show_waits_for_the_new_total() {
+        let (_e, state) = kpis_state_with_old_rewards(dec!(1.25));
+        let fresh = Arc::new(vec![earning(dec!(3.5))]);
+        let Html(html) = kpis(&state, Some(move || async move { Ok(fresh) })).await;
+        assert_eq!(rewards_today_tile(&html), "<div class=\"v pos\">$3.50");
+    }
+
+    /// A failed read is not a total: neither $0 nor the total too old to show.
+    #[tokio::test]
+    async fn rewards_today_too_old_to_show_with_a_failed_read_shows_a_dash() {
+        let (_e, state) = kpis_state_with_old_rewards(dec!(1.25));
+        let failing = || async { Err(eyre::eyre!("Polymarket is down")) };
+        let Html(html) = kpis(&state, Some(failing)).await;
+        assert_eq!(rewards_today_tile(&html), "<div class=\"v pos\">—");
+    }
+
+    /// The other tiles wait for a slow read no longer than they already wait
+    /// for their own; the read carries on and a later render shows its total.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_rewards_read_holds_the_tiles_for_a_bounded_time_and_lands_later() {
+        let (_e, state) = kpis_state_with_old_rewards(dec!(1.25));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let slow = move || async move { rx.await.map_err(|_| eyre::eyre!("dropped")) };
+        let started = tokio::time::Instant::now();
+        let Html(html) = kpis(&state, Some(slow)).await;
+        assert!(started.elapsed() <= ACCOUNT_TIMEOUT, "waited {:?}", started.elapsed());
+        assert_eq!(rewards_today_tile(&html), "<div class=\"v pos\">—");
+        tx.send(Arc::new(vec![earning(dec!(3.5))])).unwrap();
+        settle().await;
+        let not_asked = || async { Err(eyre::eyre!("the total is fresh: not asked")) };
+        let Html(html) = kpis(&state, Some(not_asked)).await;
+        assert_eq!(rewards_today_tile(&html), "<div class=\"v pos\">$3.50");
+    }
 }

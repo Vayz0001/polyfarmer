@@ -1065,4 +1065,36 @@ mod tests {
         );
         assert!(!html.contains("no order"), "{html}");
     }
+
+    /// Payouts of `amount` landing today and tomorrow, so "yesterday" has one
+    /// whichever side of midnight UTC the test runs.
+    fn payouts_of(amount: Decimal) -> Vec<portfolio::Activity> {
+        let today = Utc::now().date_naive();
+        [today, today.succ_opt().unwrap()]
+            .into_iter()
+            .map(|day| {
+                serde_json::from_value(serde_json::json!({
+                    "timestamp": day.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp(),
+                    "type": "REWARD",
+                    "usdc_size": amount,
+                }))
+                .unwrap()
+            })
+            .collect()
+    }
+
+    /// Payouts read long ago (past 4 TTLs, as after hours away) may predate
+    /// yesterday's: the tile waits for a new read instead of showing them.
+    #[tokio::test]
+    async fn yesterdays_payout_too_old_to_show_waits_for_a_new_read() {
+        let ttl = Duration::from_secs(10);
+        let cache = Arc::new(TtlCache::new(ttl));
+        let wallet = "0xabc";
+        cache.put_at(wallet, payouts_of(dec!(1.25)), std::time::Instant::now().checked_sub(ttl * 5).unwrap());
+        let fresh = payouts_of(dec!(3.5));
+        assert_eq!(yesterday_payout(&cache, wallet, move || async move { Ok(fresh) }).await, Some(dec!(3.5)));
+        cache.put_at(wallet, payouts_of(dec!(1.25)), std::time::Instant::now().checked_sub(ttl * 5).unwrap());
+        let failing = || async { Err(eyre::eyre!("Polymarket is down")) };
+        assert_eq!(yesterday_payout(&cache, wallet, failing).await, None, "a failed read is not $0");
+    }
 }
