@@ -501,7 +501,8 @@ pub(super) async fn daily_summary_tick(
     };
     // Until the day is paid there is nothing to send, so nothing to look up.
     amount_earned_on(&payouts, day)?;
-    let (balance, held) = tokio::join!(balance_swr(state), super::capital::read(state.store.dir()));
+    let wallet = state.wallet_address();
+    let (balance, held) = tokio::join!(balance_swr(state), super::capital::read(state.store.dir(), wallet.as_deref()));
     let rank = state.wallet_address().and_then(|user| cached_rank(state, &user));
     let text = super::share_card::daily_summary_held(&payouts, day, balance, &held, rank.as_ref())?;
     let (title, fields) = super::share_card::daily_summary_fields_held(&payouts, day, balance, &held, rank.as_ref())?;
@@ -638,7 +639,9 @@ mod tests {
     async fn the_daily_summary_apr_is_on_the_capital_held() {
         let (_env, state, _rx) = state(&on(), WALLET);
         paid(&state, WALLET, &[(1, "9"), (2, "14.79")]);
-        let held = r#"{"days":[{"day":"2026-12-01","avg":"1000","samples":24},{"day":"2026-12-02","avg":"2000","samples":24}]}"#;
+        let held = format!(
+            r#"{{"wallet":"{WALLET}","days":[{{"day":"2026-12-01","sum":"24000","samples":24}},{{"day":"2026-12-02","sum":"48000","samples":24}}]}}"#
+        );
         crate::fsutil::write_private_atomic(&state.store.dir().join(super::super::capital::FILE), held.as_bytes())
             .unwrap();
         let text = daily_summary_tick(&state, at(3), &mut None).await.unwrap();
