@@ -5,6 +5,9 @@
   <div><h1>Settings</h1><div class="sub">Wallet, defaults for new markets, notifications, access and display preferences.</div></div>
 </div>
 <div class="settings">
+{#- Two columns on wide screens (app.css). The columns wrap whole panels: #defaults-panel and #notify-panel are swapped outerHTML and must land back in place. #}
+<div class="grid settings-grid">
+<div class="grid settings-col">
   <section class="panel">
     <div class="panel-head">
       <h2>Wallet</h2>
@@ -46,11 +49,13 @@
   {% include "_defaults_panel.html" %}
 
   {% include "_notify_panel.html" %}
+</div>
 
+<div class="grid settings-col">
   <section class="panel">
     <div class="panel-head"><h2>Dashboard password</h2></div>
     <div class="panel-body">
-      <form class="stack" method="post" action="/setup/password" style="max-width:380px">
+      <form class="stack password-form" method="post" action="/setup/password">
         <input type="hidden" name="csrf" value="{{ csrf_token }}" />
         {% if let Some(n) = pw_notice %}<div class="alert ok">{{ n }}</div>{% endif %}
         {% if let Some(e) = pw_error %}<div class="alert err">{{ e }}</div>{% endif %}
@@ -96,5 +101,7 @@
       <div><button type="button" class="btn sm" data-action="strip-reset">Reset to default</button></div>
     </div>
   </section>
+</div>
+</div>
 </div>
 {% endblock %}

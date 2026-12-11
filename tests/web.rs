@@ -5626,6 +5626,31 @@ async fn settings_has_a_top_bar_panel_with_a_box_per_item() {
     assert!(display < page.find("<h2>Top bar</h2>").unwrap(), "Top bar comes right after Display");
 }
 
+/// Settings packs its panels in two columns, in page order: Wallet, Defaults
+/// and Notifications on the left; Dashboard password, Display and Top bar on
+/// the right. The htmx-swapped panels sit whole inside the left column, so a
+/// save lands back in it.
+#[tokio::test]
+async fn settings_groups_panels_in_two_columns() {
+    let (app, pw) = test_app();
+    let (cookie, _) = authed_on_settings(&app, &pw).await;
+    let (_, page, _) = get_authed(&app, &cookie, "/setup").await;
+    let settings = page.split(r#"<div class="settings">"#).nth(1).expect("Settings");
+    let grid = settings.split(r#"<div class="grid settings-grid">"#).nth(1).expect("column grid");
+    let cols: Vec<&str> = grid.split(r#"<div class="grid settings-col">"#).skip(1).collect();
+    assert_eq!(cols.len(), 2, "{grid}");
+    let (left, right) = (cols[0], cols[1]);
+    let at = |col: &str, needle: &str| col.find(needle).unwrap_or_else(|| panic!("{needle}: {col}"));
+    assert!(at(left, "<h2>Wallet</h2>") < at(left, r#"<section class="panel" id="defaults-panel">"#));
+    assert!(at(left, r#"id="defaults-panel""#) < at(left, r#"<section class="panel" id="notify-panel">"#));
+    assert!(at(right, "<h2>Dashboard password</h2>") < at(right, "<h2>Display</h2>"));
+    assert!(at(right, "<h2>Display</h2>") < at(right, r#"<section class="panel" id="top-bar">"#));
+    for (col, other) in [(left, "Dashboard password"), (right, "Wallet")] {
+        assert!(!col.contains(&format!("<h2>{other}</h2>")), "{other} is in the other column: {col}");
+    }
+    assert!(!right.contains(r#"id="defaults-panel""#) && !right.contains(r#"id="notify-panel""#), "{right}");
+}
+
 /// app.js builds `items=` only from the keys every page lists, in the strip's
 /// order; the Top bar boxes are held back until it has ticked this browser's
 /// choice, and the stylesheet hides them meanwhile.
