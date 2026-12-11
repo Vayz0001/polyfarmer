@@ -42,6 +42,12 @@ anything may change between releases.
 
 ### Fixed
 
+- **After a wallet switch, the old wallet's balance is never shown or recorded as the new one's.** The balance was
+  cached under one fixed name, so for up to a minute after switching wallets in Settings, the top bar and Overview could
+  show the old wallet's balance, and the hourly capital sample behind the share card's APR could record it under the
+  new wallet. The balance is now kept per wallet. A read that was already running for the old wallet stays with that
+  wallet, and the daily Discord summary and the share card take their balance and rank from the same wallet.
+
 - **The Rewards page says Expired for a paused market past its expiry, like Farms.** It said "Paused". When every
   leg is past its expiry and no order is up, the row now shows Expired, with a small "paused" tag when every leg is also
   paused, so you can see that Renew is the next step. A market with an order still up says Pausing, as before.
