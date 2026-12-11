@@ -48,7 +48,7 @@ manage everything from a local web dashboard.
 | **Distance** | How far below the best bid your order rests. It is re-pegged as the bid moves. |
 | **Depth ahead** (USD) | The minimum of other bids above yours, up to and including the best bid, so others get filled first. With less, the order is pulled or not placed. |
 | **Auto-pause** | Pauses the leg and cancels its order if the best bid moves this many cents either way. Resuming restarts it from the price then. |
-| **Expires** | After this time the order is cancelled and the leg stops. Renew it in one click from the Expires column on Farms (your default expiry, counted from now), or set a new expiry in Edit. A paused leg stays paused when renewed. |
+| **Expires** | After this time the order is cancelled and the leg stops. Set a new expiry in Edit to extend it. Versions after v0.2.0 also renew it in one click from the Expires column on Farms (your default expiry, counted from now); a paused leg stays paused when renewed. |
 | **Reward-zone fallback** | Off by default; one switch per market, shared by both sides (Start or Edit). When there is not enough depth ahead at your distance, a new order goes to the closest lower price that has enough depth ahead, is inside the market's reward zone (estimated from the order book) and buys at least the reward minimum size; if no price qualifies, the leg waits. Such an order stays while it is protected and still in the zone, and moves back to your price once that is safe. Turning the switch off stops new fallback placements; an order already resting keeps following the normal rules. It uses the market's reward terms from Polymarket, refreshed in the background; once they could not be refreshed for 15 minutes, the fallback is skipped. |
 | **Shutdown, disconnect, heartbeat failure** | All resting orders are cancelled. |
 
@@ -60,7 +60,7 @@ manage everything from a local web dashboard.
     <td width="50%"><img src="docs/screenshots/overview.png" alt="Overview page with balance, resting orders, your book and 30-day rewards"><br><sub><b>Overview</b>: balance, money in orders, your book, recent fills, activity and rewards for the last 30 days.</sub></td>
   </tr>
   <tr>
-    <td width="50%"><img src="docs/screenshots/markets.png" alt="Markets page listing every leg with status, distance, score, size and expiry"><br><sub><b>Markets</b>: every leg with its status, distance from the midpoint, reward score, size and expiry. Pause, resume, edit in place or remove.</sub></td>
+    <td width="50%"><img src="docs/screenshots/markets.png" alt="Markets page listing every leg with status, distance, score, size and expiry"><br><sub><b>Farms</b>: every leg with its status, distance from the midpoint, reward score, size and expiry. Pause, resume, edit in place or remove.</sub></td>
     <td width="50%"><img src="docs/screenshots/rewards.png" alt="Rewards page with today's earnings by market, daily payouts and rewards rank"><br><sub><b>Rewards</b>: today's earnings for each market you farm, yesterday's payout, a 30-day payout chart, the all-time total and your rewards rank.</sub></td>
   </tr>
 </table>
@@ -69,22 +69,27 @@ The screenshots come from the built-in demo mode, which uses real reward markets
 
 ## Where to run it
 
-Polyfarmer only keeps your orders in the reward zone while it is running, and it cancels everything when it
-stops. A small always-on Linux server (a VPS or cloud VM) suits it better than a laptop: it doesn't sleep,
-switch networks or restart for updates, and it can sit close to Polymarket's servers, so orders follow the book
-and get pulled sooner.
+Polyfarmer only keeps your orders in the reward zone while it is running. A small always-on Linux server (a
+VPS or cloud VM) suits it better than a laptop: it doesn't sleep or switch networks, and it can sit close to
+Polymarket's servers, so orders follow the book and get pulled sooner. Run it as a service there (see
+[Running as a service](#running-as-a-service)) so it starts again after a reboot. When it stops, it tries to
+cancel its orders; after a crash or a lost connection, check your open orders on Polymarket.
 
-- **Region.** Polymarket's servers are in AWS `eu-west-2` (London), but the UK is
+- **Your own rules come first.** Only use Polymarket where you are allowed to. Where the server runs doesn't
+  change which rules apply to you.
+- **Region.** Polymarket's main servers are in `eu-west-2` (AWS London), but the UK is
   [restricted](https://docs.polymarket.com/developers/CLOB/geoblock) and can't place new orders. Polymarket
-  names AWS `eu-west-1` (Ireland) as the closest region that isn't restricted. A server in Dublin, at AWS or at
-  another provider, is the usual choice.
-- **Check the server before you start.** Polymarket rejects orders from restricted countries, and the check is
-  based on the server's address. On the server, run `curl -s https://polymarket.com/api/geoblock` and make sure it
-  says `"blocked":false`.
-- **Your own rules still apply.** Running it on a server abroad doesn't change which rules apply to you. Only use
-  Polymarket where you are allowed to.
-- **Size.** Running it needs very little: one or two CPU cores and 2 GB of memory are plenty. Building it from
-  source needs more memory than running it, so on a small server add a few GB of swap before the first build.
+  names `eu-west-1` (AWS Ireland) as the closest region where placing orders through the API is not
+  restricted.
+- **Check the server before you start.** Polyfarmer sends orders from the server, so run
+  `curl -s https://polymarket.com/api/geoblock` there. It shows the country Polymarket sees. Make sure that
+  country may place orders through the API on
+  [Polymarket's list](https://docs.polymarket.com/developers/CLOB/geoblock). The `blocked` field also covers the
+  website, which some countries (Ireland among them) may only use to close positions.
+- **Size.** As a starting point, one or two CPU cores and 2 GB of memory are enough to run it. Building from
+  source needs more memory than running it: on a small server, build with fewer jobs
+  (`cargo build --release -j 1`) rather than adding swap. Swap that stays on while the bot runs can write
+  memory, including your unlocked wallet key, to disk.
 - **Use it from your laptop or phone** through Tailscale or an SSH tunnel, as described in
   [Reaching the dashboard remotely](#reaching-the-dashboard-remotely). Never open the dashboard to the internet.
 
@@ -226,7 +231,7 @@ with `cargo build --release` and restart the service instead of `cargo run`.
    saved in `data/setup.code`.
 2. Go to **Settings → Wallet** and paste your private key. It is encrypted on disk, and your Polymarket
    wallet address is detected from the chain.
-3. Go to **Markets → Find markets**, pick a market that pays rewards, and start with a **small size**.
+3. Go to **Find Markets**, pick a market that pays rewards, and start with a **small size**.
 
 Your state lives in the `data` folder: the encrypted wallet, your password hash and your market settings.
 Back it up like a wallet. It is excluded from Git.
@@ -334,9 +339,9 @@ Details, the limits of what is covered, and how to report a vulnerability privat
 <details>
 <summary><b>The balance shows "—".</b></summary>
 
-The balance is read from your Polymarket wallet once a wallet is configured and the engine is running. In
-demo mode there is no wallet, so it stays empty. If it stays empty with a wallet, set your own
-`POLYGON_RPC_URL`: the public endpoints are sometimes rate-limited.
+The balance is read from the wallet set in Settings, and shows "—" until the first read succeeds. After you
+switch wallets it shows "—" until the new wallet's balance is read: it never shows the old wallet's balance in
+its place. If it stays empty, set your own `POLYGON_RPC_URL`: the public endpoints are sometimes rate-limited.
 </details>
 
 <details>
