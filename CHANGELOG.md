@@ -7,6 +7,13 @@ anything may change between releases.
 
 ## [Unreleased]
 
+### Added
+
+- **Renew an expired farm in one click.** On Farms, an expired leg's Expires cell is now a small button with your
+  default expiry ("3d", "7d", "∞" for no expiry, ...). One click sets it to expire that long from now and it farms
+  again, without opening Edit. The bulk bar has "Renew expired": it renews only the selected legs that have expired
+  and leaves the others as they are. A paused leg stays paused.
+
 ### Changed
 
 - **The share card's APR uses the capital you actually held.** The 7-day (or N-day) APR divided the window's

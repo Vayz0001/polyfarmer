@@ -1,8 +1,9 @@
 //! Personal defaults for the new-order form: the size and safeguards it is
 //! pre-filled with, kept in `defaults.json` in the data directory. Set in
 //! Settings ("Defaults for new markets") or from the form itself ("Save as
-//! my defaults"). They only pre-fill the form: no market leg, and nothing
-//! the engine does, reads them.
+//! my defaults"). They pre-fill the form, and Farms' Renew sets an expired
+//! leg's expiry from the saved "New markets expire" default
+//! (`markets::renew_market`). The engine itself never reads them.
 
 use std::path::{Path, PathBuf};
 

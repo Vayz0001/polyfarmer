@@ -5645,3 +5645,217 @@ async fn pages_list_every_strip_key_and_settings_boxes_wait_for_the_choice() {
     let css = body_string(res).await;
     assert!(css.contains("[data-strip-pending] { visibility: hidden; }"), "the boxes stay hidden until synced");
 }
+
+// ── Renew an expired leg (Farms) ──────────────────────────────────────────────
+
+/// Settings > Defaults "New markets expire", as defaults.json holds it (none:
+/// the built-in 7 days), with the span a Renew gives, the Farms button's
+/// label and its title.
+fn renew_defaults() -> [(Option<&'static str>, chrono::Duration, &'static str, &'static str); 6] {
+    let days = chrono::Duration::days;
+    [
+        (None, days(7), "7d", "Renew: expires 7 days from now (your default in Settings), then farms again"),
+        (
+            Some(r#"{"expires":"3d"}"#),
+            days(3),
+            "3d",
+            "Renew: expires 3 days from now (your default in Settings), then farms again",
+        ),
+        (
+            Some(r#"{"expires":"1d"}"#),
+            days(1),
+            "1d",
+            "Renew: expires 1 day from now (your default in Settings), then farms again",
+        ),
+        (
+            Some(r#"{"expires":"custom","expires_custom":12,"expires_custom_unit":"h"}"#),
+            chrono::Duration::hours(12),
+            "12h",
+            "Renew: expires 12 hours from now (your default in Settings), then farms again",
+        ),
+        (
+            Some(r#"{"expires":"custom","expires_custom":2,"expires_custom_unit":"d"}"#),
+            days(2),
+            "2d",
+            "Renew: expires 2 days from now (your default in Settings), then farms again",
+        ),
+        (Some(r#"{"expires":"never"}"#), days(36_500), "∞", "Renew: remove the expiry, then farms again"),
+    ]
+}
+
+/// `legs`, with the ones named in `expired` an hour past their expiry.
+fn with_expired(
+    mut legs: Vec<polyfarmer::types::MarketConfig>,
+    expired: &[&str],
+) -> Vec<polyfarmer::types::MarketConfig> {
+    for leg in &mut legs {
+        if expired.contains(&leg.id.as_str()) {
+            leg.expires_at = chrono::Utc::now() - chrono::Duration::hours(1);
+        }
+    }
+    legs
+}
+
+/// Write `json` as the saved defaults next to `markets_file`.
+fn save_defaults(markets_file: &std::path::Path, json: Option<&str>) {
+    if let Some(json) = json {
+        std::fs::write(markets_file.parent().unwrap().join("defaults.json"), json).unwrap();
+    }
+}
+
+/// The Farms row of leg `id`: from its row's start to its Pause/Resume button.
+fn farms_row<'a>(table: &'a str, id: &str) -> &'a str {
+    let row_end = table.find(&format!(r#"id="leg-{id}-toggle""#)).expect("the leg's row");
+    let row_start = table[..row_end].rfind("<tr>").expect("the row's start");
+    &table[row_start..row_end]
+}
+
+/// Renew sets an expired leg to expire the default from now (Settings >
+/// Defaults, "never" as the far-future "no expiry"), saved to markets.json,
+/// and pokes the quoter. Nothing else changes: a paused leg stays paused.
+#[tokio::test]
+async fn renew_moves_an_expired_leg_to_the_default_expiry_and_changes_nothing_else() {
+    for (json, span, label, _) in renew_defaults() {
+        for paused in [false, true] {
+            let mut legs = with_expired(bulk_market(0, false), &["m0-yes"]);
+            legs[0].paused = paused;
+            let was = legs[0].clone();
+            let (app, pw, engine, markets_file, state, saves) = app_with_legs(legs);
+            save_defaults(&markets_file, json);
+            let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+            let before = chrono::Utc::now();
+            let (body, trigger) = post_as(&app, &cookie, "/markets/m0-yes/renew", format!("csrf={csrf}")).await;
+            let after = chrono::Utc::now();
+            assert!(trigger.is_none() && body.contains("Tracked markets"), "{label}: {trigger:?} {body}");
+            let leg = leg_of(&*engine.read().await, "m0-yes").clone();
+            assert!(leg.expires_at >= before + span && leg.expires_at <= after + span, "{label}: {leg:?}");
+            let expected = polyfarmer::types::MarketConfig { expires_at: leg.expires_at, ..was.clone() };
+            assert_eq!(serde_json::to_value(&leg).unwrap(), serde_json::to_value(&expected).unwrap(), "{label}");
+            assert_eq!(leg.paused, paused, "{label}: paused stays as it was");
+            assert_eq!(saves_of(&saves), 1, "{label}: one save");
+            let saved = polyfarmer::storage::load_markets(&markets_file).unwrap();
+            assert_eq!(saved[0].expires_at, leg.expires_at, "{label}: saved");
+            let nudged = tokio::time::timeout(std::time::Duration::from_secs(1), state.quote_nudge.notified()).await;
+            assert!(nudged.is_ok(), "{label}: the quoter was poked");
+        }
+    }
+}
+
+/// A leg that isn't expired (say, renewed in another tab) is left as it is,
+/// nothing is saved, and a toast says so.
+#[tokio::test]
+async fn renew_of_a_leg_that_is_not_expired_changes_nothing() {
+    let legs = bulk_market(0, false);
+    let was = legs[0].clone();
+    let (app, pw, engine, _, _, saves) = app_with_legs(legs);
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    let (body, trigger) = post_as(&app, &cookie, "/markets/m0-yes/renew", format!("csrf={csrf}")).await;
+    assert!(body.contains("Tracked markets") && !body.contains("alert err"), "{body}");
+    let trigger = trigger.expect("a toast");
+    assert!(trigger.contains("pf-notice") && trigger.contains("Not expired; nothing changed"), "{trigger}");
+    assert_eq!(leg_of(&*engine.read().await, "m0-yes").expires_at, was.expires_at);
+    assert_eq!(saves_of(&saves), 0, "nothing saved");
+}
+
+/// Renew needs the session's token, and an unknown leg says it is gone.
+#[tokio::test]
+async fn renew_needs_the_csrf_token_and_a_known_leg() {
+    let legs = with_expired(bulk_market(0, false), &["m0-yes"]);
+    let was = legs[0].clone();
+    let (app, pw, engine, _, _, saves) = app_with_legs(legs);
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    let (_, trigger) = post_as(&app, &cookie, "/markets/m0-yes/renew", "csrf=wrong".into()).await;
+    assert!(trigger.unwrap_or_default().contains("Invalid session"));
+    assert_eq!(leg_of(&*engine.read().await, "m0-yes").expires_at, was.expires_at, "unchanged");
+    let (_, trigger) = post_as(&app, &cookie, "/markets/nope/renew", format!("csrf={csrf}")).await;
+    assert!(trigger.unwrap_or_default().contains("no longer exists"));
+    assert_eq!(saves_of(&saves), 0, "nothing saved");
+}
+
+/// Bulk "Renew expired" renews only the selected legs that had expired, in
+/// one save, and counts the rest, left as they were. Unselected markets are
+/// not touched.
+#[tokio::test]
+async fn bulk_renew_renews_only_the_expired_legs_of_the_selection() {
+    let legs = [bulk_market(0, true), bulk_market(1, true), bulk_market(2, false)].concat();
+    let legs = with_expired(legs, &["m0-yes", "m1-yes", "m1-no", "m2-yes"]);
+    let was: Vec<_> = legs.clone();
+    let (app, pw, engine, markets_file, _, saves) = app_with_legs(legs);
+    save_defaults(&markets_file, Some(r#"{"expires":"3d"}"#));
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    let before = chrono::Utc::now();
+    let reply = post_bulk(&app, &cookie, bulk_body(&csrf, "renew", &["0xb000", "0xb001"]), true).await;
+    assert_eq!(reply.toast(), notice("Renewed 3 expired legs; 1 wasn't expired and was left as it is."));
+    assert_eq!(saves_of(&saves), 1, "one save");
+    let s = engine.read().await;
+    for leg in &was {
+        let now = leg_of(&s, &leg.id);
+        if ["m0-yes", "m1-yes", "m1-no"].contains(&leg.id.as_str()) {
+            assert!(now.expires_at >= before + chrono::Duration::days(3), "{} renewed", leg.id);
+        } else {
+            assert_eq!(now.expires_at, leg.expires_at, "{} left as it was", leg.id);
+        }
+    }
+    drop(s);
+
+    let reply = post_bulk(&app, &cookie, bulk_body(&csrf, "renew", &["0xb000"]), true).await;
+    assert_eq!(reply.toast(), notice("None of the selected legs had expired."));
+    assert_eq!(saves_of(&saves), 1, "nothing more saved");
+}
+
+/// The Farms bar offers Renew expired, without a confirm, as a bulk action.
+#[tokio::test]
+async fn farms_bulk_bar_offers_renew_expired() {
+    let (app, pw, ..) = app_with_legs(bulk_market(0, false));
+    let cookie = login(&app, &pw).await;
+    let (_, page, _) = get_authed(&app, &cookie, "/markets").await;
+    let bar = page.split(r#"id="markets-bulk-controls""#).nth(1).expect("bulk bar");
+    let bar = bar.split("</fieldset>").next().unwrap();
+    let button = bar.split("<button").find(|b| b.contains(r#"{"action":"renew"}"#)).expect("Renew expired");
+    assert!(button.contains(">Renew expired</button>") && !button.contains("hx-confirm"), "{button}");
+}
+
+/// An expired leg's Expires cell is a Renew button labelled with the default
+/// expiry, in place of the "expired" text; other legs keep their time left.
+#[tokio::test]
+async fn farms_offers_renew_on_an_expired_leg_labelled_with_the_default() {
+    for (json, _, label, title) in renew_defaults() {
+        let legs = with_expired(bulk_market(0, true), &["m0-yes"]);
+        let (app, pw, _, markets_file, _, _) = app_with_legs(legs);
+        save_defaults(&markets_file, json);
+        let cookie = login(&app, &pw).await;
+        let (_, table, _) = get_authed(&app, &cookie, "/markets/table").await;
+        let expired = farms_row(&table, "m0-yes");
+        assert!(expired.contains(">Expired<"), "{label}: {expired}");
+        let button = expired.split("<button").find(|b| b.contains(r#"id="leg-m0-yes-renew""#)).expect("Renew");
+        assert!(
+            button.contains(r#"hx-post="/markets/m0-yes/renew""#) && button.contains(r##"<use href="#i-refresh"/>"##)
+        );
+        assert!(button.contains(&format!(r#"title="{title}""#)), "{label}: {button}");
+        assert!(button.contains(&format!("</svg>{label}</button>")), "{label}: {button}");
+        assert!(!button.contains("hx-confirm") && !expired.contains(">expired<"), "{label}: {expired}");
+        let running = farms_row(&table, "m0-no");
+        assert!(!running.contains("-renew") && running.contains(">6d 23h<"), "{label}: {running}");
+    }
+}
+
+/// A renewed leg that was paused stays paused, and the bulk toast counts it
+/// apart; the bulk button doesn't promise paused legs farm again.
+#[tokio::test]
+async fn bulk_renew_counts_the_renewed_legs_that_stay_paused() {
+    let legs = [bulk_market(0, true), bulk_market(1, false)].concat();
+    let mut legs = with_expired(legs, &["m0-yes", "m1-yes"]);
+    legs[0].paused = true;
+    let (app, pw, engine, _, _, saves) = app_with_legs(legs);
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    let reply = post_bulk(&app, &cookie, bulk_body(&csrf, "renew", &["0xb000", "0xb001"]), true).await;
+    let told = "Renewed 2 expired legs (1 stays paused); 1 wasn't expired and was left as it is.";
+    assert_eq!(reply.toast(), notice(told));
+    assert_eq!(saves_of(&saves), 1, "one save");
+    assert!(leg_of(&*engine.read().await, "m0-yes").paused, "stays paused");
+
+    let (_, page, _) = get_authed(&app, &cookie, "/markets").await;
+    let bar = page.split(r#"id="markets-bulk-controls""#).nth(1).expect("bulk bar");
+    let button = bar.split("<button").find(|b| b.contains(r#"{"action":"renew"}"#)).expect("Renew expired");
+    assert!(button.contains("paused ones stay paused") && !button.contains("then farms again"), "{button}");
+}
