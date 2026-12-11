@@ -1,7 +1,7 @@
 # Polyfarmer brand assets
 
 The Polyfarmer mark is a blue stem with a green leaf: a "P" that grows. It is original artwork released under
-the project's [MIT license](../../LICENSE), like the rest of the repository.
+the project's license, the [GNU AGPL v3.0](../../LICENSE), like the rest of the repository.
 
 | File | Background | Use it for |
 | --- | --- | --- |
