@@ -558,7 +558,7 @@ mod tests {
         let state = WebState::new(Arc::new(store), Arc::clone(&env.state)).with_notifications(notify);
         state.set_wallet_address(Some(wallet.into()));
         state.caches.lp_rank.put(wallet, LpRank::Ranked { rank: 5_893, total: 150_000 });
-        state.caches.balance.put("balance", dec!(4460));
+        super::super::shell::seed_balance(&state, wallet, dec!(4460));
         state.caches.reward_payouts.put(wallet, Vec::new());
         (env, state, rx)
     }

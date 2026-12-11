@@ -998,7 +998,7 @@ mod tests {
         let (_env, state) = position_reward_state();
         let wallet = "0x0000000000000000000000000000000000000000";
         state.set_wallet_address(Some(wallet.into()));
-        state.caches.balance.put("balance", Decimal::ZERO);
+        super::super::shell::seed_balance(&state, wallet, Decimal::ZERO);
         state.caches.value.put(wallet, Decimal::ZERO);
         for (amount, expected) in
             [(dec!(1.239), "$1.24"), (dec!(1.235), "$1.24"), (dec!(0), "$0.00"), (dec!(999.995), "$1000.00")]

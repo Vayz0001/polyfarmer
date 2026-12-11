@@ -1372,7 +1372,7 @@ mod tests {
             .collect();
         state.caches.reward_payouts.put(wallet, payouts);
         state.caches.lp_rank.put(wallet, LpRank::Ranked { rank: 1_284, total: 171_709 });
-        state.caches.balance.put("balance", dec!(1000));
+        super::super::shell::seed_balance(&state, wallet, dec!(1000));
         let (_, _, _, svg) = get(&state, "report.svg").await;
         assert!(svg.contains(">$10.92<"), "{svg}");
         // 10.92 / 1000 = 1.092% yesterday, the only paid day: times 365 is 398.6%.
@@ -1452,7 +1452,7 @@ mod tests {
         state.set_wallet_address(Some(wallet.into()));
         // A cached rank, so the card starts no background PolyRewards fetch.
         state.caches.lp_rank.put(wallet, LpRank::Ranked { rank: 7, total: 100 });
-        state.caches.balance.put("balance", dec!(100));
+        super::super::shell::seed_balance(&state, wallet, dec!(100));
         // A day far from any real "now", so a card that used the clock would fail.
         let now = DateTime::parse_from_rfc3339("2025-06-14T23:59:59Z").unwrap().with_timezone(&Utc);
         // Today (Jun 14) so far, and the next day's, already refreshed.
@@ -2251,7 +2251,7 @@ mod tests {
         let wallet = "0x00000000000000000000000000000000000000de";
         state.set_wallet_address(Some(wallet.into()));
         state.caches.lp_rank.put(wallet, LpRank::Ranked { rank: 7, total: 100 });
-        state.caches.balance.put("balance", dec!(1000));
+        super::super::shell::seed_balance(&state, wallet, dec!(1000));
         let today = Utc::now().date_naive();
         let landed = |earned: NaiveDate| {
             let at = earned.succ_opt().unwrap().and_hms_opt(0, 0, 10).unwrap().and_utc().timestamp();

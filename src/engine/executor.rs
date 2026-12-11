@@ -63,6 +63,9 @@ type AuthClient = Client<Authenticated<Normal>>;
 pub struct Executor {
     pub client: AuthClient,
     pub signer: PrivateKeySigner,
+    /// The Polymarket wallet orders are made by (and the CLOB's balance is
+    /// read for): the funder, or the signer's own address for an EOA wallet.
+    wallet: Address,
     /// For the one CLOB read the SDK doesn't offer: a market's version.
     http: reqwest::Client,
     /// Each token's market (its condition id), once learned.
@@ -311,6 +314,7 @@ impl Executor {
         Ok(Self {
             client,
             signer,
+            wallet: proxy_wallet,
             http,
             markets: order_asset::Learned::default(),
             assets: order_asset::Learned::default(),
@@ -784,6 +788,11 @@ impl Executor {
             cursor = Some(page.next_cursor);
         }
         Ok(kept)
+    }
+
+    /// The Polymarket wallet this executor trades from.
+    pub fn wallet(&self) -> Address {
+        self.wallet
     }
 
     /// Collateral (pUSD) balance available to the exchange, in USD. Read-only;
@@ -1618,6 +1627,16 @@ mod order_asset_tests {
 
     fn signature(order: &serde_json::Value) -> String {
         order["order"]["signature"].as_str().unwrap().to_lowercase()
+    }
+
+    /// The executor names the wallet it trades from: the funder, not the
+    /// signer's own address.
+    #[tokio::test]
+    async fn the_executor_names_the_wallet_it_trades_from() {
+        let clob = FakeClob::start(found(), market("v2", true), true).await;
+        let ex = executor(&clob.url).await;
+        assert_eq!(ex.wallet(), FUNDER);
+        assert_ne!(ex.wallet(), ex.signer.address());
     }
 
     /// A leg "a" on [`TOKEN`] with a 1¢ tick and a book.
