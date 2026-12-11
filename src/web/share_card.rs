@@ -35,7 +35,7 @@ use super::rewards::{
     amount_earned_on, cached_rank, fetch_entries_on, fetch_payouts, history_series_to, payouts_read, sum_last_days,
     thousands,
 };
-use super::shell::{balance_read, render_failed};
+use super::shell::{balance_read_for, render_failed};
 use super::state::WebState;
 
 /// Geist, the dashboard's own font, as base64 for the cards' `@font-face`.
@@ -212,15 +212,21 @@ where
             None => Capped::Unavailable,
         })
     };
-    let (earned, paid, balance) = tokio::join!(
-        settled(SETTLE_WAIT, earned),
-        settled(SETTLE_WAIT, paid),
-        settled(SETTLE_WAIT, || balance_read(state))
-    );
+    // Read once: the balance and the rank are the same wallet's, even if
+    // Setup switches wallets while the card waits for its numbers.
+    let wallet = state.wallet_address();
+    let balance = || async {
+        match &wallet {
+            Some(wallet) => balance_read_for(state, wallet).await,
+            None => Capped::Unavailable,
+        }
+    };
+    let (earned, paid, balance) =
+        tokio::join!(settled(SETTLE_WAIT, earned), settled(SETTLE_WAIT, paid), settled(SETTLE_WAIT, balance));
     CardData {
         today: earned,
         paid: paid.map(|p| Paid::from_payouts(&p, today - chrono::Duration::days(1))),
-        rank: state.wallet_address().and_then(|user| cached_rank(state, &user)),
+        rank: wallet.and_then(|user| cached_rank(state, &user)),
         balance,
         now,
     }

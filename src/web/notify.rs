@@ -18,7 +18,7 @@ use zeroize::Zeroizing;
 
 use super::auth::{csrf_token, verify_csrf};
 use super::rewards::{amount_earned_on, cached_rank, load_payouts};
-use super::shell::{balance_swr, render as render_tpl};
+use super::shell::{balance_read_for, render as render_tpl};
 use super::state::WebState;
 use crate::notify::{
     DashboardUrl, GlobalToggles, MarketToggles, NotifierStatus, Outgoing, PostResult, TestRefused, WebhookUrl,
@@ -501,9 +501,14 @@ pub(super) async fn daily_summary_tick(
     };
     // Until the day is paid there is nothing to send, so nothing to look up.
     amount_earned_on(&payouts, day)?;
-    let wallet = state.wallet_address();
-    let (balance, held) = tokio::join!(balance_swr(state), super::capital::read(state.store.dir(), wallet.as_deref()));
-    let rank = state.wallet_address().and_then(|user| cached_rank(state, &user));
+    // Read once: the balance, the capital held and the rank are all this
+    // wallet's, even if Setup switches wallets meanwhile.
+    let wallet = state.wallet_address()?;
+    let (balance, held) = tokio::join!(
+        async { balance_read_for(state, &wallet).await.value() },
+        super::capital::read(state.store.dir(), Some(&wallet))
+    );
+    let rank = cached_rank(state, &wallet);
     let text = super::share_card::daily_summary_held(&payouts, day, balance, &held, rank.as_ref())?;
     let (title, fields) = super::share_card::daily_summary_fields_held(&payouts, day, balance, &held, rank.as_ref())?;
     if (balance.is_none() || rank.is_none()) && *waited != Some(day) {
@@ -647,6 +652,30 @@ mod tests {
         let text = daily_summary_tick(&state, at(3), &mut None).await.unwrap();
         // 23.79 / (1,000 + 2,000) x 365 = 289.4%; 14.79 / 4,460 = 0.33%.
         assert!(text.contains(" · 0.33% return on capital (289% 2-day APR) · "), "{text}");
+    }
+
+    /// The summary's balance, capital and rank are one wallet's: a wallet
+    /// switch (Setup) while the summary reads them never puts the new
+    /// wallet's rank next to the old wallet's balance.
+    #[tokio::test]
+    async fn the_daily_summary_reads_one_wallets_numbers() {
+        use std::future::Future as _;
+        use std::task::Poll;
+
+        let (_env, state, _rx) = state(&on(), WALLET);
+        paid(&state, WALLET, &[(1, "9"), (2, "14.79")]);
+        let other = "0x00000000000000000000000000000000000000ef";
+        state.caches.lp_rank.put(other, LpRank::Ranked { rank: 1, total: 150_000 });
+        super::super::shell::seed_balance(&state, other, dec!(1));
+        let mut waited = None;
+        let tick = daily_summary_tick(&state, at(3), &mut waited);
+        tokio::pin!(tick);
+        // The first poll stops at the capital file, read on a blocking thread.
+        let first = std::future::poll_fn(|cx| Poll::Ready(tick.as_mut().poll(cx))).await;
+        assert!(first.is_pending());
+        state.set_wallet_address(Some(other.into()));
+        let text = tick.await.unwrap();
+        assert!(text.contains(" · 0.33% return on capital ") && text.ends_with(" · rank #5,893 (Top 4%)"), "{text}");
     }
 
     /// The summary goes to Discord as one embed: its title and a field per

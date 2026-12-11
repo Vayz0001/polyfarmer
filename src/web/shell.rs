@@ -164,14 +164,9 @@ pub async fn engine_status(state: &WebState) -> EngineStatus {
 /// pUSD balance of the **Polymarket wallet** (the funder address you trade
 /// from — not the signer/EOA key's own address), stale-while-revalidate so it
 /// never blocks a render. Read on-chain (`balanceOf`); the CLOB's cached view is
-/// only a fallback if every RPC fails. `None` until a read lands, and while the
-/// last one is too old to show (after hours with nothing reading it).
-pub async fn balance_swr(state: &WebState) -> Option<Decimal> {
-    balance_read(state).await.value()
-}
-
-/// [`balance_swr`], saying whether a balance is on its way when there is none
-/// to show (see [`Capped`]).
+/// only a fallback if every RPC fails. No value until a read lands, nor while
+/// the last one is too old to show (after hours with nothing reading it):
+/// then the read says whether one is on its way (see [`Capped`]).
 pub(super) async fn balance_read(state: &WebState) -> Capped<Decimal> {
     match state.wallet_address() {
         Some(wallet) => balance_read_for(state, &wallet).await,
