@@ -16,6 +16,12 @@ anything may change between releases.
 
 ### Changed
 
+- **Settings uses the width of the screen.** It was one 760px column on the left, which left the right half of a
+  laptop screen empty. On wide screens it now has two columns: the bot's settings (Wallet, Defaults, Notifications)
+  on the left, and this dashboard's (password, Display, Top bar) on the right. Very wide screens centre it. Defaults
+  sit in a 2x2 grid, and checkbox groups sit on one row. Every setting and button is unchanged; below about 1440px with
+  the sidebar open, it stays one column.
+
 - **License: Polyfarmer is now under the GNU AGPL v3.0 (AGPL-3.0-only)**, from this version on. You can still run,
   change and share it freely, including running it for your own earnings. Anyone who distributes it, or lets other
   people use a changed version over a network, must give them its source under the same license. Versions up to and
