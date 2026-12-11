@@ -42,6 +42,9 @@ anything may change between releases.
 
 ### Fixed
 
+- **The sidebar's bottom buttons stay in place when it folds.** Collapse, Toggle theme and Log out moved down when
+  the sidebar folded, because the "Self-hosted" note under them was hidden. The note now sits above them.
+
 - **After a wallet switch, the old wallet's balance is never shown or recorded as the new one's.** The balance was
   cached under one fixed name, so for up to a minute after switching wallets in Settings, the top bar and Overview could
   show the old wallet's balance, and the hourly capital sample behind the share card's APR could record it under the
