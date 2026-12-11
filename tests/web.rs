@@ -5859,3 +5859,47 @@ async fn bulk_renew_counts_the_renewed_legs_that_stay_paused() {
     let button = bar.split("<button").find(|b| b.contains(r#"{"action":"renew"}"#)).expect("Renew expired");
     assert!(button.contains("paused ones stay paused") && !button.contains("then farms again"), "{button}");
 }
+
+/// A leg paused before it expired shows Expired with a paused tag, its
+/// Renew button (saying it stays paused) and its Resume button; with an
+/// order still in flight it says Pausing and offers no Renew.
+#[tokio::test]
+async fn farms_shows_a_paused_expired_leg_as_expired_with_renew() {
+    let mut legs = with_expired(bulk_market(0, true), &["m0-yes", "m0-no"]);
+    legs[0].paused = true;
+    legs[1].paused = true;
+    let (app, pw, engine, ..) = app_with_legs(legs);
+    let placing = polyfarmer::types::OrderStatus::Placing { price: rust_decimal_macros::dec!(0.4) };
+    engine.write().await.order_status.insert("m0-no".into(), placing);
+    let cookie = login(&app, &pw).await;
+    let (_, table, _) = get_authed(&app, &cookie, "/markets/table").await;
+    let row = farms_row(&table, "m0-yes");
+    assert!(row.contains(r#"<span class="pill expired" title="Expired and paused: no order."#), "{row}");
+    let tag = r#"<span class="tag" title="Paused: it stays paused after Renew until you Resume">paused</span>"#;
+    assert!(row.contains(tag), "{row}");
+    let button = row.split("<button").find(|b| b.contains(r#"id="leg-m0-yes-renew""#)).expect("Renew");
+    let title = "Renew: expires 7 days from now (your default in Settings); it stays paused until you Resume";
+    assert!(button.contains(r#"hx-post="/markets/m0-yes/renew""#) && button.contains(title), "{button}");
+    assert!(table.contains(r#"id="leg-m0-yes-toggle" title="Resume""#), "the play button still shows");
+    let pausing = farms_row(&table, "m0-no");
+    assert!(pausing.contains(">Pausing<") && !pausing.contains("-renew") && !pausing.contains(">paused<"), "{pausing}");
+    assert!(pausing.contains(">expired<"), "{pausing}");
+}
+
+/// Renew on a paused, expired leg moves its expiry and keeps it paused: the
+/// row then shows Paused with its time left and no Renew.
+#[tokio::test]
+async fn renew_of_a_paused_expired_leg_keeps_it_paused() {
+    let mut legs = with_expired(bulk_market(0, false), &["m0-yes"]);
+    legs[0].paused = true;
+    let (app, pw, engine, ..) = app_with_legs(legs);
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    let before = chrono::Utc::now();
+    let (body, trigger) = post_as(&app, &cookie, "/markets/m0-yes/renew", format!("csrf={csrf}")).await;
+    assert!(trigger.is_none(), "{trigger:?}");
+    let leg = leg_of(&*engine.read().await, "m0-yes").clone();
+    assert!(leg.expires_at >= before + chrono::Duration::days(7) && leg.paused, "{leg:?}");
+    let row = farms_row(&body, "m0-yes");
+    assert!(row.contains(r#"<span class="pill paused""#) && row.contains(">Paused<"), "{row}");
+    assert!(!row.contains("-renew") && !row.contains(">paused<") && row.contains(">6d 23h<"), "{row}");
+}
