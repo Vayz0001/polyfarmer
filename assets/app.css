@@ -92,7 +92,7 @@ button, input, select { font: inherit; color: inherit; }
 .nav-sep { height: 1px; background: var(--line); margin: 10px 6px; }
 .spacer { flex: 1; }
 .side-foot { display: flex; flex-direction: column; gap: 1px; border-top: 1px solid var(--line); padding-top: 10px; }
-.foot-note { color: var(--muted); font-size: 11px; padding: 8px 10px 0; line-height: 1.4; }
+.foot-note { color: var(--muted); font-size: 11px; padding: 0 10px 10px; line-height: 1.4; }
 .side-toggle .when-shut { display: none; }
 /* Folded sidebar: <html data-collapsed~="sidebar"> (theme.js restores it before
    first paint, app.js toggles it). Icons only. The labels are bare text nodes, so

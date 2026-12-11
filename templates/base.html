@@ -31,11 +31,12 @@
         <a href="/setup" class="{% if shell.active == "settings" %}active{% endif %}"><svg class="i"><use href="#i-settings"/></svg>Settings</a>
       </nav>
       <div class="spacer"></div>
+      {#- Above the buttons, so they sit at the same height whether the sidebar is open or folded (the note is hidden when folded). #}
+      <div class="foot-note">Self-hosted · your keys never leave this machine</div>
       <div class="side-foot nav">
         <button type="button" class="nav-btn side-toggle" id="pf-side-toggle" data-action="collapse" data-key="sidebar" aria-controls="pf-sidebar" aria-expanded="true"><svg class="i"><use href="#i-chevs-left"/></svg><span class="when-open">Collapse sidebar</span><span class="when-shut">Expand sidebar</span></button>
         <button type="button" class="nav-btn" data-action="theme"><svg class="i"><use href="#i-sun"/></svg><span>Toggle theme</span></button>
         <form method="post" action="/logout"><input type="hidden" name="csrf" value="{{ shell.csrf }}" /><button class="nav-btn" type="submit"><svg class="i"><use href="#i-logout"/></svg>Log out</button></form>
-        <div class="foot-note">Self-hosted · your keys never leave this machine</div>
       </div>
     </aside>
 
