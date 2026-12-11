@@ -151,4 +151,5 @@ Users install tagged releases; `main` is the development line.
 2. Merge it, wait for the checks on `main`, then on GitHub go to **Releases → Draft a new release**, create the
    tag `vX.Y.Z` on `main`, and publish it (as a pre-release while the version is 0.x).
 
-By contributing you agree that your work is released under the project's [MIT license](LICENSE).
+By contributing you agree that your work is released under the project's license, the [GNU AGPL v3.0](LICENSE)
+(AGPL-3.0-only).

@@ -16,6 +16,11 @@ anything may change between releases.
 
 ### Changed
 
+- **License: Polyfarmer is now under the GNU AGPL v3.0 (AGPL-3.0-only)**, from this version on. You can still run,
+  change and share it freely, including running it for your own earnings. Anyone who distributes it, or lets other
+  people use a changed version over a network, must give them its source under the same license. Versions up to and
+  including v0.2.0 stay under the MIT license.
+
 - **The share card's APR uses the capital you actually held.** The 7-day (or N-day) APR divided the window's
   payouts by today's balance, so a deposit or withdrawal moved it. The bot now records the wallet's balance every
   hour and keeps a daily average in `capital.json` in the data folder (last 40 days, per wallet). The APR divides the

@@ -7,7 +7,7 @@
 **Farm liquidity rewards on Polymarket from your own machine. Your keys never leave it.**
 
 [![CI](https://github.com/Vayz0001/polyfarmer/actions/workflows/ci.yml/badge.svg)](https://github.com/Vayz0001/polyfarmer/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://www.rust-lang.org)
 [![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey.svg)](#install)
 [![Status: beta](https://img.shields.io/badge/status-beta-yellow.svg)](#project-status)
@@ -373,7 +373,12 @@ Bug reports, ideas, and pull requests are welcome. Please read [CONTRIBUTING.md]
 covers setup on Linux, macOS, and Windows, the checks every change must pass, and our PR review process (tagging maintainers on Discord for review). Found a security problem? Please follow [SECURITY.md](SECURITY.md) instead of opening a public issue.
 ## License and credits
 
-Released under the [MIT license](LICENSE). The dashboard uses [htmx](https://htmx.org) and the
+Released under the [GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0-only). You can run, change and
+share Polyfarmer freely, including running it for your own earnings. If you distribute it, or let other people use a
+changed version over a network, you must give them its source under the same license. Versions up to and including
+v0.2.0 were released under the MIT license, and copies of those stay under MIT.
+
+The dashboard uses [htmx](https://htmx.org) and the
 [Geist](https://github.com/vercel/geist-font) fonts; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 Trading goes through the official [Polymarket Rust SDK](https://github.com/Polymarket/rs-clob-client-v2).
 Polyfarmer is an independent project and is not affiliated with or endorsed by Polymarket.
