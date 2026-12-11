@@ -43,8 +43,8 @@ allow = [
     "OpenSSL",
     "CDLA-Permissive-2.0",
 ]
-# Polyfarmer's own license. The exception names only this crate, so a dependency under AGPL (or any other
-# copyleft license) still fails the check.
+# Polyfarmer's own license. The exception names only this crate: a dependency under AGPL or GPL still fails
+# the check, and the allow-list above is unchanged.
 exceptions = [
     { allow = ["AGPL-3.0-only"], crate = "polyfarmer" },
 ]
