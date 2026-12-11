@@ -268,7 +268,10 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
 .alert.info { background: var(--accent-bg); border-color: transparent; color: var(--accent-2); }
 .alert a { color: inherit; text-decoration: underline; }
 .stack { display: flex; flex-direction: column; gap: 12px; }
-.defaults-form { max-width: 380px; }
+/* Settings > Defaults: Size | Depth ahead, Auto-pause | Expires; the rest spans both.
+   align-items: start, so Expires > Custom doesn't stretch Auto-pause. */
+.defaults-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 14px; align-items: start; }
+.defaults-form > :is(.help, .alert, .actions, .checks) { grid-column: 1 / -1; }
 #defaults-note .err { color: var(--ask); }
 .stack-lg { display: flex; flex-direction: column; gap: 16px; }
 
@@ -682,14 +685,34 @@ details.adv summary:hover { color: var(--fg); }
 .launch-msg { color: var(--muted); min-height: 20px; transition: opacity .2s; }
 .launch.failed .spinner, .launch.failed .launch-msg { display: none; }
 
-/* settings */
-.settings { display: grid; grid-template-columns: 1fr; gap: 14px; max-width: 760px; }
+/* settings: one column, or two side by side once .settings is 740 + 14 + 400px
+   wide. A container query, so a folded sidebar counts too. */
+.page:has(> .settings) { max-width: 1400px; margin-inline: auto; }
+.settings { container: settings / inline-size; }
+.settings-grid { grid-template-columns: minmax(0, 1fr); align-items: start; max-width: min(760px, calc(100vw - 32px)); }
+.settings-col { align-content: start; min-width: 0; }
+.password-form { max-width: 380px; }
+@container settings (min-width: 1154px) {
+  .settings-grid { grid-template-columns: minmax(0, 1fr) 400px; max-width: none; }
+  .password-form { max-width: none; }
+}
+/* A row of checkboxes under its label (Discord alerts, Whole bot). */
+.field.checks { flex-flow: row wrap; gap: 6px 18px; }
+.field.checks > :is(.label, .help) { flex-basis: 100%; }
+.field.checks > label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+.field.checks input { width: 14px; height: 14px; margin: 0; }
 .wallet-box { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: var(--r-sm); background: var(--bg); border: 1px solid var(--line); font-family: var(--mono); font-size: 12.5px; }
+.wallet-box > span { min-width: 0; overflow-wrap: anywhere; }
 #wallet-field-wrap { display: flex; flex-direction: column; gap: 6px; overflow: hidden; transition: max-height .25s var(--ease), opacity .2s; max-height: 120px; }
 #wallet-field-wrap.pf-collapse { max-height: 0; opacity: 0; pointer-events: none; margin-top: -12px; }
 #wallet-detect-status:empty { display: none; }
 .cand-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
-#top-bar { scroll-margin-top: calc(var(--strip-h) + 14px); }
+/* Other pages link here (/setup#top-bar, #notify-panel); land below the sticky strip. */
+:is(#top-bar, #defaults-panel, #notify-panel) { scroll-margin-top: calc(var(--strip-h) + 14px); }
+@media (max-width: 640px) {
+  .defaults-form { grid-template-columns: minmax(0, 1fr); }
+  .settings .kv-row { flex-wrap: wrap; }
+}
 /* Until app.js has ticked this browser's choice, the boxes would show the defaults. */
 [data-strip-pending] { visibility: hidden; }
 .strip-prefs { display: flex; flex-direction: column; margin: 0; padding: 0; border: 0; min-width: 0; }

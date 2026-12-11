@@ -16,6 +16,17 @@ anything may change between releases.
 
 ### Changed
 
+- **Settings uses the width of the screen.** It was one 760px column on the left, which left the right half of a
+  laptop screen empty. On wide screens it now has two columns: the bot's settings (Wallet, Defaults, Notifications)
+  on the left, and this dashboard's (password, Display, Top bar) on the right. Very wide screens centre it. Defaults
+  sit in a 2x2 grid, and checkbox groups sit on one row. Every setting and button is unchanged; below about 1440px with
+  the sidebar open, it stays one column.
+
+- **License: Polyfarmer is now under the GNU AGPL v3.0 (AGPL-3.0-only)**, from this version on. You can still run,
+  change and share it freely, including running it for your own earnings. Anyone who distributes it, or lets other
+  people use a changed version over a network, must give them its source under the same license. Versions up to and
+  including v0.2.0 stay under the MIT license.
+
 - **The share card's APR uses the capital you actually held.** The 7-day (or N-day) APR divided the window's
   payouts by today's balance, so a deposit or withdrawal moved it. The bot now records the wallet's balance every
   hour and keeps a daily average in `capital.json` in the data folder (last 40 days, per wallet). The APR divides the
@@ -30,6 +41,16 @@ anything may change between releases.
   the read fails, every cache is cleared as before.
 
 ### Fixed
+
+- **After a wallet switch, the old wallet's balance is never shown or recorded as the new one's.** The balance was
+  cached under one fixed name, so for up to a minute after switching wallets in Settings, the top bar and Overview could
+  show the old wallet's balance, and the hourly capital sample behind the share card's APR could record it under the
+  new wallet. The balance is now kept per wallet. A read that was already running for the old wallet stays with that
+  wallet, and the daily Discord summary and the share card take their balance and rank from the same wallet.
+
+- **The Rewards page says Expired for a paused market past its expiry, like Farms.** It said "Paused". When every
+  leg is past its expiry and no order is up, the row now shows Expired, with a small "paused" tag when every leg is also
+  paused, so you can see that Renew is the next step. A market with an order still up says Pausing, as before.
 
 - **A paused farm that runs past its expiry shows as Expired, with Renew.** It showed only "Paused", with plain
   "expired" text and no Renew button. Its status is now "Expired" with a small "paused" tag (on Farms, the Overview

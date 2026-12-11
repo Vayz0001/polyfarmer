@@ -548,11 +548,14 @@ pub async fn history(State(state): State<WebState>) -> Html<String> {
 
 // ── Today, by market ─────────────────────────────────────────────────────────
 
+#[derive(Clone)]
 pub struct RewardRow {
     pub label: String,
     pub slug: String,
     /// "farming", "placing", "pausing", "paused", "expired", "waiting" or "removed".
     pub status: &'static str,
+    /// An "expired" market whose legs are all paused too: it stays paused after Renew.
+    pub paused_too: bool,
     pub share: String,
     pub earned_today: String,
     pub earned_exact: String,
@@ -620,22 +623,28 @@ fn build_table(
             Some(OrderStatus::Live { .. } | OrderStatus::Placing { .. } | OrderStatus::Cancelling { .. })
         )
     };
-    let status_of = |cid: &str| -> &'static str {
+    // The status word, plus whether an "expired" market is paused too (Renew
+    // leaves it paused), as Farms shows it.
+    let status_of = |cid: &str| -> (&'static str, bool) {
+        let now = chrono::Utc::now();
         let legs: Vec<&MarketConfig> = configs.iter().filter(|c| c.condition_id.eq_ignore_ascii_case(cid)).collect();
+        let all_paused = legs.iter().all(|c| c.paused);
         if legs.is_empty() {
-            "removed"
+            ("removed", false)
         } else if legs.iter().any(|c| !c.paused && matches!(order_status.get(&c.id), Some(OrderStatus::Live { .. }))) {
-            "farming"
+            ("farming", false)
         } else if legs.iter().any(|c| !c.paused && order_up(c)) {
-            "placing"
+            ("placing", false)
         } else if legs.iter().any(|c| order_up(c)) {
-            "pausing"
-        } else if legs.iter().all(|c| c.paused) {
-            "paused"
-        } else if legs.iter().all(|c| c.paused || c.expires_at <= chrono::Utc::now()) {
-            "expired"
+            ("pausing", false)
+        } else if legs.iter().all(|c| c.expires_at <= now) {
+            ("expired", all_paused)
+        } else if all_paused {
+            ("paused", false)
+        } else if legs.iter().all(|c| c.paused || c.expires_at <= now) {
+            ("expired", false)
         } else {
-            "waiting"
+            ("waiting", false)
         }
     };
 
@@ -643,7 +652,7 @@ fn build_table(
         .iter()
         .filter_map(|e| {
             let cid = e.condition_id.to_string();
-            let status = status_of(&cid);
+            let (status, paused_too) = status_of(&cid);
             let paid = earned(e);
             if status == "removed" && paid <= Decimal::ZERO {
                 return None;
@@ -653,6 +662,7 @@ fn build_table(
                 label: e.question.clone(),
                 slug: e.market_slug.clone(),
                 status,
+                paused_too,
                 share: share_percent(e.earning_percentage),
                 earned_today: money_fine(paid),
                 earned_exact: money_exact(paid),
@@ -674,10 +684,12 @@ fn build_table(
             continue;
         }
         seen.push(cid);
+        let (status, paused_too) = status_of(&c.condition_id);
         rows.push(RewardRow {
             label: c.label.clone(),
             slug: slug_of(&c.url),
-            status: status_of(&c.condition_id),
+            status,
+            paused_too,
             share: "0.00%".into(),
             earned_today: money_fine(Decimal::ZERO),
             earned_exact: money_exact(Decimal::ZERO),
@@ -986,7 +998,7 @@ mod tests {
         let (_env, state) = position_reward_state();
         let wallet = "0x0000000000000000000000000000000000000000";
         state.set_wallet_address(Some(wallet.into()));
-        state.caches.balance.put("balance", Decimal::ZERO);
+        super::super::shell::seed_balance(&state, wallet, Decimal::ZERO);
         state.caches.value.put(wallet, Decimal::ZERO);
         for (amount, expected) in
             [(dec!(1.239), "$1.24"), (dec!(1.235), "$1.24"), (dec!(0), "$0.00"), (dec!(999.995), "$1000.00")]
@@ -1080,6 +1092,80 @@ mod tests {
             let rows = build_table(&[], &configs, &status);
             assert_eq!(rows.iter().map(|r| r.status).collect::<Vec<_>>(), vec![expected], "{paused_leg:?}");
         }
+    }
+
+    /// Same word as Farms (#334): past expiry says "expired", paused or not.
+    /// A paused one also carries a "paused" tag, since Renew leaves it paused.
+    #[test]
+    fn expired_wins_over_paused_when_every_leg_is_past_expiry() {
+        let past = chrono::Utc::now() - chrono::Duration::hours(1);
+        let leg = |id: &str, paused: bool, expired: bool| {
+            let mut c = config(id, 1, paused);
+            if expired {
+                c.expires_at = past;
+            }
+            c
+        };
+        // (leg a, leg b, order on b, expected status, expected paused tag)
+        let cases = [
+            (leg("a", true, true), leg("b", true, true), None, "expired", true),
+            (leg("a", true, true), leg("b", true, true), Some(OrderStatus::Idle), "expired", true),
+            (leg("a", true, true), leg("b", false, true), None, "expired", false),
+            (leg("a", false, true), leg("b", false, true), None, "expired", false),
+            (leg("a", true, false), leg("b", true, false), None, "paused", false),
+            (leg("a", true, false), leg("b", true, true), None, "paused", false),
+            (leg("a", true, true), leg("b", false, false), None, "waiting", false),
+            (
+                leg("a", true, true),
+                leg("b", true, true),
+                Some(OrderStatus::Cancelling { order_id: "o".into(), since: std::time::Instant::now() }),
+                "pausing",
+                false,
+            ),
+            (
+                leg("a", true, true),
+                leg("b", true, true),
+                Some(OrderStatus::Live { order_id: "o".into(), price: dec!(0.5) }),
+                "pausing",
+                false,
+            ),
+        ];
+        for (a, b, order_b, expected, tag) in cases {
+            let label =
+                format!("{:?} {:?} {order_b:?}", (a.paused, a.expires_at <= past), (b.paused, b.expires_at <= past));
+            let mut status = HashMap::new();
+            if let Some(st) = order_b {
+                status.insert("b".to_string(), st);
+            }
+            let rows = build_table(&[], &[a, b], &status);
+            assert_eq!(
+                rows.iter().map(|r| (r.status, r.paused_too)).collect::<Vec<_>>(),
+                vec![(expected, tag)],
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn expired_and_paused_market_shows_the_paused_tag_like_farms() {
+        let mut leg = config("a", 1, true);
+        leg.expires_at = chrono::Utc::now() - chrono::Duration::hours(1);
+        let mut row = build_table(&[], &[leg], &HashMap::new()).remove(0);
+        let render = |row: RewardRow| {
+            RewardsTableTemplate { engine_running: true, rows: vec![row], today_total: String::new(), error: None }
+                .render()
+                .unwrap()
+        };
+        let html = render(row.clone());
+        assert!(html.contains("Expired</span>"), "{html}");
+        assert!(
+            html.contains(
+                "<span class=\"tag\" title=\"Paused: it stays paused after Renew until you Resume\">paused</span>"
+            ),
+            "{html}"
+        );
+        row.paused_too = false;
+        assert!(!render(row).contains(">paused</span>"));
     }
 
     #[test]

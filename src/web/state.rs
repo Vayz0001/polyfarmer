@@ -93,7 +93,7 @@ pub struct Caches {
     /// with when it was last answered, under one key; plus the markers that
     /// schedule their lookups (`dashboard::scoring_verdicts`).
     pub scoring: Arc<TtlCache<super::dashboard::Verdicts>>,
-    /// pUSD collateral balance (single key).
+    /// pUSD collateral balance, keyed by wallet address (`shell::balance_read_for`).
     pub balance: Arc<TtlCache<Decimal>>,
     pub positions: Arc<TtlCache<Vec<Position>>>,
     pub value: Arc<TtlCache<Decimal>>,

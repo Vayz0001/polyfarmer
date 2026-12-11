@@ -6,6 +6,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use alloy::primitives::Address;
 use askama::Template;
 use axum::extract::{Query, State};
 use axum::response::Html;
@@ -163,41 +164,82 @@ pub async fn engine_status(state: &WebState) -> EngineStatus {
 /// pUSD balance of the **Polymarket wallet** (the funder address you trade
 /// from — not the signer/EOA key's own address), stale-while-revalidate so it
 /// never blocks a render. Read on-chain (`balanceOf`); the CLOB's cached view is
-/// only a fallback if every RPC fails. `None` until a read lands, and while the
-/// last one is too old to show (after hours with nothing reading it).
-pub async fn balance_swr(state: &WebState) -> Option<Decimal> {
-    balance_read(state).await.value()
+/// only a fallback if every RPC fails. No value until a read lands, nor while
+/// the last one is too old to show (after hours with nothing reading it):
+/// then the read says whether one is on its way (see [`Capped`]).
+pub(super) async fn balance_read(state: &WebState) -> Capped<Decimal> {
+    match state.wallet_address() {
+        Some(wallet) => balance_read_for(state, &wallet).await,
+        None => Capped::Unavailable,
+    }
 }
 
-/// [`balance_swr`], saying whether a balance is on its way when there is none
-/// to show (see [`Capped`]).
-pub(super) async fn balance_read(state: &WebState) -> Capped<Decimal> {
-    let Some(wallet) = state.wallet_address().and_then(|w| w.parse::<alloy::primitives::Address>().ok()) else {
+/// [`balance_read`] for `wallet`. A caller that also shows or records the
+/// wallet reads it once and passes it here, so the balance always goes with
+/// the wallet it was read for.
+pub(super) async fn balance_read_for(state: &WebState, wallet: &str) -> Capped<Decimal> {
+    let Ok(address) = wallet.parse::<Address>() else {
         return Capped::Unavailable;
     };
     let rpc = state.polygon_rpc_url.clone();
-    let executor = state.engine_handle.get().await.map(|(e, _)| e);
-    balance_from(&state.caches.balance, move || async move {
-        match crate::wallet_detect::pusd_balance(wallet, rpc.as_deref()).await {
-            Ok(v) => Ok(v),
-            Err(e) => match executor {
-                Some(ex) => tokio::time::timeout(Duration::from_secs(8), ex.collateral_balance())
-                    .await
-                    .map_err(|_| eyre::eyre!("timeout"))
-                    .and_then(|r| r),
-                None => Err(e),
-            },
-        }
+    let clob = state.engine_handle.get().await.map(|(ex, _)| {
+        let engine_wallet = ex.wallet();
+        let read = async move {
+            tokio::time::timeout(Duration::from_secs(8), ex.collateral_balance())
+                .await
+                .map_err(|_| eyre::eyre!("timeout"))
+                .and_then(|r| r)
+        };
+        (engine_wallet, read)
+    });
+    balance_from(&state.caches.balance, wallet, move || async move {
+        let onchain = crate::wallet_detect::pusd_balance(address, rpc.as_deref());
+        read_balance(address, onchain, clob).await
     })
 }
 
-/// [`balance_read`] from `cache`, reading the balance with `fetch`.
-fn balance_from<F, Fut>(cache: &Arc<TtlCache<Decimal>>, fetch: F) -> Capped<Decimal>
+/// `wallet`'s balance: read on-chain, or, if that fails, the CLOB's view
+/// from the engine (`clob`: the wallet the engine trades from, and the read).
+async fn read_balance<OnChain, Clob>(
+    wallet: Address,
+    onchain: OnChain,
+    clob: Option<(Address, Clob)>,
+) -> eyre::Result<Decimal>
+where
+    OnChain: Future<Output = eyre::Result<Decimal>>,
+    Clob: Future<Output = eyre::Result<Decimal>>,
+{
+    match onchain.await {
+        Ok(v) => Ok(v),
+        // After a wallet switch the engine can still be on the old wallet
+        // (until a restart): its balance is not this wallet's.
+        Err(e) => match clob {
+            Some((engine_wallet, read)) if engine_wallet == wallet => read.await,
+            _ => Err(e),
+        },
+    }
+}
+
+/// The balance cache's key for `wallet`: each wallet's balance has its own
+/// entry, so one wallet's is never shown or sampled as another's, and a
+/// read still out when the wallet changes lands under the wallet it was for.
+fn balance_key(wallet: &str) -> String {
+    super::capital::wallet_key(wallet)
+}
+
+/// [`balance_read_for`] from `cache`, reading `wallet`'s balance with `fetch`.
+fn balance_from<F, Fut>(cache: &Arc<TtlCache<Decimal>>, wallet: &str, fetch: F) -> Capped<Decimal>
 where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: Future<Output = eyre::Result<Decimal>> + Send + 'static,
 {
-    cache.get_swr_capped("balance", fetch)
+    cache.get_swr_capped(&balance_key(wallet), fetch)
+}
+
+/// Puts `amount` in the cache as `wallet`'s balance, just read.
+#[cfg(test)]
+pub(super) fn seed_balance(state: &WebState, wallet: &str, amount: Decimal) {
+    state.caches.balance.put(&balance_key(wallet), amount);
 }
 
 /// One thing the status strip can show. Each browser picks its own set
@@ -525,7 +567,7 @@ mod tests {
             (dec!(999.995), "$1,000"),
             (dec!(1500), "$1,500"),
         ] {
-            state.caches.balance.put("balance", amount);
+            seed_balance(&state, wallet, amount);
             let Html(strip) = status_strip(State(state.clone())).await;
             let Html(overview) = super::super::dashboard::overview_kpis(State(state.clone())).await;
             // Line endings differ by checkout (CRLF on Windows): compare with whitespace collapsed.
@@ -566,7 +608,7 @@ mod tests {
             (dec!(1000.5), "$1,000.50"),
             (dec!(0.004), "$0"),
         ] {
-            state.caches.balance.put("balance", amount);
+            seed_balance(&state, wallet, amount);
             let Html(strip) = status_strip(State(state.clone())).await;
             let Html(overview) = super::super::dashboard::overview_kpis(State(state.clone())).await;
             let overview = overview.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -765,16 +807,16 @@ mod tests {
             }
         };
         let not_asked = || async { Err(eyre::eyre!("not asked: fresh")) };
-        cache.put_at("balance", dec!(1.25), long_ago());
-        assert_eq!(balance_from(&cache, || async { Ok(dec!(3.5)) }), Capped::Pending);
+        cache.put_at(&balance_key(WALLET_ZERO), dec!(1.25), long_ago());
+        assert_eq!(balance_from(&cache, WALLET_ZERO, || async { Ok(dec!(3.5)) }), Capped::Pending);
         settle().await;
-        assert_eq!(balance_from(&cache, not_asked), Capped::Value(dec!(3.5)));
-        cache.put_at("balance", dec!(1.25), long_ago());
+        assert_eq!(balance_from(&cache, WALLET_ZERO, not_asked), Capped::Value(dec!(3.5)));
+        cache.put_at(&balance_key(WALLET_ZERO), dec!(1.25), long_ago());
         let failing = || async { Err(eyre::eyre!("every RPC is down")) };
-        assert_eq!(balance_from(&cache, failing), Capped::Pending);
+        assert_eq!(balance_from(&cache, WALLET_ZERO, failing), Capped::Pending);
         settle().await;
         let failing = || async { Err(eyre::eyre!("every RPC is down")) };
-        assert_eq!(balance_from(&cache, failing), Capped::Unavailable);
+        assert_eq!(balance_from(&cache, WALLET_ZERO, failing), Capped::Unavailable);
     }
 
     /// The strip's engine status never waits for the balance: with a balance
@@ -790,11 +832,15 @@ mod tests {
         state.caches =
             Arc::new(super::super::state::Caches { balance: Arc::new(TtlCache::new(ttl)), ..Default::default() });
         state.set_wallet_address(Some("0x0000000000000000000000000000000000000000".into()));
-        state.caches.balance.put_at("balance", dec!(1.25), std::time::Instant::now().checked_sub(ttl * 5).unwrap());
+        state.caches.balance.put_at(
+            &balance_key(WALLET_ZERO),
+            dec!(1.25),
+            std::time::Instant::now().checked_sub(ttl * 5).unwrap(),
+        );
         // A read that never answers holds the balance's one refresh slot, so
         // the strip starts no real (network) read of its own.
         let never = std::future::pending::<eyre::Result<Decimal>>;
-        assert_eq!(balance_from(&state.caches.balance, never), Capped::Pending);
+        assert_eq!(balance_from(&state.caches.balance, WALLET_ZERO, never), Capped::Pending);
         let Some(Html(strip)) = status_strip(State(state.clone())).now_or_never() else {
             panic!("the strip waited for the balance read");
         };
@@ -802,6 +848,127 @@ mod tests {
         assert!(strip.contains("Markets <b class=\"num\">1</b>"), "{strip}");
         assert!(strip.contains("Balance <b class=\"num\">—</b>"), "{strip}");
         assert!(strip.contains("hx-get=\"/status/strip\" hx-trigger=\"load delay:2s\""), "{strip}");
+    }
+
+    const WALLET_ZERO: &str = "0x0000000000000000000000000000000000000000";
+    const WALLET_A: &str = "0x00000000000000000000000000000000000000aa";
+    const WALLET_B: &str = "0x00000000000000000000000000000000000000bb";
+
+    /// Lets background balance reads run to their end.
+    async fn settle() {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    async fn not_asked() -> eyre::Result<Decimal> {
+        Err(eyre::eyre!("not asked: fresh"))
+    }
+
+    /// After a switch from wallet A to wallet B (Setup), A's balance is never
+    /// shown as B's: B has none until a read for B lands. A's is still A's,
+    /// however its address is written.
+    #[tokio::test]
+    async fn a_wallets_balance_is_not_shown_for_another_wallet() {
+        use rust_decimal_macros::dec;
+
+        let cache = Arc::new(TtlCache::new(Duration::from_secs(10)));
+        assert_eq!(balance_from(&cache, WALLET_A, || async { Ok(dec!(7)) }), Capped::Pending);
+        settle().await;
+        assert_eq!(balance_from(&cache, WALLET_A, not_asked), Capped::Value(dec!(7)));
+        let never = std::future::pending::<eyre::Result<Decimal>>;
+        assert_eq!(balance_from(&cache, WALLET_B, never), Capped::Pending);
+        let a_upper = " 0x00000000000000000000000000000000000000AA";
+        assert_eq!(balance_from(&cache, a_upper, not_asked), Capped::Value(dec!(7)));
+    }
+
+    /// A read for wallet A still out when the wallet switches to B lands as
+    /// A's balance only: B still has none, and B's own read is not held up.
+    #[tokio::test]
+    async fn a_read_for_the_old_wallet_landing_after_a_switch_stays_its_own() {
+        use rust_decimal_macros::dec;
+
+        let cache = Arc::new(TtlCache::new(Duration::from_secs(10)));
+        let (answer_a, a_read) = tokio::sync::oneshot::channel::<Decimal>();
+        let read_a = move || async move { a_read.await.map_err(|e| eyre::eyre!("{e}")) };
+        assert_eq!(balance_from(&cache, WALLET_A, read_a), Capped::Pending);
+        let (answer_b, b_read) = tokio::sync::oneshot::channel::<Decimal>();
+        let read_b = move || async move { b_read.await.map_err(|e| eyre::eyre!("{e}")) };
+        assert_eq!(balance_from(&cache, WALLET_B, read_b), Capped::Pending);
+        answer_a.send(dec!(7)).unwrap();
+        settle().await;
+        let never = std::future::pending::<eyre::Result<Decimal>>;
+        assert_eq!(balance_from(&cache, WALLET_B, never), Capped::Pending);
+        assert_eq!(balance_from(&cache, WALLET_A, not_asked), Capped::Value(dec!(7)));
+        answer_b.send(dec!(3)).unwrap();
+        settle().await;
+        assert_eq!(balance_from(&cache, WALLET_B, not_asked), Capped::Value(dec!(3)));
+        assert_eq!(balance_from(&cache, WALLET_A, not_asked), Capped::Value(dec!(7)));
+    }
+
+    /// The status strip after Setup switches from wallet A to wallet B: "—"
+    /// for B's balance (and a look again soon), never A's.
+    #[tokio::test]
+    async fn after_a_wallet_switch_the_strip_never_shows_the_old_wallets_balance() {
+        use rust_decimal_macros::dec;
+
+        let (_env, state) = state_with(vec![]);
+        let balance_only = || Query(vec![("items".to_string(), "balance".to_string())]);
+        state.set_wallet_address(Some(WALLET_A.into()));
+        seed_balance(&state, WALLET_A, dec!(4589.09));
+        let Html(strip) = status_strip_chosen(State(state.clone()), balance_only()).await;
+        assert!(squash(&strip).contains("Balance <b class=\"num\">$4,589.09</b>"), "{strip}");
+        state.set_wallet_address(Some(WALLET_B.into()));
+        // A read for B that never answers holds B's refresh slot, so the
+        // strip starts no real (network) read of its own.
+        let never = std::future::pending::<eyre::Result<Decimal>>;
+        assert_eq!(balance_from(&state.caches.balance, WALLET_B, never), Capped::Pending);
+        let Html(strip) = status_strip_chosen(State(state.clone()), balance_only()).await;
+        let strip = squash(&strip);
+        assert!(strip.contains("Balance <b class=\"num\">—</b>"), "{strip}");
+        assert!(strip.contains("hx-get=\"/status/strip\" hx-trigger=\"load delay:2s\""), "{strip}");
+    }
+
+    /// With one wallet nothing changes: the first read is on its way, then
+    /// the balance is shown, and a fresh one is not read again.
+    #[tokio::test]
+    async fn one_wallets_balance_reads_as_before() {
+        use rust_decimal_macros::dec;
+
+        let cache = Arc::new(TtlCache::new(Duration::from_secs(10)));
+        assert_eq!(balance_from(&cache, WALLET_A, || async { Ok(dec!(12.5)) }), Capped::Pending);
+        settle().await;
+        assert_eq!(balance_from(&cache, WALLET_A, not_asked), Capped::Value(dec!(12.5)));
+        assert_eq!(balance_from(&cache, WALLET_A, not_asked), Capped::Value(dec!(12.5)));
+    }
+
+    /// When every RPC fails, the CLOB's balance (the engine's wallet's) stands
+    /// in only for the wallet the engine trades from: after a switch the
+    /// engine can still be on the old wallet, and its balance is not the new
+    /// wallet's. An on-chain read always wins.
+    #[tokio::test]
+    async fn the_clob_balance_stands_in_only_for_the_engines_wallet() {
+        use rust_decimal_macros::dec;
+
+        let a: Address = WALLET_A.parse().unwrap();
+        let b: Address = WALLET_B.parse().unwrap();
+        let read = move |engine: Address, onchain: eyre::Result<Decimal>| {
+            move || read_balance(b, async move { onchain }, Some((engine, async { Ok(dec!(7)) })))
+        };
+        let rpc_down = || Err(eyre::eyre!("every RPC is down"));
+        for (engine, onchain, shown) in [
+            (a, rpc_down(), Capped::Unavailable),
+            (b, rpc_down(), Capped::Value(dec!(7))),
+            (a, Ok(dec!(2)), Capped::Value(dec!(2))),
+            (b, Ok(dec!(2)), Capped::Value(dec!(2))),
+        ] {
+            let cache = Arc::new(TtlCache::new(Duration::from_secs(10)));
+            assert_eq!(balance_from(&cache, WALLET_B, read(engine, onchain)), Capped::Pending);
+            settle().await;
+            assert_eq!(balance_from(&cache, WALLET_B, not_asked), shown, "engine on {engine}");
+        }
+        let no_engine = read_balance(b, async { rpc_down() }, None::<(Address, std::future::Ready<_>)>).await;
+        assert!(no_engine.is_err());
     }
 
     // ── Customisable strip (Settings → Top bar) ─────────────────────────────
@@ -1009,7 +1176,7 @@ mod tests {
         let (_env, state) = state_with(legs("0xabc", 2, false));
         let wallet = "0x0000000000000000000000000000000000000000";
         state.set_wallet_address(Some(wallet.into()));
-        state.caches.balance.put("balance", dec!(4589.09));
+        seed_balance(&state, wallet, dec!(4589.09));
         state.caches.value.put(wallet, dec!(310.456));
         state.caches.reward_payouts.put(wallet, vec![]);
         let zero = format!("0x{}", "0".repeat(40));

@@ -35,7 +35,7 @@ use super::rewards::{
     amount_earned_on, cached_rank, fetch_entries_on, fetch_payouts, history_series_to, payouts_read, sum_last_days,
     thousands,
 };
-use super::shell::{balance_read, render_failed};
+use super::shell::{balance_read_for, render_failed};
 use super::state::WebState;
 
 /// Geist, the dashboard's own font, as base64 for the cards' `@font-face`.
@@ -212,15 +212,21 @@ where
             None => Capped::Unavailable,
         })
     };
-    let (earned, paid, balance) = tokio::join!(
-        settled(SETTLE_WAIT, earned),
-        settled(SETTLE_WAIT, paid),
-        settled(SETTLE_WAIT, || balance_read(state))
-    );
+    // Read once: the balance and the rank are the same wallet's, even if
+    // Setup switches wallets while the card waits for its numbers.
+    let wallet = state.wallet_address();
+    let balance = || async {
+        match &wallet {
+            Some(wallet) => balance_read_for(state, wallet).await,
+            None => Capped::Unavailable,
+        }
+    };
+    let (earned, paid, balance) =
+        tokio::join!(settled(SETTLE_WAIT, earned), settled(SETTLE_WAIT, paid), settled(SETTLE_WAIT, balance));
     CardData {
         today: earned,
         paid: paid.map(|p| Paid::from_payouts(&p, today - chrono::Duration::days(1))),
-        rank: state.wallet_address().and_then(|user| cached_rank(state, &user)),
+        rank: wallet.and_then(|user| cached_rank(state, &user)),
         balance,
         now,
     }
@@ -1372,7 +1378,7 @@ mod tests {
             .collect();
         state.caches.reward_payouts.put(wallet, payouts);
         state.caches.lp_rank.put(wallet, LpRank::Ranked { rank: 1_284, total: 171_709 });
-        state.caches.balance.put("balance", dec!(1000));
+        super::super::shell::seed_balance(&state, wallet, dec!(1000));
         let (_, _, _, svg) = get(&state, "report.svg").await;
         assert!(svg.contains(">$10.92<"), "{svg}");
         // 10.92 / 1000 = 1.092% yesterday, the only paid day: times 365 is 398.6%.
@@ -1452,7 +1458,7 @@ mod tests {
         state.set_wallet_address(Some(wallet.into()));
         // A cached rank, so the card starts no background PolyRewards fetch.
         state.caches.lp_rank.put(wallet, LpRank::Ranked { rank: 7, total: 100 });
-        state.caches.balance.put("balance", dec!(100));
+        super::super::shell::seed_balance(&state, wallet, dec!(100));
         // A day far from any real "now", so a card that used the clock would fail.
         let now = DateTime::parse_from_rfc3339("2025-06-14T23:59:59Z").unwrap().with_timezone(&Utc);
         // Today (Jun 14) so far, and the next day's, already refreshed.
@@ -2251,7 +2257,7 @@ mod tests {
         let wallet = "0x00000000000000000000000000000000000000de";
         state.set_wallet_address(Some(wallet.into()));
         state.caches.lp_rank.put(wallet, LpRank::Ranked { rank: 7, total: 100 });
-        state.caches.balance.put("balance", dec!(1000));
+        super::super::shell::seed_balance(&state, wallet, dec!(1000));
         let today = Utc::now().date_naive();
         let landed = |earned: NaiveDate| {
             let at = earned.succ_opt().unwrap().and_hms_opt(0, 0, 10).unwrap().and_utc().timestamp();

@@ -14,7 +14,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 
-use super::shell::balance_read;
+use super::shell::balance_read_for;
 use super::state::WebState;
 
 /// The file in the data directory.
@@ -36,8 +36,8 @@ const FIRST_SAMPLE_AFTER: Duration = Duration::from_secs(60);
 /// worst case, up to four RPCs at 4 s each, then the CLOB's 8 s fallback.
 const SAMPLE_WAIT: Duration = Duration::from_secs(30);
 
-/// A wallet address as the file keeps it.
-fn wallet_key(address: &str) -> String {
+/// A wallet address as the file (and the balance cache) keeps it.
+pub(super) fn wallet_key(address: &str) -> String {
     address.trim().to_ascii_lowercase()
 }
 
@@ -256,8 +256,10 @@ pub fn spawn_sampler(state: WebState) {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
+            // Read once: the balance is read for, and sampled under, this
+            // wallet even if Setup switches wallets meanwhile.
             let Some(wallet) = state.wallet_address() else { continue };
-            let balance = super::share_card::settled(SAMPLE_WAIT, || balance_read(&state)).await;
+            let balance = super::share_card::settled(SAMPLE_WAIT, || balance_read_for(&state, &wallet)).await;
             sampler.sample(&wallet, Utc::now(), balance).await;
         }
     });

@@ -3,7 +3,7 @@ name = "polyfarmer"
 version = "0.2.0"
 edition = "2021"
 description = "Self-hosted bot that farms LP rewards on Polymarket. Your keys never leave your machine."
-license = "MIT"
+license = "AGPL-3.0-only"
 repository = "https://github.com/Vayz0001/polyfarmer"
 
 [dependencies]

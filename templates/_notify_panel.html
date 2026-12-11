@@ -35,7 +35,7 @@
 
     <form class="stack" method="post" action="/setup/notify" hx-post="/setup/notify" hx-target="#notify-panel" hx-swap="outerHTML">
       <input type="hidden" name="csrf" value="{{ csrf_token }}" />
-      <div class="field">
+      <div class="field checks">
         <span class="label">Whole bot</span>
         <label><input type="checkbox" name="connection" value="on" id="notify-connection"{% if n.global.connection %} checked{% endif %} /> Connection</label>
         <label><input type="checkbox" name="engine" value="on" id="notify-engine"{% if n.global.engine %} checked{% endif %} /> Engine</label>

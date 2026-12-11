@@ -7,7 +7,7 @@
 **Farm liquidity rewards on Polymarket from your own machine. Your keys never leave it.**
 
 [![CI](https://github.com/Vayz0001/polyfarmer/actions/workflows/ci.yml/badge.svg)](https://github.com/Vayz0001/polyfarmer/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://www.rust-lang.org)
 [![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey.svg)](#install)
 [![Status: beta](https://img.shields.io/badge/status-beta-yellow.svg)](#project-status)
@@ -48,9 +48,9 @@ manage everything from a local web dashboard.
 | **Distance** | How far below the best bid your order rests. It is re-pegged as the bid moves. |
 | **Depth ahead** (USD) | The minimum of other bids above yours, up to and including the best bid, so others get filled first. With less, the order is pulled or not placed. |
 | **Auto-pause** | Pauses the leg and cancels its order if the best bid moves this many cents either way. Resuming restarts it from the price then. |
-| **Expires** | After this time the order is cancelled and the leg stops; edit it to extend. |
+| **Expires** | After this time the order is cancelled and the leg stops. Set a new expiry in Edit to extend it. Versions after v0.2.0 also renew it in one click from the Expires column on Farms (your default expiry, counted from now); a paused leg stays paused when renewed. |
 | **Reward-zone fallback** | Off by default; one switch per market, shared by both sides (Start or Edit). When there is not enough depth ahead at your distance, a new order goes to the closest lower price that has enough depth ahead, is inside the market's reward zone (estimated from the order book) and buys at least the reward minimum size; if no price qualifies, the leg waits. Such an order stays while it is protected and still in the zone, and moves back to your price once that is safe. Turning the switch off stops new fallback placements; an order already resting keeps following the normal rules. It uses the market's reward terms from Polymarket, refreshed in the background; once they could not be refreshed for 15 minutes, the fallback is skipped. |
-| **Shutdown, disconnect, heartbeat failure** | All resting orders are cancelled. |
+| **Shutdown, disconnect, heartbeat failure** | All resting orders are cancelled. If a cancel can't be confirmed (for example after a crash), check your open orders on Polymarket. |
 
 ## The dashboard
 
@@ -60,12 +60,38 @@ manage everything from a local web dashboard.
     <td width="50%"><img src="docs/screenshots/overview.png" alt="Overview page with balance, resting orders, your book and 30-day rewards"><br><sub><b>Overview</b>: balance, money in orders, your book, recent fills, activity and rewards for the last 30 days.</sub></td>
   </tr>
   <tr>
-    <td width="50%"><img src="docs/screenshots/markets.png" alt="Markets page listing every leg with status, distance, score, size and expiry"><br><sub><b>Markets</b>: every leg with its status, distance from the midpoint, reward score, size and expiry. Pause, resume, edit in place or remove.</sub></td>
+    <td width="50%"><img src="docs/screenshots/markets.png" alt="Farms page listing every leg with status, distance, score, size and expiry"><br><sub><b>Farms</b>: every leg with its status, distance from the midpoint, reward score, size and expiry. Pause, resume, edit in place or remove.</sub></td>
     <td width="50%"><img src="docs/screenshots/rewards.png" alt="Rewards page with today's earnings by market, daily payouts and rewards rank"><br><sub><b>Rewards</b>: today's earnings for each market you farm, yesterday's payout, a 30-day payout chart, the all-time total and your rewards rank.</sub></td>
   </tr>
 </table>
 
 The screenshots come from the built-in demo mode, which uses real reward markets and fake orders.
+
+## Where to run it
+
+Polyfarmer only keeps your orders in the reward zone while it is running. A small always-on Linux server (a
+VPS or cloud VM) suits it better than a laptop: it doesn't sleep or switch networks, and it can sit close to
+Polymarket's servers, so orders follow the book and get pulled sooner. Run it as a service there (see
+[Running as a service](#running-as-a-service)) so it starts again after a reboot. When it stops, it tries to
+cancel its orders; after a crash or a lost connection, check your open orders on Polymarket.
+
+- **Your own rules come first.** Only use Polymarket where you are allowed to. Where the server runs doesn't
+  change which rules apply to you.
+- **Region.** Polymarket's main servers are in `eu-west-2` (AWS London), but the UK is
+  [restricted](https://docs.polymarket.com/developers/CLOB/geoblock) and can't place new orders. Polymarket
+  names `eu-west-1` (AWS Ireland) as the closest region where placing orders through the API is not
+  restricted.
+- **Check the server before you start.** Polyfarmer sends orders from the server, so run
+  `curl -s https://polymarket.com/api/geoblock` there. It shows the `country` and `region` Polymarket sees. Make
+  sure neither is restricted for placing orders through the API on
+  [Polymarket's list](https://docs.polymarket.com/developers/CLOB/geoblock); some countries, Ireland among them,
+  are restricted only on the website, and `blocked` may be true for them.
+- **Size.** As a starting point, one or two CPU cores and 2 GB of memory are enough to run it. Building from
+  source needs more memory than running it: on a small server, build with fewer jobs
+  (`cargo build --release -j 1`) rather than adding swap. Swap that stays on while the bot runs can write
+  memory, including your unlocked wallet key, to disk.
+- **Use it from your laptop or phone** through Tailscale or an SSH tunnel, as described in
+  [Reaching the dashboard remotely](#reaching-the-dashboard-remotely). Never open the dashboard to the internet.
 
 ## Install
 
@@ -205,7 +231,7 @@ with `cargo build --release` and restart the service instead of `cargo run`.
    saved in `data/setup.code`.
 2. Go to **Settings → Wallet** and paste your private key. It is encrypted on disk, and your Polymarket
    wallet address is detected from the chain.
-3. Go to **Markets → Find markets**, pick a market that pays rewards, and start with a **small size**.
+3. Go to **Find Markets**, pick a market that pays rewards, and start with a **small size**.
 
 Your state lives in the `data` folder: the encrypted wallet, your password hash and your market settings.
 Back it up like a wallet. It is excluded from Git.
@@ -269,7 +295,8 @@ log, so a stranger who finds the address first can't claim your install. On a se
 ## Running as a service
 
 On Linux, [`deploy/polyfarmer.service`](deploy/polyfarmer.service) is a hardened systemd unit, with install
-steps in its header. `systemctl stop` sends SIGTERM and Polyfarmer cancels its resting orders before it exits.
+steps in its header. `systemctl stop` sends SIGTERM and Polyfarmer cancels its resting orders before it exits; if a cancel can't be
+confirmed, it says so in the log.
 
 There is no packaged service for macOS or Windows yet. Run it in a terminal (or `tmux`), or use your own
 service manager, and make sure it stops Polyfarmer with Ctrl+C or SIGTERM so the orders get cancelled.
@@ -313,9 +340,10 @@ Details, the limits of what is covered, and how to report a vulnerability privat
 <details>
 <summary><b>The balance shows "—".</b></summary>
 
-The balance is read from your Polymarket wallet once a wallet is configured and the engine is running. In
-demo mode there is no wallet, so it stays empty. If it stays empty with a wallet, set your own
-`POLYGON_RPC_URL`: the public endpoints are sometimes rate-limited.
+The balance is read from the wallet set in Settings, and shows "—" until the first read succeeds. In versions
+after v0.2.0, a wallet switch shows "—" until the new wallet's balance is read, never the old wallet's balance.
+In v0.2.0 the old wallet's balance can show for about a minute after a switch, so check the new wallet's balance
+on Polymarket before relying on it. If it stays empty, set your own `POLYGON_RPC_URL`: the public endpoints are sometimes rate-limited.
 </details>
 
 <details>
@@ -373,7 +401,12 @@ Bug reports, ideas, and pull requests are welcome. Please read [CONTRIBUTING.md]
 covers setup on Linux, macOS, and Windows, the checks every change must pass, and our PR review process (tagging maintainers on Discord for review). Found a security problem? Please follow [SECURITY.md](SECURITY.md) instead of opening a public issue.
 ## License and credits
 
-Released under the [MIT license](LICENSE). The dashboard uses [htmx](https://htmx.org) and the
+Released under the [GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0-only). You can run, change and
+share Polyfarmer freely, including running it for your own earnings. If you distribute it, or let other people use a
+changed version over a network, you must give them its source under the same license. Versions up to and including
+v0.2.0 were released under the MIT license, and copies of those stay under MIT.
+
+The dashboard uses [htmx](https://htmx.org) and the
 [Geist](https://github.com/vercel/geist-font) fonts; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 Trading goes through the official [Polymarket Rust SDK](https://github.com/Polymarket/rs-clob-client-v2).
 Polyfarmer is an independent project and is not affiliated with or endorsed by Polymarket.
