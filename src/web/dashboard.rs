@@ -250,6 +250,12 @@ impl LegRow {
         }
     }
 
+    /// An Expired leg that is also paused: its status pill carries a paused
+    /// tag, since Renew moves only the expiry and it stays paused.
+    pub(super) fn expired_paused(&self) -> bool {
+        self.paused && self.status_class == "expired"
+    }
+
     /// The outcome token this leg bids on.
     pub fn token_id(&self) -> &str {
         &self.token_id
@@ -304,12 +310,15 @@ pub struct Renew {
 }
 
 /// The Renew button for the default expiry in `d` (Settings > Defaults,
-/// "New markets expire"). `None` if that default names no span, which a
-/// loaded default always does ([`super::defaults::load`] checks it).
-pub(super) fn renew_button(d: &FormDefaults) -> Option<Renew> {
+/// "New markets expire"), on a `paused` leg or not: Renew changes only the
+/// expiry, so a paused leg stays paused. `None` if that default names no
+/// span, which a loaded default always does ([`super::defaults::load`]
+/// checks it).
+pub(super) fn renew_button(d: &FormDefaults, paused: bool) -> Option<Renew> {
+    let then = if paused { "; it stays paused until you Resume" } else { ", then farms again" };
     let (n, unit) = match d.expires.as_str() {
         "never" => {
-            return Some(Renew { label: "∞".into(), title: "Renew: remove the expiry, then farms again".into() });
+            return Some(Renew { label: "∞".into(), title: format!("Renew: remove the expiry{then}") });
         }
         "custom" => (d.expires_custom?, if d.expires_custom_unit == "d" { 'd' } else { 'h' }),
         preset => (preset.strip_suffix('d')?.parse().ok()?, 'd'),
@@ -322,7 +331,7 @@ pub(super) fn renew_button(d: &FormDefaults) -> Option<Renew> {
     };
     Some(Renew {
         label: format!("{n}{unit}"),
-        title: format!("Renew: expires {span} from now (your default in Settings), then farms again"),
+        title: format!("Renew: expires {span} from now (your default in Settings){then}"),
     })
 }
 
@@ -342,15 +351,15 @@ async fn with_renew(state: &WebState, mut rows: Vec<MarketRow>) -> Vec<MarketRow
     if !rows.iter().flat_map(|r| &r.legs).any(expired) {
         return rows;
     }
-    let renew = match saved_defaults(state).await {
-        Ok(d) => renew_button(&d),
+    let defaults = match saved_defaults(state).await {
+        Ok(d) => Some(d),
         Err(e) => {
             tracing::warn!("{e}");
             None
         }
     };
     for leg in rows.iter_mut().flat_map(|r| &mut r.legs).filter(|leg| expired(leg)) {
-        leg.renew.clone_from(&renew);
+        leg.renew = defaults.as_ref().and_then(|d| renew_button(d, leg.paused));
     }
     rows
 }
@@ -810,6 +819,8 @@ fn leg_row(
             Some(OrderStatus::Live { .. } | OrderStatus::Placing { .. } | OrderStatus::Cancelling { .. }) => {
                 ("Pausing", "busy", None)
             }
+            // Expired wins over Paused: Renew is offered only on an Expired leg.
+            _ if expired => ("Expired", "expired", None),
             _ => ("Paused", "paused", None),
         }
     } else {
@@ -827,6 +838,9 @@ fn leg_row(
         "Live" => "Your order is resting on the book.",
         "Placing" => "Placing the order on Polymarket…",
         "Cancelling" => "Cancelling the order: waiting for Polymarket to confirm it's gone.",
+        "Expired" if c.paused => {
+            "Expired and paused: no order. Renew moves the expiry; it stays paused until you Resume."
+        }
         "Expired" => {
             "Expired: no order. Renew it from the Expires column, or set a new expiry in Edit, to quote again."
         }
@@ -1686,6 +1700,61 @@ mod tests {
             let row = paused_with(status.clone());
             assert_eq!((row.status_label, row.status_class), ("Paused", "paused"), "{status:?}");
             assert!(row.status_title.starts_with("Paused: no order. Resume to quote again."), "{status:?}");
+        }
+    }
+
+    /// A leg paused before it expired, with no order, shows Expired (so it
+    /// gets its Renew button) and a paused tag; an order still on the book
+    /// keeps it Pausing, and low balance never hides the expiry.
+    #[test]
+    fn a_paused_leg_past_its_expiry_shows_expired_and_paused() {
+        let row = |paused: bool, expired: bool, status: Option<&OrderStatus>| {
+            let expires_at =
+                if expired { Utc::now() - chrono::Duration::hours(1) } else { Utc::now() + chrono::Duration::days(1) };
+            let c = MarketConfig { paused, expires_at, ..absurd_base() };
+            leg_row(&c, 0, status, None, None, &HashMap::new())
+        };
+        for status in [Some(OrderStatus::Idle), None] {
+            let leg = row(true, true, status.as_ref());
+            assert_eq!((leg.status_label, leg.status_class), ("Expired", "expired"), "{status:?}");
+            assert_eq!(
+                leg.status_title,
+                "Expired and paused: no order. Renew moves the expiry; it stays paused until you Resume.",
+                "{status:?}"
+            );
+            assert!(leg.paused && leg.expired_paused(), "{status:?}: the Resume button and the paused tag show");
+            let broke = with_low_balance(leg, true);
+            assert_eq!((broke.status_label, broke.status_class), ("Expired", "expired"), "{status:?}: renew first");
+        }
+        let cancelling = OrderStatus::Cancelling { order_id: "o1".into(), since: std::time::Instant::now() };
+        let live = OrderStatus::Live { order_id: "o1".into(), price: dec!(0.49) };
+        let placing = OrderStatus::Placing { price: dec!(0.49) };
+        for status in [cancelling, live, placing] {
+            let leg = row(true, true, Some(&status));
+            assert_eq!((leg.status_label, leg.status_class), ("Pausing", "busy"), "{status:?}");
+            assert!(!leg.expired_paused(), "{status:?}");
+        }
+        let paused = row(true, false, None);
+        assert_eq!((paused.status_label, paused.status_class), ("Paused", "paused"));
+        assert!(!paused.expired_paused());
+        assert_eq!(with_low_balance(row(true, false, None), true).status_label, "No balance");
+        let expired = row(false, true, None);
+        assert_eq!((expired.status_label, expired.status_class), ("Expired", "expired"));
+        assert!(expired.status_title.starts_with("Expired: no order. Renew it") && !expired.expired_paused());
+    }
+
+    /// A paused leg's Renew says it stays paused; any other promises it farms again.
+    #[test]
+    fn renew_on_a_paused_leg_says_it_stays_paused() {
+        for (expires, label, what) in
+            [("7d", "7d", "expires 7 days from now (your default in Settings)"), ("never", "∞", "remove the expiry")]
+        {
+            let d = FormDefaults { expires: expires.into(), ..FormDefaults::default() };
+            let farms = Renew { label: label.into(), title: format!("Renew: {what}, then farms again") };
+            assert_eq!(renew_button(&d, false), Some(farms), "{expires}");
+            let stays =
+                Renew { label: label.into(), title: format!("Renew: {what}; it stays paused until you Resume") };
+            assert_eq!(renew_button(&d, true), Some(stays), "{expires}");
         }
     }
 
