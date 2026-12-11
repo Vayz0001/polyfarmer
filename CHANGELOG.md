@@ -36,6 +36,10 @@ anything may change between releases.
 
 ### Fixed
 
+- **The Rewards page says Expired for a paused market past its expiry, like Farms.** It said "Paused". When every
+  leg is past its expiry and no order is up, the row now shows Expired, with a small "paused" tag when every leg is also
+  paused, so you can see that Renew is the next step. A market with an order still up says Pausing, as before.
+
 - **A paused farm that runs past its expiry shows as Expired, with Renew.** It showed only "Paused", with plain
   "expired" text and no Renew button. Its status is now "Expired" with a small "paused" tag (on Farms, the Overview
   and the market page), and its Expires cell has the Renew button. Renewing moves the expiry and keeps it paused
