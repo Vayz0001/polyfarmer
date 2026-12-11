@@ -580,6 +580,7 @@ fn discord_leg(leg: &LegRow) -> String {
         .map_or_else(String::new, |s| format!(" ~ `{}`", s.trim_start_matches('~').trim_end_matches(" shares")));
     let state = match (leg.status_label, &leg.price) {
         ("Live", Some(p)) => format!("@`{p}¢`"),
+        _ if leg.expired_paused() => "_expired, paused_".to_string(),
         ("Waiting", _) => format!("_{}_", leg.peg.replace('\u{a0}', " ")),
         (label, _) => format!("_{}_", label.to_lowercase()),
     };
@@ -1741,6 +1742,60 @@ mod tests {
         let expired = row(false, true, None);
         assert_eq!((expired.status_label, expired.status_class), ("Expired", "expired"));
         assert!(expired.status_title.starts_with("Expired: no order. Renew it") && !expired.expired_paused());
+    }
+
+    /// A paused, expired leg copies for Discord as both, and a paste reads
+    /// that back as a leg with no bid.
+    #[test]
+    fn a_paused_expired_leg_copies_as_expired_and_paused() {
+        use super::super::setup_paste::parse;
+        let expired = |paused: bool| MarketConfig {
+            paused,
+            token_label: "Yes".into(),
+            expires_at: DateTime::UNIX_EPOCH,
+            ..absurd_base()
+        };
+        let row = |c: &MarketConfig| leg_row(c, 0, None, None, None, &HashMap::new());
+        let leg = row(&expired(true));
+        assert_eq!(
+            discord_leg(&leg),
+            "**`$100.00` Yes** _expired, paused_\n> Depth **`off`** · **`±5¢`** · expired <t:0:R>"
+        );
+        assert!(discord_leg(&row(&expired(false))).contains("** _expired_\n"));
+        let pasted = parse(&discord_text(DISCORD_URL, None, &[leg])).unwrap();
+        assert_eq!((pasted.legs[0].bid_cents, pasted.notes.len()), (None, 0), "{:?}", pasted.notes);
+    }
+
+    /// The paused tag next to an Expired pill shows on Overview's book and
+    /// the market page's position card as on Farms; a paused leg that has
+    /// not expired has none.
+    #[test]
+    fn overview_and_market_page_tag_a_paused_expired_leg() {
+        let tag = r#"<span class="tag" title="Paused: it stays paused after Renew until you Resume">paused</span>"#;
+        let row = |expires_at| {
+            let mut row = status_row(None);
+            let c = MarketConfig { paused: true, expires_at, ..crate::engine::test_support::leg("a", dec!(0.01)) };
+            row.legs = vec![leg_row(&c, 0, None, None, None, &HashMap::new())];
+            row
+        };
+        for (expires_at, tagged) in [(DateTime::UNIX_EPOCH, true), (Utc::now() + chrono::Duration::days(1), false)] {
+            let book = OverviewBookTemplate { rows: vec![row(expires_at)] }.render().unwrap();
+            let position = PositionCard {
+                vals: "{}".into(),
+                discord: None,
+                row: Some(row(expires_at)),
+                farmed_tokens: String::new(),
+                scoring: None,
+                reward_pct: None,
+                earnings_today: None,
+            }
+            .render()
+            .unwrap();
+            for html in [&book, &position] {
+                assert_eq!(html.contains(tag), tagged, "{html}");
+                assert_eq!(html.contains(r#"<span class="pill expired""#), tagged, "{html}");
+            }
+        }
     }
 
     /// A paused leg's Renew says it stays paused; any other promises it farms again.
