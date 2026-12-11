@@ -50,7 +50,7 @@ manage everything from a local web dashboard.
 | **Auto-pause** | Pauses the leg and cancels its order if the best bid moves this many cents either way. Resuming restarts it from the price then. |
 | **Expires** | After this time the order is cancelled and the leg stops. Set a new expiry in Edit to extend it. Versions after v0.2.0 also renew it in one click from the Expires column on Farms (your default expiry, counted from now); a paused leg stays paused when renewed. |
 | **Reward-zone fallback** | Off by default; one switch per market, shared by both sides (Start or Edit). When there is not enough depth ahead at your distance, a new order goes to the closest lower price that has enough depth ahead, is inside the market's reward zone (estimated from the order book) and buys at least the reward minimum size; if no price qualifies, the leg waits. Such an order stays while it is protected and still in the zone, and moves back to your price once that is safe. Turning the switch off stops new fallback placements; an order already resting keeps following the normal rules. It uses the market's reward terms from Polymarket, refreshed in the background; once they could not be refreshed for 15 minutes, the fallback is skipped. |
-| **Shutdown, disconnect, heartbeat failure** | All resting orders are cancelled. |
+| **Shutdown, disconnect, heartbeat failure** | All resting orders are cancelled. If a cancel can't be confirmed (for example after a crash), check your open orders on Polymarket. |
 
 ## The dashboard
 
@@ -60,7 +60,7 @@ manage everything from a local web dashboard.
     <td width="50%"><img src="docs/screenshots/overview.png" alt="Overview page with balance, resting orders, your book and 30-day rewards"><br><sub><b>Overview</b>: balance, money in orders, your book, recent fills, activity and rewards for the last 30 days.</sub></td>
   </tr>
   <tr>
-    <td width="50%"><img src="docs/screenshots/markets.png" alt="Markets page listing every leg with status, distance, score, size and expiry"><br><sub><b>Farms</b>: every leg with its status, distance from the midpoint, reward score, size and expiry. Pause, resume, edit in place or remove.</sub></td>
+    <td width="50%"><img src="docs/screenshots/markets.png" alt="Farms page listing every leg with status, distance, score, size and expiry"><br><sub><b>Farms</b>: every leg with its status, distance from the midpoint, reward score, size and expiry. Pause, resume, edit in place or remove.</sub></td>
     <td width="50%"><img src="docs/screenshots/rewards.png" alt="Rewards page with today's earnings by market, daily payouts and rewards rank"><br><sub><b>Rewards</b>: today's earnings for each market you farm, yesterday's payout, a 30-day payout chart, the all-time total and your rewards rank.</sub></td>
   </tr>
 </table>
@@ -82,10 +82,10 @@ cancel its orders; after a crash or a lost connection, check your open orders on
   names `eu-west-1` (AWS Ireland) as the closest region where placing orders through the API is not
   restricted.
 - **Check the server before you start.** Polyfarmer sends orders from the server, so run
-  `curl -s https://polymarket.com/api/geoblock` there. It shows the country Polymarket sees. Make sure that
-  country may place orders through the API on
-  [Polymarket's list](https://docs.polymarket.com/developers/CLOB/geoblock). The `blocked` field also covers the
-  website, which some countries (Ireland among them) may only use to close positions.
+  `curl -s https://polymarket.com/api/geoblock` there. It shows the `country` and `region` Polymarket sees. Make
+  sure neither is restricted for placing orders through the API on
+  [Polymarket's list](https://docs.polymarket.com/developers/CLOB/geoblock); some countries, Ireland among them,
+  are restricted only on the website, and `blocked` may be true for them.
 - **Size.** As a starting point, one or two CPU cores and 2 GB of memory are enough to run it. Building from
   source needs more memory than running it: on a small server, build with fewer jobs
   (`cargo build --release -j 1`) rather than adding swap. Swap that stays on while the bot runs can write
@@ -295,7 +295,8 @@ log, so a stranger who finds the address first can't claim your install. On a se
 ## Running as a service
 
 On Linux, [`deploy/polyfarmer.service`](deploy/polyfarmer.service) is a hardened systemd unit, with install
-steps in its header. `systemctl stop` sends SIGTERM and Polyfarmer cancels its resting orders before it exits.
+steps in its header. `systemctl stop` sends SIGTERM and Polyfarmer cancels its resting orders before it exits; if a cancel can't be
+confirmed, it says so in the log.
 
 There is no packaged service for macOS or Windows yet. Run it in a terminal (or `tmux`), or use your own
 service manager, and make sure it stops Polyfarmer with Ctrl+C or SIGTERM so the orders get cancelled.
@@ -339,9 +340,10 @@ Details, the limits of what is covered, and how to report a vulnerability privat
 <details>
 <summary><b>The balance shows "—".</b></summary>
 
-The balance is read from the wallet set in Settings, and shows "—" until the first read succeeds. After you
-switch wallets it shows "—" until the new wallet's balance is read: it never shows the old wallet's balance in
-its place. If it stays empty, set your own `POLYGON_RPC_URL`: the public endpoints are sometimes rate-limited.
+The balance is read from the wallet set in Settings, and shows "—" until the first read succeeds. In versions
+after v0.2.0, a wallet switch shows "—" until the new wallet's balance is read, never the old wallet's balance.
+In v0.2.0 the old wallet's balance can show for about a minute after a switch, so check the new wallet's balance
+on Polymarket before relying on it. If it stays empty, set your own `POLYGON_RPC_URL`: the public endpoints are sometimes rate-limited.
 </details>
 
 <details>
