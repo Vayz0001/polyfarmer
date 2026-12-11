@@ -48,7 +48,7 @@ manage everything from a local web dashboard.
 | **Distance** | How far below the best bid your order rests. It is re-pegged as the bid moves. |
 | **Depth ahead** (USD) | The minimum of other bids above yours, up to and including the best bid, so others get filled first. With less, the order is pulled or not placed. |
 | **Auto-pause** | Pauses the leg and cancels its order if the best bid moves this many cents either way. Resuming restarts it from the price then. |
-| **Expires** | After this time the order is cancelled and the leg stops; edit it to extend. |
+| **Expires** | After this time the order is cancelled and the leg stops. Renew it in one click from the Expires column on Farms (your default expiry, counted from now), or set a new expiry in Edit. A paused leg stays paused when renewed. |
 | **Reward-zone fallback** | Off by default; one switch per market, shared by both sides (Start or Edit). When there is not enough depth ahead at your distance, a new order goes to the closest lower price that has enough depth ahead, is inside the market's reward zone (estimated from the order book) and buys at least the reward minimum size; if no price qualifies, the leg waits. Such an order stays while it is protected and still in the zone, and moves back to your price once that is safe. Turning the switch off stops new fallback placements; an order already resting keeps following the normal rules. It uses the market's reward terms from Polymarket, refreshed in the background; once they could not be refreshed for 15 minutes, the fallback is skipped. |
 | **Shutdown, disconnect, heartbeat failure** | All resting orders are cancelled. |
 
@@ -66,6 +66,27 @@ manage everything from a local web dashboard.
 </table>
 
 The screenshots come from the built-in demo mode, which uses real reward markets and fake orders.
+
+## Where to run it
+
+Polyfarmer only keeps your orders in the reward zone while it is running, and it cancels everything when it
+stops. A small always-on Linux server (a VPS or cloud VM) suits it better than a laptop: it doesn't sleep,
+switch networks or restart for updates, and it can sit close to Polymarket's servers, so orders follow the book
+and get pulled sooner.
+
+- **Region.** Polymarket's servers are in AWS `eu-west-2` (London), but the UK is
+  [restricted](https://docs.polymarket.com/developers/CLOB/geoblock) and can't place new orders. Polymarket
+  names AWS `eu-west-1` (Ireland) as the closest region that isn't restricted. A server in Dublin, at AWS or at
+  another provider, is the usual choice.
+- **Check the server before you start.** Polymarket rejects orders from restricted countries, and the check is
+  based on the server's address. On the server, run `curl -s https://polymarket.com/api/geoblock` and make sure it
+  says `"blocked":false`.
+- **Your own rules still apply.** Running it on a server abroad doesn't change which rules apply to you. Only use
+  Polymarket where you are allowed to.
+- **Size.** Running it needs very little: one or two CPU cores and 2 GB of memory are plenty. Building it from
+  source needs more memory than running it, so on a small server add a few GB of swap before the first build.
+- **Use it from your laptop or phone** through Tailscale or an SSH tunnel, as described in
+  [Reaching the dashboard remotely](#reaching-the-dashboard-remotely). Never open the dashboard to the internet.
 
 ## Install
 
