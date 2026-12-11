@@ -7,13 +7,6 @@ anything may change between releases.
 
 ## [Unreleased]
 
-### Fixed
-
-- **A paused farm that runs past its expiry shows as Expired, with Renew.** It showed only "Paused", with plain
-  "expired" text and no Renew button. Its status is now "Expired" with a small "paused" tag (on Farms, the Overview
-  and the market page), and its Expires cell has the Renew button. Renewing moves the expiry and keeps it paused
-  until you press Resume. Copy for Discord says "expired, paused".
-
 ### Added
 
 - **Renew an expired farm in one click.** On Farms, an expired leg's Expires cell is now a small button with your
@@ -37,6 +30,11 @@ anything may change between releases.
   the read fails, every cache is cleared as before.
 
 ### Fixed
+
+- **A paused farm that runs past its expiry shows as Expired, with Renew.** It showed only "Paused", with plain
+  "expired" text and no Renew button. Its status is now "Expired" with a small "paused" tag (on Farms, the Overview
+  and the market page), and its Expires cell has the Renew button. Renewing moves the expiry and keeps it paused
+  until you press Resume. Copy for Discord says "expired, paused".
 
 - **No hours-old money in the three places that could still show it.** After hours away, the Overview's Positions
   value, its payouts panel (Yesterday, Last 7 days, Last 30 days) and the share card could show an old number as
