@@ -19,7 +19,8 @@ use serde::Deserialize;
 
 const DATA_API: &str = "https://data-api.polymarket.com/v2";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
-/// A page of a few dozen rows is a few KB; anything far bigger is not what we asked for.
+/// A page of a few dozen rows is a few KB, and a full price-history page (10,000
+/// points) about 650 KB; anything far bigger is not what we asked for.
 const MAX_BODY_BYTES: usize = 1 << 20;
 /// Longest display name we show, in characters.
 const NAME_MAX_CHARS: usize = 24;
@@ -180,7 +181,9 @@ pub fn trade_filter(usd: Option<u32>) -> u32 {
     }
 }
 
-async fn get_json<T: DeserializeOwned>(path: &str, query: &[(&str, String)]) -> Result<T> {
+/// GETs `path` on the Data API and parses the reply: a non-2xx status, a body
+/// over [`MAX_BODY_BYTES`] or a body that doesn't parse is an error.
+pub(crate) async fn get_json<T: DeserializeOwned>(path: &str, query: &[(&str, String)]) -> Result<T> {
     let http = HTTP.as_ref().map_err(|e| eyre!("HTTP client unavailable: {e}"))?;
     let mut resp = http.get(format!("{DATA_API}/{path}")).query(query).send().await?;
     if !resp.status().is_success() {

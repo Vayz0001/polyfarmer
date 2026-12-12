@@ -2,10 +2,10 @@
 //! midpoint — plus the pure "farming math" (does this placement qualify for
 //! rewards? what's the fill risk? where should we suggest placing?).
 //!
-//! All reads go through a cached **unauthenticated** CLOB client — `order_book`/
-//! `price_history`/`midpoint` are public market-data endpoints (on the SDK's
-//! generic client impl, not the authenticated one), so this works regardless of
-//! whether the trading engine is running. No secrets involved.
+//! All reads are public and **unauthenticated**: `order_book`/`midpoint` go
+//! through a cached CLOB client (the SDK's generic client impl, not the
+//! authenticated one), price history through the public Data API. So this works
+//! regardless of whether the trading engine is running. No secrets involved.
 //!
 //! The pure helpers (`evaluate_placement`, `placement_presets`) carry no
 //! network/IO so they're unit-tested below.
@@ -15,16 +15,18 @@ use std::sync::LazyLock;
 
 use alloy::primitives::U256;
 use eyre::Result;
-use polymarket_client_sdk_v2::clob::types::request::{MidpointRequest, OrderBookSummaryRequest, PriceHistoryRequest};
+use polymarket_client_sdk_v2::clob::types::request::{MidpointRequest, OrderBookSummaryRequest};
 use polymarket_client_sdk_v2::clob::types::Interval;
 use polymarket_client_sdk_v2::clob::{Client, Config as ClobConfig};
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::{Decimal, RoundingStrategy};
 use rust_decimal_macros::dec;
+use serde::Deserialize;
 
 use crate::engine::orderbook::TokenBook;
 
 const CLOB_URL: &str = "https://clob.polymarket.com";
+const HISTORY_MAX_PAGES: usize = 3;
 
 /// Cached unauthenticated client (connection reuse across market-data reads).
 /// `Client::new` is sync and only fails on a bad URL; it holds the error text
@@ -48,22 +50,66 @@ pub async fn fetch_midpoint(token_id: &str) -> Result<Decimal> {
     Ok(client()?.midpoint(&req).await?.mid)
 }
 
-/// One unix-second timestamped price point per `(t, p)`.
-///
-/// `fidelity` (minutes per point) matters: Polymarket returns an EMPTY history
-/// for a 1-week range without it, so each range gets an explicit resolution.
+/// One unix-second timestamped price point per `(t, p)`, oldest first, from
+/// the Data API (the CLOB's `/prices-history` answers 410 Gone since Dec 2026).
 pub async fn fetch_history(token_id: &str, interval: Interval) -> Result<Vec<(i64, Decimal)>> {
-    let fidelity = match interval {
-        Interval::OneDay => Some(5),
-        Interval::OneWeek => Some(30),
-        _ => None,
-    };
-    let req = PriceHistoryRequest::builder()
-        .market(token_u256(token_id)?)
-        .time_range(interval)
-        .maybe_fidelity(fidelity)
-        .build();
-    Ok(client()?.price_history(&req).await?.history.into_iter().map(|p| (p.t, p.p)).collect())
+    let token = token_u256(token_id)?;
+    history_pages(token, interval, async |query| super::market_flow::get_json("prices-history", query).await).await
+}
+
+#[derive(Deserialize)]
+struct HistoryPage {
+    // Both required: an error body without `data` is an error, not an empty
+    // history, and only an explicit `has_more: false` ends the history.
+    data: Vec<HistoryPoint>,
+    pagination: HistoryPagination,
+}
+
+#[derive(Deserialize)]
+struct HistoryPoint {
+    timestamp: i64,
+    price: Decimal,
+}
+
+#[derive(Deserialize)]
+struct HistoryPagination {
+    has_more: bool,
+    next_cursor: Option<String>,
+}
+
+fn history_query(token: U256, interval: Interval) -> Vec<(&'static str, String)> {
+    vec![("token_id", token.to_string()), ("interval", interval.to_string())]
+}
+
+/// Follows the cursor because pages run oldest first: stopping early would
+/// drop the latest prices, the part of the chart that matters most. The server
+/// picks the resolution per range, so one page (up to 10,000 points) has held
+/// every range so far; past the cap the history is an error, not a cut chart.
+async fn history_pages(
+    token: U256,
+    interval: Interval,
+    mut fetch: impl AsyncFnMut(&[(&str, String)]) -> Result<HistoryPage>,
+) -> Result<Vec<(i64, Decimal)>> {
+    let mut query = history_query(token, interval);
+    let base = query.len();
+    let mut points = Vec::new();
+    for _ in 0..HISTORY_MAX_PAGES {
+        let page = fetch(&query).await?;
+        points.extend(page.data.into_iter().map(|p| (p.timestamp, p.price)));
+        let more = page.pagination;
+        if !more.has_more {
+            // The chart reads first-to-last as oldest-to-latest.
+            points.sort_by_key(|(t, _)| *t);
+            return Ok(points);
+        }
+        let cursor = more
+            .next_cursor
+            .filter(|c| !c.is_empty())
+            .ok_or_else(|| eyre::eyre!("price history: more pages but no cursor"))?;
+        query.truncate(base);
+        query.push(("cursor", cursor));
+    }
+    Err(eyre::eyre!("price history: more than {HISTORY_MAX_PAGES} pages"))
 }
 
 /// A normalized snapshot of one token's book — bids sorted best-first
@@ -1157,5 +1203,136 @@ mod tests {
         let two = YourOrders { live: vec![dec!(0.37), dec!(0.38)], ..yours };
         let g = build_ladder(&b, dec!(0.41), dec!(3), 10, &two, dec!(0.05));
         assert_eq!(g.bids[1].ahead_usd.as_deref(), Some("$59"));
+    }
+
+    const TOKEN: &str = "71321045679252212594626385532706912750332728571942532289631379312455583992563";
+
+    fn token() -> U256 {
+        token_u256(TOKEN).unwrap()
+    }
+
+    /// Runs the pager over canned reply bodies, one per call, recording each query.
+    async fn pages(bodies: &[&str]) -> (Result<Vec<(i64, Decimal)>>, Vec<Vec<(String, String)>>) {
+        let mut calls: Vec<Vec<(String, String)>> = Vec::new();
+        let result = history_pages(token(), Interval::OneWeek, async |query| {
+            calls.push(query.iter().map(|(k, v)| (k.to_string(), v.clone())).collect());
+            serde_json::from_str::<HistoryPage>(bodies[calls.len() - 1]).map_err(|e| eyre::eyre!("{e}"))
+        })
+        .await;
+        (result, calls)
+    }
+
+    fn pair(k: &str, v: &str) -> (String, String) {
+        (k.to_string(), v.to_string())
+    }
+
+    #[test]
+    fn history_query_names_the_token_and_range_the_data_api_accepts() {
+        for (interval, name) in [(Interval::OneDay, "1d"), (Interval::OneWeek, "1w"), (Interval::Max, "max")] {
+            let query = history_query(token(), interval);
+            assert_eq!(query, vec![("token_id", TOKEN.to_string()), ("interval", name.to_string())]);
+        }
+    }
+
+    #[tokio::test]
+    async fn history_parses_a_data_api_page_with_exact_prices() {
+        // Shape as returned by GET /v2/prices-history (trimmed), Dec 2026.
+        let body = r#"{"data":[{"timestamp":1796473500,"price":0.4415,"resolution_seconds":300},
+            {"timestamp":1796473800,"price":0.215,"resolution_seconds":300},
+            {"timestamp":1796474100,"price":1,"resolution_seconds":300}],
+            "pagination":{"limit":10000,"offset":0,"has_more":false,"next_cursor":null}}"#;
+        let (points, calls) = pages(&[body]).await;
+        assert_eq!(points.unwrap(), vec![(1796473500, dec!(0.4415)), (1796473800, dec!(0.215)), (1796474100, dec!(1))]);
+        assert_eq!(calls, vec![vec![pair("token_id", TOKEN), pair("interval", "1w")]]);
+    }
+
+    #[tokio::test]
+    async fn history_with_no_points_is_empty_not_an_error() {
+        let body = r#"{"data":[],"pagination":{"limit":10000,"offset":0,"has_more":false,"next_cursor":null}}"#;
+        assert_eq!(pages(&[body]).await.0.unwrap(), vec![]);
+        // Without a pagination block the reply can't say it is complete.
+        assert!(pages(&[r#"{"data":[]}"#]).await.0.is_err());
+        assert!(pages(&[r#"{"data":[],"pagination":null}"#]).await.0.is_err());
+        let first = r#"{"data":[{"timestamp":100,"price":0.5}],"pagination":{"has_more":true,"next_cursor":"c2"}}"#;
+        assert!(pages(&[first, r#"{"data":[]}"#]).await.0.is_err());
+    }
+
+    #[tokio::test]
+    async fn history_error_or_junk_body_is_an_error_not_an_empty_history() {
+        for body in [
+            r#"{"error":"CLOB price history has been retired"}"#,
+            r#"{"error":"invalid params"}"#,
+            "<html>Bad gateway</html>",
+            "",
+            r#"{"data":[{"timestamp":1796473500}],"pagination":{"has_more":false,"next_cursor":null}}"#,
+            r#"{"data":[{"timestamp":1796473500,"price":"n/a"}],"pagination":{"has_more":false,"next_cursor":null}}"#,
+            r#"{"data":{"timestamp":1796473500,"price":0.4},"pagination":{"has_more":false,"next_cursor":null}}"#,
+        ] {
+            assert!(pages(&[body]).await.0.is_err(), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn history_follows_the_cursor_and_keeps_the_latest_prices() {
+        let first = r#"{"data":[{"timestamp":100,"price":0.51},{"timestamp":200,"price":0.215}],
+            "pagination":{"limit":2,"offset":0,"has_more":true,"next_cursor":"eyJwYWdlIjoyfQ"}}"#;
+        let second = r#"{"data":[{"timestamp":300,"price":0.235}],
+            "pagination":{"limit":2,"offset":2,"has_more":false,"next_cursor":null}}"#;
+        let (points, calls) = pages(&[first, second]).await;
+        assert_eq!(points.unwrap(), vec![(100, dec!(0.51)), (200, dec!(0.215)), (300, dec!(0.235))]);
+        let base = vec![pair("token_id", TOKEN), pair("interval", "1w")];
+        let mut paged = base.clone();
+        paged.push(pair("cursor", "eyJwYWdlIjoyfQ"));
+        assert_eq!(calls, vec![base, paged]);
+    }
+
+    #[tokio::test]
+    async fn history_points_come_out_oldest_first() {
+        let first = r#"{"data":[{"timestamp":300,"price":0.3}],"pagination":{"has_more":true,"next_cursor":"c2"}}"#;
+        let second = r#"{"data":[{"timestamp":100,"price":0.1},{"timestamp":200,"price":0.2}],"pagination":{"has_more":false,"next_cursor":null}}"#;
+        let points = pages(&[first, second]).await.0.unwrap();
+        assert_eq!(points.iter().map(|(t, _)| *t).collect::<Vec<_>>(), [100, 200, 300]);
+    }
+
+    #[tokio::test]
+    async fn history_that_wont_finish_paging_is_an_error_not_a_cut_chart() {
+        let more = r#"{"data":[{"timestamp":100,"price":0.5}],"pagination":{"has_more":true,"next_cursor":"same"}}"#;
+        let (result, calls) = pages(&[more; HISTORY_MAX_PAGES + 1]).await;
+        assert!(result.is_err());
+        assert_eq!(calls.len(), HISTORY_MAX_PAGES);
+        for cursor in ["null", r#""""#] {
+            let body = format!(r#"{{"data":[],"pagination":{{"has_more":true,"next_cursor":{cursor}}}}}"#);
+            let (result, calls) = pages(&[&body]).await;
+            assert!(result.is_err(), "{body}");
+            assert_eq!(calls.len(), 1);
+        }
+        // A failed later page fails the whole history.
+        let (result, _) = pages(&[more, r#"{"error":"rate limited"}"#]).await;
+        assert!(result.is_err());
+    }
+}
+
+#[cfg(test)]
+mod live {
+    use polymarket_client_sdk_v2::clob::types::Interval;
+    use rust_decimal::Decimal;
+
+    #[tokio::test]
+    #[ignore = "network"]
+    async fn a_busy_market_has_price_history_for_every_range() {
+        #[derive(serde::Deserialize)]
+        struct M {
+            #[serde(rename = "clobTokenIds")]
+            token_ids: String,
+        }
+        let url = "https://gamma-api.polymarket.com/markets?active=true&closed=false&order=volume24hr&ascending=false&limit=1";
+        let m: Vec<M> = reqwest::get(url).await.unwrap().json().await.unwrap();
+        let tokens: Vec<String> = serde_json::from_str(&m[0].token_ids).unwrap();
+        for interval in [Interval::OneDay, Interval::OneWeek, Interval::Max] {
+            let points = super::fetch_history(&tokens[0], interval).await.unwrap();
+            assert!(points.len() >= 2, "{interval}: {} points", points.len());
+            assert!(points.windows(2).all(|w| w[0].0 < w[1].0), "{interval}: not in time order");
+            assert!(points.iter().all(|(_, p)| (Decimal::ZERO..=Decimal::ONE).contains(p)));
+        }
     }
 }
