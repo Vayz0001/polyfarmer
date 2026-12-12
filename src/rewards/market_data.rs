@@ -12,7 +12,6 @@
 
 use std::str::FromStr;
 use std::sync::LazyLock;
-use std::time::Duration;
 
 use alloy::primitives::U256;
 use eyre::Result;
@@ -27,8 +26,6 @@ use serde::Deserialize;
 use crate::engine::orderbook::TokenBook;
 
 const CLOB_URL: &str = "https://clob.polymarket.com";
-const DATA_API: &str = "https://data-api.polymarket.com/v2";
-const HISTORY_TIMEOUT: Duration = Duration::from_secs(8);
 const HISTORY_MAX_PAGES: usize = 3;
 
 /// Cached unauthenticated client (connection reuse across market-data reads).
@@ -57,24 +54,15 @@ pub async fn fetch_midpoint(token_id: &str) -> Result<Decimal> {
 /// the Data API (the CLOB's `/prices-history` answers 410 Gone since Dec 2026).
 pub async fn fetch_history(token_id: &str, interval: Interval) -> Result<Vec<(i64, Decimal)>> {
     let token = token_u256(token_id)?;
-    history_pages(token, interval, async |query| get_history_page(query).await).await
+    history_pages(token, interval, async |query| super::market_flow::get_json("prices-history", query).await).await
 }
-
-/// Holds the build error text instead of panicking; each request reports it.
-static HTTP: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
-    reqwest::Client::builder()
-        .timeout(HISTORY_TIMEOUT)
-        // Stay on Polymarket's API host.
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| e.to_string())
-});
 
 #[derive(Deserialize)]
 struct HistoryPage {
-    // Required: an error body without `data` is an error, not an empty history.
+    // Both required: an error body without `data` is an error, not an empty
+    // history, and only an explicit `has_more: false` ends the history.
     data: Vec<HistoryPoint>,
-    pagination: Option<HistoryPagination>,
+    pagination: HistoryPagination,
 }
 
 #[derive(Deserialize)]
@@ -93,23 +81,6 @@ fn history_query(token: U256, interval: Interval) -> Vec<(&'static str, String)>
     vec![("token_id", token.to_string()), ("interval", interval.to_string())]
 }
 
-async fn get_history_page(query: &[(&str, String)]) -> Result<HistoryPage> {
-    let http = HTTP.as_ref().map_err(|e| eyre::eyre!("HTTP client unavailable: {e}"))?;
-    let resp = http.get(format!("{DATA_API}/prices-history")).query(query).send().await?;
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(eyre::eyre!("price history: Polymarket answered HTTP {}", status.as_u16()));
-    }
-    parse_history_page(&resp.bytes().await?)
-}
-
-fn parse_history_page(body: &[u8]) -> Result<HistoryPage> {
-    // serde's message would quote the offending value; keep only where it was.
-    serde_json::from_slice(body).map_err(|e| {
-        eyre::eyre!("price history: unexpected reply from Polymarket (line {}, column {})", e.line(), e.column())
-    })
-}
-
 /// Follows the cursor because pages run oldest first: stopping early would
 /// drop the latest prices, the part of the chart that matters most. The server
 /// picks the resolution per range, so one page (up to 10,000 points) has held
@@ -125,11 +96,12 @@ async fn history_pages(
     for _ in 0..HISTORY_MAX_PAGES {
         let page = fetch(&query).await?;
         points.extend(page.data.into_iter().map(|p| (p.timestamp, p.price)));
-        let Some(more) = page.pagination.filter(|p| p.has_more) else {
+        let more = page.pagination;
+        if !more.has_more {
             // The chart reads first-to-last as oldest-to-latest.
             points.sort_by_key(|(t, _)| *t);
             return Ok(points);
-        };
+        }
         let cursor = more
             .next_cursor
             .filter(|c| !c.is_empty())
@@ -1244,7 +1216,7 @@ mod tests {
         let mut calls: Vec<Vec<(String, String)>> = Vec::new();
         let result = history_pages(token(), Interval::OneWeek, async |query| {
             calls.push(query.iter().map(|(k, v)| (k.to_string(), v.clone())).collect());
-            parse_history_page(bodies[calls.len() - 1].as_bytes())
+            serde_json::from_str::<HistoryPage>(bodies[calls.len() - 1]).map_err(|e| eyre::eyre!("{e}"))
         })
         .await;
         (result, calls)
@@ -1278,8 +1250,11 @@ mod tests {
     async fn history_with_no_points_is_empty_not_an_error() {
         let body = r#"{"data":[],"pagination":{"limit":10000,"offset":0,"has_more":false,"next_cursor":null}}"#;
         assert_eq!(pages(&[body]).await.0.unwrap(), vec![]);
-        // No pagination block at all is a single page too.
-        assert_eq!(pages(&[r#"{"data":[]}"#]).await.0.unwrap(), vec![]);
+        // Without a pagination block the reply can't say it is complete.
+        assert!(pages(&[r#"{"data":[]}"#]).await.0.is_err());
+        assert!(pages(&[r#"{"data":[],"pagination":null}"#]).await.0.is_err());
+        let first = r#"{"data":[{"timestamp":100,"price":0.5}],"pagination":{"has_more":true,"next_cursor":"c2"}}"#;
+        assert!(pages(&[first, r#"{"data":[]}"#]).await.0.is_err());
     }
 
     #[tokio::test]
@@ -1314,7 +1289,7 @@ mod tests {
     #[tokio::test]
     async fn history_points_come_out_oldest_first() {
         let first = r#"{"data":[{"timestamp":300,"price":0.3}],"pagination":{"has_more":true,"next_cursor":"c2"}}"#;
-        let second = r#"{"data":[{"timestamp":100,"price":0.1},{"timestamp":200,"price":0.2}]}"#;
+        let second = r#"{"data":[{"timestamp":100,"price":0.1},{"timestamp":200,"price":0.2}],"pagination":{"has_more":false,"next_cursor":null}}"#;
         let points = pages(&[first, second]).await.0.unwrap();
         assert_eq!(points.iter().map(|(t, _)| *t).collect::<Vec<_>>(), [100, 200, 300]);
     }
