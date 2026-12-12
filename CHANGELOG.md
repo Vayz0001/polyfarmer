@@ -7,6 +7,8 @@ anything may change between releases.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-12
+
 ### Added
 
 - **Renew an expired farm in one click.** On Farms, an expired leg's Expires cell is now a small button with your
@@ -51,7 +53,7 @@ anything may change between releases.
   the read fails, every cache is cleared as before.
 
 - **README: shorter top, an animated order-book example, new light and dark screenshots.** It also says orders are
-  signed on your machine, lists Discord webhooks among outbound connections and marks what is newer than v0.2.0.
+  signed on your machine and lists Discord webhooks among outbound connections.
 
 ### Fixed
 
@@ -1015,7 +1017,8 @@ The first public beta.
 - The daily reward snapshot file (`data/reward_history.json`) and its `REWARD_HISTORY_FILE` setting; history comes
   from Polymarket's payout records instead. An existing file is simply no longer read.
 
-[Unreleased]: https://github.com/Vayz0001/polyfarmer/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/Vayz0001/polyfarmer/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/Vayz0001/polyfarmer/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/Vayz0001/polyfarmer/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/Vayz0001/polyfarmer/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/Vayz0001/polyfarmer/releases/tag/v0.1.0

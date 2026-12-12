@@ -59,7 +59,7 @@ manage everything from a local web dashboard.
 | **Distance** | How far below the best bid your order rests. It is re-pegged as the bid moves. |
 | **Depth ahead** (USD) | The minimum of other bids above yours, up to and including the best bid, so others get filled first. With less, the order is pulled or not placed. |
 | **Auto-pause** | Pauses the leg and cancels its order if the best bid moves this many cents either way. Resuming restarts it from the price then. |
-| **Expires** | After this time the order is cancelled and the leg stops. Set a new expiry in Edit to extend it. After v0.2.0, one click on Farms also renews it to your default expiry, counted from now (which can be no expiry); a paused leg stays paused. |
+| **Expires** | After this time the order is cancelled and the leg stops. Set a new expiry in Edit to extend it. One click on Farms also renews it to your default expiry, counted from now (which can be no expiry); a paused leg stays paused. |
 | **Reward-zone fallback** | Off by default, one switch per market. Without enough depth ahead at your distance, a new order goes to the closest lower price that has enough depth ahead inside the *estimated* reward zone; if none qualifies, the leg waits. |
 | **Shutdown, disconnect, heartbeat that keeps failing** | It cancels all resting orders. If a cancel can't be confirmed (for example after a crash), check your open orders on Polymarket. |
 
@@ -72,10 +72,9 @@ market's reward zone (estimated from the order book) and buys at least the rewar
 qualifies, the leg waits. Such an order stays while it is protected and still in the zone. An order below your
 price that leaves the reward zone moves or is pulled without waiting. Moves down and pulls are instant.
 
-**After v0.2.0:** while the current order is still protected and earning, it moves up only after some higher
-price with enough depth ahead has stayed available for 5 seconds without a break, and then goes to the best such
-price at that moment (your price if safe, else the best fallback). In v0.2.0, an order at a fallback price moves
-back to your price as soon as that is safe.
+While the current order is still protected and earning, it moves up only after some higher price with enough
+depth ahead has stayed available for 5 seconds without a break, and then goes to the best such price at that
+moment (your price if safe, else the best fallback).
 
 Turning the switch off stops new fallback placements; an order already resting keeps following the normal
 rules. It uses the market's reward terms from Polymarket, refreshed in the background; once they could not be
@@ -153,7 +152,7 @@ Pick your system. The first build takes a few minutes; later starts are instant.
 3. Download and run Polyfarmer.
 
    ```bash
-   git clone --branch v0.2.0 https://github.com/Vayz0001/polyfarmer.git
+   git clone --branch v0.2.1 https://github.com/Vayz0001/polyfarmer.git
    cd polyfarmer
    cargo run --release
    ```
@@ -184,7 +183,7 @@ Pick your system. The first build takes a few minutes; later starts are instant.
    [First run](#first-run).
 
    ```bash
-   git clone --branch v0.2.0 https://github.com/Vayz0001/polyfarmer.git
+   git clone --branch v0.2.1 https://github.com/Vayz0001/polyfarmer.git
    cd polyfarmer
    cargo run --release
    ```
@@ -208,7 +207,7 @@ Pick your system. The first build takes a few minutes; later starts are instant.
    [First run](#first-run).
 
    ```powershell
-   git clone --branch v0.2.0 https://github.com/Vayz0001/polyfarmer.git
+   git clone --branch v0.2.1 https://github.com/Vayz0001/polyfarmer.git
    cd polyfarmer
    cargo run --release
    ```
@@ -227,7 +226,7 @@ Pick your system. The first build takes a few minutes; later starts are instant.
 
 </details>
 
-These steps install the latest release (`v0.2.0`), the version that has been released and described in the
+These steps install the latest release (`v0.2.1`), the version that has been released and described in the
 [changelog](CHANGELOG.md). Git may print a note about a "detached HEAD": that is expected on a release.
 
 ### Try it without a wallet
@@ -391,10 +390,9 @@ Your private key is **not** configured here; it is entered in Settings.
 <summary><b>The balance shows "—".</b></summary>
 
 The balance is read from the wallet set in Settings, and shows "—" until the first read succeeds. A wallet
-switch on a running bot takes effect when Polyfarmer restarts. In versions after v0.2.0, a wallet switch shows "—"
-until the new wallet's balance is read, never the old wallet's balance.
-In v0.2.0 the old wallet's balance can show for about a minute after a switch, so check the new wallet's balance
-on Polymarket before relying on it. If it stays empty, set your own `POLYGON_RPC_URL`: the public endpoints are sometimes rate-limited.
+switch on a running bot takes effect when Polyfarmer restarts. After a wallet switch it shows "—" until the new
+wallet's balance is read, never the old wallet's balance. If it stays empty, set your own `POLYGON_RPC_URL`: the
+public endpoints are sometimes rate-limited.
 </details>
 
 <details>
