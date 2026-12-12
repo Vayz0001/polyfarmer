@@ -52,6 +52,13 @@ anything may change between releases.
 
 ### Fixed
 
+- **An order is never sent with less depth ahead than your minimum.** After deciding a price, the bot can wait on
+  Polymarket for the market's tick size or order type before it sends the order (usually a fraction of a second on a
+  market's first order or after a tick change, up to about 45 seconds at worst). If the book thinned meanwhile, the
+  order still went out and was only pulled once it landed. The bot now checks the depth ahead (other people's bids
+  only, as always) once more just before sending: below the leg's minimum, nothing is sent and the leg quotes again at
+  once from the book as it is now. Exactly the minimum still goes out. Legs with no minimum depth are unchanged.
+
 - **Price charts load again.** Polymarket retired the price-history endpoint the market page used (it now answers
   410 Gone), so every chart said "price history couldn't be loaded". Charts now read the same history from Polymarket's
   Data API.

@@ -54,7 +54,9 @@ pub async fn execute<A: OrderApi>(
                         // expiry and volatility but skipped the depth and price
                         // checks, and the book may have moved under the new order:
                         // check it now, not on the next book message or the 30 s timer.
-                        if outcome == placer::Outcome::Placed {
+                        // So for one not sent because the depth ahead went
+                        // meanwhile: the leg quotes again from the book as it is.
+                        if matches!(outcome, placer::Outcome::Placed | placer::Outcome::DepthGone) {
                             nudge.notify_one();
                         }
                     });
@@ -1644,6 +1646,190 @@ mod tests {
     #[tokio::test]
     async fn a_place_decided_before_the_book_dropped_onto_its_price_sends_nothing() {
         a_stale_place_sends_nothing(Meanwhile::BookDropped).await;
+    }
+
+    /// The read a claimed placement waits on before its last check.
+    #[derive(Debug, Clone, Copy)]
+    enum SlowRead {
+        Tick,
+        /// Whether the market takes token or position orders (`learn_asset`).
+        Asset,
+    }
+
+    /// A placement that ran to its end, and whether the engine was nudged.
+    struct Ended {
+        e: Env,
+        api: Arc<Fake>,
+        nudged: bool,
+    }
+
+    /// Through the real decision step: leg a, 2¢ under a 30¢ best bid and
+    /// needing `min` ahead, decides and claims a Place at 28¢ on $500 of
+    /// others ahead. While its `read` is slow, `meanwhile` changes the state
+    /// (a book update, say); then the read answers and the placement ends.
+    async fn place_after_a_slow_read(
+        min: rust_decimal::Decimal,
+        read: SlowRead,
+        meanwhile: impl FnOnce(&mut AppState),
+    ) -> Ended {
+        let mut a = leg("a", dec!(0.01));
+        (a.distance, a.min_depth_between) = (dec!(0.02), min);
+        let (e, api, n) = setup(vec![a]);
+        e.state.write().await.books.insert(TOKEN.into(), book_at(dec!(0.30), dec!(500)));
+        let decided =
+            crate::engine::pairing::decide(&mut *e.state.write().await, |_| true, tokio::time::Instant::now());
+        assert_eq!(decided[0].action, QuoteAction::Place { price: dec!(0.28) });
+        let gate = Arc::new(Notify::new());
+        let (slot, entered) = match read {
+            SlowRead::Tick => (&api.tick_gate, &api.tick_entered),
+            SlowRead::Asset => (&api.asset_gate, &api.asset_entered),
+        };
+        *slot.lock().unwrap() = Some(Arc::clone(&gate));
+        execute(decided, &api, &e.state, &e.alerter, &n).await;
+        let started = tokio::time::timeout(Duration::from_secs(5), entered.notified()).await;
+        assert!(started.is_ok(), "{read:?}: no read reached the gate within 5 s");
+        let placing = Some(OrderStatus::Placing { price: dec!(0.28) });
+        assert_eq!(e.state.read().await.order_status.get("a").cloned(), placing, "{read:?}: claimed");
+        meanwhile(&mut *e.state.write().await);
+        gate.notify_one();
+        settle().await;
+        let nudged = tokio::time::timeout(Duration::from_millis(30), n.notified()).await.is_ok();
+        Ended { e, api, nudged }
+    }
+
+    /// Nothing reached Polymarket: leg a is Idle with nothing left of the
+    /// attempt, the call is over, no failure is charged, and the engine was
+    /// nudged so the leg quotes again at once from the book as it is now.
+    async fn assert_not_sent_and_requoted(end: &Ended, what: &str) {
+        let placed = end.api.placed.lock().unwrap().clone();
+        assert!(placed.is_empty(), "{what}: BUY sent: {placed:?}");
+        assert!(end.api.cancelled.lock().unwrap().is_empty(), "{what}: nothing to cancel");
+        let s = end.e.state.read().await;
+        assert_eq!(s.order_status.get("a"), Some(&OrderStatus::Idle), "{what}");
+        assert!(!s.place_attempt.contains_key("a") && !s.placing_usd.contains_key("a"), "{what}: slot released");
+        assert_eq!(s.placements_in_flight.load(std::sync::atomic::Ordering::SeqCst), 0, "{what}");
+        assert!(s.place_failures.is_empty() && s.place_retry_at.is_empty() && s.place_outage.is_empty(), "{what}");
+        assert!(end.nudged, "{what}: the engine was not nudged to quote the leg again");
+    }
+
+    /// The placement went out at 28¢ and landed Live (and, as every landing
+    /// does, nudged the engine).
+    async fn assert_sent(end: &Ended, what: &str) {
+        assert_eq!(*end.api.placed.lock().unwrap(), vec![dec!(0.28)], "{what}");
+        assert_eq!(end.e.state.read().await.order_status.get("a"), Some(&live("0xorder", dec!(0.28))), "{what}");
+        assert!(end.nudged, "{what}: nudged on landing");
+    }
+
+    /// The book thins to $100 ahead ($400 needed) while the tick read is out:
+    /// the BUY is not sent with less than the minimum ahead.
+    #[tokio::test]
+    async fn depth_gone_during_the_tick_read_sends_nothing() {
+        let log = Captured::default();
+        let _logger = log.install();
+        let end = place_after_a_slow_read(dec!(400), SlowRead::Tick, |s| {
+            s.books.insert(TOKEN.into(), book_at(dec!(0.30), dec!(100)));
+        })
+        .await;
+        assert_not_sent_and_requoted(&end, "tick read").await;
+        let said = "Place at 0.28 for leg a not sent: depth ahead fell below the minimum while it waited";
+        assert!(log.text().contains(said), "{}", log.text());
+        let fresh = decide_now(&mut *end.e.state.write().await);
+        assert_eq!(fresh[0].action, QuoteAction::Hold, "decided afresh: $100 ahead is too little");
+    }
+
+    /// The same while the market's order type is read (a token's first order).
+    #[tokio::test]
+    async fn depth_gone_during_the_market_read_sends_nothing() {
+        let end = place_after_a_slow_read(dec!(400), SlowRead::Asset, |s| {
+            s.books.insert(TOKEN.into(), book_at(dec!(0.30), dec!(100)));
+        })
+        .await;
+        assert_not_sent_and_requoted(&end, "market read").await;
+    }
+
+    /// Thinned and back before the order is sent: what counts is the book at
+    /// the last check, so it goes out.
+    #[tokio::test]
+    async fn depth_back_before_sending_still_sends() {
+        let end = place_after_a_slow_read(dec!(400), SlowRead::Tick, |s| {
+            s.books.insert(TOKEN.into(), book_at(dec!(0.30), dec!(100)));
+            s.books.insert(TOKEN.into(), book_at(dec!(0.30), dec!(500)));
+        })
+        .await;
+        assert_sent(&end, "recovered").await;
+    }
+
+    /// Exactly the minimum ahead at the last check is enough ($342 at 30¢ and
+    /// $58 at 29¢); a hundredth of a share less is not.
+    #[tokio::test]
+    async fn exactly_the_minimum_ahead_at_sending_still_sends() {
+        let book = |at_29: rust_decimal::Decimal| {
+            let mut b = book_at(dec!(0.30), dec!(342));
+            b.bids.insert(dec!(0.29), at_29);
+            b
+        };
+        let exact = place_after_a_slow_read(dec!(400), SlowRead::Tick, |s| {
+            s.books.insert(TOKEN.into(), book(dec!(200)));
+        })
+        .await;
+        assert_sent(&exact, "$400 ahead").await;
+        let short = place_after_a_slow_read(dec!(400), SlowRead::Tick, |s| {
+            s.books.insert(TOKEN.into(), book(dec!(199.99)));
+        })
+        .await;
+        assert_not_sent_and_requoted(&short, "$399.9971 ahead").await;
+    }
+
+    /// A book that no longer says where its best bid is shows nothing ahead
+    /// of the order, whatever bids it still lists.
+    #[tokio::test]
+    async fn no_best_bid_at_sending_sends_nothing() {
+        let end = place_after_a_slow_read(dec!(400), SlowRead::Tick, |s| {
+            let mut b = book_at(dec!(0.30), dec!(5000));
+            b.best_bid = None;
+            s.books.insert(TOKEN.into(), b);
+        })
+        .await;
+        assert_not_sent_and_requoted(&end, "no best bid").await;
+    }
+
+    /// Our own orders in the book are no protection at the last check either:
+    /// $150 of the $500 at 30¢ turns out to be an order of ours (its cancel
+    /// just confirmed, the feed still shows it), leaving $350 of others.
+    #[tokio::test]
+    async fn our_own_orders_ahead_are_no_depth_at_sending() {
+        use crate::engine::ws_manager::PlacedOrder;
+        let end = place_after_a_slow_read(dec!(400), SlowRead::Tick, |s| {
+            let ours = PlacedOrder { token_id: TOKEN.into(), price: dec!(0.30), usd: dec!(150), released_at: None };
+            s.placed_orders.insert("old".into(), ours);
+        })
+        .await;
+        assert_not_sent_and_requoted(&end, "our own order ahead").await;
+    }
+
+    /// Unchanged: a leg with no minimum depth ahead is sent as before, even
+    /// when the book empties while it waits.
+    #[tokio::test]
+    async fn a_leg_with_no_minimum_depth_sends_as_before() {
+        let end = place_after_a_slow_read(dec!(0), SlowRead::Tick, |s| {
+            s.books.insert(TOKEN.into(), crate::engine::orderbook::TokenBook::default());
+        })
+        .await;
+        assert_sent(&end, "no minimum").await;
+    }
+
+    /// Unchanged: a placement called off while it waits (paused) sends
+    /// nothing and nudges nothing; only lost depth asks for a new quote.
+    #[tokio::test]
+    async fn a_placement_called_off_during_its_read_does_not_nudge() {
+        let end = place_after_a_slow_read(dec!(400), SlowRead::Tick, |s| {
+            s.configs[0].paused = true;
+            assert_eq!(placer::settle_unplaced(s, "a"), None);
+        })
+        .await;
+        assert!(end.api.placed.lock().unwrap().is_empty());
+        assert_eq!(end.e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
+        assert!(!end.nudged, "a call-off is not a reason to quote again");
     }
 
     /// Two legs on one market's two outcomes, Yes at 95–96¢ and No at 4–5¢.

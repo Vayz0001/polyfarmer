@@ -1373,9 +1373,8 @@ mod tests {
 #[cfg(test)]
 mod order_asset_tests {
     use super::*;
-    use crate::engine::orderbook::TokenBook;
     use crate::engine::placer::{begin_place, run_place, Outcome};
-    use crate::engine::test_support::{env, leg, Env, TOKEN};
+    use crate::engine::test_support::{env, leg, protected_book, Env, TOKEN};
     use crate::types::OrderStatus;
     use alloy::sol_types::Eip712Domain;
     use polymarket_client_sdk_v2::POLYGON;
@@ -1639,10 +1638,11 @@ mod order_asset_tests {
         assert_ne!(ex.wallet(), ex.signer.address());
     }
 
-    /// A leg "a" on [`TOKEN`] with a 1¢ tick and a book.
+    /// A leg "a" on [`TOKEN`] with a 1¢ tick and a book deep enough ahead of
+    /// its 21¢ order ([`protected_book`]).
     async fn one_leg() -> Env {
         let e = env(vec![leg("a", dec!(0.01))]);
-        e.state.write().await.books.insert(TOKEN.into(), TokenBook::default());
+        e.state.write().await.books.insert(TOKEN.into(), protected_book());
         e
     }
 

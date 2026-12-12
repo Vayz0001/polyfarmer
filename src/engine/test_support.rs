@@ -20,6 +20,7 @@ use tracing_subscriber::layer::{Context, SubscriberExt as _};
 use tracing_subscriber::{Layer, Registry};
 
 use crate::engine::alerts::Alerter;
+use crate::engine::orderbook::TokenBook;
 use crate::engine::placer::{aligned, Bulk, Fate, OrderApi};
 use crate::engine::user_feed::FillLookup;
 use crate::engine::ws_manager::AppState;
@@ -90,6 +91,11 @@ pub(crate) struct Fake {
     pub(crate) tick_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// Notified each time a tick read reaches a set `tick_gate`: it has started.
     pub(crate) tick_entered: Arc<tokio::sync::Notify>,
+    /// When set, `learn_asset` waits for this before it replies: a slow read
+    /// of whether the market takes token or position orders.
+    pub(crate) asset_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// Notified each time an asset read reaches a set `asset_gate`: it has started.
+    pub(crate) asset_entered: Arc<tokio::sync::Notify>,
     /// Orders looked up through `order_gone`, in order.
     pub(crate) looked_up: Mutex<Vec<String>>,
     /// Scripted `order_gone` replies: `Ok(true)` gone (`Fate::Gone`),
@@ -134,6 +140,8 @@ impl Fake {
             bulk_script: Mutex::new(VecDeque::new()),
             tick_gate: Mutex::new(None),
             tick_entered: Arc::new(tokio::sync::Notify::new()),
+            asset_gate: Mutex::new(None),
+            asset_entered: Arc::new(tokio::sync::Notify::new()),
             looked_up: Mutex::new(Vec::new()),
             lookups: Mutex::new(VecDeque::new()),
             lookup_gate: Mutex::new(None),
@@ -223,6 +231,19 @@ impl OrderApi for Fake {
                 gate.notified().await;
             }
             Ok(v)
+        }
+    }
+    /// Takes every order alike, as the trait's default: nothing to learn,
+    /// only the gate.
+    fn learn_asset(&self, _t: &str) -> impl Future<Output = Result<()>> + Send {
+        let gate = self.asset_gate.lock().unwrap().clone();
+        let entered = Arc::clone(&self.asset_entered);
+        async move {
+            if let Some(gate) = gate {
+                entered.notify_one();
+                gate.notified().await;
+            }
+            Ok(())
         }
     }
     fn refresh_tick(&self, _t: &str) -> impl Future<Output = Result<Decimal>> + Send {
@@ -357,6 +378,15 @@ pub(crate) fn leg(id: &str, tick: Decimal) -> MarketConfig {
         benchmark_bid: None,
         max_volatility: None,
     }
+}
+
+/// A book with $1,000 of other people's bids at its 50¢ best bid, and no
+/// asks: enough depth ahead of any price below 50¢ for a [`leg`] ($500
+/// needed), so a placement's last check before sending lets it go.
+pub(crate) fn protected_book() -> TokenBook {
+    let mut book = TokenBook { best_bid: Some(dec!(0.50)), ..TokenBook::default() };
+    book.bids.insert(dec!(0.50), dec!(2000));
+    book
 }
 
 pub(crate) struct Env {
