@@ -52,7 +52,7 @@ anything may change between releases.
 
 ### Fixed
 
-- **An order is never sent with less depth ahead than your minimum.** After deciding a price, the bot can wait on
+- **The depth ahead is checked again just before an order is sent.** After deciding a price, the bot can wait on
   Polymarket for the market's tick size or order type before it sends the order (usually a fraction of a second on a
   market's first order or after a tick change, up to about 45 seconds at worst). If the book thinned meanwhile, the
   order still went out and was only pulled once it landed. The bot now checks the depth ahead (other people's bids

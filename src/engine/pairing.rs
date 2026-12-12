@@ -467,9 +467,10 @@ fn other_side(s: &AppState, c: &MarketConfig, now: Instant) -> OtherSide {
 /// With the reward zone in play for `p`'s market, its placement in flight at
 /// `price` counts as up only while it still stands on its own terms: decided
 /// afresh as if Idle, `p` places at `price`, as its claim checked
-/// ([`place_stands`]). One whose depth or zone went under it is sent anyway
-/// and pulled when it lands. With the zone not in play, today's rule: it
-/// counts.
+/// ([`place_stands`]). One whose depth went under it before the last check
+/// is not sent; one whose zone moved, or whose depth went while it was being
+/// sent, lands and is pulled then. With the zone not in play, today's rule:
+/// it counts.
 fn placement_stands(s: &AppState, p: &MarketConfig, price: Decimal, now: Instant) -> bool {
     zone_terms(s, p, now).is_none()
         || s.books
@@ -2702,7 +2703,7 @@ mod tests {
     /// P4 (A5): with the zone in play, a placement in flight counts as up for
     /// the other side only while it still stands: decided afresh, its leg
     /// would place at the same price. One whose depth or zone went under it
-    /// (it is sent anyway, and pulled when it lands) lets the other side
+    /// (refused at the last check, or pulled when it lands) lets the other side
     /// neither go up nor be claimed, whichever leg comes first.
     #[tokio::test]
     async fn a_doomed_placement_does_not_count_as_up_for_the_other_side() {
