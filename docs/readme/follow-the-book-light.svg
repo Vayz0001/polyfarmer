@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="720" height="320" viewBox="0 0 720 320" role="img" aria-labelledby="t d">
 <title id="t">How Polyfarmer follows the order book</title>
-<desc id="d">Illustration. A buy order rests 2 cents below the best bid. When the best bid moves up, the order is cancelled and placed again 2 cents below the new best bid. When the depth ahead of it drops under the minimum, the order is pulled, and placed again when the depth comes back.</desc>
+<desc id="d">Illustration. A buy order rests 2 cents below the best bid. When the best bid moves up, the order is cancelled and placed again 2 cents below the new best bid. When the depth ahead of it drops under the minimum, the order is pulled right away, and placed again when the depth comes back.</desc>
 <style>
   text { font-family: ui-sans-serif, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #2f3743; }
   .px { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; fill: #5b6573; }
@@ -29,14 +29,14 @@
     0%, 30% { opacity: 1; transform: translateY(0); }
     32% { opacity: 0; transform: translateY(0); }
     33% { opacity: 0; transform: translateY(-28px); }
-    36%, 52.4% { opacity: 1; transform: translateY(-28px); }
-    53.4%, 77% { opacity: 0; transform: translateY(-28px); }
+    36%, 51.8% { opacity: 1; transform: translateY(-28px); }
+    52.6%, 77% { opacity: 0; transform: translateY(-28px); }
     80%, 91% { opacity: 1; transform: translateY(-28px); }
     93% { opacity: 0; transform: translateY(-28px); }
     94% { opacity: 0; transform: translateY(0); }
     97%, 100% { opacity: 1; transform: translateY(0); }
   }
-  @keyframes ghost { 0%, 52.8% { opacity: 0; } 54%, 77% { opacity: 1; } 80%, 100% { opacity: 0; } }
+  @keyframes ghost { 0%, 52.6% { opacity: 0; } 53.4%, 77% { opacity: 1; } 80%, 100% { opacity: 0; } }
   @keyframes dip45 { 0%, 50% { transform: scaleX(1); } 55%, 72% { transform: scaleX(.18); } 77%, 100% { transform: scaleX(1); } }
   @keyframes meter { 0%, 50% { transform: scaleX(.86); fill: #0d7f4c; } 55%, 72% { transform: scaleX(.48); fill: #d63a4f; } 77%, 100% { transform: scaleX(.86); fill: #0d7f4c; } }
   @keyframes c1 { 0%, 23% { opacity: 1; } 25%, 95% { opacity: 0; } 98%, 100% { opacity: 1; } }
@@ -86,7 +86,7 @@
 </g>
   <g class="c1"><text x="430" y="104" class="step">STEP 1 OF 4</text><text x="430" y="134" class="cap"><tspan x="430" dy="0">Your order rests a set</tspan><tspan x="430" dy="22">distance below the best bid.</tspan></text></g>
   <g class="c2"><text x="430" y="104" class="step">STEP 2 OF 4</text><text x="430" y="134" class="cap"><tspan x="430" dy="0">The best bid moves up.</tspan><tspan x="430" dy="22">The old order is cancelled,</tspan><tspan x="430" dy="22">a new one is placed 2¢ below.</tspan></text></g>
-  <g class="c3"><text x="430" y="104" class="step">STEP 3 OF 4</text><text x="430" y="134" class="cap"><tspan x="430" dy="0">Depth ahead drops under</tspan><tspan x="430" dy="22">your minimum. The order</tspan><tspan x="430" dy="22">is pulled.</tspan></text></g>
+  <g class="c3"><text x="430" y="104" class="step">STEP 3 OF 4</text><text x="430" y="134" class="cap"><tspan x="430" dy="0">Depth ahead drops under</tspan><tspan x="430" dy="22">your minimum. The order is</tspan><tspan x="430" dy="22">pulled right away.</tspan></text></g>
   <g class="c4"><text x="430" y="104" class="step">STEP 4 OF 4</text><text x="430" y="134" class="cap"><tspan x="430" dy="0">The depth is back.</tspan><tspan x="430" dy="22">The order is placed again.</tspan></text></g>
 <text x="430" y="236" class="small">Depth ahead of your order</text>
 <rect x="430" y="248" width="250" height="10" rx="5" fill="#e9ecf1"/>

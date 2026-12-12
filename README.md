@@ -31,20 +31,23 @@ manage everything from a local web dashboard.
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: light)" srcset="docs/readme/follow-the-book-light.svg">
-    <img src="docs/readme/follow-the-book-dark.svg" width="720" alt="Illustration in four steps. One: your buy order rests 2 cents below the best bid. Two: the best bid moves up a cent; the old order is cancelled, then a new one is placed 2 cents below the new best bid. Three: the depth ahead of your order drops under your minimum, and the order is pulled. Four: the depth comes back, and the order is placed again.">
+    <img src="docs/readme/follow-the-book-dark.svg" width="720" alt="Illustration in four steps. One: your buy order rests 2 cents below the best bid. Two: the best bid moves up a cent; the old order is cancelled, then a new one is placed 2 cents below the new best bid. Three: the depth ahead of your order drops under your minimum, and the order is pulled right away. Four: the depth comes back, and the order is placed again.">
   </picture>
   <br>
   <sub>Illustration. A real order can still fill before it is pulled.</sub>
 </p>
 
-- **Self-hosted.** One program on your computer or server. Your private key is encrypted on its disk and
-  never leaves that machine: orders are signed there, and only the signed order is sent to Polymarket.
+- **Self-hosted.** One program on your computer or server. Your private key is encrypted on that machine's disk
+  and never leaves it: orders and the sign-in to Polymarket are signed there, and only the signatures are sent.
+  The key you paste in Settings goes to that machine, so for a remote server use one of the private ways in
+  [Reaching the dashboard remotely](#reaching-the-dashboard-remotely).
 - **Limits on every order.** Each order follows settings you control (below), and is cancelled when that
   protection isn't there. If a cancel can't be confirmed, check your open orders on Polymarket.
 - **One dashboard.** Live order book, reward score for each order, positions, today's rewards by market, daily
   payouts and your rank by rewards earned (from PolyRewards). Each market's page also shows its biggest holders
   and latest large trades ($100+ to $100k+), from Polymarket's public data. Optional Discord alerts tell you
-  about fills, pauses and errors.
+  about fills, pauses and errors. Overview shows the money in orders and recent fills; Rewards shows a 30-day
+  payout chart and the all-time total.
 - **It only buys.** When an order fills, the shares are yours. Polyfarmer never sells or hedges them; you manage
   them on Polymarket.
 
@@ -55,9 +58,9 @@ manage everything from a local web dashboard.
 | **Distance** | How far below the best bid your order rests. It is re-pegged as the bid moves. |
 | **Depth ahead** (USD) | The minimum of other bids above yours, up to and including the best bid, so others get filled first. With less, the order is pulled or not placed. |
 | **Auto-pause** | Pauses the leg and cancels its order if the best bid moves this many cents either way. Resuming restarts it from the price then. |
-| **Expires** | After this time the order is cancelled and the leg stops. Set a new expiry in Edit to extend it. After v0.2.0 you can also renew it in one click on Farms; a paused leg stays paused. |
+| **Expires** | After this time the order is cancelled and the leg stops. Set a new expiry in Edit to extend it. After v0.2.0, one click on Farms also renews it to your default expiry, counted from now (which can be no expiry); a paused leg stays paused. |
 | **Reward-zone fallback** | Off by default, one switch per market. Without enough depth ahead at your distance, a new order goes to the closest lower price that has enough depth ahead inside the *estimated* reward zone; if none qualifies, the leg waits. |
-| **Shutdown, disconnect, heartbeat failure** | All resting orders are cancelled. If a cancel can't be confirmed (for example after a crash), check your open orders on Polymarket. |
+| **Shutdown, disconnect, heartbeat that keeps failing** | It cancels all resting orders. If a cancel can't be confirmed (for example after a crash), check your open orders on Polymarket. |
 
 <details>
 <summary><b>How the reward-zone fallback works</b></summary>
@@ -65,13 +68,13 @@ manage everything from a local web dashboard.
 Off by default; one switch per market, shared by both sides (Start or Edit). When there is not enough depth
 ahead at your distance, a new order goes to the closest lower price that has enough depth ahead, is inside the
 market's reward zone (estimated from the order book) and buys at least the reward minimum size; if no price
-qualifies, the leg waits. Such an order stays while it is protected and still in the zone.
+qualifies, the leg waits. Such an order stays while it is protected and still in the zone. An order below your
+price that leaves the reward zone moves or is pulled without waiting. Moves down and pulls are instant.
 
 **After v0.2.0:** while the current order is still protected and earning, it moves up only after some higher
 price with enough depth ahead has stayed available for 5 seconds without a break, and then goes to the best such
-price at that moment (your price if safe, else the best fallback). An order below your price that leaves the
-reward zone moves or is pulled without waiting. Moves down and pulls are instant. In v0.2.0, an order at a
-fallback price moves back to your price as soon as that is safe.
+price at that moment (your price if safe, else the best fallback). In v0.2.0, an order at a fallback price moves
+back to your price as soon as that is safe.
 
 Turning the switch off stops new fallback placements; an order already resting keeps following the normal
 rules. It uses the market's reward terms from Polymarket, refreshed in the background; once they could not be
@@ -83,7 +86,7 @@ refreshed for 15 minutes, the fallback is skipped.
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/market-view-light.png">
-  <img src="docs/screenshots/market-view-dark.png" width="100%" alt="Market view in demo mode: a live order book with cumulative USD depth and the reward zone, your Yes and No orders marked with the depth ahead of them, your share of today's rewards, and the new-order form.">
+  <img src="docs/screenshots/market-view-dark.png" width="100%" alt="Market view in demo mode: a live order book with cumulative USD depth and the reward zone, your Yes order marked with the depth ahead of it and your No order marked by its price, your share of today's rewards, and the new-order form.">
 </picture>
 
 <picture>
@@ -101,10 +104,11 @@ The short version, since this program holds a wallet key:
   to** the encrypted wallet so the bot can restart unattended. That means anyone who can read your whole
   `data` folder can decrypt the wallet. Protect the machine and its backups, and use a dedicated wallet.
 - Passwords are stored as argon2 hashes, and sessions expire after 12 hours idle or 7 days in total. Failed
-  logins are throttled. A visitor that connects directly is locked out after 5 failures, for longer each time
-  (30 seconds, then 60, up to 15 minutes). Through Tailscale Serve, a reverse proxy or the machine itself,
-  every visitor looks the same, so the lock there is a flat 30 seconds after 15 failures: a stranger can't
-  lock you out for long.
+  logins are throttled. Each address is locked out after 5 failures, for longer each time (30 seconds, then
+  60, up to 15 minutes); a reverse proxy on another host counts as one address. Connections over loopback
+  (Tailscale Serve, a reverse proxy on the same machine, or the machine itself) all look the same, so there
+  the lock is a flat 30 seconds after 15 failures: a stranger can't lock you out for long. On top, 60 failures
+  from anywhere lock everyone out for a minute.
 - Every form post carries a CSRF token, pages are served with a strict Content-Security-Policy, and every
   value you enter is range-checked.
 - Secrets are written owner-only and atomically on Linux and macOS. The process turns off core dumps on Linux
@@ -210,10 +214,11 @@ Pick your system. The first build takes a few minutes; later starts are instant.
 
 **Windows notes**
 
-- Stop Polyfarmer with **Ctrl+C** in its window, or just close the window. Both cancel your resting orders
-  before it exits, and so do logging off and shutting Windows down. Ending it from Task Manager does not: its
-  orders then stay on Polymarket until you start Polyfarmer again (it cancels leftovers on your tracked
-  markets at startup) or cancel them on polymarket.com.
+- Stop Polyfarmer with **Ctrl+C** in its window, or just close the window. With both, it cancels your resting
+  orders before it exits, and so do logging off and shutting Windows down; if it says a cancel couldn't be
+  confirmed, check your open orders on Polymarket. Ending it from Task Manager does not cancel them: its
+  orders then stay on Polymarket until you start Polyfarmer again (at startup it cancels leftovers on the
+  outcomes it farms) or cancel them on polymarket.com.
 - Files are stored in the `data` folder next to where you started it. Windows does not get the owner-only
   file permissions that Linux and macOS do, so keep the folder inside your own user profile and don't
   share it.
@@ -384,8 +389,9 @@ Your private key is **not** configured here; it is entered in Settings.
 <details>
 <summary><b>The balance shows "—".</b></summary>
 
-The balance is read from the wallet set in Settings, and shows "—" until the first read succeeds. In versions
-after v0.2.0, a wallet switch shows "—" until the new wallet's balance is read, never the old wallet's balance.
+The balance is read from the wallet set in Settings, and shows "—" until the first read succeeds. A new wallet
+saved in Settings takes effect when Polyfarmer restarts. In versions after v0.2.0, a wallet switch shows "—"
+until the new wallet's balance is read, never the old wallet's balance.
 In v0.2.0 the old wallet's balance can show for about a minute after a switch, so check the new wallet's balance
 on Polymarket before relying on it. If it stays empty, set your own `POLYGON_RPC_URL`: the public endpoints are sometimes rate-limited.
 </details>
@@ -433,7 +439,8 @@ between releases (see the [changelog](CHANGELOG.md)). Known limits today:
 
 - One wallet at a time. Switching accounts doesn't cancel the old account's orders, so pause or remove your
   markets first, and restart Polyfarmer after saving the new key so it trades with the new wallet.
-- At startup it cancels every open order on the markets it farms, including orders you placed there by hand.
+- Orders you place by hand on an outcome Polyfarmer farms (the Yes or No side it buys) are cancelled, at startup
+  and while it runs. The other side of a one-sided farm is not touched.
 - Orders follow the best bid, not the midpoint, and a one-sided order earns nothing when the midpoint is
   outside 10 to 90 cents. The dashboard shows your reward weight before you start.
 - It runs from source. Prebuilt downloads and Docker images are not available yet.
