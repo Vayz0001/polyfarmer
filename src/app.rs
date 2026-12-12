@@ -845,9 +845,10 @@ async fn settle_placements(state: &RwLock<AppState>, limit: Duration) -> usize {
 
 // ── 30s fallback re-evaluation ────────────────────────────────────────────────
 
-/// The quote task: re-evaluates every market on the 30 s timer and whenever
-/// something nudges it, until `stop` turns true. The stray-order check of
-/// every farmed market runs on the timer only.
+/// The quote task: re-evaluates every market on the 30 s timer, whenever
+/// something nudges it and when a reward-zone climb is due
+/// (`pairing::next_climb_due`), until `stop` turns true. The stray-order check
+/// of every farmed market runs on the timer only.
 async fn quote_loop<A: OrderApi>(
     state: Arc<RwLock<AppState>>,
     api: Arc<A>,
@@ -856,9 +857,15 @@ async fn quote_loop<A: OrderApi>(
     mut stop: watch::Receiver<bool>,
 ) {
     let mut ticker = tokio::time::interval(QUOTE_TIMER_INTERVAL);
+    let climb_wake = Arc::clone(&state.read().await.climb_wake);
+    // When this loop last decided: set before it decides, so every climb due
+    // by then was decided on.
+    let mut decided_at = tokio::time::Instant::now();
     loop {
+        let climb_due = pairing::next_climb_due(&*state.read().await, decided_at);
         tokio::select! {
             _ = ticker.tick() => {
+                decided_at = tokio::time::Instant::now();
                 check_open_orders(&state, &api, &alerter).await;
                 evaluate_all_markets(&state, &api, &alerter, &nudge).await;
             }
@@ -867,12 +874,29 @@ async fn quote_loop<A: OrderApi>(
             // (many legs re-pegging at once) and each check lists every farmed
             // market. The timer's check catches stray orders.
             _ = nudge.notified() => {
+                decided_at = tokio::time::Instant::now();
+                evaluate_all_markets(&state, &api, &alerter, &nudge).await;
+            }
+            // A climb clock started (on a book update or in a pass here): the
+            // next turn waits for it too.
+            _ = climb_wake.notified() => {}
+            // A climb is due: decide now, even if the book has gone quiet.
+            _ = sleep_until_due(climb_due) => {
+                decided_at = tokio::time::Instant::now();
                 evaluate_all_markets(&state, &api, &alerter, &nudge).await;
             }
             _ = stop.changed() => {
                 if *stop.borrow() { break; }
             }
         }
+    }
+}
+
+/// Sleep until `due`; with none, forever.
+async fn sleep_until_due(due: Option<tokio::time::Instant>) {
+    match due {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -1534,6 +1558,63 @@ mod quote_loop_tests {
         assert_eq!(api.cancelled.lock().unwrap().len(), 3, "retried again");
         assert!(nudged(&nudge).await, "freed on the later retry, and nudged");
         assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
+    }
+
+    /// Leg "a" (1¢ below a 50¢ best bid, $100 ahead, $50 orders, a 5¢
+    /// program known) rests at 47¢ as 0xold. Its target 49¢ has $60 ahead;
+    /// 48¢ has $109, so it is the best fallback. The book then stays quiet:
+    /// no book message and no nudge. Five seconds after the quote loop first
+    /// saw 48¢ protected the order still moves up to it, not on the next
+    /// 30 s tick.
+    #[tokio::test(start_paused = true)]
+    async fn a_climb_is_carried_out_on_time_while_the_book_is_quiet() {
+        use crate::engine::test_support::read_terms;
+        use crate::engine::ws_manager::PlacedOrder;
+        use crate::engine::zone::ZoneTerms;
+        use crate::engine::zone_data::RewardTerms;
+        const CID: &str = "0x4c325469d9b516ef4e6b8f73a81a12607dec075e3c2fd454f91765aaeafc4760";
+        let mut a = leg("a", dec!(0.01));
+        (a.condition_id, a.distance, a.min_depth_between, a.order_size) = (CID.into(), dec!(0.01), dec!(100), dec!(50));
+        let e = env(vec![a]);
+        {
+            let mut s = e.state.write().await;
+            let mut b = TokenBook { best_bid: Some(dec!(0.50)), best_ask: Some(dec!(0.52)), ..Default::default() };
+            for (price, usd) in
+                [(dec!(0.50), dec!(60)), (dec!(0.49), dec!(49)), (dec!(0.48), dec!(480)), (dec!(0.47), dec!(50))]
+            {
+                b.bids.insert(price, usd / price);
+            }
+            b.asks.insert(dec!(0.52), dec!(1000));
+            s.books.insert(TOKEN.into(), b);
+            s.order_status.insert("a".into(), OrderStatus::Live { order_id: "0xold".into(), price: dec!(0.47) });
+            let old = PlacedOrder { token_id: TOKEN.into(), price: dec!(0.47), usd: dec!(50), released_at: None };
+            s.placed_orders.insert("0xold".into(), old);
+            s.zone_fallback.insert(CID.to_ascii_lowercase());
+            read_terms(&s, CID, RewardTerms::Active(ZoneTerms::new(dec!(5), dec!(0)).unwrap())).await;
+        }
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        *api.keeps_book.lock().unwrap() = true;
+        api.open.lock().unwrap().insert(TOKEN.into(), vec!["0xold".into()]);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let task = tokio::spawn(super::quote_loop(
+            Arc::clone(&e.state),
+            Arc::clone(&api),
+            Arc::clone(&e.alerter),
+            Arc::new(Notify::new()),
+            stop_rx,
+        ));
+
+        // The timer's first tick, at once, finds 48¢ protected.
+        tokio::time::sleep(Duration::from_millis(4900)).await;
+        assert!(api.cancelled.lock().unwrap().is_empty(), "48¢ protected for under 5 s: the order stays");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(*api.cancelled.lock().unwrap(), ["0xold"], "moved up 5 s on, not on the 30 s tick");
+        assert_eq!(*api.placed.lock().unwrap(), [dec!(0.48)]);
+        let live = OrderStatus::Live { order_id: "0xorder-1".into(), price: dec!(0.48) };
+        assert_eq!(e.state.read().await.order_status.get("a"), Some(&live));
+
+        stop_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
     }
 }
 

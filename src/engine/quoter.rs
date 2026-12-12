@@ -4,6 +4,29 @@ use crate::types::{MarketConfig, OrderStatus};
 use chrono::Utc;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
+use std::time::Duration;
+use tokio::time::Instant;
+
+/// How long a higher protected fallback must stand, without a break, before a
+/// fallback order below it moves up there ([`evaluate_climbing`]).
+pub const CLIMB_AFTER: Duration = Duration::from_secs(5);
+
+/// Since when a leg's live order has had a higher protected fallback above
+/// it, without a break ([`evaluate_climbing`]). The engine keeps one per leg
+/// between evaluations (`AppState::climb_since`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClimbClock {
+    /// The order it runs for: any other order starts afresh.
+    pub order_id: String,
+    pub since: Instant,
+}
+
+impl ClimbClock {
+    /// When the order moves up, if the higher fallback still stands then.
+    pub fn due(&self) -> Instant {
+        self.since + CLIMB_AFTER
+    }
+}
 
 /// The action the quoter wants to take for a single market config this cycle.
 #[derive(Debug, Clone, PartialEq)]
@@ -96,13 +119,62 @@ pub struct ZoneInput<'a> {
 /// target is thin places at the fallback ([`Zone::fallback`]: the highest
 /// protected price in the zone below the target). A protected order below a
 /// thin target that no longer earns moves to the fallback, or comes off
-/// ([`CancelReason::OutOfZone`]) when there is none.
+/// ([`CancelReason::OutOfZone`]) when there is none. One that still earns
+/// holds, even below a higher fallback: that move needs a climb clock
+/// ([`evaluate_climbing`]).
 pub fn evaluate_zoned(
     config: &MarketConfig,
     book: &TokenBook,
     status: &OrderStatus,
     own: &[(Decimal, Decimal)],
     zone: Option<ZoneInput<'_>>,
+) -> QuoteAction {
+    quote_zoned(config, book, status, own, zone, |_, _| QuoteAction::Hold)
+}
+
+/// [`evaluate_zoned`] at `now` for a leg whose climb clock is `clock`, and the
+/// leg's clock after it. A live order below a thin target, protected and
+/// still earning, with a higher protected fallback above it (the price an
+/// idle leg would take now: [`Zone::fallback`]) holds while the clock runs,
+/// then moves straight up to that fallback (a Replace, several ticks at once
+/// if need be) once the clock has run [`CLIMB_AFTER`]. The clock starts on
+/// the first evaluation that finds such a fallback and is dropped (`None`) on
+/// the first that doesn't, whatever the reason, so a fallback that flickers
+/// starts it again; another order starts its own. Every other decision is
+/// [`evaluate_zoned`]'s, at once: a pull for lost depth, the gap check, a move
+/// or pull for leaving the zone, a move back up to the target.
+pub fn evaluate_climbing(
+    config: &MarketConfig,
+    book: &TokenBook,
+    status: &OrderStatus,
+    own: &[(Decimal, Decimal)],
+    zone: Option<ZoneInput<'_>>,
+    clock: Option<&ClimbClock>,
+    now: Instant,
+) -> (QuoteAction, Option<ClimbClock>) {
+    let mut kept = None;
+    let action = quote_zoned(config, book, status, own, zone, |order_id, higher| {
+        let since = clock.filter(|c| c.order_id == order_id).map_or(now, |c| c.since);
+        kept = Some(ClimbClock { order_id: order_id.to_string(), since });
+        if now.saturating_duration_since(since) >= CLIMB_AFTER {
+            QuoteAction::Replace { order_id: order_id.to_string(), new_price: higher }
+        } else {
+            QuoteAction::Hold
+        }
+    });
+    (action, kept)
+}
+
+/// [`evaluate_zoned`], with `climb` deciding for a live order below a higher
+/// protected fallback, which [`evaluate_zoned`] holds: given the order's id
+/// and that fallback.
+fn quote_zoned(
+    config: &MarketConfig,
+    book: &TokenBook,
+    status: &OrderStatus,
+    own: &[(Decimal, Decimal)],
+    zone: Option<ZoneInput<'_>>,
+    climb: impl FnOnce(&str, Decimal) -> QuoteAction,
 ) -> QuoteAction {
     // ── 1. Deactivate checks (highest priority) ────────────────────────────
     // Paused or expired with nothing to cancel (Idle): hold, so the alert fires
@@ -210,18 +282,26 @@ pub fn evaluate_zoned(
                 if target_depth >= config.min_depth_between {
                     return QuoteAction::Replace { order_id: order_id.clone(), new_price: target };
                 }
-                // Below a thin target, an order that still earns stays: a
-                // move up to a higher fallback is one more cancel and place
-                // for little. One that earns nothing moves to the fallback,
-                // which is above the exit floor and so above the order; it is
-                // protected, so a Replace that stops before its cancel leaves
-                // nothing unprotected. With no fallback it comes off.
+                // Below a thin target, an order that earns nothing moves to
+                // the fallback, which is above the exit floor and so above
+                // the order; with no fallback it comes off. One that still
+                // earns stays, unless there is a higher fallback: then
+                // `climb` decides. The order is protected, so a Replace that
+                // stops before its cancel leaves nothing unprotected.
                 if *current_price < target {
-                    if let Some(z) = zone_of_book().filter(|z| !z.still_earns(*current_price)) {
-                        return match fallback(z) {
-                            Some(new_price) => QuoteAction::Replace { order_id: order_id.clone(), new_price },
-                            None => QuoteAction::Cancel { order_id: order_id.clone(), reason: CancelReason::OutOfZone },
-                        };
+                    if let Some(z) = zone_of_book() {
+                        let best = fallback(z);
+                        if !z.still_earns(*current_price) {
+                            return match best {
+                                Some(new_price) => QuoteAction::Replace { order_id: order_id.clone(), new_price },
+                                None => {
+                                    QuoteAction::Cancel { order_id: order_id.clone(), reason: CancelReason::OutOfZone }
+                                }
+                            };
+                        }
+                        if let Some(higher) = best.filter(|p| p > current_price) {
+                            return climb(order_id, higher);
+                        }
                     }
                 }
                 return QuoteAction::Hold;
@@ -630,10 +710,11 @@ mod tests {
     }
 
     /// Rules 3b and 3d: an order below the target moves back up the moment
-    /// the target is protected again. While it isn't, the order holds where
-    /// it still earns, even with a higher protected price in the zone.
+    /// the target is protected again. While it isn't, the order holds at the
+    /// best fallback where it still earns; below a higher protected price in
+    /// the zone it moves up there once that price has stood for CLIMB_AFTER.
     #[test]
-    fn a_fallback_order_moves_back_up_at_once_and_otherwise_holds() {
+    fn a_fallback_order_moves_back_up_at_once_and_climbs_once_a_higher_price_holds() {
         let c = zone_leg();
         let at_fallback = live_at(dec!(0.48));
         assert_eq!(
@@ -644,9 +725,219 @@ mod tests {
             evaluate_zoned(&c, &thin_at_target(dec!(150)), &at_fallback, &[], program(dec!(4))),
             QuoteAction::Replace { order_id: "ord1".to_string(), new_price: dec!(0.49) }
         );
-        // A 5¢ program pays above 0.46: an order at 0.47 stays, though 0.48 is protected.
-        let at_lower = live_at(dec!(0.47));
-        assert_eq!(evaluate_zoned(&c, &thin_at_target(dec!(60)), &at_lower, &[], program(dec!(5))), QuoteAction::Hold);
+        // A 5¢ program pays above 0.46: an order at 0.47 holds while 0.48 has
+        // been protected for under 5 s, then moves up to it.
+        let (at_lower, t0) = (live_at(dec!(0.47)), Instant::now());
+        let climb = |clock: Option<&ClimbClock>, now| {
+            evaluate_climbing(&c, &thin_at_target(dec!(60)), &at_lower, &[], program(dec!(5)), clock, now)
+        };
+        let started = ClimbClock { order_id: "ord1".to_string(), since: t0 };
+        assert_eq!(climb(None, t0), (QuoteAction::Hold, Some(started.clone())));
+        assert_eq!(
+            climb(Some(&started), t0 + CLIMB_AFTER),
+            (QuoteAction::Replace { order_id: "ord1".to_string(), new_price: dec!(0.48) }, Some(started.clone()))
+        );
+    }
+
+    /// An 8¢ program pays above 0.43 and takes new orders from 0.44. An order
+    /// at 0.45 below the thin target 0.49, with 0.48 protected: three ticks
+    /// up, where an idle leg would place now.
+    fn three_ticks_below_the_best_fallback(
+        clock: Option<&ClimbClock>,
+        now: Instant,
+    ) -> (QuoteAction, Option<ClimbClock>) {
+        evaluate_climbing(
+            &zone_leg(),
+            &thin_at_target(dec!(60)),
+            &live_at(dec!(0.45)),
+            &[],
+            program(dec!(8)),
+            clock,
+            now,
+        )
+    }
+
+    /// The clock starts on the first evaluation that finds a higher protected
+    /// fallback and runs on: the order holds for 4.999 s and at 5 s moves
+    /// straight to the best fallback, three ticks at once. A clock another
+    /// order left starts afresh.
+    #[test]
+    fn a_climb_waits_five_seconds_then_jumps_to_the_best_fallback() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + std::time::Duration::from_millis(n);
+        let started = ClimbClock { order_id: "ord1".to_string(), since: t0 };
+        assert_eq!(three_ticks_below_the_best_fallback(None, t0), (QuoteAction::Hold, Some(started.clone())));
+        assert_eq!(
+            three_ticks_below_the_best_fallback(Some(&started), ms(4999)),
+            (QuoteAction::Hold, Some(started.clone()))
+        );
+        let climbed = QuoteAction::Replace { order_id: "ord1".to_string(), new_price: dec!(0.48) };
+        assert_eq!(
+            three_ticks_below_the_best_fallback(Some(&started), ms(5000)),
+            (climbed.clone(), Some(started.clone()))
+        );
+        assert_eq!(three_ticks_below_the_best_fallback(Some(&started), ms(60_000)), (climbed, Some(started)));
+        assert_eq!(
+            evaluate_zoned(&zone_leg(), &thin_at_target(dec!(60)), &OrderStatus::Idle, &[], program(dec!(8))),
+            QuoteAction::Place { price: dec!(0.48) },
+            "where an idle leg places"
+        );
+        let other = ClimbClock { order_id: "ord0".to_string(), since: t0 };
+        assert_eq!(
+            three_ticks_below_the_best_fallback(Some(&other), ms(9000)),
+            (QuoteAction::Hold, Some(ClimbClock { order_id: "ord1".to_string(), since: ms(9000) }))
+        );
+    }
+
+    /// With no higher protected fallback the clock is dropped, however long
+    /// it ran: an order at the best fallback, one whose next price up turns
+    /// thin (0.48 down to $89 ahead), an idle leg, a paused one, a market
+    /// without the zone.
+    #[test]
+    fn a_climb_clock_is_dropped_whenever_no_higher_fallback_stands() {
+        let (c, t0) = (zone_leg(), Instant::now());
+        let ran = ClimbClock { order_id: "ord1".to_string(), since: t0 };
+        let now = t0 + CLIMB_AFTER * 12;
+        let climbing = |c: &MarketConfig, b: &TokenBook, st: &OrderStatus, zone| {
+            evaluate_climbing(c, b, st, &[], zone, Some(&ran), now)
+        };
+        let paused = MarketConfig { paused: true, ..zone_leg() };
+        for (cfg, book, status, cents) in [
+            (&c, thin_at_target(dec!(60)), live_at(dec!(0.48)), Some(dec!(4))),
+            (&c, thin_at_target(dec!(40)), live_at(dec!(0.47)), Some(dec!(5))),
+            (&c, thin_at_target(dec!(60)), OrderStatus::Idle, Some(dec!(8))),
+            (&paused, thin_at_target(dec!(60)), live_at(dec!(0.45)), Some(dec!(8))),
+            (&c, thin_at_target(dec!(60)), live_at(dec!(0.45)), None),
+        ] {
+            let zone = cents.and_then(program);
+            let at = format!("{status:?} {cents:?} paused {}", cfg.paused);
+            assert_eq!(
+                climbing(cfg, &book, &status, zone),
+                (evaluate_zoned(cfg, &book, &status, &[], zone), None),
+                "{at}"
+            );
+        }
+    }
+
+    /// Every move down, out of the zone or back to the target is
+    /// evaluate_zoned's, at once, even with a clock that ran long past
+    /// CLIMB_AFTER, and drops the clock: a pull for lost depth, the gap
+    /// check, a move or pull for leaving the zone, a move up to the target.
+    #[test]
+    fn moves_down_out_of_the_zone_or_to_the_target_stay_immediate() {
+        let t0 = Instant::now();
+        let ran = ClimbClock { order_id: "ord1".to_string(), since: t0 };
+        let replace = |p: Decimal| QuoteAction::Replace { order_id: "ord1".to_string(), new_price: p };
+        let two_cents = MarketConfig { distance: dec!(0.02), ..zone_leg() };
+        // Best bid 0.53, ask 0.55 (mid 0.54): a 4¢ program pays above 0.50.
+        let moved = zbook(&[(dec!(0.53), dec!(60)), (dec!(0.52), dec!(49))], &[(dec!(0.55), dec!(1000))]);
+        let no_fallback = zbook(&[(dec!(0.53), dec!(60)), (dec!(0.50), dec!(60))], &[(dec!(0.55), dec!(1000))]);
+        let cases = [
+            (
+                "depth",
+                zone_leg(),
+                thin_at_target(dec!(60)),
+                dec!(0.49),
+                QuoteAction::Cancel { order_id: "ord1".to_string(), reason: CancelReason::DepthDropped },
+            ),
+            ("gap", two_cents, thin_at_target(dec!(150)), dec!(0.49), replace(dec!(0.48))),
+            ("out of zone", zone_leg(), moved, dec!(0.48), replace(dec!(0.51))),
+            (
+                "out of zone, no fallback",
+                zone_leg(),
+                no_fallback,
+                dec!(0.48),
+                QuoteAction::Cancel { order_id: "ord1".to_string(), reason: CancelReason::OutOfZone },
+            ),
+            ("target", zone_leg(), thin_at_target(dec!(150)), dec!(0.48), replace(dec!(0.49))),
+        ];
+        for (case, c, book, price, expected) in cases {
+            let status = live_at(price);
+            assert_eq!(evaluate_zoned(&c, &book, &status, &[], program(dec!(4))), expected, "{case}");
+            for now in [t0, t0 + CLIMB_AFTER * 12] {
+                let climbing = evaluate_climbing(&c, &book, &status, &[], program(dec!(4)), Some(&ran), now);
+                assert_eq!(climbing, (expected.clone(), None), "{case}");
+            }
+        }
+    }
+
+    /// Climbing only adds a move to what evaluate_zoned decides: where it
+    /// holds a live order, a climb clock runs for that order (from the clock
+    /// passed in, if it was this order's, else from now), towards the price
+    /// an idle leg would place at now, above the order and below the target;
+    /// once the clock has run CLIMB_AFTER the order moves there. Everywhere
+    /// else the decision is evaluate_zoned's and no clock runs.
+    #[test]
+    fn a_climb_only_moves_a_held_order_up_to_where_an_idle_leg_would_place() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let cents = |n: u64| Decimal::new(i64::try_from(n).unwrap(), 2);
+        let t0 = Instant::now();
+        let (mut climbed, mut waiting) = (0, 0);
+        for _ in 0..40_000 {
+            // A minimum above zero and a book with both sides: without them
+            // no fallback is ever needed or found (the test above covers those).
+            let mut c = MarketConfig {
+                order_size: Decimal::from(10 + next(90)),
+                ..config(cents(1 + next(3)), Decimal::from((1 + next(3)) * 50))
+            };
+            match next(12) {
+                0 => c.paused = true,
+                1 => c.expires_at = Utc::now() - Duration::seconds(1),
+                2 => (c.benchmark_bid, c.max_volatility) = (Some(dec!(0.40)), Some(dec!(0.05))),
+                _ => {}
+            }
+            let mid = 1 + next(98);
+            let bids: Vec<_> = (0..1 + next(7))
+                .map(|_| (cents(mid.saturating_sub(1 + next(8)).max(1)), Decimal::from(1 + next(300))))
+                .collect();
+            let asks: Vec<_> =
+                (0..1 + next(2)).map(|_| (cents((mid + next(8)).min(99)), Decimal::from(1 + next(500)))).collect();
+            let b = zbook(&bids, &asks);
+            let price = cents(mid.saturating_sub(1 + next(10)).max(1));
+            let status = match next(6) {
+                0 => OrderStatus::Idle,
+                _ => live_at(price),
+            };
+            let own: Vec<_> = bids.iter().filter(|_| next(4) == 0).map(|&(p, usd)| (p, usd / Decimal::TWO)).collect();
+            let terms = ZoneTerms::new(Decimal::from(1 + next(8)), Decimal::from(next(3) * 40)).unwrap();
+            let zone = Some(ZoneInput { terms, other_outcome: &[] });
+            let clock = match next(4) {
+                0 => None,
+                1 => Some(ClimbClock { order_id: "ord0".to_string(), since: t0 }),
+                _ => Some(ClimbClock { order_id: "ord1".to_string(), since: t0 }),
+            };
+            let now = t0 + std::time::Duration::from_millis(next(20_000));
+
+            let plain = evaluate_zoned(&c, &b, &status, &own, zone);
+            let (action, kept) = evaluate_climbing(&c, &b, &status, &own, zone, clock.as_ref(), now);
+            let at = format!("{c:?} {b:?} {status:?} own {own:?} {terms:?} {clock:?}: {plain:?}, {action:?} {kept:?}");
+            let Some(kept) = kept else {
+                assert_eq!(action, plain, "{at}");
+                continue;
+            };
+            assert_eq!(plain, QuoteAction::Hold, "{at}");
+            let since = clock.filter(|c| c.order_id == "ord1").map_or(now, |c| c.since);
+            assert_eq!(kept, ClimbClock { order_id: "ord1".to_string(), since }, "{at}");
+            let QuoteAction::Place { price: higher } = evaluate_zoned(&c, &b, &OrderStatus::Idle, &own, zone) else {
+                panic!("an idle leg places nowhere: {at}");
+            };
+            let target = TokenBook::snap_to_tick(b.best_bid.unwrap() - c.distance, c.tick_size);
+            assert!(price < higher && higher < target, "{at}");
+            if now.saturating_duration_since(since) >= CLIMB_AFTER {
+                assert_eq!(action, QuoteAction::Replace { order_id: "ord1".to_string(), new_price: higher }, "{at}");
+                climbed += 1;
+            } else {
+                assert_eq!(action, QuoteAction::Hold, "{at}");
+                waiting += 1;
+            }
+        }
+        assert!(climbed > 20 && waiting > 20, "too few climbs ({climbed}) or clocks still running ({waiting})");
     }
 
     /// Rule 3c: a protected order below a thin target that no longer earns

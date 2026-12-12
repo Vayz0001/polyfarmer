@@ -16,6 +16,14 @@ anything may change between releases.
 
 ### Changed
 
+- **A reward-zone fallback order moves up to the best safe price.** An order resting at a fallback price stayed
+  where it was while it still earned, even when a higher price in the reward zone had enough depth ahead: it could
+  sit a few ticks lower, and earn less, than a fresh placement (or a pause and resume) would put it. Now, once a
+  higher price qualifies and has stayed safe for 5 seconds without a break, the order moves straight up to the best
+  such price, the one a fresh placement would take, even when the book is quiet. The move cancels the order, waits
+  for the cancel to be confirmed, then places again, as any re-peg does. Pulling an order whose depth ahead drops,
+  moving it when it leaves the zone, and moving it back to your price stay immediate.
+
 - **Settings uses the width of the screen.** It was one 760px column on the left, which left the right half of a
   laptop screen empty. On wide screens it now has two columns: the bot's settings (Wallet, Defaults, Notifications)
   on the left, and this dashboard's (password, Display, Top bar) on the right. Very wide screens centre it. Defaults
