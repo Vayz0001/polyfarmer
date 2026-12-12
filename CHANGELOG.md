@@ -23,7 +23,7 @@ anything may change between releases.
   depth ahead has stayed available for 5 seconds without a break, and then goes to the best such price at that moment
   (your price if safe, else the best fallback). This holds even when the book is quiet. Moving back to your price, and
   following the best bid up, used to be immediate on these markets. A move cancels the order, waits for the cancel to
-  be confirmed, then places again, as any re-peg does. An order that leaves the reward zone moves at once. Moves down
+  be confirmed, then places again, as any re-peg does. An order below your price that leaves the reward zone moves or is pulled without waiting. Moves down
   and pulls are instant. With the switch off, nothing changes.
 
 - **Settings uses the width of the screen.** It was one 760px column on the left, which left the right half of a
