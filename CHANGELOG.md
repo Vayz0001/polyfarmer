@@ -50,6 +50,9 @@ anything may change between releases.
   no order, price check or re-peg on the token uses its old tick: an order built during it is built again. If
   the read fails, every cache is cleared as before.
 
+- **README: shorter top, an animated order-book example, new light and dark screenshots.** It also says orders are
+  signed on your machine, lists Discord webhooks among outbound connections and marks what is newer than v0.2.0.
+
 ### Fixed
 
 - **The depth ahead is checked again just before an order is sent.** After deciding a price, the bot can wait on

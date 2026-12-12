@@ -1,21 +1,17 @@
 <div align="center">
 
-<img src="docs/brand/polyfarmer-mark.svg" alt="Polyfarmer logo" width="96" height="96">
+<img src="docs/brand/polyfarmer-mark.svg" alt="Polyfarmer logo" width="80" height="80">
 
 # Polyfarmer
 
 **Farm liquidity rewards on Polymarket from your own machine. Your keys never leave it.**
 
 [![CI](https://github.com/Vayz0001/polyfarmer/actions/workflows/ci.yml/badge.svg)](https://github.com/Vayz0001/polyfarmer/actions/workflows/ci.yml)
-[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://www.rust-lang.org)
-[![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey.svg)](#install)
-[![Status: beta](https://img.shields.io/badge/status-beta-yellow.svg)](#project-status)
-[![Discord](https://img.shields.io/badge/Discord-Join%20Community-5865F2?logo=discord&logoColor=white)](https://discord.gg/DEsbgyxC3z)
+[![Release](https://img.shields.io/github/v/release/Vayz0001/polyfarmer?include_prereleases&label=release&color=4a6cf7)](https://github.com/Vayz0001/polyfarmer/releases)
+[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-4a6cf7.svg)](#license-and-credits)
+[![Status: beta](https://img.shields.io/badge/status-beta-f0b04a.svg)](#project-status)
 
-[Website](https://polyfarmer.xyz) · [Install](#install) · [First run](#first-run) · [Remote access](#reaching-the-dashboard-remotely) · [Security](#security) · [FAQ](#faq-and-troubleshooting) · [Contributing](CONTRIBUTING.md) · [Discord](https://discord.gg/DEsbgyxC3z)
-
-<img src="docs/screenshots/markets.png" alt="The Polyfarmer dashboard: your markets with live status, distance from the midpoint and reward score" width="860">
+[Install](#install) · [Try the demo](#try-it-without-a-wallet) · [Security](#security) · [FAQ](#faq-and-troubleshooting) · [Website](https://polyfarmer.xyz) · [Discord](https://discord.gg/DEsbgyxC3z)
 
 </div>
 
@@ -32,14 +28,25 @@ keeps a resting **BUY** a distance you choose below the best bid on the markets 
 order book as it moves, and pulls the order whenever the protection you configured isn't there. You
 manage everything from a local web dashboard.
 
-- **Self-hosted.** One program on your computer or server. Your private key is encrypted on your disk and
-  never sent anywhere except to sign orders for Polymarket.
-- **Safety first.** Every order is protected by settings you control, and everything is cancelled when
-  something looks wrong.
-- **See what you earn.** Live order book, reward score for each order, positions, today's rewards by market, daily
-  payouts, and your rank by rewards earned (from PolyRewards).
-- **See who's in a market.** Each market's page shows its biggest holders on both sides and its latest large trades
-  ($100+ to $100k+), from Polymarket's public data.
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="docs/readme/follow-the-book-light.svg">
+    <img src="docs/readme/follow-the-book-dark.svg" width="720" alt="Illustration in four steps. One: your buy order rests 2 cents below the best bid. Two: the best bid moves up a cent; the old order is cancelled, then a new one is placed 2 cents below the new best bid. Three: the depth ahead of your order drops under your minimum, and the order is pulled. Four: the depth comes back, and the order is placed again.">
+  </picture>
+  <br>
+  <sub>Illustration. A real order can still fill before it is pulled.</sub>
+</p>
+
+- **Self-hosted.** One program on your computer or server. Your private key is encrypted on its disk and
+  never leaves that machine: orders are signed there, and only the signed order is sent to Polymarket.
+- **Limits on every order.** Each order follows settings you control (below), and is cancelled when that
+  protection isn't there. If a cancel can't be confirmed, check your open orders on Polymarket.
+- **One dashboard.** Live order book, reward score for each order, positions, today's rewards by market, daily
+  payouts and your rank by rewards earned (from PolyRewards). Each market's page also shows its biggest holders
+  and latest large trades ($100+ to $100k+), from Polymarket's public data. Optional Discord alerts tell you
+  about fills, pauses and errors.
+- **It only buys.** When an order fills, the shares are yours. Polyfarmer never sells or hedges them; you manage
+  them on Polymarket.
 
 ### Protection for every order
 
@@ -48,55 +55,73 @@ manage everything from a local web dashboard.
 | **Distance** | How far below the best bid your order rests. It is re-pegged as the bid moves. |
 | **Depth ahead** (USD) | The minimum of other bids above yours, up to and including the best bid, so others get filled first. With less, the order is pulled or not placed. |
 | **Auto-pause** | Pauses the leg and cancels its order if the best bid moves this many cents either way. Resuming restarts it from the price then. |
-| **Expires** | After this time the order is cancelled and the leg stops. Set a new expiry in Edit to extend it. Versions after v0.2.0 also renew it in one click from the Expires column on Farms (your default expiry, counted from now); a paused leg stays paused when renewed. |
-| **Reward-zone fallback** | Off by default; one switch per market, shared by both sides (Start or Edit). When there is not enough depth ahead at your distance, a new order goes to the closest lower price that has enough depth ahead, is inside the market's reward zone (estimated from the order book) and buys at least the reward minimum size; if no price qualifies, the leg waits. Such an order stays while it is protected and still in the zone. While the current order is still protected and earning, it moves up only after some higher price with enough depth ahead has stayed available for 5 seconds without a break, and then goes to the best such price at that moment (your price if safe, else the best fallback). An order below your price that leaves the reward zone moves or is pulled without waiting. Moves down and pulls are instant. Turning the switch off stops new fallback placements; an order already resting keeps following the normal rules. It uses the market's reward terms from Polymarket, refreshed in the background; once they could not be refreshed for 15 minutes, the fallback is skipped. |
+| **Expires** | After this time the order is cancelled and the leg stops. Set a new expiry in Edit to extend it. After v0.2.0 you can also renew it in one click on Farms; a paused leg stays paused. |
+| **Reward-zone fallback** | Off by default, one switch per market. Without enough depth ahead at your distance, a new order goes to the closest lower price that has enough depth ahead inside the *estimated* reward zone; if none qualifies, the leg waits. |
 | **Shutdown, disconnect, heartbeat failure** | All resting orders are cancelled. If a cancel can't be confirmed (for example after a crash), check your open orders on Polymarket. |
+
+<details>
+<summary><b>How the reward-zone fallback works</b></summary>
+
+Off by default; one switch per market, shared by both sides (Start or Edit). When there is not enough depth
+ahead at your distance, a new order goes to the closest lower price that has enough depth ahead, is inside the
+market's reward zone (estimated from the order book) and buys at least the reward minimum size; if no price
+qualifies, the leg waits. Such an order stays while it is protected and still in the zone.
+
+**After v0.2.0:** while the current order is still protected and earning, it moves up only after some higher
+price with enough depth ahead has stayed available for 5 seconds without a break, and then goes to the best such
+price at that moment (your price if safe, else the best fallback). An order below your price that leaves the
+reward zone moves or is pulled without waiting. Moves down and pulls are instant. In v0.2.0, an order at a
+fallback price moves back to your price as soon as that is safe.
+
+Turning the switch off stops new fallback placements; an order already resting keeps following the normal
+rules. It uses the market's reward terms from Polymarket, refreshed in the background; once they could not be
+refreshed for 15 minutes, the fallback is skipped.
+
+</details>
 
 ## The dashboard
 
-<table>
-  <tr>
-    <td width="50%"><img src="docs/screenshots/market-view.png" alt="Market view with a live order book, your orders marked, and the new-order form"><br><sub><b>Market view</b>: live order book with cumulative USD depth, your orders marked, and a reward-weight meter that follows Polymarket's scoring rules.</sub></td>
-    <td width="50%"><img src="docs/screenshots/overview.png" alt="Overview page with balance, resting orders, your book and 30-day rewards"><br><sub><b>Overview</b>: balance, money in orders, your book, recent fills, activity and rewards for the last 30 days.</sub></td>
-  </tr>
-  <tr>
-    <td width="50%"><img src="docs/screenshots/markets.png" alt="Farms page listing every leg with status, distance, score, size and expiry"><br><sub><b>Farms</b>: every leg with its status, distance from the midpoint, reward score, size and expiry. Pause, resume, edit in place or remove.</sub></td>
-    <td width="50%"><img src="docs/screenshots/rewards.png" alt="Rewards page with today's earnings by market, daily payouts and rewards rank"><br><sub><b>Rewards</b>: today's earnings for each market you farm, yesterday's payout, a 30-day payout chart, the all-time total and your rewards rank.</sub></td>
-  </tr>
-</table>
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/market-view-light.png">
+  <img src="docs/screenshots/market-view-dark.png" width="100%" alt="Market view in demo mode: a live order book with cumulative USD depth and the reward zone, your Yes and No orders marked with the depth ahead of them, your share of today's rewards, and the new-order form.">
+</picture>
 
-The screenshots come from the built-in demo mode, which uses real reward markets and fake orders.
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/farms-light.png">
+  <img src="docs/screenshots/farms-dark.png" width="100%" alt="Farms page in demo mode: every leg with its side, status, bid, distance from the midpoint, reward score, distance below the bid, size, minimum depth and expiry, with pause, edit and remove buttons.">
+</picture>
 
-## Where to run it
+<sub>Demo mode: real markets and order books. The orders, earnings and rank are sample numbers.</sub>
 
-Polyfarmer only keeps your orders in the reward zone while it is running. A small always-on Linux server (a
-VPS or cloud VM) suits it better than a laptop: it doesn't sleep or switch networks, and it can sit close to
-Polymarket's servers, so orders follow the book and get pulled sooner. Run it as a service there (see
-[Running as a service](#running-as-a-service)) so it starts again after a reboot. When it stops, it tries to
-cancel its orders; after a crash or a lost connection, check your open orders on Polymarket.
+## Security
 
-- **Your own rules come first.** Only use Polymarket where you are allowed to. Where the server runs doesn't
-  change which rules apply to you.
-- **Region.** Polymarket's main servers are in `eu-west-2` (AWS London), but the UK is
-  [restricted](https://docs.polymarket.com/developers/CLOB/geoblock) and can't place new orders. Polymarket
-  names `eu-west-1` (AWS Ireland) as the closest region where placing orders through the API is not
-  restricted.
-- **Check the server before you start.** Polyfarmer sends orders from the server, so run
-  `curl -s https://polymarket.com/api/geoblock` there. It shows the `country` and `region` Polymarket sees. Make
-  sure neither is restricted for placing orders through the API on
-  [Polymarket's list](https://docs.polymarket.com/developers/CLOB/geoblock); some countries, Ireland among them,
-  are restricted only on the website, and `blocked` may be true for them.
-- **Size.** As a starting point, one or two CPU cores and 2 GB of memory are enough to run it. Building from
-  source needs more memory than running it: on a small server, build with fewer jobs
-  (`cargo build --release -j 1`) rather than adding swap. Swap that stays on while the bot runs can write
-  memory, including your unlocked wallet key, to disk.
-- **Use it from your laptop or phone** through Tailscale or an SSH tunnel, as described in
-  [Reaching the dashboard remotely](#reaching-the-dashboard-remotely). Never open the dashboard to the internet.
+The short version, since this program holds a wallet key:
+
+- The wallet key is encrypted with ChaCha20-Poly1305. The encryption key (`data/master.key`) sits **next
+  to** the encrypted wallet so the bot can restart unattended. That means anyone who can read your whole
+  `data` folder can decrypt the wallet. Protect the machine and its backups, and use a dedicated wallet.
+- Passwords are stored as argon2 hashes, and sessions expire after 12 hours idle or 7 days in total. Failed
+  logins are throttled. A visitor that connects directly is locked out after 5 failures, for longer each time
+  (30 seconds, then 60, up to 15 minutes). Through Tailscale Serve, a reverse proxy or the machine itself,
+  every visitor looks the same, so the lock there is a flat 30 seconds after 15 failures: a stranger can't
+  lock you out for long.
+- Every form post carries a CSRF token, pages are served with a strict Content-Security-Policy, and every
+  value you enter is range-checked.
+- Secrets are written owner-only and atomically on Linux and macOS. The process turns off core dumps on Linux
+  and macOS, and on Linux also stops other programs of the same user from reading its memory. The systemd
+  unit drops everything it does not need.
+- Polyfarmer talks only to Polymarket, a Polygon RPC, the browser you connect and, if you save a webhook in
+  Settings, Discord, to send your alerts there. The one other exception is the rewards rank on the Rewards
+  page: it downloads the public leaderboard files of [PolyRewards](https://polyrewards.fun), a community site,
+  and finds your wallet in them locally. Your address is never sent to it.
+
+Details, the limits of what is covered, and how to report a vulnerability privately are in
+[SECURITY.md](SECURITY.md).
 
 ## Install
 
 Polyfarmer is built from source with the Rust toolchain; it is a single self-contained program.
-Pick your system:
+Pick your system. The first build takes a few minutes; later starts are instant.
 
 <details open>
 <summary><b>Linux</b></summary>
@@ -150,8 +175,8 @@ Pick your system:
    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
    ```
 
-3. Download and run Polyfarmer. The first build takes a few minutes. When it finishes, Terminal prints a
-   setup link, and you continue with [First run](#first-run).
+3. Download and run Polyfarmer. When the build finishes, Terminal prints a setup link, and you continue with
+   [First run](#first-run).
 
    ```bash
    git clone --branch v0.2.0 https://github.com/Vayz0001/polyfarmer.git
@@ -174,8 +199,8 @@ Pick your system:
    winget install --id Microsoft.VisualStudio.2022.BuildTools -e --override "--passive --wait --add Microsoft.VisualStudio.Component.VC.Tools.x86.x64 --add Microsoft.VisualStudio.Component.Windows11SDK.22621"
    ```
 
-2. Download and run Polyfarmer. The first build takes a few minutes. When it finishes, PowerShell prints a
-   setup link, and you continue with [First run](#first-run).
+2. Download and run Polyfarmer. When the build finishes, PowerShell prints a setup link, and you continue with
+   [First run](#first-run).
 
    ```powershell
    git clone --branch v0.2.0 https://github.com/Vayz0001/polyfarmer.git
@@ -196,24 +221,49 @@ Pick your system:
 
 </details>
 
-The first build takes a few minutes. Later starts are instant.
-
 These steps install the latest release (`v0.2.0`), the version that has been released and described in the
 [changelog](CHANGELOG.md). Git may print a note about a "detached HEAD": that is expected on a release.
+
+### Try it without a wallet
+
+In the `polyfarmer` folder, start the demo instead of the real program:
+
+```bash
+DEMO=1 cargo run --example serve        # Linux and macOS
+```
+
+```powershell
+$env:DEMO = "1"; cargo run --example serve    # Windows PowerShell
+```
+
+Open the printed link and log in with the password `demo-password`. You get real reward markets and live
+order books with fake orders, and nothing is traded.
 
 ### Updating
 
 When a new version is out (see [Releases](https://github.com/Vayz0001/polyfarmer/releases)), read its
-changelog entry, stop Polyfarmer, and in the `polyfarmer` folder run:
+changelog entry, stop Polyfarmer, and in the `polyfarmer` folder run the following, with `<tag>` replaced by
+the new release's tag:
 
 ```bash
 git fetch --tags
-git checkout v0.2.0    # the version you are updating to
+git checkout <tag>
 cargo run --release
 ```
 
-Your settings, wallet, markets and reward-zone switches (`zone.json`) are in the `data` folder (by default) and are kept. If you run it as a service, rebuild
-with `cargo build --release` and restart the service instead of `cargo run`.
+Your settings, wallet, markets and reward-zone switches (`zone.json`) are in the `data` folder (by default)
+and are kept.
+
+If you run it as a service, build it instead of running it, install the new program where the service starts
+it, and restart the service (it cancels its orders as it stops):
+
+```bash
+git fetch --tags
+git checkout <tag>
+cargo build --release
+sudo install -m 0755 target/release/polyfarmer /opt/polyfarmer/polyfarmer
+sudo systemctl restart polyfarmer
+```
 
 ## First run
 
@@ -228,7 +278,8 @@ with `cargo build --release` and restart the service instead of `cargo run`.
    ```
 
    If you open the page without the link, it asks for the code instead. It is in the same terminal output, and
-   saved in `data/setup.code`.
+   saved in `data/setup.code`. Run as a service, it is in the log (`journalctl -u polyfarmer`) and in
+   `/opt/polyfarmer/data/setup.code`.
 2. Go to **Settings → Wallet** and paste your private key. It is encrypted on disk, and your Polymarket
    wallet address is detected from the chain.
 3. Go to **Find Markets**, pick a market that pays rewards, and start with a **small size**.
@@ -236,26 +287,42 @@ with `cargo build --release` and restart the service instead of `cargo run`.
 Your state lives in the `data` folder: the encrypted wallet, your password hash and your market settings.
 Back it up like a wallet. It is excluded from Git.
 
-### Try it without a wallet
+## Running on a server
 
-```bash
-DEMO=1 cargo run --example serve        # Linux and macOS
-```
+### Where to run it
 
-```powershell
-$env:DEMO = "1"; cargo run --example serve    # Windows PowerShell
-```
+Polyfarmer only follows the book and pulls your orders while it is running. A small always-on Linux server (a
+VPS or cloud VM) suits it better than a laptop: it doesn't sleep or switch networks, and it can sit close to
+Polymarket's servers, so orders follow the book and get pulled sooner. Run it as a service there (see
+[Running as a service](#running-as-a-service)) so it starts again after a reboot. When it stops, it tries to
+cancel its orders; after a crash or a lost connection, check your open orders on Polymarket.
 
-Open the printed link and log in with the password `demo-password`. You get real reward markets and live
-order books with fake orders, and nothing is traded.
+- **Your own rules come first.** Only use Polymarket where you are allowed to. Where the server runs doesn't
+  change which rules apply to you.
+- **Region.** Polymarket's main servers are in `eu-west-2` (AWS London), but the UK is
+  [restricted](https://docs.polymarket.com/developers/CLOB/geoblock) and can't place new orders. Polymarket
+  names `eu-west-1` (AWS Ireland) as the closest region where placing orders through the API is not
+  restricted.
+- **Check the server before you start.** Polyfarmer sends orders from the server, so run
+  `curl -s https://polymarket.com/api/geoblock` there. It shows the `country` and `region` Polymarket sees. Make
+  sure neither is restricted for placing orders through the API on
+  [Polymarket's list](https://docs.polymarket.com/developers/CLOB/geoblock); some countries, Ireland among them,
+  are restricted only on the website, and `blocked` may be true for them.
+- **Size.** As a starting point, one or two CPU cores and 2 GB of memory are enough to run it. Building from
+  source needs more memory than running it: on a small server, build with fewer jobs
+  (`cargo build --release -j 1`) rather than adding swap. Swap that stays on while the bot runs can write
+  memory, including your unlocked wallet key, to disk.
 
-## Reaching the dashboard remotely
+### Reaching the dashboard remotely
 
 The dashboard listens on `127.0.0.1`, which means only the machine it runs on can open it. That is on
 purpose. **Never put it on the public internet.** To use it from a laptop or phone when it runs on a
 server, pick one of these.
 
-### Tailscale (recommended)
+> [!CAUTION]
+> Do not use `tailscale funnel` for this. Funnel publishes the service to the whole internet.
+
+#### Tailscale (recommended)
 
 A private network between your own devices: no open ports, real HTTPS, and it is free for personal use.
 
@@ -272,10 +339,7 @@ is HTTPS, set `DASHBOARD_SECURE_COOKIES=true` (see [Configuration](#configuratio
 to enable HTTPS certificates for your tailnet the first time. On macOS and Windows, install the Tailscale app
 and run `tailscale serve --bg 8080` in a terminal.
 
-> [!CAUTION]
-> Do not use `tailscale funnel` for this. Funnel publishes the service to the whole internet.
-
-### SSH tunnel
+#### SSH tunnel
 
 ```bash
 ssh -L 8080:127.0.0.1:8080 you@your-server       # then open http://127.0.0.1:8080
@@ -283,20 +347,20 @@ ssh -L 8080:127.0.0.1:8080 you@your-server       # then open http://127.0.0.1:80
 
 No setup needed, and fine for occasional use. Windows 10 and 11 include the same `ssh` command.
 
-### Other
+#### Other
 
 An HTTPS reverse proxy such as Caddy or nginx in front of `127.0.0.1:8080` also works. Do not bind
 `DASHBOARD_BIND` to `0.0.0.0` on a public address without one, and set `DASHBOARD_SECURE_COOKIES=true`.
 
 **First-run safety:** until the admin password exists, the setup page needs the one-time code from the
-log, so a stranger who finds the address first can't claim your install. On a server, read it with
-`journalctl -u polyfarmer` or `cat data/setup.code`.
+log, so a stranger who finds the address first can't claim your install. On a server running the service, read
+it with `journalctl -u polyfarmer` or `sudo cat /opt/polyfarmer/data/setup.code`.
 
-## Running as a service
+### Running as a service
 
 On Linux, [`deploy/polyfarmer.service`](deploy/polyfarmer.service) is a hardened systemd unit, with install
-steps in its header. `systemctl stop` sends SIGTERM and Polyfarmer cancels its resting orders before it exits; if a cancel can't be
-confirmed, it says so in the log.
+steps in its header. `systemctl stop` sends SIGTERM and Polyfarmer cancels its resting orders before it exits;
+if a cancel can't be confirmed, it says so in the log.
 
 There is no packaged service for macOS or Windows yet. Run it in a terminal (or `tmux`), or use your own
 service manager, and make sure it stops Polyfarmer with Ctrl+C or SIGTERM so the orders get cancelled.
@@ -314,26 +378,6 @@ likely to need:
 | `POLYGON_RPC_URL` | Use your own reliable RPC for the balance and wallet detection. |
 
 Your private key is **not** configured here; it is entered in Settings.
-
-## Security
-
-The short version, since this program holds a wallet key:
-
-- The wallet key is encrypted with ChaCha20-Poly1305. The encryption key (`data/master.key`) sits **next
-  to** the encrypted wallet so the bot can restart unattended. That means anyone who can read your whole
-  `data` folder can decrypt the wallet. Protect the machine and its backups, and use a dedicated wallet.
-- Passwords are stored as argon2 hashes. Failed logins are throttled per source with growing lockouts,
-  and sessions expire after 12 hours idle or 7 days in total.
-- Every form post carries a CSRF token, pages are served with a strict Content-Security-Policy, and every
-  value you enter is range-checked.
-- Secrets are written owner-only and atomically on Linux and macOS, the process disables core dumps on
-  Linux, and the systemd unit drops everything it does not need.
-- Polyfarmer talks only to Polymarket, a Polygon RPC, and the browser you connect. The one exception is the LP
-  rank on the Rewards page: it downloads the public leaderboard files of [PolyRewards](https://polyrewards.fun), a
-  community site, and finds your wallet in them locally. Your address is never sent to it.
-
-Details, the limits of what is covered, and how to report a vulnerability privately are in
-[SECURITY.md](SECURITY.md).
 
 ## FAQ and troubleshooting
 
@@ -388,7 +432,8 @@ Polyfarmer is in **beta**: it works and is tested, but expect rough edges, and s
 between releases (see the [changelog](CHANGELOG.md)). Known limits today:
 
 - One wallet at a time. Switching accounts doesn't cancel the old account's orders, so pause or remove your
-  markets first.
+  markets first, and restart Polyfarmer after saving the new key so it trades with the new wallet.
+- At startup it cancels every open order on the markets it farms, including orders you placed there by hand.
 - Orders follow the best bid, not the midpoint, and a one-sided order earns nothing when the midpoint is
   outside 10 to 90 cents. The dashboard shows your reward weight before you start.
 - It runs from source. Prebuilt downloads and Docker images are not available yet.
@@ -399,6 +444,7 @@ Support and discussion happen on our **[Discord Server](https://discord.gg/DEsbg
 
 Bug reports, ideas, and pull requests are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) first; it
 covers setup on Linux, macOS, and Windows, the checks every change must pass, and our PR review process (tagging maintainers on Discord for review). Found a security problem? Please follow [SECURITY.md](SECURITY.md) instead of opening a public issue.
+
 ## License and credits
 
 Released under the [GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0-only). You can run, change and
