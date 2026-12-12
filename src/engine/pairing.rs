@@ -2406,7 +2406,7 @@ mod tests {
     /// decide, the runner and the fake exchange, through the runner's nudge.
     /// The leg is 1¢ below the best bid, needs $100 ahead, $50 orders.
     #[tokio::test(start_paused = true)]
-    async fn with_the_switch_on_a_thin_target_falls_back_and_comes_back_at_once() {
+    async fn with_the_switch_on_a_thin_target_falls_back_and_comes_back_after_five_seconds() {
         let a = MarketConfig { min_depth_between: dec!(100), ..leg("a", "YES", ZCID) };
         let (e, api, nudge) = (env(vec![a]), Fake::new(dec!(0.01), dec!(0.01)), Arc::new(Notify::new()));
         *api.keeps_book.lock().unwrap() = true;

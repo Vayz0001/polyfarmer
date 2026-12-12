@@ -16,15 +16,15 @@ anything may change between releases.
 
 ### Changed
 
-- **With the reward-zone fallback on, an order moves up to the best safe price, after 5 seconds.** An order resting
-  at a fallback price stayed where it was while it still earned, even when a higher price in the reward zone had
-  enough depth ahead: it could sit a few ticks lower, and earn less, than a fresh placement (or a pause and resume)
-  would put it. Now any move up, to that better price or back to your price, waits until the price has stayed safe
-  for 5 seconds without a break, then goes straight to the best one, the price a fresh placement would take, even
-  when the book is quiet. Moving back to your price, and following the best bid up, used to be immediate on these
-  markets. A move cancels the order, waits for the cancel to be confirmed, then places again, as any re-peg does.
-  Pulling an order whose depth ahead drops, moving it down, and moving or pulling an order that left the zone stay
-  immediate. Markets with the switch off are unchanged.
+- **With the reward-zone fallback on, an order moves up to the best safe price, after 5 seconds.** An order resting at
+  a fallback price stayed where it was while it still earned, even when a higher price in the reward zone had enough
+  depth ahead: it could sit a few ticks lower, and earn less, than a fresh placement (or a pause and resume) would put
+  it. While the current order is still protected and earning, it moves up only after some higher price with enough
+  depth ahead has stayed available for 5 seconds without a break, and then goes to the best such price at that moment
+  (your price if safe, else the best fallback). This holds even when the book is quiet. Moving back to your price, and
+  following the best bid up, used to be immediate on these markets. A move cancels the order, waits for the cancel to
+  be confirmed, then places again, as any re-peg does. An order that leaves the reward zone moves at once. Moves down
+  and pulls are instant. With the switch off, nothing changes.
 
 - **Settings uses the width of the screen.** It was one 760px column on the left, which left the right half of a
   laptop screen empty. On wide screens it now has two columns: the bot's settings (Wallet, Defaults, Notifications)
