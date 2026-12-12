@@ -42,6 +42,11 @@ anything may change between releases.
 
 ### Fixed
 
+- **The "Resting at ... needs ..." text uses the same money format as the rest of the page.** It read "has
+  $65940.30 ahead, needs $225000.00"; it now reads "has $65.9k ahead, needs $225.0k". Two different amounts that would
+  both round to the same short form are shown exactly instead ("$224,960" and "$225,000"), so a shortfall never reads
+  as met.
+
 - **The sidebar's bottom buttons stay in place when it folds.** Collapse, Toggle theme and Log out moved down when
   the sidebar folded, because the "Self-hosted" note under them was hidden. The note now sits above them.
 
