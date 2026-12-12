@@ -748,25 +748,32 @@ impl QuoteDetail {
         let cents = |p| market_data::exact_cents(p, c.tick_size);
         match (self, status) {
             (Self::NoBid, "Waiting") => Some("Waiting for the order book".into()),
-            (Self::Target { target, depth, resting: None }, "Waiting") => Some(format!(
-                "Only {} ahead at {}¢, needs {}",
-                money(*depth),
-                cents(*target),
-                money(c.min_depth_between)
-            )),
+            (Self::Target { target, depth, resting: None }, "Waiting") => {
+                let (ahead, needs) = depth_amounts(*depth, c.min_depth_between);
+                Some(format!("Only {ahead} ahead at {}¢, needs {needs}", cents(*target)))
+            }
             (Self::Target { target, depth, resting: Some(price) }, "Live") => {
                 let (price, target) = (cents(*price), cents(*target));
                 if *depth >= c.min_depth_between {
                     return Some(format!("Resting at {price}¢ — your price is {target}¢"));
                 }
-                Some(format!(
-                    "Resting at {price}¢ — your price {target}¢ has {} ahead, needs {}",
-                    money(*depth),
-                    money(c.min_depth_between)
-                ))
+                let (ahead, needs) = depth_amounts(*depth, c.min_depth_between);
+                Some(format!("Resting at {price}¢ — your price {target}¢ has {ahead} ahead, needs {needs}"))
             }
             _ => None,
         }
+    }
+}
+
+/// The depth ahead and the depth needed, in the page's money format. Two
+/// different amounts that compact to the same text ("$225.0k" for $224,960
+/// and $225,000) are shown exactly, so the pair never reads as met.
+fn depth_amounts(depth: Decimal, needs: Decimal) -> (String, String) {
+    let (ahead, needed) = (usd(depth), usd(needs));
+    if ahead == needed && depth != needs {
+        (usd_exact(depth), usd_exact(needs))
+    } else {
+        (ahead, needed)
     }
 }
 
@@ -3156,5 +3163,49 @@ mod tests {
         settle().await;
         let html = payouts_panel(&cache, || async { Err(eyre::eyre!("fresh: not asked")) }).await;
         assert!(html.contains("<span class=\"k\">Yesterday</span><span class=\"v\">$3.50</span>"), "{html}");
+    }
+
+    fn depth_label(depth: Decimal, needs: Decimal, resting: Option<Decimal>) -> Option<String> {
+        use crate::engine::test_support::leg;
+        let mut c = leg("depth", dec!(0.01));
+        c.min_depth_between = needs;
+        let status = if resting.is_some() { "Live" } else { "Waiting" };
+        QuoteDetail::Target { target: dec!(0.406), depth, resting }.label(&c, status)
+    }
+
+    #[test]
+    fn depth_amounts_use_the_page_money_format() {
+        assert_eq!(
+            depth_label(dec!(65940.30), dec!(225000), Some(dec!(0.388))).as_deref(),
+            Some("Resting at 38.8¢ — your price 40.6¢ has $65.9k ahead, needs $225.0k"),
+        );
+        assert_eq!(
+            depth_label(dec!(65940.30), dec!(225000), None).as_deref(),
+            Some("Only $65.9k ahead at 40.6¢, needs $225.0k"),
+        );
+    }
+
+    #[test]
+    fn depth_amounts_that_compact_alike_are_shown_exactly() {
+        assert_eq!(
+            depth_label(dec!(224960), dec!(225000), Some(dec!(0.388))).as_deref(),
+            Some("Resting at 38.8¢ — your price 40.6¢ has $224,960 ahead, needs $225,000"),
+        );
+        assert_eq!(
+            depth_label(dec!(224960), dec!(225000), None).as_deref(),
+            Some("Only $224,960 ahead at 40.6¢, needs $225,000"),
+        );
+    }
+
+    #[test]
+    fn depth_amounts_under_a_thousand_keep_cents() {
+        assert_eq!(
+            depth_label(dec!(73), dec!(250), Some(dec!(0.388))).as_deref(),
+            Some("Resting at 38.8¢ — your price 40.6¢ has $73.00 ahead, needs $250.00"),
+        );
+        assert_eq!(
+            depth_label(dec!(999.60), dec!(1500), None).as_deref(),
+            Some("Only $999.60 ahead at 40.6¢, needs $1.5k"),
+        );
     }
 }
