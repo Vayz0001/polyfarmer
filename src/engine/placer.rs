@@ -37,6 +37,7 @@ use tracing::{error, info, warn};
 use crate::engine::alerts::{Alerter, LegAlert};
 use crate::engine::executor::Executor;
 use crate::engine::order_asset;
+use crate::engine::pairing;
 use crate::engine::user_feed;
 use crate::engine::ws_manager::{AppState, PlacedOrder, MAX_PLACE_FAILURES};
 use crate::storage::save_markets;
@@ -955,6 +956,23 @@ fn placeable<'a>(s: &'a AppState, config_id: &str) -> Option<&'a MarketConfig> {
     (!stopped).then_some(c)
 }
 
+/// Other people's money ahead of a BUY at `price` on `token_id`'s book as it
+/// is now is at least the leg's minimum: the bids above `price` up to the
+/// best bid, our own orders left out (`pairing::own_orders`), as the quoter
+/// counts it. A leg with no minimum needs nothing ahead and always passes;
+/// with one, a book with no best bid shows nothing ahead. Depth only: the
+/// claim (`pairing::place_stands`) decided the rest, and deciding again here
+/// would see the leg Placing and hold.
+fn depth_ahead_holds(s: &AppState, config_id: &str, token_id: &str, price: Decimal) -> bool {
+    let Some(c) = s.configs.iter().find(|c| c.id == config_id) else { return false };
+    if c.min_depth_between <= Decimal::ZERO {
+        return true;
+    }
+    let Some(book) = s.books.get(token_id) else { return false };
+    let Some(best_bid) = book.best_bid else { return false };
+    book.others_depth_between(price, best_bid, &pairing::own_orders(s, token_id)) >= c.min_depth_between
+}
+
 /// One placement call counted in `AppState::placements_in_flight` for as long
 /// as it lives. Dropped however the call ends: a reply, an error, a timeout,
 /// or its task cancelled or unwinding from a panic.
@@ -1118,6 +1136,11 @@ pub enum Outcome {
     /// book for its token. Also an order that landed after it was called off,
     /// or while the feed or the heartbeat was down: it is cancelled at once.
     Superseded,
+    /// The last check before sending found less depth ahead than the leg's
+    /// minimum ([`depth_ahead_holds`]): the book thinned while the tick or
+    /// market read was out. Nothing was sent and the leg is free, with no
+    /// failure counted; the runner nudges the engine to quote it again.
+    DepthGone,
 }
 
 /// Result of making the order library and the config agree on the tick.
@@ -1219,7 +1242,10 @@ pub async fn run_place<A: OrderApi>(
     // cancelled (below). A feed drop doesn't call it off by itself; the bulk
     // cancel run at the disconnect, before reconnecting, does once Polymarket
     // answers. An order that comes back while the feed or the heartbeat is
-    // down is tracked and cancelled at once (below).
+    // down is tracked and cancelled at once (below). The book may also have
+    // thinned during the reads, while the quoter held the Placing leg: an
+    // order with less depth ahead than the leg's minimum is not sent, and the
+    // leg is freed to be quoted again from the book as it is now.
     {
         let mut s = state.write().await;
         let refused = if !owns(&s, &config_id, attempt) {
@@ -1239,6 +1265,11 @@ pub async fn run_place<A: OrderApi>(
             info!("Place at {price} for leg {config_id} not sent: {why}");
             release(&mut s, &config_id, attempt);
             return Outcome::Superseded;
+        }
+        if !depth_ahead_holds(&s, &config_id, &token_id, price) {
+            info!("Place at {price} for leg {config_id} not sent: depth ahead fell below the minimum while it waited");
+            release(&mut s, &config_id, attempt);
+            return Outcome::DepthGone;
         }
     }
     match api.place_buy(&token_id, price, shares).await {
@@ -1616,10 +1647,11 @@ mod tests {
     }
 
     /// [`env`] with a book for the token, as the market feed keeps one for
-    /// every farmed token once its snapshot is in.
+    /// every farmed token once its snapshot is in: [`protected_book`], deep
+    /// enough ahead of every price these tests place at.
     fn env_with_book(legs: Vec<MarketConfig>) -> Env {
         let e = env(legs);
-        e.state.try_write().unwrap().books.insert(TOKEN.into(), crate::engine::orderbook::TokenBook::default());
+        e.state.try_write().unwrap().books.insert(TOKEN.into(), protected_book());
         e
     }
 

@@ -845,9 +845,10 @@ async fn settle_placements(state: &RwLock<AppState>, limit: Duration) -> usize {
 
 // ── 30s fallback re-evaluation ────────────────────────────────────────────────
 
-/// The quote task: re-evaluates every market on the 30 s timer and whenever
-/// something nudges it, until `stop` turns true. The stray-order check of
-/// every farmed market runs on the timer only.
+/// The quote task: re-evaluates every market on the 30 s timer, whenever
+/// something nudges it and when a reward-zone climb is due
+/// (`pairing::next_climb_due`), until `stop` turns true. The stray-order check
+/// of every farmed market runs on the timer only.
 async fn quote_loop<A: OrderApi>(
     state: Arc<RwLock<AppState>>,
     api: Arc<A>,
@@ -856,9 +857,15 @@ async fn quote_loop<A: OrderApi>(
     mut stop: watch::Receiver<bool>,
 ) {
     let mut ticker = tokio::time::interval(QUOTE_TIMER_INTERVAL);
+    let climb_wake = Arc::clone(&state.read().await.climb_wake);
+    // When this loop last decided: set before it decides, so every climb due
+    // by then was decided on.
+    let mut decided_at = tokio::time::Instant::now();
     loop {
+        let climb_due = pairing::next_climb_due(&*state.read().await, decided_at);
         tokio::select! {
             _ = ticker.tick() => {
+                decided_at = tokio::time::Instant::now();
                 check_open_orders(&state, &api, &alerter).await;
                 evaluate_all_markets(&state, &api, &alerter, &nudge).await;
             }
@@ -867,12 +874,29 @@ async fn quote_loop<A: OrderApi>(
             // (many legs re-pegging at once) and each check lists every farmed
             // market. The timer's check catches stray orders.
             _ = nudge.notified() => {
+                decided_at = tokio::time::Instant::now();
+                evaluate_all_markets(&state, &api, &alerter, &nudge).await;
+            }
+            // A climb clock started (on a book update or in a pass here): the
+            // next turn waits for it too.
+            _ = climb_wake.notified() => {}
+            // A climb is due: decide now, even if the book has gone quiet.
+            _ = sleep_until_due(climb_due) => {
+                decided_at = tokio::time::Instant::now();
                 evaluate_all_markets(&state, &api, &alerter, &nudge).await;
             }
             _ = stop.changed() => {
                 if *stop.borrow() { break; }
             }
         }
+    }
+}
+
+/// Sleep until `due`; with none, forever.
+async fn sleep_until_due(due: Option<tokio::time::Instant>) {
+    match due {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -1293,7 +1317,7 @@ mod tests {
 #[cfg(test)]
 mod quote_loop_tests {
     use crate::engine::orderbook::TokenBook;
-    use crate::engine::pairing::Decision;
+    use crate::engine::pairing::{self, Decision};
     use crate::engine::placer::{Bulk, Fate, OrderApi};
     use crate::engine::quoter::{CancelReason, QuoteAction};
     use crate::engine::runner;
@@ -1307,6 +1331,7 @@ mod quote_loop_tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use tokio::sync::{watch, Notify};
+    use tokio::task::JoinHandle;
 
     const OTHER_TOKEN: &str = "other-token";
 
@@ -1534,6 +1559,118 @@ mod quote_loop_tests {
         assert_eq!(api.cancelled.lock().unwrap().len(), 3, "retried again");
         assert!(nudged(&nudge).await, "freed on the later retry, and nudged");
         assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
+    }
+
+    /// A condition id as Polymarket gives it (0x and 64 hex): the reward
+    /// terms of no other shape are ever read.
+    const ZONE_CID: &str = "0x4c325469d9b516ef4e6b8f73a81a12607dec075e3c2fd454f91765aaeafc4760";
+
+    /// $60 at the best bid 50¢, `at_49` at 49¢, $480 at 48¢, our $50 order at
+    /// 47¢, ask 52¢. The target 49¢ is thin; 48¢ has $60 + `at_49` ahead.
+    fn climb_book(at_49: Decimal) -> TokenBook {
+        let mut b = TokenBook { best_bid: Some(dec!(0.50)), best_ask: Some(dec!(0.52)), ..Default::default() };
+        for (price, usd) in
+            [(dec!(0.50), dec!(60)), (dec!(0.49), at_49), (dec!(0.48), dec!(480)), (dec!(0.47), dec!(50))]
+        {
+            b.bids.insert(price, usd / price);
+        }
+        b.asks.insert(dec!(0.52), dec!(1000));
+        b
+    }
+
+    /// Leg "a" (1¢ below the best bid, $100 ahead, $50 orders, a 5¢ program
+    /// known) resting at 47¢ as 0xold, listed on the fake exchange, in
+    /// [`climb_book`].
+    async fn resting_below_48(at_49: Decimal) -> (Env, Arc<Fake>) {
+        use crate::engine::test_support::read_terms;
+        use crate::engine::ws_manager::PlacedOrder;
+        use crate::engine::zone::ZoneTerms;
+        use crate::engine::zone_data::RewardTerms;
+        let mut a = leg("a", dec!(0.01));
+        (a.condition_id, a.distance, a.min_depth_between, a.order_size) =
+            (ZONE_CID.into(), dec!(0.01), dec!(100), dec!(50));
+        let e = env(vec![a]);
+        {
+            let mut s = e.state.write().await;
+            s.books.insert(TOKEN.into(), climb_book(at_49));
+            s.order_status.insert("a".into(), OrderStatus::Live { order_id: "0xold".into(), price: dec!(0.47) });
+            let old = PlacedOrder { token_id: TOKEN.into(), price: dec!(0.47), usd: dec!(50), released_at: None };
+            s.placed_orders.insert("0xold".into(), old);
+            s.zone_fallback.insert(ZONE_CID.to_ascii_lowercase());
+            read_terms(&s, ZONE_CID, RewardTerms::Active(ZoneTerms::new(dec!(5), dec!(0)).unwrap())).await;
+        }
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        *api.keeps_book.lock().unwrap() = true;
+        api.open.lock().unwrap().insert(TOKEN.into(), vec!["0xold".into()]);
+        (e, api)
+    }
+
+    /// Run the quote loop on `e`; stop it with the sender.
+    fn run_quote_loop(e: &Env, api: &Arc<Fake>, nudge: &Arc<Notify>) -> (watch::Sender<bool>, JoinHandle<()>) {
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let task = tokio::spawn(super::quote_loop(
+            Arc::clone(&e.state),
+            Arc::clone(api),
+            Arc::clone(&e.alerter),
+            Arc::clone(nudge),
+            stop_rx,
+        ));
+        (stop_tx, task)
+    }
+
+    /// 0xold was taken down and the leg placed again at 48¢.
+    async fn moved_up_to_48(e: &Env, api: &Fake) {
+        assert_eq!(*api.cancelled.lock().unwrap(), ["0xold"], "moved up 5 s on, not on the 30 s tick");
+        assert_eq!(*api.placed.lock().unwrap(), [dec!(0.48)]);
+        let live = OrderStatus::Live { order_id: "0xorder-1".into(), price: dec!(0.48) };
+        assert_eq!(e.state.read().await.order_status.get("a"), Some(&live));
+    }
+
+    /// Leg "a" rests at 47¢ while 48¢ has $109 ahead, so it is the best
+    /// fallback. The book then stays quiet: no book message and no nudge.
+    /// Five seconds after the quote loop first saw 48¢ protected the order
+    /// still moves up to it, not on the next 30 s tick.
+    #[tokio::test(start_paused = true)]
+    async fn a_climb_is_carried_out_on_time_while_the_book_is_quiet() {
+        let (e, api) = resting_below_48(dec!(49)).await;
+        let (stop_tx, task) = run_quote_loop(&e, &api, &Arc::new(Notify::new()));
+
+        // The timer's first tick, at once, finds 48¢ protected.
+        tokio::time::sleep(Duration::from_millis(4900)).await;
+        assert!(api.cancelled.lock().unwrap().is_empty(), "48¢ protected for under 5 s: the order stays");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        moved_up_to_48(&e, &api).await;
+
+        stop_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
+    }
+
+    /// The clock can start on a book update instead, while the quote loop
+    /// waits for its next 30 s tick with no climb due. 48¢ ($90 ahead, thin)
+    /// turns protected a second in; the feed's pass starts the clock and the
+    /// book then stays quiet. Woken by that start (`AppState::climb_wake`),
+    /// the loop still moves the order up 5 s after the feed's pass.
+    #[tokio::test(start_paused = true)]
+    async fn a_climb_started_by_a_book_update_is_carried_out_on_time() {
+        let (e, api) = resting_below_48(dec!(30)).await;
+        let nudge = Arc::new(Notify::new());
+        let (stop_tx, task) = run_quote_loop(&e, &api, &nudge);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(e.state.read().await.climb_since.is_empty(), "the first tick finds nothing higher");
+
+        // A book message: decided and carried out as the market feed does.
+        e.state.write().await.books.insert(TOKEN.into(), climb_book(dec!(49)));
+        let decided = pairing::decide(&mut *e.state.write().await, |_| true, tokio::time::Instant::now());
+        runner::execute(decided, &api, &e.state, &e.alerter, &nudge).await;
+        assert!(e.state.read().await.climb_since.contains_key("a"), "the feed's pass started the clock");
+
+        tokio::time::sleep(Duration::from_millis(4900)).await;
+        assert!(api.cancelled.lock().unwrap().is_empty(), "48¢ protected for under 5 s: the order stays");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        moved_up_to_48(&e, &api).await;
+
+        stop_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
     }
 }
 

@@ -16,6 +16,16 @@ anything may change between releases.
 
 ### Changed
 
+- **With the reward-zone fallback on, an order moves up to the best safe price, after 5 seconds.** An order resting at
+  a fallback price stayed where it was while it still earned, even when a higher price in the reward zone had enough
+  depth ahead: it could sit a few ticks lower, and earn less, than a fresh placement (or a pause and resume) would put
+  it. While the current order is still protected and earning, it moves up only after some higher price with enough
+  depth ahead has stayed available for 5 seconds without a break, and then goes to the best such price at that moment
+  (your price if safe, else the best fallback). This holds even when the book is quiet. Moving back to your price, and
+  following the best bid up, used to be immediate on these markets. A move cancels the order, waits for the cancel to
+  be confirmed, then places again, as any re-peg does. An order below your price that leaves the reward zone moves or is pulled without waiting. Moves down
+  and pulls are instant. With the switch off, nothing changes.
+
 - **Settings uses the width of the screen.** It was one 760px column on the left, which left the right half of a
   laptop screen empty. On wide screens it now has two columns: the bot's settings (Wallet, Defaults, Notifications)
   on the left, and this dashboard's (password, Display, Top bar) on the right. Very wide screens centre it. Defaults
@@ -41,6 +51,13 @@ anything may change between releases.
   the read fails, every cache is cleared as before.
 
 ### Fixed
+
+- **The depth ahead is checked again just before an order is sent.** After deciding a price, the bot can wait on
+  Polymarket for the market's tick size or order type before it sends the order (usually a fraction of a second on a
+  market's first order or after a tick change, up to about 45 seconds at worst). If the book thinned meanwhile, the
+  order still went out and was only pulled once it landed. The bot now checks the depth ahead (other people's bids
+  only, as always) once more just before sending: below the leg's minimum, nothing is sent and the leg quotes again at
+  once from the book as it is now. Exactly the minimum still goes out. Legs with no minimum depth are unchanged.
 
 - **Price charts load again.** Polymarket retired the price-history endpoint the market page used (it now answers
   410 Gone), so every chart said "price history couldn't be loaded". Charts now read the same history from Polymarket's

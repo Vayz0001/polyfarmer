@@ -209,6 +209,16 @@ pub struct AppState {
     pub repegging_now: HashSet<String>,
     /// A re-peg's tick read failed: no new re-peg for this leg until then.
     pub repeg_retry_at: HashMap<String, tokio::time::Instant>,
+    /// Reward-zone climbs (`quoter::evaluate_climbing`): since when each
+    /// leg's live order has had a higher safe price above it (its target or a
+    /// fallback), without a break. Kept by `pairing::decide`: an entry goes on
+    /// the first pass that finds no such price (or no book), and with its leg.
+    pub climb_since: HashMap<String, crate::engine::quoter::ClimbClock>,
+    /// Wakes the quote loop (`app::quote_loop`) when a climb clock starts, so
+    /// it decides again once the clock is due (`pairing::next_climb_due`)
+    /// even when no book update comes. `notify_one`, so a wake while the loop
+    /// is busy is kept for its next wait.
+    pub climb_wake: Arc<tokio::sync::Notify>,
     /// Markets (lower-cased condition ids) with the reward-zone fallback on:
     /// where the price below the best bid is thin, a leg there quotes at a
     /// protected price in the reward zone instead of waiting
@@ -273,6 +283,8 @@ impl AppState {
             reconciling: HashMap::new(),
             repegging_now: HashSet::new(),
             repeg_retry_at: HashMap::new(),
+            climb_since: HashMap::new(),
+            climb_wake: Arc::new(tokio::sync::Notify::new()),
             zone_fallback: HashSet::new(),
             zone_cache: Arc::new(crate::engine::zone_data::ZoneCache::new()),
             zone_file,
