@@ -770,7 +770,8 @@ impl QuoteDetail {
 /// and $225,000) are shown exactly, so the pair never reads as met.
 fn depth_amounts(depth: Decimal, needs: Decimal) -> (String, String) {
     let (ahead, needed) = (usd(depth), usd(needs));
-    if ahead == needed && depth != needs {
+    // Only compact amounts ($1,000 and up) can collide; below that `usd` already shows cents.
+    if ahead == needed && depth != needs && depth.min(needs) >= Decimal::ONE_THOUSAND {
         (usd_exact(depth), usd_exact(needs))
     } else {
         (ahead, needed)
@@ -3206,6 +3207,11 @@ mod tests {
         assert_eq!(
             depth_label(dec!(999.60), dec!(1500), None).as_deref(),
             Some("Only $999.60 ahead at 40.6¢, needs $1.5k"),
+        );
+        // A sub-cent shortfall keeps today's cents format.
+        assert_eq!(
+            depth_label(dec!(249.996), dec!(250), None).as_deref(),
+            Some("Only $250.00 ahead at 40.6¢, needs $250.00"),
         );
     }
 }
