@@ -42,6 +42,10 @@ anything may change between releases.
 
 ### Fixed
 
+- **Price charts load again.** Polymarket retired the price-history endpoint the market page used (it now answers
+  410 Gone), so every chart said "price history couldn't be loaded". Charts now read the same history from Polymarket's
+  Data API.
+
 - **The "Resting at ... needs ..." text uses the same money format as the rest of the page.** It read "has
   $65940.30 ahead, needs $225000.00"; it now reads "has $65.9k ahead, needs $225.0k". Two different amounts that would
   both round to the same short form are shown exactly instead ("$224,960" and "$225,000"), so a shortfall never reads

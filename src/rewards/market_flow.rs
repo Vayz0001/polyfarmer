@@ -19,7 +19,8 @@ use serde::Deserialize;
 
 const DATA_API: &str = "https://data-api.polymarket.com/v2";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
-/// A page of a few dozen rows is a few KB; anything far bigger is not what we asked for.
+/// A page of a few dozen rows is a few KB, and a full price-history page (10,000
+/// points) about 650 KB; anything far bigger is not what we asked for.
 const MAX_BODY_BYTES: usize = 1 << 20;
 /// Longest display name we show, in characters.
 const NAME_MAX_CHARS: usize = 24;
