@@ -38,7 +38,8 @@ manage everything from a local web dashboard.
 </p>
 
 - **Self-hosted.** One program on your computer or server. Your private key is encrypted on that machine's disk
-  and never leaves it: orders and the sign-in to Polymarket are signed there, and only the signatures are sent.
+  and never leaves it: orders and the sign-in to Polymarket are signed there, and only those signed messages are
+  sent, never the key.
   The key you paste in Settings goes to that machine, so for a remote server use one of the private ways in
   [Reaching the dashboard remotely](#reaching-the-dashboard-remotely).
 - **Limits on every order.** Each order follows settings you control (below), and is cancelled when that
@@ -389,8 +390,8 @@ Your private key is **not** configured here; it is entered in Settings.
 <details>
 <summary><b>The balance shows "—".</b></summary>
 
-The balance is read from the wallet set in Settings, and shows "—" until the first read succeeds. A new wallet
-saved in Settings takes effect when Polyfarmer restarts. In versions after v0.2.0, a wallet switch shows "—"
+The balance is read from the wallet set in Settings, and shows "—" until the first read succeeds. A wallet
+switch on a running bot takes effect when Polyfarmer restarts. In versions after v0.2.0, a wallet switch shows "—"
 until the new wallet's balance is read, never the old wallet's balance.
 In v0.2.0 the old wallet's balance can show for about a minute after a switch, so check the new wallet's balance
 on Polymarket before relying on it. If it stays empty, set your own `POLYGON_RPC_URL`: the public endpoints are sometimes rate-limited.
@@ -439,8 +440,8 @@ between releases (see the [changelog](CHANGELOG.md)). Known limits today:
 
 - One wallet at a time. Switching accounts doesn't cancel the old account's orders, so pause or remove your
   markets first, and restart Polyfarmer after saving the new key so it trades with the new wallet.
-- Orders you place by hand on an outcome Polyfarmer farms (the Yes or No side it buys) are cancelled, at startup
-  and while it runs. The other side of a one-sided farm is not touched.
+- Orders you place by hand on an outcome Polyfarmer farms (the Yes or No side it buys, paused and expired farms
+  included) are cancelled, at startup and while it runs. The other side of a one-sided farm is not touched.
 - Orders follow the best bid, not the midpoint, and a one-sided order earns nothing when the midpoint is
   outside 10 to 90 cents. The dashboard shows your reward weight before you start.
 - It runs from source. Prebuilt downloads and Docker images are not available yet.

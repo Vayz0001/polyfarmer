@@ -30,13 +30,13 @@
     32% { opacity: 0; transform: translateY(0); }
     33% { opacity: 0; transform: translateY(-28px); }
     36%, 51.8% { opacity: 1; transform: translateY(-28px); }
-    52.6%, 77% { opacity: 0; transform: translateY(-28px); }
+    52.5%, 77% { opacity: 0; transform: translateY(-28px); }
     80%, 91% { opacity: 1; transform: translateY(-28px); }
     93% { opacity: 0; transform: translateY(-28px); }
     94% { opacity: 0; transform: translateY(0); }
     97%, 100% { opacity: 1; transform: translateY(0); }
   }
-  @keyframes ghost { 0%, 52.6% { opacity: 0; } 53.4%, 77% { opacity: 1; } 80%, 100% { opacity: 0; } }
+  @keyframes ghost { 0%, 52.5% { opacity: 0; } 53.4%, 77% { opacity: 1; } 80%, 100% { opacity: 0; } }
   @keyframes dip45 { 0%, 50% { transform: scaleX(1); } 55%, 72% { transform: scaleX(.18); } 77%, 100% { transform: scaleX(1); } }
   @keyframes meter { 0%, 50% { transform: scaleX(.86); fill: #0d7f4c; } 55%, 72% { transform: scaleX(.48); fill: #d63a4f; } 77%, 100% { transform: scaleX(.86); fill: #0d7f4c; } }
   @keyframes c1 { 0%, 23% { opacity: 1; } 25%, 95% { opacity: 0; } 98%, 100% { opacity: 1; } }
