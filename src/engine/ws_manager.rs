@@ -210,9 +210,9 @@ pub struct AppState {
     /// A re-peg's tick read failed: no new re-peg for this leg until then.
     pub repeg_retry_at: HashMap<String, tokio::time::Instant>,
     /// Reward-zone climbs (`quoter::evaluate_climbing`): since when each
-    /// leg's live order has had a higher protected fallback above it, without
-    /// a break. Kept by `pairing::decide`: an entry goes on the first pass
-    /// that finds no such fallback (or no book), and with its leg.
+    /// leg's live order has had a higher safe price above it (its target or a
+    /// fallback), without a break. Kept by `pairing::decide`: an entry goes on
+    /// the first pass that finds no such price (or no book), and with its leg.
     pub climb_since: HashMap<String, crate::engine::quoter::ClimbClock>,
     /// Wakes the quote loop (`app::quote_loop`) when a climb clock starts, so
     /// it decides again once the clock is due (`pairing::next_climb_due`)

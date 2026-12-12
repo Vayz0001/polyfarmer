@@ -219,7 +219,7 @@ fn evaluate_leg_climbing(
     // Our orders on the market's other outcome show in this book as asks.
     let tokens: HashSet<&str> = partners(s, c).map(|p| p.token_id.as_str()).collect();
     let other_outcome: Vec<_> = tokens.into_iter().flat_map(|t| own_orders(s, t)).collect();
-    let zone = Some(ZoneInput { terms, other_outcome: &other_outcome });
+    let zone = ZoneInput { terms, other_outcome: &other_outcome };
     quoter::evaluate_climbing(c, book, status, &own, zone, s.climb_since.get(&c.id), now)
 }
 
@@ -2431,7 +2431,9 @@ mod tests {
         // in the feed's book, is no protection.
         book_update(&e, &api, &nudge, &bids(dec!(60), dec!(30)), dec!(0.52)).await;
         assert_flow(&e, &api, &[p49, p47], 1, live_at(2, p47)).await;
-        // $150 ahead of 49¢ again: straight back up.
+        // $150 ahead of 49¢ again: back up once that has held for 5 s.
+        book_update(&e, &api, &nudge, &bids(dec!(150), dec!(30)), dec!(0.52)).await;
+        tokio::time::advance(crate::engine::quoter::CLIMB_AFTER).await;
         book_update(&e, &api, &nudge, &bids(dec!(150), dec!(30)), dec!(0.52)).await;
         assert_flow(&e, &api, &[p49, p47, p49], 2, live_at(3, p49)).await;
         // Thin again: back down to 47¢. From here each step comes once our
@@ -2865,7 +2867,7 @@ mod tests {
     /// ahead, through the runner and the fake exchange, in either config
     /// order. Yes rests at its target and No at a fallback; each side then
     /// moves on its own book and the other is left alone.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn in_a_mixed_pair_each_side_moves_on_its_own_book() {
         // Yes: `at_50` at 50¢, $45 at 48¢, $500 at 46¢. No: `at_48` at 48¢, $30
         // at 47¢, $20 at 46¢, $500 at 44¢. Mids 51¢ and 49¢: new orders from
@@ -2891,7 +2893,10 @@ mod tests {
             pair_update(&e, &api, &nudge, &yes(dec!(150)), &no(dec!(60))).await;
             let (y1, n1) = (live_of(&e, "y").await, live_of(&e, "n").await);
             assert_eq!((y1.1, n1.1), (dec!(0.49), dec!(0.45)), "flip {flip}");
-            // No's target thickens: No moves up to it, Yes is left alone.
+            // No's target thickens: No moves up to it once that has held for
+            // 5 s, Yes is left alone.
+            pair_update(&e, &api, &nudge, &yes(dec!(150)), &no(dec!(150))).await;
+            tokio::time::advance(crate::engine::quoter::CLIMB_AFTER).await;
             pair_update(&e, &api, &nudge, &yes(dec!(150)), &no(dec!(150))).await;
             let n2 = live_of(&e, "n").await;
             assert_eq!((live_of(&e, "y").await, n2.1), (y1.clone(), dec!(0.47)), "flip {flip}");
@@ -3052,21 +3057,23 @@ mod tests {
     }
 
     /// Leg "a": 1¢ below the best bid, $100 ahead, $50 orders, a 5¢ program
-    /// known. The book: $60 at 50¢, `at_49` at 49¢, $480 at 48¢, our order at
-    /// 47¢, ask 52¢ (mid 51¢: new orders from 47¢). The target 49¢ is thin;
-    /// 48¢ has $60 + `at_49` ahead.
+    /// known, its order at 47¢. The book as [`set_climb_book`] makes it, with
+    /// $60 at the best bid: the target 49¢ is thin.
     async fn climb_market(at_49: Decimal) -> AppState {
         let mut s = AppState::new(PathBuf::from("unused.json"));
         s.configs = vec![MarketConfig { min_depth_between: dec!(100), ..leg("a", "YES", ZCID) }];
         s.zone_fallback.insert(ZCID.to_ascii_lowercase());
         read_terms(&s, ZCID, five_cents()).await;
-        set_climb_book(&mut s, at_49);
+        set_climb_book(&mut s, dec!(60), at_49);
         live(&mut s, "a", dec!(0.47));
         s
     }
 
-    fn set_climb_book(s: &mut AppState, at_49: Decimal) {
-        let bids = [(dec!(0.50), dec!(60)), (dec!(0.49), at_49), (dec!(0.48), dec!(480))];
+    /// `at_50` at the best bid 50¢, `at_49` at 49¢, $480 at 48¢, our order at
+    /// 47¢, ask 52¢ (mid 51¢: new orders from 47¢). The target 49¢ has
+    /// `at_50` ahead; 48¢ has `at_50` + `at_49`.
+    fn set_climb_book(s: &mut AppState, at_50: Decimal, at_49: Decimal) {
+        let bids = [(dec!(0.50), at_50), (dec!(0.49), at_49), (dec!(0.48), dec!(480))];
         s.books.insert("YES".into(), zbook(&bids, &[(dec!(0.52), dec!(1000))], &[(dec!(0.47), dec!(50) / dec!(0.47))]));
     }
 
@@ -3079,9 +3086,9 @@ mod tests {
         let at = |ms: u64| t0 + Duration::from_millis(ms);
         let mut s = climb_market(dec!(49)).await;
         assert_eq!(action_of(&all(&mut s, at(0)), "a"), QuoteAction::Hold);
-        set_climb_book(&mut s, dec!(30));
+        set_climb_book(&mut s, dec!(60), dec!(30));
         assert_eq!(action_of(&all(&mut s, at(3000)), "a"), QuoteAction::Hold, "48¢ thin");
-        set_climb_book(&mut s, dec!(49));
+        set_climb_book(&mut s, dec!(60), dec!(49));
         assert_eq!(action_of(&all(&mut s, at(4000)), "a"), QuoteAction::Hold, "48¢ protected again");
         assert_eq!(action_of(&all(&mut s, at(8999)), "a"), QuoteAction::Hold, "4.999 s since it came back");
         assert_eq!(
@@ -3129,12 +3136,62 @@ mod tests {
         s.books.remove("YES");
         all(&mut s, at(5));
         assert_eq!(clock(&s), None, "no book");
-        set_climb_book(&mut s, dec!(49));
+        set_climb_book(&mut s, dec!(60), dec!(49));
         all(&mut s, at(6));
         assert_eq!(clock(&s), running("ord-a", at(6)));
         s.configs.clear();
         all(&mut s, at(7));
         assert!(s.climb_since.is_empty(), "the leg removed");
         assert_eq!(next_climb_due(&s, t0), None);
+    }
+
+    /// With the switch on, a move back up to the leg's own price waits the
+    /// same five seconds: the order at the fallback 47¢ moves up once the
+    /// target 49¢ ($150 ahead) has stayed safe for 5 s. One clock per leg:
+    /// it runs on while some higher price is safe, first the fallback 48¢,
+    /// then the target, and the order goes to the best of them.
+    #[tokio::test]
+    async fn with_the_switch_on_a_move_back_up_to_the_target_waits_five_seconds_too() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let to = |p: Decimal| QuoteAction::Replace { order_id: "ord-a".into(), new_price: p };
+        let mut s = climb_market(dec!(49)).await;
+        set_climb_book(&mut s, dec!(150), dec!(49));
+        assert_eq!(action_of(&all(&mut s, at(0)), "a"), QuoteAction::Hold, "49¢ safe");
+        assert_eq!(action_of(&all(&mut s, at(4999)), "a"), QuoteAction::Hold);
+        assert_eq!(action_of(&all(&mut s, at(5000)), "a"), to(dec!(0.49)));
+
+        let mut s = climb_market(dec!(49)).await;
+        assert_eq!(action_of(&all(&mut s, at(0)), "a"), QuoteAction::Hold, "48¢ safe");
+        set_climb_book(&mut s, dec!(150), dec!(49));
+        assert_eq!(action_of(&all(&mut s, at(3000)), "a"), QuoteAction::Hold, "49¢ safe too");
+        assert_eq!(action_of(&all(&mut s, at(5000)), "a"), to(dec!(0.49)));
+    }
+
+    /// An order at its target, 49¢, when the best bid moves up to 51¢ with
+    /// $150 there: the new target 50¢ is safe. With the switch on the order
+    /// follows after 5 s; with it off, at once, as before.
+    #[tokio::test]
+    async fn following_the_bid_up_waits_with_the_switch_on_and_not_with_it_off() {
+        let t0 = Instant::now();
+        let follow = QuoteAction::Replace { order_id: "ord-a".into(), new_price: dec!(0.50) };
+        let market = async |on: bool| {
+            let mut s = climb_market(dec!(49)).await;
+            let bids = [(dec!(0.51), dec!(150)), (dec!(0.50), dec!(60))];
+            let ours = [(dec!(0.49), dec!(50) / dec!(0.49))];
+            s.books.insert("YES".into(), zbook(&bids, &[(dec!(0.53), dec!(1000))], &ours));
+            live(&mut s, "a", dec!(0.49));
+            if !on {
+                s.zone_fallback.clear();
+            }
+            s
+        };
+        let mut s = market(true).await;
+        assert_eq!(action_of(&all(&mut s, t0), "a"), QuoteAction::Hold);
+        assert_eq!(action_of(&all(&mut s, t0 + Duration::from_millis(4999)), "a"), QuoteAction::Hold);
+        assert_eq!(action_of(&all(&mut s, t0 + Duration::from_secs(5)), "a"), follow);
+        let mut s = market(false).await;
+        assert_eq!(action_of(&all(&mut s, t0), "a"), follow, "switch off");
+        assert!(s.climb_since.is_empty());
     }
 }
