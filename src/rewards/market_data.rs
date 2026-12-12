@@ -1264,9 +1264,9 @@ mod tests {
             r#"{"error":"invalid params"}"#,
             "<html>Bad gateway</html>",
             "",
-            r#"{"data":[{"timestamp":1796473500}]}"#,
-            r#"{"data":[{"timestamp":1796473500,"price":"n/a"}]}"#,
-            r#"{"data":{"timestamp":1796473500,"price":0.4}}"#,
+            r#"{"data":[{"timestamp":1796473500}],"pagination":{"has_more":false,"next_cursor":null}}"#,
+            r#"{"data":[{"timestamp":1796473500,"price":"n/a"}],"pagination":{"has_more":false,"next_cursor":null}}"#,
+            r#"{"data":{"timestamp":1796473500,"price":0.4},"pagination":{"has_more":false,"next_cursor":null}}"#,
         ] {
             assert!(pages(&[body]).await.0.is_err(), "{body}");
         }
