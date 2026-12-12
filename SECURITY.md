@@ -84,7 +84,7 @@ reasonable chance to fix the problem before disclosing it.
 
 ## How Polyfarmer protects you
 
-The measures in place are listed under "Security notes" in the [README](README.md): encrypted wallet
+The measures in place are listed under [Security](README.md#security) in the README: encrypted wallet
 at rest, owner-only files, argon2 passwords, per-source login throttling, bounded server-side sessions,
 CSRF protection, a strict Content-Security-Policy, input validation, panic containment, and a hardened
 systemd unit. [`deny.toml`](deny.toml) holds the dependency policy, and every accepted advisory in it
