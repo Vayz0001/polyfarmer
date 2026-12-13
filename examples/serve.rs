@@ -240,7 +240,6 @@ async fn seed_demo(state: &WebState, dir: &str) -> eyre::Result<()> {
         };
         for a in [
             mk(400, AlertLevel::Info, AlertKind::Engine, None, "Bot started".into()),
-            mk(399, AlertLevel::Info, AlertKind::Connection, None, "WS connected".into()),
             mk(398, AlertLevel::Info, AlertKind::OrderPlaced, market, format!("Order placed · {label}\nBUY 166.67 Yes shares @ 45¢ ($75)")),
             mk(220, AlertLevel::Info, AlertKind::OrderPlaced, market, format!("Order replaced · {label}\nBUY 163.04 Yes shares @ 46¢ ($75)")),
             mk(130, AlertLevel::Warn, AlertKind::Connection, None, "WS disconnected (stream ended) — cancelling 3 open orders".into()),

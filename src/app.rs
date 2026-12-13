@@ -537,7 +537,7 @@ async fn shut_down<A: OrderApi>(state: &RwLock<AppState>, api: &A, alerter: &Ale
     // 5. Report, once every cancel is out. A leg whose order a cancel above
     //    found filled is paused and saved, even if the sweep ran out of
     //    time: the next start must not quote it.
-    alerter.warn(AlertKind::Engine, None, "Bot shutting down — cancelling open orders");
+    alerter.info(AlertKind::Engine, None, "Bot shutting down — cancelling open orders");
     for problem in problems {
         alerter.error(AlertKind::Engine, None, problem);
     }
@@ -1755,6 +1755,22 @@ mod shutdown_tests {
         assert_eq!(api.open_orders(TOKEN).await.unwrap(), Vec::<String>::new(), "left on the book after shutdown");
         assert_eq!(*api.bulk_cancelled.lock().unwrap(), vec!["0xorder-1".to_string()]);
         assert!(!alerts(&e).contains(STILL_OUT));
+    }
+
+    /// Stopping the bot is routine, like starting it: it neither toasts nor
+    /// counts on the bell.
+    #[tokio::test(start_paused = true)]
+    async fn the_shutdown_notice_is_routine() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        tokio::time::timeout(Duration::from_secs(60), shut_down(&e, &exchange())).await.unwrap().unwrap();
+        let text = alerts(&e);
+        let notice: Vec<crate::types::Alert> = text
+            .lines()
+            .map(|line| serde_json::from_str::<crate::types::Alert>(line).unwrap())
+            .filter(|a| a.message.starts_with("Bot shutting down"))
+            .collect();
+        assert_eq!(notice.len(), 1, "{text}");
+        assert_eq!(notice[0].attention(), crate::types::Attention::Routine);
     }
 
     /// A call still out when the wait ends (the fake's POST has no time limit

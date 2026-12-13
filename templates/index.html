@@ -61,8 +61,8 @@
         <div class="panel-head"><h2>Recent activity</h2><a class="meta" href="/activity">All →</a></div>
         <div class="feed compact pf-feed" data-limit="6">
           {% for a in alerts %}
-          <div class="feed-row {{ a.level }} tone-{{ a.tone }}" data-cat="{{ a.category }}">
-            <span class="dot"></span>
+          <div class="feed-row {{ a.level }} att-{{ a.attention }}" data-cat="{{ a.category }}" data-att="{{ a.attention }}">
+            <span class="dot" role="img" aria-label="{{ a.attention.label() }}" title="{{ a.attention.label() }}"></span>
             <div><div class="feed-title">{{ a.title }}</div>{% if !a.body.is_empty() %}<div class="feed-body">{{ a.body }}</div>{% endif %}</div>
             <span class="feed-time" data-ts="{{ a.ts_iso }}">{{ a.time_hm }}</span>
           </div>

@@ -5,7 +5,7 @@ use crate::engine::pairing;
 use crate::engine::placer::{self, Bulk, OrderApi};
 use crate::engine::quoter::QuoteAction;
 use crate::engine::runner;
-use crate::types::{AlertKind, AlertLevel, MarketConfig, OrderStatus, WsCommand, WsPriceChangeEvent};
+use crate::types::{AlertKind, MarketConfig, OrderStatus, WsCommand, WsPriceChangeEvent};
 use futures_util::{Sink, SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -650,10 +650,11 @@ async fn cancel_after_disconnect<A: OrderApi>(
             s.books.clear();
             resolved.iter().map(|id| LegAlert::find(&s.configs, id, id)).collect()
         };
+        // Each resolves the "Can't confirm a cancel" told before
+        // (`reset_after_bulk_cancel` returns only those).
         for leg in resolved {
-            leg.headed(
+            leg.resolved(
                 alerter,
-                AlertLevel::Info,
                 AlertKind::OrderCancelled,
                 "Cancel confirmed",
                 "Confirmed by the reconnect's cancel.",
@@ -1676,6 +1677,32 @@ mod book_message_tests {
         disconnect(&e, &*api).await;
         assert_paused_for_fill(&e, "a", OrderStatus::Idle, None).await;
         assert!(!alerts(&e).contains("Cancel confirmed"), "{}", alerts(&e));
+    }
+
+    /// The owner was told a's cancel can't be confirmed; the disconnect's
+    /// cancel confirms it. "Cancel confirmed" says the problem cleared:
+    /// Resolved, still an order event.
+    #[tokio::test(start_paused = true)]
+    async fn a_stuck_cancel_the_disconnect_confirms_is_told_as_resolved() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        {
+            let mut s = e.state.write().await;
+            let held = OrderStatus::Cancelling { order_id: "o1".into(), since: std::time::Instant::now() };
+            s.order_status.insert("a".into(), held);
+            s.cancel_failures.insert("a".into(), ("o1".into(), placer::CANCEL_ALERT_AFTER));
+        }
+        disconnect(&e, &*api).await;
+        let text = alerts(&e);
+        let told: Vec<crate::types::Alert> = text
+            .lines()
+            .map(|line| serde_json::from_str::<crate::types::Alert>(line).unwrap())
+            .filter(|a| a.message.starts_with("Cancel confirmed"))
+            .collect();
+        assert_eq!(told.len(), 1, "{text}");
+        assert_eq!((told[0].kind, told[0].level), (AlertKind::OrderCancelled, crate::types::AlertLevel::Info));
+        assert!(told[0].resolves, "{text}");
+        assert_eq!(told[0].attention(), crate::types::Attention::Resolved);
     }
 
     /// A `book` with no bids at all: nothing is ahead of the live order at 28¢,

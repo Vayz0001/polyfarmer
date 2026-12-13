@@ -146,6 +146,7 @@ impl Notifications {
                 ts: alert.ts,
                 level: alert.level,
                 kind: alert.kind,
+                resolves: alert.resolves,
                 title: leg.title.clone(),
                 detail: leg.detail.clone(),
                 market: Some(MarketRef {
@@ -155,7 +156,10 @@ impl Notifications {
                 }),
                 fields: Vec::new(),
             },
-            None => Outgoing::from_text(alert.ts, alert.level, alert.kind, &alert.message),
+            None => Outgoing {
+                resolves: alert.resolves,
+                ..Outgoing::from_text(alert.ts, alert.level, alert.kind, &alert.message)
+            },
         };
         sender.handle.push(outgoing);
     }
@@ -472,7 +476,7 @@ mod tests {
             embed["description"],
             "Will it rain: today?\nBUY @ 21¢ filled. The leg is paused: resume it when ready."
         );
-        assert_eq!(embed["color"], 0x23A55A, "green, for a fill");
+        assert_eq!(embed["color"], 0xF0B232, "amber, for a fill, as in the app");
     }
 
     #[tokio::test(start_paused = true)]

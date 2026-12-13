@@ -1,7 +1,7 @@
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{json, Value};
 
-use crate::types::{AlertKind, AlertLevel};
+use crate::types::{AlertKind, AlertLevel, Attention};
 
 // Discord's limits, counted in UTF-16 units so astral characters cannot push
 // a payload over them.
@@ -32,6 +32,8 @@ pub struct Outgoing {
     pub ts: DateTime<Utc>,
     pub level: AlertLevel,
     pub kind: AlertKind,
+    /// A problem told before has cleared ([`crate::types::Alert::resolves`]).
+    pub resolves: bool,
     /// "Auto-paused", "Order filled", "Bot started".
     pub title: String,
     /// May be empty.
@@ -89,7 +91,7 @@ impl Outgoing {
             (true, true) => title.to_owned(),
             (true, false) => format!("{title}\n{detail}"),
         };
-        Self { ts, level, kind, title: title.to_owned(), detail, market, fields: Vec::new() }
+        Self { ts, level, kind, resolves: false, title: title.to_owned(), detail, market, fields: Vec::new() }
     }
 }
 
@@ -109,17 +111,16 @@ fn split_order_side(tail: &str) -> (&str, &str) {
     (tail, "")
 }
 
-/// The embed's stripe. An error is always red.
-fn colour(kind: AlertKind, level: AlertLevel) -> u32 {
-    use AlertKind::{Connection, Engine, Expired, Fill, OrderCancelled, OrderPlaced, Other, Paused, Rejected, Summary};
-    match (kind, level) {
-        (_, AlertLevel::Error) | (Rejected, _) => RED,
-        (Fill, _) => GREEN,
-        (Summary, _) => BLUE,
-        (Paused | Expired, _) | (Connection | Engine | OrderPlaced | OrderCancelled | Other, AlertLevel::Warn) => {
-            YELLOW
-        }
-        (Connection | Engine | OrderPlaced | OrderCancelled | Other, AlertLevel::Info) => GREY,
+/// The embed's stripe: the app's colour for the alert's [`Attention`], and
+/// blue for a summary, news from Polyfarmer rather than an event. Anything
+/// that needs the owner is red, a summary included.
+fn colour(item: &Outgoing) -> u32 {
+    match (item.kind, Attention::of_resolving(item.kind, item.level, item.resolves)) {
+        (_, Attention::Action) => RED,
+        (AlertKind::Summary, _) => BLUE,
+        (_, Attention::HeadsUp) => YELLOW,
+        (_, Attention::Resolved) => GREEN,
+        (_, Attention::Routine) => GREY,
     }
 }
 
@@ -138,6 +139,7 @@ pub(super) fn test_message(ts: DateTime<Utc>) -> String {
         level: AlertLevel::Info,
         // Blue, like the summary: news from Polyfarmer, not a problem.
         kind: AlertKind::Summary,
+        resolves: false,
         title: "Polyfarmer test message".into(),
         detail: "Notifications are working.".into(),
         market: None,
@@ -199,7 +201,7 @@ fn embed(item: &Outgoing) -> (Value, usize) {
     }
 
     let mut embed = json!({
-        "color": colour(item.kind, item.level),
+        "color": colour(item),
         "footer": {"text": footer},
         "timestamp": item.ts.to_rfc3339_opts(SecondsFormat::Secs, true),
     });
@@ -443,6 +445,7 @@ mod tests {
             ts: ts(),
             level: AlertLevel::Warn,
             kind: AlertKind::Fill,
+            resolves: false,
             title: "Order filled".into(),
             detail: "BUY No 120 shares at 4.1¢. The leg is paused: resume it when ready.".into(),
             market: Some(MarketRef {
@@ -463,7 +466,7 @@ mod tests {
                         "[Will the Fed cut rates?]({LINK})\n\
                          BUY No 120 shares at 4.1¢. The leg is paused: resume it when ready."
                     ),
-                    "color": GREEN,
+                    "color": YELLOW,
                     "footer": {"text": "No · Polyfarmer"},
                     "timestamp": TS,
                 }],
@@ -689,15 +692,20 @@ mod tests {
         assert_eq!(units(&description), MAX_DESCRIPTION);
     }
 
+    /// The stripe of an alert of `kind` at `level` that resolves nothing.
+    fn colour_of(kind: AlertKind, level: AlertLevel) -> u32 {
+        colour(&Outgoing::from_text(ts(), level, kind, "x"))
+    }
+
     #[test]
     fn colours_follow_kind_and_level_and_an_error_is_always_red() {
         use AlertKind::*;
         use AlertLevel::{Error, Info, Warn};
         let cases = [
-            (Fill, Warn, GREEN),
-            (Fill, Info, GREEN),
+            (Fill, Warn, YELLOW),
+            (Fill, Info, YELLOW),
             (Paused, Warn, YELLOW),
-            (Paused, Info, YELLOW),
+            (Paused, Info, GREY),
             (Expired, Info, YELLOW),
             (Connection, Warn, YELLOW),
             (Engine, Warn, YELLOW),
@@ -707,20 +715,42 @@ mod tests {
             (Rejected, Info, RED),
             (Summary, Info, BLUE),
             (Summary, Warn, BLUE),
-            (Connection, Info, GREY),
+            (Connection, Info, GREEN),
             (Engine, Info, GREY),
             (OrderPlaced, Info, GREY),
             (OrderCancelled, Info, GREY),
             (Other, Info, GREY),
         ];
         for (kind, level, expected) in cases {
-            assert_eq!(colour(kind, level), expected, "{kind:?} {level:?}");
+            assert_eq!(colour_of(kind, level), expected, "{kind:?} {level:?}");
         }
         for kind in [Fill, OrderPlaced, OrderCancelled, Paused, Expired, Rejected, Connection, Engine, Summary, Other] {
-            assert_eq!(colour(kind, Error), RED, "{kind:?}");
+            assert_eq!(colour_of(kind, Error), RED, "{kind:?}");
         }
         let item = Outgoing::from_text(ts(), Info, Summary, "Daily rewards");
         assert_eq!(embeds(&batch(&[item], 0)[0])[0]["color"], BLUE);
+    }
+
+    /// Discord uses the app's colours: a fill is amber as in the app, green is
+    /// only for a problem that cleared, and a manual pause is routine grey.
+    #[test]
+    fn a_fill_is_amber_like_the_app_and_only_a_recovery_is_green() {
+        assert_eq!(colour_of(AlertKind::Fill, AlertLevel::Warn), YELLOW);
+        assert_eq!(colour_of(AlertKind::Connection, AlertLevel::Info), GREEN);
+        assert_eq!(colour_of(AlertKind::Paused, AlertLevel::Info), GREY);
+        assert_eq!(colour_of(AlertKind::Paused, AlertLevel::Warn), YELLOW);
+    }
+
+    /// A confirmed cancel the owner was warned about is green on Discord; a
+    /// routine cancel of the same kind and level stays grey.
+    #[test]
+    fn a_resolving_cancel_is_green_and_a_routine_cancel_grey() {
+        let cancel = |text: &str| Outgoing::from_text(ts(), AlertLevel::Info, AlertKind::OrderCancelled, text);
+        let confirmed = Outgoing { resolves: true, ..cancel("Cancel confirmed · A\nThe leg can quote again.") };
+        let routine = cancel("Order cancelled · A\n$75 of Yes — depth ahead fell below your minimum");
+        let colours: Vec<Value> =
+            embeds(&batch(&[confirmed, routine], 0)[0]).iter().map(|e| e["color"].clone()).collect();
+        assert_eq!(colours, [json!(GREEN), json!(GREY)]);
     }
 
     /// A first line too long for the title is cut there, and shown whole at

@@ -93,7 +93,21 @@ impl LegAlert {
         detail: impl Into<String>,
         message: impl Into<String>,
     ) {
-        let mut alert = Alert::new(level, kind, self.market.as_deref(), message);
+        let alert = Alert::new(level, kind, self.market.as_deref(), message);
+        self.send(alerter, alert, title, detail);
+    }
+
+    /// [`Self::headed`] at `Info`, for an alert saying a problem told before
+    /// has cleared ([`Alert::resolves`]).
+    pub fn resolved(self, alerter: &Alerter, kind: AlertKind, title: &str, detail: impl Into<String>) {
+        let detail = detail.into();
+        let message = format!("{title} · {}\n{detail}", self.label);
+        let alert = Alert { resolves: true, ..Alert::new(AlertLevel::Info, kind, self.market.as_deref(), message) };
+        self.send(alerter, alert, title, detail);
+    }
+
+    /// Send `alert` with this leg's embed parts.
+    fn send(self, alerter: &Alerter, mut alert: Alert, title: &str, detail: impl Into<String>) {
         alert.leg = self.outcome.map(|(side, slug)| LegInfo {
             label: self.label,
             side,

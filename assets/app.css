@@ -450,12 +450,18 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
 .feed-row { display: grid; grid-template-columns: 8px 92px 1fr auto; align-items: start; gap: 12px; padding: 9px 14px; border-bottom: 1px solid var(--line); }
 .feed-row:last-child { border-bottom: 0; }
 .feed-row .dot { margin-top: 5px; }
-.feed-row.tone-pos .dot { background: var(--bid); } .feed-row.tone-caution .dot { background: var(--warn); } .feed-row.tone-err .dot { background: var(--ask); }
+/* Attention level (Attention in src/types.rs): a shape as well as a colour, so
+   colour is never the only signal. Needs you: red diamond. Heads-up: amber
+   triangle. Resolved: green dot. Routine: grey ring. */
+.att-action .dot { background: var(--ask); border-radius: 1px; transform: rotate(45deg) scale(.86); }
+.att-heads_up .dot { width: 8px; background: var(--warn); border-radius: 0; clip-path: polygon(50% 0, 100% 100%, 0 100%); }
+.att-resolved .dot { background: var(--bid); }
+.att-routine .dot { background: transparent; box-shadow: inset 0 0 0 1.5px var(--muted); }
 .feed-cat { justify-self: start; }
 .feed-title { color: var(--fg); font-weight: 500; word-break: break-word; }
 .feed-body { color: var(--muted); font-size: 12px; white-space: pre-line; word-break: break-word; margin-top: 1px; }
 .feed-time { color: var(--faint); font: 11px var(--mono); white-space: nowrap; }
-.feed-row.tone-err .feed-title { color: var(--ask); }
+.feed-row.att-action .feed-title { color: var(--ask); }
 .feed-empty, .feed-nomatch { padding: 28px 14px; color: var(--muted); }
 .feed.compact .feed-row { grid-template-columns: 8px 1fr auto; padding: 8px 12px; }
 .feed.compact .feed-cat { display: none; }
@@ -463,13 +469,17 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
 /* ── Overlays: toasts, alerts window, confirm modal, drawer ─────────────── */
 /* Bottom-right: clear of the page's top-right buttons and the Alerts window;
    above the drawer (1050/1060) and beside it while it's open. */
-.toasts { position: fixed; bottom: 16px; right: 16px; z-index: 1070; display: flex; flex-direction: column; gap: 8px; width: 340px; pointer-events: none; }
+/* Toasts that stay are never dropped (app.js), so a tall stack scrolls, and
+   stops short of the top bar so its buttons and the bell stay clear. The
+   padding keeps the toasts' shadows inside the scroll box; the negative
+   margin puts the toasts where they were. */
+.toasts { position: fixed; bottom: 16px; right: 16px; z-index: 1070; display: flex; flex-direction: column; gap: 8px; width: 364px; max-height: calc(100vh - 72px); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; padding: 12px; margin: -12px; pointer-events: none; }
 body:has(#pf-drawer.open) .toasts { right: 436px; }
 .toast { position: relative; display: grid; grid-template-columns: 3px 1fr; gap: 10px; padding: 10px 30px 10px 10px; background: var(--panel-2); border-radius: var(--r); box-shadow: var(--pop); opacity: 0; transform: translateY(6px); pointer-events: auto; transition: opacity .2s var(--ease), transform .2s var(--ease); cursor: pointer; }
 .toast.show { opacity: 1; transform: none; }
 .toast .bar { border-radius: 2px; background: var(--bid); }
-.toast.tone-caution .bar { background: var(--warn); } .toast.tone-err .bar { background: var(--ask); } .toast.tone-info .bar { background: var(--accent); }
-.toast .t { font-weight: 550; } .toast .b { color: var(--muted); font-size: 12px; margin-top: 1px; }
+.toast.tone-caution .bar { background: var(--warn); } .toast.tone-err .bar { background: var(--ask); } .toast.tone-info .bar { background: var(--accent); } .toast.tone-quiet .bar { background: var(--muted); }
+.toast .t { font-weight: 550; } .toast .t > .dot { display: inline-block; margin-right: 7px; vertical-align: 1px; } .toast .b { color: var(--muted); font-size: 12px; margin-top: 1px; }
 .toast .x { position: absolute; top: 6px; right: 6px; }
 
 .win { position: fixed; z-index: 900; width: 380px; height: 440px; min-width: 280px; min-height: 220px; max-width: 96vw; max-height: 90vh; display: flex; flex-direction: column; background: var(--panel); border-radius: var(--r); box-shadow: var(--pop); overflow: hidden; resize: both; }
