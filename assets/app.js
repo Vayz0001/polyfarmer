@@ -912,12 +912,27 @@
       group: "",
       range: "1w",
       es: null,
+      // The stream has sent the shown outcome's ladder (another outcome's
+      // doesn't count: it says nothing about the one on screen).
       gotEvent: false,
+      // The 8 s wait for the shown outcome's first ladder before polling.
+      watchdog: null,
       poll: null,
       scrolled: false,
       book: null,
       bookPointers: new Map(),
       pendingBook: null,
+      // The live stream's latest ladder per outcome ({ html, group } by side),
+      // so a Yes/No switch shows the other side at once. Emptied whenever the
+      // stream stops. The hub can lose its books without a new ladder, so a
+      // switch that uses one also refreshes it over REST.
+      ladders: {},
+      // How many ladders the stream has sent per outcome, ever (never reset):
+      // a REST reply started before the latest one is older, so it is dropped.
+      ladderSeq: {},
+      // The outcome the price chart on screen is for; null until the first
+      // chart lands (the page starts with a skeleton).
+      chartSide: null,
       // The owner last typed shares while no bid was picked (USD couldn't follow).
       sharesFirst: false
     };
@@ -1242,12 +1257,16 @@
   function mvAsked() { return { side: MV.side, group: MV.group }; }
   var BOOK_FETCH_TIMEOUT_MS = 15000;
   // An HTTP error isn't a ladder. Leave the stream/poll fallback to replace it.
+  // A reply that lands after a newer stream ladder for its outcome would put an
+  // older book back, so it is dropped.
   function mvFetchBook(ctrl) {
-    var asked = mvAsked();
+    var asked = mvAsked(), seq = MV.ladderSeq[asked.side] || 0;
     ctrl = ctrl || new AbortController();
     var giveUp = setTimeout(function () { ctrl.abort(); }, BOOK_FETCH_TIMEOUT_MS);
     return fetchFragmentResponse("/markets/view/book?" + mvBookParams(), ctrl.signal).then(function (r) {
-      if (r.ok) return r.text().then(function (h) { mvSwapBook(h, asked); });
+      if (r.ok) return r.text().then(function (h) {
+        if ((MV.ladderSeq[asked.side] || 0) === seq) mvSwapBook(h, asked);
+      });
     }).catch(function () {}).finally(function () { clearTimeout(giveUp); });
   }
 
@@ -1275,29 +1294,57 @@
     MV.poll = null;
   }
 
-  // Live book over SSE. While it is down (no update within 8 s of connecting,
-  // or a stream error, also after it has worked) poll over REST; the next
-  // update from the stream stops that.
+  // Live book over SSE. While the shown outcome's book is down (its ladder not
+  // in within 8 s of connecting or of switching to it, or a stream error, also
+  // after it has worked) poll over REST; its next ladder from the stream stops
+  // that. The stream sends every outcome's ladder (`ladder` events, {side,
+  // html}); each is kept in MV.ladders for a switch, and the shown one's is
+  // swapped in.
   function mvConnect() {
     if (MV.es) MV.es.close();
     mvStopPolling();
     MV.gotEvent = false;
+    MV.ladders = {};
+    clearTimeout(MV.watchdog);
     mvLive("connecting");
     if (!window.EventSource) { mvStartPolling(); return; }
-    var asked = mvAsked(), es = (MV.es = new EventSource("/markets/view/book/stream?" + mvBookParams()));
-    es.addEventListener("book", function (e) {
+    var group = MV.group, es = (MV.es = new EventSource("/markets/view/book/stream?" + mvBookParams()));
+    es.addEventListener("ladder", function (e) {
       if (MV.es !== es) return;
-      MV.gotEvent = true;
-      mvStopPolling();
-      mvLive("live");
-      mvSwapBook(e.data, asked);
+      var d = JSON.parse(e.data);
+      MV.ladders[d.side] = { html: d.html, group: group };
+      MV.ladderSeq[d.side] = (MV.ladderSeq[d.side] || 0) + 1;
+      if (d.side !== MV.side) return;
+      mvShownLive();
+      mvSwapBook(d.html, { side: d.side, group: group });
     });
-    es.onerror = function () { if (MV.es === es) mvStartPolling(); };
-    setTimeout(function () { if (!MV.gotEvent && MV.es === es) mvStartPolling(); }, 8000);
+    es.onerror = function () {
+      if (MV.es !== es) return;
+      MV.ladders = {};
+      mvStartPolling();
+    };
+    mvArmWatchdog();
+  }
+
+  // Poll if the stream hasn't sent the shown outcome's ladder within 8 s.
+  function mvArmWatchdog() {
+    clearTimeout(MV.watchdog);
+    var es = MV.es;
+    MV.watchdog = setTimeout(function () { if (!MV.gotEvent && MV.es === es) mvStartPolling(); }, 8000);
+  }
+
+  // The stream has the shown outcome's ladder: its book is live.
+  function mvShownLive() {
+    MV.gotEvent = true;
+    clearTimeout(MV.watchdog);
+    mvStopPolling();
+    mvLive("live");
   }
 
   function mvDisconnect() {
     if (MV.es) { MV.es.close(); MV.es = null; }
+    MV.ladders = {};
+    clearTimeout(MV.watchdog);
     mvStopPolling();
   }
 
@@ -1321,16 +1368,18 @@
   });
   document.addEventListener("htmx:afterSwap", function (e) {
     if (!MV || e.target.id !== "chart") return;
+    MV.chartSide = MV.side;
     $("#chart-title").textContent = mvSideButton().dataset.label;
-    mvSetLoading(e.target, false);
   });
+  // A failed range change keeps the chart on screen; a failed side switch
+  // must not leave the other outcome's chart up, so it says so instead.
   ["htmx:responseError", "htmx:sendError", "htmx:timeout"].forEach(function (type) {
     document.addEventListener(type, function (e) {
       var d = e.detail;
-      if (!mvCurrentChart(d) || !d.target.inert) return;
+      if (!mvCurrentChart(d) || MV.chartSide === MV.side) return;
+      MV.chartSide = MV.side;
       $("#chart-title").textContent = mvSideButton().dataset.label;
       d.target.textContent = "Couldn't load the price chart. Select a range to retry.";
-      mvSetLoading(d.target, false);
     });
   });
 
@@ -1354,14 +1403,31 @@
       MV.shown = null;
       MV.pendingBook = null;
       mvReadBook();
-      $("#book-title").textContent = "Loading " + btn.dataset.label + "…";
-      mvSetLoading($("#book"), true);
-      mvSetLoading($("#chart"), true);
       $("#price").value = "";
       if (btn) $("#price").placeholder = btn.dataset.defaultPrice || "";
     }
     MV.scrolled = false;
-    mvFetchBook(); mvConnect(); mvLoadChart();
+    // The stream's ladder for this outcome when it holds one: shown at once.
+    // Without one, the stream has this long to send it before polling starts.
+    var held = MV.ladders[i];
+    if (held && held.group === MV.group) {
+      mvSwapBook(held.html, mvAsked());
+      if (changed) mvShownLive();
+    } else if (changed && MV.es) {
+      MV.gotEvent = false;
+      if (!MV.poll) mvLive("connecting");
+      mvArmWatchdog();
+    }
+    // Either way one REST read: it brings a held ladder up to date too (the
+    // hub can lose a book without a new ladder). It is dropped if the owner
+    // has switched again by the time it lands.
+    mvFetchBook();
+    if (!MV.shown) {
+      $("#book-title").textContent = "Loading " + btn.dataset.label + "…";
+      mvSetLoading($("#book"), true);
+    }
+    // The chart on screen stays until this outcome's lands.
+    mvLoadChart();
     mvSyncShares(); mvUpdate();
   }
 

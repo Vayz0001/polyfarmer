@@ -369,17 +369,22 @@ fn live_on(s: &AppState, token: &str) -> Vec<Decimal> {
         .collect()
 }
 
+/// The other outcome of a binary market; `None` on any other market.
+fn other_outcome(mr: &MarketRef, side: usize) -> Option<usize> {
+    match (mr.token_ids.len(), side) {
+        (2, 0) => Some(1),
+        (2, 1) => Some(0),
+        _ => None,
+    }
+}
+
 /// Your engine orders on `mr`, as the ladder of outcome `side` marks them:
 /// your live orders there, everything of yours resting on its book (as the
 /// engine counts depth ahead), and your live orders on the other outcome of
 /// a binary market, which rest on this book's asks.
 fn your_orders(s: &AppState, mr: &MarketRef, side: usize) -> market_data::YourOrders {
     let Some(token) = mr.token_ids.get(side) else { return market_data::YourOrders::default() };
-    let other = match (mr.token_ids.len(), side) {
-        (2, 0) => Some(1),
-        (2, 1) => Some(0),
-        _ => None,
-    };
+    let other = other_outcome(mr, side);
     market_data::YourOrders {
         live: live_on(s, token),
         resting: pairing::own_orders(s, token),
@@ -426,7 +431,7 @@ pub struct ViewParams {
 const SETUP_NOTICE: &str = "setup-unapplied";
 
 /// One outcome's pre-rendered data. Both sides are embedded so switching the
-/// outcome tab is a client-side swap; the live book re-streams for that side.
+/// outcome tab is a client-side swap; the live book streams every outcome.
 pub struct SideView {
     pub idx: usize,
     pub label: String,
@@ -1204,14 +1209,30 @@ fn parse_group(raw: Option<&str>, tick: Decimal) -> Decimal {
     input::book_group(raw, tick)
 }
 
-async fn render_ladder(
+/// The midpoint for a ladder of outcome `side`, the same on the stream and
+/// the REST fallback so a switch's refresh never moves it, and never a network
+/// call (the stream renders each outcome on every change of its book): the
+/// book's own top; else, on a binary market, one minus the other outcome's
+/// live midpoint in the book hub; else Gamma's outcome price.
+fn live_midpoint(state: &WebState, mr: &MarketRef, side: usize, book: Option<&market_data::BookSnapshot>) -> Decimal {
+    book.and_then(market_data::book_midpoint)
+        .or_else(|| {
+            let other = mr.token_ids.get(other_outcome(mr, side)?)?;
+            let other_mid = market_data::book_midpoint(&state.book_hub.snapshot(other, mr.tick_size)?)?;
+            Some(dec!(1) - other_mid)
+        })
+        .or_else(|| mr.outcome_prices.get(side).copied())
+        .unwrap_or(dec!(0.5))
+}
+
+async fn ladder_html(
     state: &WebState,
     mr: &MarketRef,
     side: usize,
     group: Decimal,
     book: &market_data::BookSnapshot,
+    mid: Decimal,
 ) -> String {
-    let mid = midpoint_for(mr, side, Some(book)).await;
     let max_spread = mr.rewards_max_spread.unwrap_or(dec!(0));
     let yours = your_orders_now(state, mr, side).await;
     let ladder = market_data::build_ladder(book, mid, max_spread, LADDER_LEVELS, &yours, group);
@@ -1226,71 +1247,120 @@ pub async fn view_book(State(state): State<WebState>, Query(p): Query<BookParams
     };
     let side = p.side.min(mr.outcomes.len().saturating_sub(1));
     let group = parse_group(p.group.as_deref(), mr.tick_size);
-    match current_book(&state, &mr, side).await {
-        Some(book) => Html(render_ladder(&state, &mr, side, group, &book).await),
-        None => render(&BookLadderTemplate { ladder: empty_ladder(midpoint_for(&mr, side, None).await) }),
+    book_fragment(&state, &mr, side, group).await
+}
+
+/// [`view_book`]'s ladder for outcome `side` of the loaded market `mr`.
+async fn book_fragment(state: &WebState, mr: &MarketRef, side: usize, group: Decimal) -> Html<String> {
+    let book = current_book(state, mr, side).await;
+    let mid = live_midpoint(state, mr, side, book.as_ref());
+    match book {
+        Some(book) => Html(ladder_html(state, mr, side, group, &book, mid).await),
+        None => render(&BookLadderTemplate { ladder: empty_ladder(mid) }),
     }
 }
 
-/// GET /markets/view/book/stream — Server-Sent Events: a freshly rendered
-/// ladder (`book` event) whenever the live book changes, coalesced to ≤4/s.
-/// Holding the stream holds the token's subscription in the book hub.
+/// GET /markets/view/book/stream — Server-Sent Events: a `ladder` event,
+/// `{"side": n, "html": "…"}`, with a freshly rendered ladder whenever an
+/// outcome's live book changes, each outcome coalesced to ≤4/s. Every outcome
+/// of the market is streamed (the asked `side` first), so the page switches
+/// Yes/No from ladders it already holds. Holding the stream holds every
+/// outcome's token in the book hub.
 pub async fn view_book_stream(
     State(state): State<WebState>,
     session: Session,
     Query(p): Query<BookParams>,
 ) -> Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>> {
-    struct Ctx {
-        state: WebState,
-        mr: Option<Arc<MarketRef>>,
-        side: usize,
-        group: Decimal,
-        rx: tokio::sync::broadcast::Receiver<String>,
-        _guard: Option<super::book_hub::BookGuard>,
-        dirty: bool,
-        last_sent: Option<Instant>,
-    }
     let mr = load_market(&p.slug).await.ok().map(Arc::new);
     let side = mr.as_ref().map(|m| p.side.min(m.outcomes.len().saturating_sub(1))).unwrap_or(0);
     let group = mr.as_ref().map(|m| parse_group(p.group.as_deref(), m.tick_size)).unwrap_or(dec!(0.01));
-    let rx = state.book_hub.updates();
-    let guard = mr.as_ref().map(|m| state.book_hub.acquire(&m.token_ids[side]));
-    let ctx = Ctx { state: state.clone(), mr, side, group, rx, _guard: guard, dirty: true, last_sent: None };
+    let stream = book_events(state.clone(), mr, side, group);
+    Sse::new(super::events::while_signed_in(state, &session, stream)).keep_alive(KeepAlive::default())
+}
 
-    let stream = futures_util::stream::unfold(ctx, |mut ctx| async move {
+/// One outcome's ladder on a book stream.
+struct LadderFeed {
+    side: usize,
+    token: String,
+    /// Its book changed (or nothing was sent yet) since its last ladder.
+    dirty: bool,
+    last_sent: Option<Instant>,
+    _guard: super::book_hub::BookGuard,
+}
+
+/// The events of [`view_book_stream`] for market `mr`; an unknown market
+/// (`None`) ends the stream. The book hub subscriptions are taken now and
+/// held until the stream is dropped.
+fn book_events(
+    state: WebState,
+    mr: Option<Arc<MarketRef>>,
+    side: usize,
+    group: Decimal,
+) -> impl Stream<Item = Result<Event, std::convert::Infallible>> {
+    struct Ctx {
+        state: WebState,
+        mr: Option<Arc<MarketRef>>,
+        group: Decimal,
+        rx: tokio::sync::broadcast::Receiver<String>,
+        feeds: Vec<LadderFeed>,
+    }
+    let rx = state.book_hub.updates();
+    // The asked outcome first: its ladder is the one on screen.
+    let feeds = mr
+        .as_ref()
+        .map(|m| {
+            std::iter::once(side)
+                .chain((0..m.token_ids.len()).filter(|&s| s != side))
+                .filter_map(|s| {
+                    let token = m.token_ids.get(s)?;
+                    let guard = state.book_hub.acquire(token);
+                    Some(LadderFeed { side: s, token: token.clone(), dirty: true, last_sent: None, _guard: guard })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let ctx = Ctx { state, mr, group, rx, feeds };
+
+    futures_util::stream::unfold(ctx, |mut ctx| async move {
         let mr = ctx.mr.clone()?; // unknown market → end the stream
-        let token = mr.token_ids[ctx.side].clone();
         loop {
-            if ctx.dirty {
-                let wait =
-                    ctx.last_sent.map(|t| BOOK_PUSH_MIN_INTERVAL.saturating_sub(t.elapsed())).unwrap_or_default();
-                if wait.is_zero() {
-                    ctx.dirty = false;
-                    if let Some(book) = ctx.state.book_hub.snapshot(&token, mr.tick_size) {
-                        ctx.last_sent = Some(Instant::now());
-                        let html = render_ladder(&ctx.state, &mr, ctx.side, ctx.group, &book).await;
-                        return Some((Ok(Event::default().event("book").data(html)), ctx));
-                    }
-                    continue; // snapshot not here yet — wait for the next update
+            // Shortest wait until a changed outcome may be sent again.
+            let mut wait: Option<Duration> = None;
+            for feed in &mut ctx.feeds {
+                if !feed.dirty {
+                    continue;
                 }
-                tokio::select! {
-                    r = ctx.rx.recv() => match r {
-                        Ok(_) | Err(RecvError::Lagged(_)) => {}
-                        Err(RecvError::Closed) => return None,
-                    },
-                    _ = tokio::time::sleep(wait) => {}
+                let left =
+                    feed.last_sent.map(|t| BOOK_PUSH_MIN_INTERVAL.saturating_sub(t.elapsed())).unwrap_or_default();
+                if !left.is_zero() {
+                    wait = Some(wait.map_or(left, |w| w.min(left)));
+                    continue;
                 }
-                continue;
+                feed.dirty = false;
+                // No snapshot yet: its first update marks it again.
+                let Some(book) = ctx.state.book_hub.snapshot(&feed.token, mr.tick_size) else { continue };
+                feed.last_sent = Some(Instant::now());
+                let side = feed.side;
+                let mid = live_midpoint(&ctx.state, &mr, side, Some(&book));
+                let html = ladder_html(&ctx.state, &mr, side, ctx.group, &book, mid).await;
+                let data = serde_json::json!({ "side": side, "html": html }).to_string();
+                return Some((Ok(Event::default().event("ladder").data(data)), ctx));
             }
-            match ctx.rx.recv().await {
-                Ok(t) if t == token => ctx.dirty = true,
-                Ok(_) => {}
-                Err(RecvError::Lagged(_)) => ctx.dirty = true,
-                Err(RecvError::Closed) => return None,
+            let update = match wait {
+                Some(wait) => tokio::select! {
+                    r = ctx.rx.recv() => Some(r),
+                    _ = tokio::time::sleep(wait) => None,
+                },
+                None => Some(ctx.rx.recv().await),
+            };
+            match update {
+                Some(Ok(token)) => ctx.feeds.iter_mut().filter(|f| f.token == token).for_each(|f| f.dirty = true),
+                Some(Err(RecvError::Lagged(_))) => ctx.feeds.iter_mut().for_each(|f| f.dirty = true),
+                Some(Err(RecvError::Closed)) => return None,
+                None => {}
             }
         }
-    });
-    Sse::new(super::events::while_signed_in(state, &session, stream)).keep_alive(KeepAlive::default())
+    })
 }
 
 // ── Your position (authenticated; only when you're farming this market) ─────
@@ -5903,6 +5973,184 @@ mod tests {
             one_day_price_change: None,
             end_date: None,
         }
+    }
+
+    /// A web state whose book hub never connects (books come from `feed`).
+    fn offline_book_state() -> (WebState, crate::engine::test_support::Env) {
+        let env = crate::engine::test_support::env(Vec::new());
+        let store = crate::creds::CredentialStore::open(env.dir.join("data")).unwrap();
+        let mut state = WebState::new(Arc::new(store), Arc::clone(&env.state));
+        state.book_hub = super::super::book_hub::BookHub::offline();
+        (state, env)
+    }
+
+    /// Polymarket's `book` message for `token`: one bid and one ask.
+    fn ws_book(token: &str, bid: &str, ask: &str) -> String {
+        format!(
+            r#"{{"event_type":"book","asset_id":"{token}","bids":[{{"price":"{bid}","size":"100"}}],"asks":[{{"price":"{ask}","size":"100"}}]}}"#
+        )
+    }
+
+    /// The book stream as the browser reads it: the SSE body, event by event.
+    struct SseReader {
+        body: axum::body::BodyDataStream,
+        buf: String,
+    }
+
+    impl SseReader {
+        fn new(events: impl Stream<Item = Result<Event, std::convert::Infallible>> + Send + 'static) -> Self {
+            Self { body: Sse::new(events).into_response().into_body().into_data_stream(), buf: String::new() }
+        }
+
+        /// Every event (name, data) sent until `quiet` passes without one.
+        async fn events(&mut self, quiet: Duration) -> Vec<(String, String)> {
+            let mut out = Vec::new();
+            loop {
+                while let Some(end) = self.buf.find("\n\n") {
+                    let raw: String = self.buf.drain(..end + 2).collect();
+                    let (mut name, mut data) = (String::from("message"), String::new());
+                    for line in raw.lines() {
+                        if let Some(v) = line.strip_prefix("event:") {
+                            name = v.trim_start().to_string();
+                        } else if let Some(v) = line.strip_prefix("data:") {
+                            data.push_str(v.strip_prefix(' ').unwrap_or(v));
+                        }
+                    }
+                    out.push((name, data));
+                }
+                match tokio::time::timeout(quiet, futures_util::StreamExt::next(&mut self.body)).await {
+                    Ok(Some(Ok(chunk))) => self.buf.push_str(std::str::from_utf8(&chunk).unwrap()),
+                    _ => return out,
+                }
+            }
+        }
+    }
+
+    /// Each `ladder` event's outcome and ladder html; other events by name only.
+    fn ladders(events: &[(String, String)]) -> Vec<Result<(usize, String), String>> {
+        events
+            .iter()
+            .map(|(name, data)| {
+                let v: Option<serde_json::Value> =
+                    (name == "ladder").then(|| serde_json::from_str(data).ok()).flatten();
+                match v.as_ref().and_then(|v| Some((v["side"].as_u64()?, v["html"].as_str()?))) {
+                    Some((side, html)) => Ok((usize::try_from(side).unwrap(), html.to_string())),
+                    None => Err(name.clone()),
+                }
+            })
+            .collect()
+    }
+
+    /// One stream on a binary market holds both outcomes' tokens in the book
+    /// hub and sends each outcome's ladder, the asked one first, so the page
+    /// can switch Yes/No from what it already holds. Dropping the stream
+    /// releases both.
+    #[tokio::test]
+    async fn book_stream_sends_both_outcomes_and_holds_both_tokens() {
+        for (asked, order) in [(0, [0, 1]), (1, [1, 0])] {
+            let (state, _env) = offline_book_state();
+            let hub = state.book_hub.clone();
+            hub.feed(&ws_book("1", "0.4", "0.42"));
+            hub.feed(&ws_book("2", "0.58", "0.6"));
+            let mut sse = SseReader::new(book_events(state, Some(Arc::new(two_outcome_market())), asked, dec!(0.01)));
+
+            let got = ladders(&sse.events(Duration::from_millis(800)).await);
+            let sides: Vec<Result<usize, String>> =
+                got.iter().map(|l| l.as_ref().map(|l| l.0).map_err(Clone::clone)).collect();
+            let held = (hub.watchers("1"), hub.watchers("2"));
+            assert_eq!((sides, held), (order.map(Ok).to_vec(), (1, 1)), "asked side {asked}: (events, watchers)");
+            for (side, html) in got.into_iter().flatten() {
+                let bid = if side == 0 { "0.4" } else { "0.58" };
+                assert!(html.contains(&format!(r#"data-bb="{bid}""#)), "side {side}: {html}");
+            }
+
+            drop(sse);
+            assert_eq!((hub.watchers("1"), hub.watchers("2")), (0, 0), "closing the stream releases both tokens");
+        }
+    }
+
+    /// After the first ladders, a change on one outcome's book re-renders
+    /// only that outcome.
+    #[tokio::test]
+    async fn book_stream_renders_only_the_outcome_that_changed() {
+        let (state, _env) = offline_book_state();
+        let hub = state.book_hub.clone();
+        hub.feed(&ws_book("1", "0.4", "0.42"));
+        hub.feed(&ws_book("2", "0.58", "0.6"));
+        let mut sse = SseReader::new(book_events(state, Some(Arc::new(two_outcome_market())), 0, dec!(0.01)));
+        assert_eq!(ladders(&sse.events(Duration::from_millis(800)).await).len(), 2);
+
+        hub.feed(
+            r#"{"event_type":"price_change","price_changes":[
+            {"asset_id":"2","price":"0.59","size":"5","side":"BUY","best_bid":"0.59","best_ask":"0.6"}]}"#,
+        );
+        let got = ladders(&sse.events(Duration::from_millis(800)).await);
+        assert_eq!(got.len(), 1, "one ladder: {got:?}");
+        let (side, html) = got.into_iter().next().unwrap().unwrap();
+        assert_eq!(side, 1);
+        assert!(html.contains(r#"data-bb="0.59""#), "{html}");
+    }
+
+    /// A market with one token streams that outcome only.
+    #[tokio::test]
+    async fn book_stream_on_one_token_sends_that_outcome_only() {
+        let (state, _env) = offline_book_state();
+        let hub = state.book_hub.clone();
+        hub.feed(&ws_book("1", "0.4", "0.42"));
+        let mr = MarketRef { outcomes: vec!["Yes".into()], token_ids: vec!["1".into()], ..two_outcome_market() };
+        let mut sse = SseReader::new(book_events(state, Some(Arc::new(mr)), 0, dec!(0.01)));
+        let got = ladders(&sse.events(Duration::from_millis(800)).await);
+        assert_eq!(got.into_iter().map(|l| l.map(|l| l.0)).collect::<Vec<_>>(), [Ok(0)]);
+        assert_eq!(hub.watchers("1"), 1);
+    }
+
+    /// A one-sided book on the stream is priced from what the hub holds, never
+    /// a network midpoint: one minus the other outcome's live midpoint, else
+    /// Gamma's outcome price. The token ids can't be sent to the CLOB, so a
+    /// network midpoint would fail at once and land on Gamma's price (0.4).
+    #[tokio::test]
+    async fn book_stream_prices_a_one_sided_book_from_the_other_outcome() {
+        let mr = Arc::new(MarketRef { token_ids: vec!["yes-token".into(), "no-token".into()], ..two_outcome_market() });
+        let only_bids =
+            r#"{"event_type":"book","asset_id":"yes-token","bids":[{"price":"0.66","size":"100"}],"asks":[]}"#;
+
+        let (state, _env) = offline_book_state();
+        state.book_hub.feed(only_bids);
+        state.book_hub.feed(&ws_book("no-token", "0.3", "0.32"));
+        let mut sse = SseReader::new(book_events(state, Some(Arc::clone(&mr)), 0, dec!(0.01)));
+        let got = ladders(&sse.events(Duration::from_millis(800)).await);
+        let (side, html) = got[0].clone().unwrap();
+        assert_eq!(side, 0);
+        assert!(html.contains(r#"data-mid="0.69""#), "1 - No's 0.31 midpoint: {html}");
+
+        // The other outcome one-sided too: Gamma's price for this outcome.
+        let (state, _env) = offline_book_state();
+        state.book_hub.feed(only_bids);
+        state
+            .book_hub
+            .feed(r#"{"event_type":"book","asset_id":"no-token","bids":[],"asks":[{"price":"0.32","size":"100"}]}"#);
+        let mut sse = SseReader::new(book_events(state, Some(mr), 0, dec!(0.01)));
+        let got = ladders(&sse.events(Duration::from_millis(800)).await);
+        let (side, html) = got[0].clone().unwrap();
+        assert_eq!(side, 0);
+        assert!(html.contains(r#"data-mid="0.4""#), "Gamma's price: {html}");
+    }
+
+    /// The REST ladder prices a one-sided book as the stream does, so a
+    /// switch's refresh never moves the midpoint: one minus the other
+    /// outcome's live midpoint. (As above, these token ids make any network
+    /// midpoint fail at once and land on Gamma's 0.4.)
+    #[tokio::test]
+    async fn rest_book_prices_a_one_sided_book_as_the_stream_does() {
+        let mr = MarketRef { token_ids: vec!["yes-token".into(), "no-token".into()], ..two_outcome_market() };
+        let (state, _env) = offline_book_state();
+        state
+            .book_hub
+            .feed(r#"{"event_type":"book","asset_id":"yes-token","bids":[{"price":"0.66","size":"100"}],"asks":[]}"#);
+        state.book_hub.feed(&ws_book("no-token", "0.3", "0.32"));
+        let one_sided = book_fragment(&state, &mr, 0, dec!(0.01)).await.0;
+        assert!(one_sided.contains(r#"data-bb="0.66""#), "{one_sided}");
+        assert!(one_sided.contains(r#"data-mid="0.69""#), "1 - No's 0.31 midpoint: {one_sided}");
     }
 
     /// Each outcome's ladder gets your live orders on it, every order of

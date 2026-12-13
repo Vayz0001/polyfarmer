@@ -13,6 +13,9 @@ anything may change between releases.
   the edge of the estimated reward zone. Now a new order may take any price strictly inside it. For example, with the
   zone edge at 14.5c it may now rest at 15c with enough depth ahead, where before it waited. A price exactly on the
   edge earns nothing, so it is still never used. With the switch off, nothing changes.
+- **Switching Yes/No on a market page is instant.** The page's live order book now streams both outcomes, so the other
+  side's ladder is already there when you switch: no grey "Loading", no reconnect. The price chart stays on screen
+  until the new side's chart arrives.
 
 ## [0.2.1] - 2026-12-12
 
