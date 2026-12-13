@@ -7,6 +7,13 @@ anything may change between releases.
 
 ## [Unreleased]
 
+### Changed
+
+- **The reward-zone fallback may place one tick inside the zone edge.** It used to keep a full tick of room inside
+  the edge of the estimated reward zone. Now a new order may take any price strictly inside it. For example, with the
+  zone edge at 14.5c it may now rest at 15c with enough depth ahead, where before it waited. A price exactly on the
+  edge earns nothing, so it is still never used. With the switch off, nothing changes.
+
 ## [0.2.1] - 2026-12-12
 
 ### Added
