@@ -1,0 +1,5 @@
+{#- Under the Activity page's last row (app.js "load older"): how much it shows, and Load older while the log holds more. Hidden while the page has no rows; app.js shows it with the first. The note is no live region (app.js rewrites its count on every alert): the button names it, so it is read when focus lands there after a load. #}
+<div id="activity-more" class="feed-more"{% if more.before.is_some() %} data-more{% endif %}{% if more.hidden %} hidden{% endif %}>
+  <span class="feed-more-note" id="activity-more-note">{{ more.note }}</span>
+  {% if let Some(before) = more.before %}<button type="button" class="btn sm" aria-describedby="activity-more-note" hx-get="/activity/older?before={{ before|urlencode }}" hx-target="#activity-more" hx-swap="outerHTML" hx-disabled-elt="this" hx-request='{"timeout":15000}'>Load older</button>{% endif %}
+</div>

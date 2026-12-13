@@ -121,10 +121,12 @@ async fn cancel<A: OrderApi>(
 ) {
     let leg = {
         let mut s = state.write().await;
+        // For its alert: `placed_orders` keeps it while the order is `Live` or already `Cancelling`.
+        let price = s.placed_orders.get(&order_id).map(|o| o.price);
         if !placer::begin_cancel(&mut s, &config_id, &order_id) {
             return;
         }
-        s.configs.iter().find(|c| c.id == config_id).map(|c| (LegAlert::from(c), c.order_size))
+        s.configs.iter().find(|c| c.id == config_id).map(|c| (LegAlert::from(c).priced(price), c.order_size))
     };
     let (api, state, alerter, nudge) = (Arc::clone(api), Arc::clone(state), Arc::clone(alerter), Arc::clone(nudge));
     tokio::spawn(async move {
@@ -2232,6 +2234,55 @@ mod tests {
         e.state.write().await.repegging.insert("a".into());
         run(&e, &api, &n, vec![d("a", QuoteAction::Place { price: dec!(0.20) })]).await;
         assert_eq!(kind_of(&e, "Order replaced · leg a"), on_market(AlertKind::OrderPlaced));
+    }
+
+    /// The outcome and price the one alert titled `title` carries in the log,
+    /// read as written (`None` for a key it doesn't have).
+    fn outcome_and_price(e: &Env, title: &str) -> (Option<String>, Option<rust_decimal::Decimal>) {
+        let text = alerts(e);
+        let found: Vec<serde_json::Value> = text
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|a| a["message"].as_str().is_some_and(|m| m.starts_with(title)))
+            .collect();
+        assert_eq!(found.len(), 1, "one alert titled {title:?} in {text}");
+        let outcome = found[0]["outcome"].as_str().map(str::to_string);
+        (outcome, found[0]["price"].as_str().map(|p| p.parse().unwrap()))
+    }
+
+    /// A placement, a replacement and a routine cancel each tell the leg's
+    /// outcome and the order's price: what the Activity page folds them by.
+    #[tokio::test]
+    async fn place_replace_and_cancel_alerts_carry_the_outcome_and_the_price() {
+        let (e, api, n) = setup(vec![leg_on_market("a")]);
+        e.state.write().await.books.insert(TOKEN.into(), book_at(dec!(0.23), dec!(600)));
+        run(&e, &api, &n, vec![d("a", QuoteAction::Place { price: dec!(0.20) })]).await;
+        assert_eq!(outcome_and_price(&e, "Order placed · leg a"), (Some("Yes".into()), Some(dec!(0.2))));
+
+        let pull = QuoteAction::Cancel { order_id: "0xorder".into(), reason: CancelReason::DepthDropped };
+        run(&e, &api, &n, vec![d("a", pull)]).await;
+        assert_eq!(outcome_and_price(&e, "Order cancelled · leg a"), (Some("Yes".into()), Some(dec!(0.2))));
+
+        {
+            let mut s = e.state.write().await;
+            s.repegging.insert("a".into());
+            s.books.insert(TOKEN.into(), book_at(dec!(0.24), dec!(600)));
+        }
+        run(&e, &api, &n, vec![d("a", QuoteAction::Place { price: dec!(0.21) })]).await;
+        assert_eq!(outcome_and_price(&e, "Order replaced · leg a"), (Some("Yes".into()), Some(dec!(0.21))));
+    }
+
+    /// A cancel decided after the order was already marked `Cancelling` (the
+    /// pairing rule, an auto-pause) still tells the order's price.
+    #[tokio::test]
+    async fn a_cancel_of_an_order_already_cancelling_tells_its_price() {
+        let (e, api, n) = setup(vec![leg_on_market("a")]);
+        e.state.write().await.books.insert(TOKEN.into(), book_at(dec!(0.23), dec!(600)));
+        run(&e, &api, &n, vec![d("a", QuoteAction::Place { price: dec!(0.20) })]).await;
+        assert!(placer::begin_cancel(&mut *e.state.write().await, "a", "0xorder"));
+        let pull = QuoteAction::Cancel { order_id: "0xorder".into(), reason: CancelReason::DepthDropped };
+        run(&e, &api, &n, vec![d("a", pull)]).await;
+        assert_eq!(outcome_and_price(&e, "Order cancelled · leg a"), (Some("Yes".into()), Some(dec!(0.2))));
     }
 
     /// A fill found by a pull's cancel is `Fill`, about the leg's market.

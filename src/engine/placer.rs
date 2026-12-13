@@ -1339,7 +1339,7 @@ pub async fn run_place<A: OrderApi>(
             let title = if replaced { "Order replaced" } else { "Order placed" };
             let detail =
                 format!("BUY {shares} {} shares @ {}¢ (${order_size})", leg.side(), price * Decimal::ONE_HUNDRED);
-            leg.headed(&alerter, AlertLevel::Info, AlertKind::OrderPlaced, title, detail);
+            leg.priced(Some(price)).headed(&alerter, AlertLevel::Info, AlertKind::OrderPlaced, title, detail);
             Outcome::Placed
         }
         Err(e) => {

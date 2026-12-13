@@ -927,7 +927,7 @@ pub async fn overview(State(state): State<WebState>, session: Session) -> Html<S
         st,
         has_wallet: state.store.has_wallet(),
         rows,
-        alerts: recent_views(&state, 6),
+        alerts: recent_views(&state, 6).await,
     })
 }
 

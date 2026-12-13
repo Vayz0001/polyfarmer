@@ -12,8 +12,11 @@
 //!     reward history. Nothing is traded. Uses `data-demo/` (password: demo-password).
 //!     Optional: DEMO_WALLET=0x… to show that wallet's public positions/fills.
 //!     Optional: DEMO_MARKETS=N to add N synthetic one-leg farms.
-//!     Optional: DEMO_ALERTS_EVERY=N sends a live sample alert every N seconds,
-//!     a heads-up and a routine one in turn (for the bell and toasts).
+//!     Optional: DEMO_ALERTS_EVERY=N sends a live sample alert every N seconds:
+//!     four routine order moves on one leg, a fill, a heads-up, in turn (for
+//!     the bell, toasts and folded rows).
+//!     Optional: DEMO_ALERTS_HISTORY=N writes N older sample alerts on first
+//!     run, half of them in the rotated log (for Activity's Load older).
 
 #![expect(
     clippy::print_stdout,
@@ -226,21 +229,19 @@ async fn seed_demo(state: &WebState, dir: &str) -> eyre::Result<()> {
 
     // Sample alerts (only once per demo dir).
     let alerts_path = std::path::PathBuf::from(format!("{dir}/alerts.json"));
+    let legs = SampleLegs::of(&state.engine.read().await.configs);
     if !alerts_path.exists() {
-        let (label, market) = state
-            .engine
-            .read()
-            .await
-            .configs
-            .first()
-            .map(|c| (c.label.clone(), Some(c.condition_id.clone())))
-            .unwrap_or_else(|| ("Demo market".into(), None));
-        let market = market.as_deref();
+        let history_len = match std::env::var("DEMO_ALERTS_HISTORY") {
+            Ok(value) => value.parse::<usize>().wrap_err("DEMO_ALERTS_HISTORY must be a non-negative integer")?,
+            Err(std::env::VarError::NotPresent) => 0,
+            Err(err) => return Err(err).wrap_err("read DEMO_ALERTS_HISTORY"),
+        };
+        let (label, market) = (legs.a.label.as_str(), Some(legs.a.market.as_str()));
         let mk = |mins: i64, level: AlertLevel, kind: AlertKind, market: Option<&str>, msg: String| Alert {
             ts: Utc::now() - Duration::minutes(mins),
             ..Alert::new(level, kind, market, msg)
         };
-        for a in [
+        let mut samples = vec![
             mk(400, AlertLevel::Info, AlertKind::Engine, None, "Bot started".into()),
             mk(398, AlertLevel::Info, AlertKind::OrderPlaced, market, format!("Order placed · {label}\nBUY 166.67 Yes shares @ 45¢ ($75)")),
             mk(220, AlertLevel::Info, AlertKind::OrderPlaced, market, format!("Order replaced · {label}\nBUY 163.04 Yes shares @ 46¢ ($75)")),
@@ -250,7 +251,17 @@ async fn seed_demo(state: &WebState, dir: &str) -> eyre::Result<()> {
             mk(30, AlertLevel::Warn, AlertKind::Paused, market, format!("Auto-paused · {label}\nBest bid moved past your volatility limit — resume from Markets when stable")),
             mk(12, AlertLevel::Error, AlertKind::Rejected, market, "Order placement failed: not enough balance / allowance".into()),
             mk(3, AlertLevel::Info, AlertKind::Summary, None, "Hourly summary: 3 active markets, 3 live orders".into()),
-        ] {
+        ];
+        samples.extend(legs.fold_samples());
+        let history = legs.history(history_len);
+        // The older half of the history is in the rotated log, as after a rotation.
+        let rotated = polyfarmer::storage::rotated_alerts(&alerts_path);
+        for (i, a) in history.iter().enumerate() {
+            let path = if i < history.len() / 2 { &rotated } else { &alerts_path };
+            let _ = append_alert(path, a);
+        }
+        samples.sort_by_key(|a| a.ts);
+        for a in samples {
             let _ = append_alert(&alerts_path, &a);
             // The bell read the log before they were written: it takes them
             // from the alert channel, as it would from the engine.
@@ -270,16 +281,7 @@ async fn seed_demo(state: &WebState, dir: &str) -> eyre::Result<()> {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
                 n = n.wrapping_add(1);
-                let alert = if n % 2 == 1 {
-                    Alert::new(
-                        AlertLevel::Warn,
-                        AlertKind::Paused,
-                        None,
-                        format!("Auto-paused · Demo {n}\nBest bid moved"),
-                    )
-                } else {
-                    Alert::new(AlertLevel::Info, AlertKind::OrderPlaced, None, format!("Order replaced · Demo {n}"))
-                };
+                let alert = legs.live(n);
                 // As the engine's alerter: sent live, then written to the log.
                 let _ = alert_tx.send(alert.clone());
                 let _ = append_alert(&path, &alert);
@@ -308,6 +310,151 @@ async fn seed_demo(state: &WebState, dir: &str) -> eyre::Result<()> {
         }
     });
     Ok(())
+}
+
+/// A leg the demo's sample alerts are about.
+#[derive(Clone)]
+struct SampleLeg {
+    label: String,
+    market: String,
+    outcome: String,
+}
+
+/// The demo's legs for sample alerts: the first farm (its Yes leg, and its
+/// No leg when it farms both) and a second market. Without farms (Polymarket
+/// unreachable), made-up ones: rows fold the same, with no market link.
+#[derive(Clone)]
+struct SampleLegs {
+    a: SampleLeg,
+    a_no: SampleLeg,
+    b: SampleLeg,
+}
+
+impl SampleLegs {
+    fn of(configs: &[MarketConfig]) -> Self {
+        let leg = |c: &MarketConfig| SampleLeg {
+            label: c.label.clone(),
+            market: c.condition_id.to_lowercase(),
+            outcome: c.token_label.clone(),
+        };
+        let made_up = |n: u64, label: &str, outcome: &str| SampleLeg {
+            label: label.into(),
+            market: format!("0x{n:064x}"),
+            outcome: outcome.into(),
+        };
+        let a = configs.first().map_or_else(|| made_up(0xa, "Demo market A", "Yes"), leg);
+        let a_no = configs
+            .iter()
+            .find(|c| c.condition_id.eq_ignore_ascii_case(&a.market) && c.token_label != a.outcome)
+            .map_or_else(|| SampleLeg { outcome: "No".into(), ..a.clone() }, leg);
+        let b = configs
+            .iter()
+            .find(|c| !c.condition_id.eq_ignore_ascii_case(&a.market))
+            .map_or_else(|| made_up(0xb, "Demo market B", "Yes"), leg);
+        Self { a, a_no, b }
+    }
+
+    /// A routine order alert on `leg`, `ago` before now, at `cents`.
+    fn order(ago: Duration, leg: &SampleLeg, title: &str, cents: i64) -> Alert {
+        let (kind, detail) = if title == "Order cancelled" {
+            (AlertKind::OrderCancelled, format!("$75 of {} — depth ahead fell below your minimum", leg.outcome))
+        } else {
+            (AlertKind::OrderPlaced, format!("BUY 100 {} shares @ {cents}¢ ($75)", leg.outcome))
+        };
+        Alert {
+            ts: Utc::now() - ago,
+            outcome: Some(leg.outcome.clone()),
+            price: Some(Decimal::new(cents, 2)),
+            ..Alert::new(AlertLevel::Info, kind, Some(&leg.market), format!("{title} · {}\n{detail}", leg.label))
+        }
+    }
+
+    fn fill(ago: Duration, leg: &SampleLeg, cents: i64) -> Alert {
+        let msg = format!(
+            "Order filled · {}\nBUY 100 {} @ {cents}¢ filled. The leg is paused: resume it when ready.",
+            leg.label, leg.outcome
+        );
+        Alert { ts: Utc::now() - ago, ..Alert::new(AlertLevel::Warn, AlertKind::Fill, Some(&leg.market), msg) }
+    }
+
+    /// Runs that fold on the Activity page: the Yes leg moving 39→41¢, split
+    /// by a fill; its No leg, folded apart; a second market; two lines from
+    /// before alerts had an outcome or price (they fold by count); and two
+    /// placements six minutes apart (too far to fold).
+    fn fold_samples(&self) -> Vec<Alert> {
+        let (a, no, b) = (&self.a, &self.a_no, &self.b);
+        let m = |mins: i64, secs: i64| Duration::minutes(mins) + Duration::seconds(secs);
+        let old = |ago: Duration, title: &str| Alert {
+            ts: Utc::now() - ago,
+            ..Alert::new(
+                AlertLevel::Info,
+                AlertKind::OrderPlaced,
+                Some(&a.market),
+                format!("{title} · {}\nBUY 100 Yes shares @ 44¢ ($75)", a.label),
+            )
+        };
+        vec![
+            Self::order(m(50, 0), a, "Order placed", 39),
+            Self::order(m(49, 0), a, "Order cancelled", 39),
+            Self::order(m(48, 0), a, "Order placed", 40),
+            Self::order(m(47, 30), a, "Order cancelled", 40),
+            Self::order(m(47, 0), a, "Order replaced", 41),
+            Self::fill(m(46, 0), a, 41),
+            Self::order(m(45, 0), a, "Order placed", 41),
+            Self::order(m(44, 0), a, "Order replaced", 41),
+            Self::order(m(43, 30), no, "Order placed", 59),
+            Self::order(m(43, 0), no, "Order replaced", 60),
+            Self::order(m(42, 0), b, "Order placed", 22),
+            Self::order(m(41, 30), b, "Order cancelled", 22),
+            Self::order(m(41, 0), b, "Order placed", 23),
+            old(m(40, 0), "Order placed"),
+            old(m(39, 30), "Order replaced"),
+            Self::order(m(38, 0), a, "Order placed", 42),
+            Self::order(m(32, 0), a, "Order replaced", 43),
+        ]
+    }
+
+    /// `n` older alerts (DEMO_ALERTS_HISTORY), oldest first, one every three
+    /// minutes up to seven hours ago: runs of six order moves on one leg, a
+    /// fill now and then, and an auto-pause.
+    fn history(&self, n: usize) -> Vec<Alert> {
+        (0..n)
+            .map(|i| {
+                let ago = Duration::hours(7) + Duration::minutes(3 * i64::try_from(n - i).unwrap_or(i64::MAX / 600));
+                let leg = [&self.a, &self.b, &self.a_no][(i / 6) % 3];
+                let cents = 30 + i64::try_from(i % 6).unwrap_or(0);
+                match i % 13 {
+                    12 => Self::fill(ago, leg, cents),
+                    5 if i % 39 == 5 => Alert {
+                        ts: Utc::now() - ago,
+                        ..Alert::new(
+                            AlertLevel::Warn,
+                            AlertKind::Paused,
+                            Some(&leg.market),
+                            format!("Auto-paused · {}\nBest bid moved", leg.label),
+                        )
+                    },
+                    _ if i % 2 == 0 => Self::order(ago, leg, "Order placed", cents),
+                    _ => Self::order(ago, leg, "Order cancelled", cents),
+                }
+            })
+            .collect()
+    }
+
+    /// The `n`th live sample (DEMO_ALERTS_EVERY): four order moves on the
+    /// first farm's Yes leg (they fold into the top row), a fill, then a
+    /// heads-up about no market.
+    fn live(&self, n: u64) -> Alert {
+        let cents = 40 + i64::try_from(n % 3).unwrap_or(0);
+        match n % 6 {
+            1 | 3 => Self::order(Duration::zero(), &self.a, "Order replaced", cents),
+            2 | 4 => Self::order(Duration::zero(), &self.a, "Order cancelled", cents),
+            5 => Self::fill(Duration::zero(), &self.a, cents),
+            _ => {
+                Alert::new(AlertLevel::Warn, AlertKind::Paused, None, format!("Auto-paused · Demo {n}\nBest bid moved"))
+            }
+        }
+    }
 }
 
 const DEMO_ADDRESS: &str = "0x00000000000000000000000000000000000000de";

@@ -2,6 +2,7 @@ use crate::notify::Notifications;
 use crate::storage::append_alert;
 use crate::sync_ext::LockExt;
 use crate::types::{Alert, AlertKind, AlertLevel, LegInfo, MarketConfig};
+use rust_decimal::Decimal;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -49,6 +50,8 @@ pub(crate) struct LegAlert {
     pub label: String,
     pub market: Option<String>,
     outcome: Option<(String, String)>,
+    /// The order's price, for an alert about one order ([`Alert::price`]).
+    price: Option<Decimal>,
 }
 
 impl From<&MarketConfig> for LegAlert {
@@ -58,6 +61,7 @@ impl From<&MarketConfig> for LegAlert {
             label: cfg.label.clone(),
             market: Some(cfg.condition_id.clone()),
             outcome: Some((cfg.token_label.clone(), cfg.slug())),
+            price: None,
         }
     }
 }
@@ -65,7 +69,12 @@ impl From<&MarketConfig> for LegAlert {
 impl LegAlert {
     /// Keep the legacy label and market for alerts with no remaining config.
     pub fn unavailable(label: impl Into<String>, market: Option<String>) -> Self {
-        Self { id: None, label: label.into(), market, outcome: None }
+        Self { id: None, label: label.into(), market, outcome: None, price: None }
+    }
+
+    /// The alert is about the order at `price` (if known): it carries it.
+    pub fn priced(self, price: Option<Decimal>) -> Self {
+        Self { price, ..self }
     }
 
     pub fn find(configs: &[MarketConfig], id: &str, fallback_label: &str) -> Self {
@@ -108,6 +117,8 @@ impl LegAlert {
 
     /// Send `alert` with this leg's embed parts.
     fn send(self, alerter: &Alerter, mut alert: Alert, title: &str, detail: impl Into<String>) {
+        alert.outcome = self.outcome.as_ref().map(|(side, _)| side.clone());
+        alert.price = self.price;
         alert.leg = self.outcome.map(|(side, slug)| LegInfo {
             label: self.label,
             side,

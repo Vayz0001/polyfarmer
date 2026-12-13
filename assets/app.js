@@ -36,12 +36,39 @@
     if (withTime) { opts.hour = "numeric"; opts.minute = "2-digit"; }
     return new Date(t).toLocaleString(undefined, opts);
   }
+  // In a feed with data-clock (the Activity page), a row's time is the
+  // viewer's clock time, to line it up with a fill or a log line; the exact
+  // UTC time stays in its title. It never changes, so it is set once.
+  var CLOCK = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
   PF.relTime = function (root) {
     $$(".feed-time[data-ts]", root).forEach(function (el) {
       var iso = el.getAttribute("data-ts");
+      if (el.closest("[data-clock]")) {
+        if (el.dataset.shown === iso) return;
+        var d = new Date(iso); if (isNaN(d.getTime())) return;
+        el.textContent = CLOCK.format(d); el.title = iso; el.dataset.shown = iso;
+        return;
+      }
       el.textContent = relTime(iso, !el.closest(".tbl"));   // table Time columns stay compact
       el.title = new Date(iso).toLocaleString();
     });
+  };
+
+  // Day headings over a feed with data-days follow the viewer's own day: the
+  // server groups by UTC day (for a page without script), so an alert at
+  // 02:00 local could sit under the day before. Keys are local dates.
+  var DAY_FMT = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" });
+  function dayKey(t) { var d = new Date(t); return d.getFullYear() + "-" + (d.getMonth() + 1) + "-" + d.getDate(); }
+  function dayLabel(key) {
+    var now = new Date();
+    if (key === dayKey(now)) return "Today";
+    if (key === dayKey(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1))) return "Yesterday";
+    var p = key.split("-");
+    return DAY_FMT.format(new Date(+p[0], +p[1] - 1, +p[2]));
+  }
+  // "Today" turns into "Yesterday" at midnight.
+  PF.dayLabels = function () {
+    $$(".feed-day[data-key]").forEach(function (h) { var l = dayLabel(h.dataset.key); if (h.textContent !== l) h.textContent = l; });
   };
 
   // UTC moments rendered by the server (<time class="pf-local">) → the viewer's
@@ -154,36 +181,165 @@
 
   // ── live feed rows ──────────────────────────────────────────────────────
   function splitMsg(m) { var i = (m || "").indexOf("\n"); return i < 0 ? [m || "", ""] : [m.slice(0, i), m.slice(i + 1)]; }
-  function feedRow(a, compact) {
+  // The row templates/_feed_row.html renders, from a live alert. Its title
+  // links to the market's page when the alert came with one ("href").
+  var MARKET_HREF = "/markets/view?slug=";
+  function feedRow(a) {
     var parts = splitMsg(a.message);
     var row = document.createElement("div");
     row.className = "feed-row " + a.level + " att-" + a.attention + " pf-rise";
     row.dataset.cat = a.category; row.dataset.level = a.level; row.dataset.att = a.attention;
-    row.innerHTML = attDot(a.attention) +
-      (compact ? "" : '<span class="feed-cat tag">' + esc(a.category) + "</span>") +
-      '<div><div class="feed-title">' + esc(parts[0]) + "</div>" +
+    if (a.kind) row.dataset.kind = a.kind;
+    if (a.market) row.dataset.market = a.market;
+    if (a.outcome) row.dataset.outcome = a.outcome;
+    if (a.price) row.dataset.price = a.price;
+    row.innerHTML = attDot(a.attention) + '<span class="feed-cat tag">' + esc(a.category) + "</span>" +
+      '<div><div class="feed-title"></div>' +
       (parts[1] ? '<div class="feed-body">' + esc(parts[1]) + "</div>" : "") + "</div>" +
-      '<span class="feed-time" data-ts="' + esc(a.ts) + '"></span>';
+      '<span class="feed-time"></span>';
+    var title = $(".feed-title", row);
+    if (typeof a.href === "string" && a.href.indexOf(MARKET_HREF) === 0) {
+      var link = document.createElement("a");
+      link.href = a.href; link.textContent = parts[0];
+      title.appendChild(link);
+    } else title.textContent = parts[0];
+    var time = $(".feed-time", row);
+    time.setAttribute("data-ts", a.ts); time.title = a.ts;
     return row;
   }
   function prependRow(feed, a) {
     var empty = $(".feed-empty", feed); if (empty) empty.remove();
-    var compact = feed.classList.contains("compact");
-    var row = feedRow(a, compact);
-    if (compact && !$(".feed-day", feed)) {
-      feed.insertBefore(row, feed.firstChild);
-    } else {
-      var first = feed.firstElementChild;
-      if (!first || !first.classList.contains("feed-day") || first.dataset.day !== "Today") {
-        var d = document.createElement("div");
-        d.className = "feed-day"; d.dataset.day = "Today"; d.textContent = "Today";
-        feed.insertBefore(d, feed.firstChild);
-      }
-      $('.feed-day[data-day="Today"]', feed).insertAdjacentElement("afterend", row);
-    }
+    var row = feedRow(a), first = feed.firstElementChild;
+    // Under the top heading when it is the row's own day, so the headings stay put.
+    if (first && first.classList.contains("feed-day") && first.dataset.key === dayKey(Date.parse(a.ts))) first.after(row);
+    else feed.insertBefore(row, first);
     var limit = parseInt(feed.dataset.limit || "0", 10);
-    if (limit) $$(".feed-row", feed).slice(limit).forEach(function (r) { r.remove(); });
+    var over = limit ? $$(".feed-row", feed).slice(limit) : [];
+    over.forEach(function (r) { r.remove(); });
+    // Only the top can change, unless rows went off the bottom.
+    syncFeed(feed, over.length === 0);
     return row;
+  }
+
+  // ── feed days and folds ─────────────────────────────────────────────────
+  // A feed's rows come flat, newest first (server or live). syncFeed puts the
+  // viewer's day headings over a data-days feed, then folds a data-fold one.
+  // `top`: only a row was added at the top, so only the top is looked at.
+  function syncFeed(feed, top) {
+    if (feed.hasAttribute("data-days")) localDays(feed);
+    if (feed.hasAttribute("data-fold")) foldFeed(feed, top);
+    var more = $("#activity-more", feed); if (more) moreNote(feed, more);
+  }
+  function rowTime(row) { var t = $(".feed-time", row); return t ? Date.parse(t.getAttribute("data-ts")) : NaN; }
+  function isRowish(el) { return el.classList.contains("feed-row") || el.classList.contains("feed-fold"); }
+  // A heading before each row (or fold) that starts a new local day; any
+  // other heading goes. One already in place is kept.
+  function localDays(feed) {
+    var last = null, kept = [];
+    $$(":scope > .feed-row, :scope > .feed-fold", feed).forEach(function (el) {
+      var key = dayKey(rowTime(el.classList.contains("feed-fold") ? $(".feed-row", el) : el));
+      if (key === last) return;
+      last = key;
+      var h = el.previousElementSibling;
+      if (!h || !h.classList.contains("feed-day") || h.dataset.key !== key) {
+        h = document.createElement("div"); h.className = "feed-day"; h.dataset.key = key;
+        feed.insertBefore(h, el);
+      }
+      var label = dayLabel(key); if (h.textContent !== label) h.textContent = label;
+      kept.push(h);
+    });
+    $$(":scope > .feed-day", feed).forEach(function (h) { if (kept.indexOf(h) < 0) h.remove(); });
+  }
+
+  // A run of routine order alerts (placed, replaced, cancelled) about one
+  // market and outcome, each within FOLD_GAP_MS of the next, shows as one
+  // row that opens to every event in it. Anything else between them (a fill,
+  // another market, a day heading) ends the run; a run of one stays a row.
+  var FOLD_GAP_MS = 5 * 60 * 1000;
+  function foldable(row) {
+    var k = row.dataset.kind;
+    return (k === "order_placed" || k === "order_cancelled") && row.dataset.att === "routine" && !!row.dataset.market;
+  }
+  function joins(newer, older) {
+    return newer.dataset.market === older.dataset.market && (newer.dataset.outcome || "") === (older.dataset.outcome || "") &&
+      Math.abs(rowTime(newer) - rowTime(older)) <= FOLD_GAP_MS;
+  }
+  function foldFeed(feed, top) {
+    var scanned = [], want = [], run = null, rowish = 0;
+    for (var i = 0; i < feed.children.length; i++) {
+      var el = feed.children[i];
+      // A new row at the top changes at most the run it starts or joins.
+      if (top && rowish === 2 && isRowish(el)) break;
+      scanned.push(el);
+      if (!isRowish(el)) { run = null; want.push(el); continue; }
+      rowish++;
+      var rows = el.classList.contains("feed-fold") ? Array.prototype.slice.call(foldRows(el).children) : [el];
+      rows.forEach(function (r) {
+        if (run && foldable(r) && joins(run.rows[run.rows.length - 1], r)) { run.rows.push(r); return; }
+        run = foldable(r) ? { rows: [r] } : null;
+        want.push(run || r);
+      });
+    }
+    var used = [];
+    var nodes = want.map(function (w) {
+      if (!w.rows) return w;
+      if (w.rows.length === 1) return w.rows[0];
+      // The fold that already holds one of them, so an open one stays open.
+      var fold = null;
+      w.rows.some(function (r) {
+        var f = r.parentElement.classList.contains("feed-fold-rows") ? r.parentElement.parentElement : null;
+        if (f && used.indexOf(f) < 0) fold = f;
+        return !!fold;
+      });
+      fold = fold || newFold();
+      used.push(fold);
+      placeChildren(foldRows(fold), w.rows);
+      foldHead(fold, w.rows);
+      return fold;
+    });
+    // A fold no longer needed gives back, in place, the rows it still holds.
+    scanned.forEach(function (el) {
+      if (el.classList.contains("feed-fold") && used.indexOf(el) < 0) el.replaceWith.apply(el, Array.prototype.slice.call(foldRows(el).children));
+    });
+    placeChildren(feed, nodes);
+  }
+  function foldRows(fold) { return fold.lastElementChild; }
+  // Make `nodes` the first children of `parent`, moving only what isn't in
+  // place (a moved node loses focus).
+  function placeChildren(parent, nodes) {
+    for (var i = 0; i < nodes.length; i++) {
+      if (parent.children[i] !== nodes[i]) parent.insertBefore(nodes[i], parent.children[i] || null);
+    }
+  }
+  function newFold() {
+    var fold = document.createElement("details");
+    fold.className = "feed-fold att-routine";
+    fold.innerHTML = '<summary class="feed-fold-head">' + attDot("routine") + '<span class="feed-cat tag"></span>' +
+      '<div class="feed-title"></div><span class="feed-time"></span></summary><div class="feed-fold-rows"></div>';
+    return fold;
+  }
+  // "Order moved ×18 · Yes 39→41¢ · <market>": the outcome, and the price
+  // from the oldest to the newest priced event, when the rows carry them.
+  function foldHead(fold, rows) {
+    var head = fold.firstElementChild, newest = rows[0];
+    var prices = rows.map(function (r) { return r.dataset.price; }).filter(Boolean);
+    var range = !prices.length ? "" : (prices[prices.length - 1] === prices[0] ? prices[0] : prices[prices.length - 1] + "→" + prices[0]) + "¢";
+    var said = $(".feed-title", newest).textContent, at = said.indexOf(" · ");
+    var title = ["Order moved ×" + rows.length, [newest.dataset.outcome, range].filter(Boolean).join(" "), at < 0 ? "" : said.slice(at + 3)]
+      .filter(Boolean).join(" · ");
+    var t = $(".feed-title", head); if (t.textContent !== title) t.textContent = title;
+    var cat = $(".feed-cat", head); if (cat.textContent !== newest.dataset.cat) cat.textContent = newest.dataset.cat;
+    fold.dataset.cat = newest.dataset.cat;
+    var ts = $(".feed-time", newest).getAttribute("data-ts"), time = $(".feed-time", head);
+    if (time.getAttribute("data-ts") !== ts) { time.setAttribute("data-ts", ts); time.title = ts; delete time.dataset.shown; }
+  }
+  // The line under the Activity page's rows counts every row it shows, and
+  // waits for the first one on an empty page.
+  function moreNote(feed, more) {
+    var n = $$(".feed-row", feed).length, note = $(".feed-more-note", more);
+    var text = more.hasAttribute("data-more") ? "Showing the newest " + n + "." : "Showing all " + n + ". Nothing older in the log.";
+    if (note && note.textContent !== text && !more.hasAttribute("data-failed")) note.textContent = text;
+    if (more.hidden !== (n === 0)) more.hidden = n === 0;
   }
   function prependFeeds(a) {
     $$(".pf-feed").forEach(function (feed) {
@@ -263,11 +419,12 @@
     });
   }
   function rowAlert(row) {
-    var title = $(".feed-title", row), body = $(".feed-body", row);
+    var title = $(".feed-title", row), body = $(".feed-body", row), link = $("a", title), d = row.dataset;
     return {
-      level: row.dataset.level, attention: row.dataset.att, category: row.dataset.cat,
+      level: d.level, attention: d.att, category: d.cat,
       message: title.textContent + (body ? "\n" + body.textContent : ""),
-      ts: $(".feed-time", row).getAttribute("data-ts")
+      ts: $(".feed-time", row).getAttribute("data-ts"),
+      kind: d.kind, market: d.market, outcome: d.outcome, price: d.price, href: link ? link.getAttribute("href") : null
     };
   }
   function catchUpAlerts(es, since) {
@@ -289,18 +446,60 @@
           .forEach(function (a) { showAlert(a, false); });
         // The read doesn't reach back to the cutoff: older missed ones didn't
         // fit (it is capped at 100) or were rotated out of the log file.
-        // An empty log has nothing to miss.
-        var oldest = logged[logged.length - 1];
-        if (oldest && Date.parse(oldest.ts) > cutoff) {
+        // An empty log has nothing to miss. The Activity page reloads its
+        // feed instead; only if that fails, or on any other page, it says so.
+        // While an earlier hole is still open, it reloads either way.
+        var oldest = logged[logged.length - 1], feed = $("#activity-feed");
+        var short = !!oldest && Date.parse(oldest.ts) > cutoff;
+        if (short && feed) feedHole = true;
+        if (!short && !(feed && feedHole)) return;
+        return (feed ? refreshActivityFeed(feed, held) : Promise.reject(new Error("no feed to refresh"))).catch(function (e) {
+          if (e.message === "session ended") throw e;
           toast("Some alerts may be missing", "Not every alert sent while this tab was in the background could be loaded here.", "caution", -1,
             { href: "/activity", text: "Open Activity to see up to " + ACTIVITY_PAGE_ROWS + " recent ones." });
-        }
+        });
       });
     }).catch(function (e) {
       if (e.message !== "session ended") toast("Couldn't load the alerts you missed", "Alerts sent while this tab was in the background may be missing. Reload the page to see them.", "caution", -1);
     }).then(function () {
       if (heldAlerts === held) heldAlerts = null;   // otherwise a later catch-up owns the buffer
       held.forEach(function (a) { showAlert(a, true); });
+    });
+  }
+  // A catch-up that couldn't reach back far enough would leave a hole in the
+  // Activity feed (and a line under it claiming a whole list): its rows are
+  // replaced by a fresh first page, so everything older is one Load older
+  // away. Rows of alerts the stream brought meanwhile (`held`) are left out:
+  // they are shown from there, once, with their toasts. Replacing, never
+  // adding, and only the latest of overlapping refreshes lands (a superseded
+  // one counts as done, answer or failure: the later one owns the page).
+  // `feedHole`: from a catch-up that couldn't reach back until a refresh has
+  // replaced the feed. Every catch-up meanwhile refreshes too, so a late
+  // answer from an earlier one never lands over newer rows.
+  var feedRefreshes = 0, feedHole = false;
+  function refreshActivityFeed(feed, held) {
+    var mine = ++feedRefreshes;
+    return fetchFragmentResponse("/activity", AbortSignal.timeout(CATCH_UP_TIMEOUT_MS)).then(function (r) {
+      if (!r.ok) throw new Error("activity page unavailable");
+      return r.text();
+    }).catch(function (e) {
+      if (mine !== feedRefreshes && e.message !== "session ended") return null;
+      throw e;
+    }).then(function (html) {
+      if (mine !== feedRefreshes || html === null) return;
+      var fresh = $("#activity-feed", new DOMParser().parseFromString(html, "text/html"));
+      if (!fresh) throw new Error("activity page unavailable");
+      $$(".feed-row", fresh).forEach(function (row) {
+        var ts = $(".feed-time", row).getAttribute("data-ts");
+        if (held.some(function (h) { return h.ts === ts; })) row.remove();
+      });
+      feed.replaceChildren.apply(feed, Array.prototype.slice.call(fresh.childNodes));
+      feedHole = false;
+      if (window.htmx) htmx.process(feed);   // Load older is an hx- button
+      normaliseRows(feed);
+      syncFeed(feed, false);
+      PF.relTime(feed);
+      applyActivityFilter();
     });
   }
 
@@ -481,6 +680,7 @@
       clearTimeout(timer); bellLoad = null;
       needs.innerHTML = html[0]; all.innerHTML = html[1];
       normaliseRows(needs); normaliseRows(all);
+      syncFeed(needs, false); syncFeed(all, false);
       bellLoaded = true;
       var held = bellHeld; bellHeld = [];
       held.forEach(bellTake);
@@ -1167,6 +1367,44 @@
   }
   function initPicker() { var more = $(".picker-more"); if (!more) return; more.hidden = false; setPickerDim(true); }
 
+  // ── activity: load older ────────────────────────────────────────────────
+  // Load older (templates/_activity_more.html) swaps its line for the next
+  // 300 older rows and a new line. They get the viewer's days and times, and
+  // fold, a run carrying on across the seam. Focus goes to the new line's
+  // button, or to its note when there is nothing older. htmx sends
+  // afterSwap once per swapped element (hundreds here): true for each of
+  // those, and the whole feed is done once, after the last.
+  var olderQueued = false;
+  function loadedOlder(e) {
+    if (!e.detail || !e.detail.target || e.detail.target.id !== "activity-more") return false;
+    if (olderQueued) return true;
+    olderQueued = true;
+    var lost = !document.activeElement || document.activeElement === document.body;
+    queueMicrotask(function () {
+      olderQueued = false;
+      var feed = $("#activity-feed"); if (!feed) return;
+      normaliseRows(feed);
+      syncFeed(feed, false);
+      PF.relTime(feed);
+      applyActivityFilter();
+      var more = $("#activity-more", feed);
+      if (lost && more) {
+        var next = $("button", more) || $(".feed-more-note", more);
+        if (next.tagName !== "BUTTON") next.tabIndex = -1;
+        next.focus({ preventScroll: true });
+      }
+    });
+    return true;
+  }
+  document.addEventListener("htmx:afterRequest", function (e) {
+    var d = e.detail, elt = d.elt;
+    if (!elt.closest || !elt.closest("#activity-more") || (!d.failed && d.xhr.status)) return;
+    elt.textContent = "Retry";
+    var more = elt.closest("#activity-more"), note = $(".feed-more-note", more);
+    more.setAttribute("data-failed", "");   // moreNote keeps this until a load works
+    if (note) note.textContent = "Couldn't load older activity.";
+  });
+
   // ── activity filters ────────────────────────────────────────────────────
   var actAtt = "all", actCat = "all";
   function applyActivityFilter() {
@@ -1180,11 +1418,13 @@
       r.hidden = !(okAtt && okCat);
       if (!r.hidden) shown++;
     });
+    // A fold shows while its rows do (they share one category and level).
+    $$(".feed-fold", feed).forEach(function (f) { f.hidden = !$(".feed-row:not([hidden])", f); });
     // A day heading shows only while one of its rows does.
     $$(".feed-day", feed).forEach(function (d) {
       var any = false;
       for (var n = d.nextElementSibling; n && !n.classList.contains("feed-day"); n = n.nextElementSibling) {
-        if (n.classList.contains("feed-row") && !n.hidden) { any = true; break; }
+        if (isRowish(n) && !n.hidden) { any = true; break; }
       }
       d.hidden = !any;
     });
@@ -2548,10 +2788,14 @@
     initPasteSetup();
     initBrowse();
     startedToast();
+    $$(".pf-feed").forEach(function (f) { syncFeed(f, false); });
     PF.relTime();
     PF.localTimes();
-    setInterval(function () { PF.relTime(); }, 30000);
-    document.body.addEventListener("htmx:afterSwap", function (e) { normaliseRows(e.target); PF.relTime(e.target); PF.localTimes(e.target); applyActivityFilter(); syncExpiry(e.target); chartHover(e.target); syncCopyButtons(e.target); });
+    setInterval(function () { PF.relTime(); PF.dayLabels(); }, 30000);
+    document.body.addEventListener("htmx:afterSwap", function (e) {
+      if (loadedOlder(e)) return;
+      normaliseRows(e.target); PF.relTime(e.target); PF.localTimes(e.target); applyActivityFilter(); syncExpiry(e.target); chartHover(e.target); syncCopyButtons(e.target);
+    });
     syncCollapseButtons(); chartHover(document); syncCopyButtons(document);
     watchStripWidth();
   }

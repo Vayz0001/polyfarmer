@@ -31,6 +31,15 @@ anything may change between releases.
   devices keep counting new alerts. The bot keeps when you last looked in a new small file, `bell.json`, in the data
   folder. Without it (a fresh install), the bell counts the last day's alerts only. If the list can't load, the panel
   says so with a Retry button, and nothing is marked seen.
+- **Alert rows lead to their market, and Activity is readable on a busy bot.** An alert about a market the bot
+  farms now links to that market's page, on the Activity page, in the bell's panel and on the Overview. Back-to-back
+  routine order moves on one market and outcome (placed, replaced, cancelled, each within 5 minutes of the next) fold
+  into one row, "Order moved ×18 · Yes 39→41¢ · <market>", that opens to show every event; a fill, anything that
+  needs you, another market or a pause of over 5 minutes ends the run. The Activity page shows each alert's time on
+  your clock (hh:mm:ss, the exact UTC time on hover), groups days by your own day instead of UTC's, says how many
+  alerts it shows, and loads older ones 300 at a time with Load older, reaching into the rotated log. Back from a
+  long time in the background, it reloads its newest alerts instead of leaving a gap. Order alerts now write two
+  optional keys to the alert log, `outcome` and `price`, which older versions ignore.
 - **The reward-zone fallback may place right next to the zone edge.** It used to keep a full tick of room inside
   the edge of the estimated reward zone. Now a new order may take any price strictly inside it. For example, with the
   zone edge at 14.5c it may now rest at 15c with enough depth ahead, where before it waited. A price exactly on the
