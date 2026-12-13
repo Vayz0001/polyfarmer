@@ -102,9 +102,11 @@ fn on_grid(price: Decimal, tick: Decimal, round: fn(&Decimal) -> Decimal) -> Opt
 /// Where a bid earns rewards under every midpoint estimate, on the tick grid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Zone {
-    /// Lowest price a new order may take: a full tick inside the lower edge.
+    /// Lowest price a new order may take: the lowest grid price strictly
+    /// above the lower edge, and at least one tick.
     entry_floor: Decimal,
-    /// Highest price a new order may take: a full tick inside the upper edge.
+    /// Highest price a new order may take: the highest grid price strictly
+    /// below the upper edge.
     /// Below the entry floor when no new order may enter.
     entry_ceiling: Decimal,
     /// At or below this an order earns nothing under any estimate.
@@ -144,8 +146,10 @@ impl Zone {
         let cutoff = midpoint(book, own, other_outcome, terms.min_size_shares, top)?;
         let (low_mid, high_mid) = (raw.min(cutoff), raw.max(cutoff));
         let spread = terms.max_spread;
-        let entry_floor = on_grid(high_mid.checked_sub(spread)?.checked_add(tick)?, tick, Decimal::ceil)?.max(tick);
-        let entry_ceiling = on_grid(low_mid.checked_add(spread)?.checked_sub(tick)?, tick, Decimal::floor)?;
+        // One tick past the edge rounded outward: strictly inside, even when the
+        // edge is on the grid (an order there earns nothing).
+        let entry_floor = on_grid(high_mid.checked_sub(spread)?, tick, Decimal::floor)?.checked_add(tick)?.max(tick);
+        let entry_ceiling = on_grid(low_mid.checked_add(spread)?, tick, Decimal::ceil)?.checked_sub(tick)?;
         let exit_floor = low_mid.checked_sub(spread)?;
         Some(Self { entry_floor, entry_ceiling, exit_floor, tick, min_size_shares: terms.min_size_shares })
     }
@@ -253,10 +257,10 @@ mod tests {
         assert!(ZoneTerms::new(dec!(3), dec!(1000001)).is_err());
     }
 
-    /// Mid 0.50, 3c spread: the edge 0.47 earns nothing, so entry starts a full
-    /// tick inside it and an order at the edge is out.
+    /// Mid 0.50, 3c spread: the edge 0.47 earns nothing, so entry starts at
+    /// the next tick inside it and an order at the edge is out.
     #[test]
-    fn the_band_sits_a_full_tick_inside_the_zero_weight_edge() {
+    fn the_band_sits_strictly_inside_the_zero_weight_edge() {
         let b = book(&[(dec!(0.48), dec!(100))], &[(dec!(0.52), dec!(100))]);
         let z = zone(&b, &[], &terms(dec!(3), dec!(0)), dec!(0.01));
         assert_eq!((z.entry_floor, z.entry_ceiling, z.exit_floor), (dec!(0.48), dec!(0.52), dec!(0.47)));
@@ -264,7 +268,40 @@ mod tests {
         assert!(!z.still_earns(dec!(0.47)));
         // Mid 0.505: the floor rounds up onto the grid, never down to the edge.
         let b = book(&[(dec!(0.49), dec!(100))], &[(dec!(0.52), dec!(100))]);
-        assert_eq!(zone(&b, &[], &terms(dec!(3), dec!(0)), dec!(0.01)).entry_floor, dec!(0.49));
+        assert_eq!(zone(&b, &[], &terms(dec!(3), dec!(0)), dec!(0.01)).entry_floor, dec!(0.48));
+    }
+
+    /// The owner's real book: tick 1c, 6.5c spread, 20 share min size, mid
+    /// 0.21 under both estimates, so the edge is 0.145. A new order may take
+    /// 0.15, the first grid price strictly inside it, where the depth ahead
+    /// (~$108k) clears $100k; at 0.16 it is only ~$9k.
+    #[test]
+    fn a_new_order_may_sit_one_tick_inside_the_edge_owners_eisenkot_book() {
+        let bids = [
+            (dec!(0.20), dec!(30)),
+            (dec!(0.19), dec!(34356)),
+            (dec!(0.18), dec!(1826)),
+            (dec!(0.17), dec!(14055)),
+            (dec!(0.16), dec!(617873)),
+            (dec!(0.15), dec!(288734)),
+            (dec!(0.14), dec!(828)),
+        ];
+        let asks = [(dec!(0.22), dec!(292.43)), (dec!(0.23), dec!(620.1)), (dec!(0.24), dec!(3238.16))];
+        let b = book(&bids, &asks);
+        let tick = dec!(0.01);
+        let t = terms(dec!(6.5), dec!(20));
+        for usd in [dec!(10), dec!(3900)] {
+            assert_eq!(fallback_price(&b, &[], dec!(100000), usd, tick, dec!(0.16), &t), Some(dec!(0.15)), "${usd}");
+        }
+        let z = zone(&b, &[], &t, tick);
+        assert_eq!((z.entry_floor, z.entry_ceiling, z.exit_floor), (dec!(0.15), dec!(0.27), dec!(0.145)));
+        // With a 6c spread both edges land on a tick (0.15 and 0.27): an order
+        // there earns nothing, so neither is ever an entry.
+        let t = terms(dec!(6), dec!(20));
+        let z = zone(&b, &[], &t, tick);
+        assert_eq!((z.entry_floor, z.entry_ceiling, z.exit_floor), (dec!(0.16), dec!(0.26), dec!(0.15)));
+        assert!(!z.still_earns(dec!(0.15)));
+        assert_eq!(fallback_price(&b, &[], dec!(0), dec!(10), tick, dec!(0.16), &t), None);
     }
 
     /// A thin best bid moves the raw mid but not the size-cutoff one: entry
@@ -362,15 +399,37 @@ mod tests {
         assert_eq!(fallback_price(&b, &[], dec!(0), dec!(18.9982), dec!(0.01), dec!(0.39), &t), Some(dec!(0.38)));
     }
 
-    /// One tick is wider than the band's margin: no price is a full tick inside.
+    /// A band one tick wide, (0.495, 0.505): only 0.50 is strictly inside it,
+    /// so a target below it has no fallback.
     #[test]
-    fn a_coarse_tick_wider_than_the_band_has_no_fallback() {
+    fn a_band_one_tick_wide_holds_only_the_price_strictly_inside_it() {
         let b = book(&[(dec!(0.49), dec!(1000))], &[(dec!(0.51), dec!(1000))]);
         let t = terms(dec!(0.5), dec!(0));
-        assert_eq!(Zone::from_book(&b, &[], &t, dec!(0.01)), None);
+        let one_price = Zone {
+            entry_floor: dec!(0.50),
+            entry_ceiling: dec!(0.50),
+            exit_floor: dec!(0.495),
+            tick: dec!(0.01),
+            min_size_shares: dec!(0),
+        };
+        assert_eq!(Zone::from_book(&b, &[], &t, dec!(0.01)), Some(one_price));
         assert_eq!(fallback_price(&b, &[], dec!(0), dec!(10), dec!(0.01), dec!(0.48), &t), None);
         // The same band fits a finer tick.
         assert_eq!(fallback_price(&b, &[], dec!(0), dec!(10), dec!(0.001), dec!(0.499), &t), Some(dec!(0.498)));
+    }
+
+    /// A tick too coarse for the band, (0.50, 0.51) on a 1c grid: no grid
+    /// price is strictly inside, so no new order may enter, though the exit
+    /// floor is still known. A finer tick fits.
+    #[test]
+    fn a_coarse_tick_with_no_price_strictly_inside_the_band_has_no_fallback() {
+        let b = book(&[(dec!(0.49), dec!(1000))], &[(dec!(0.52), dec!(1000))]);
+        let t = terms(dec!(0.5), dec!(0));
+        let z = Zone::estimate(&b, &[], &[], &t, dec!(0.01)).unwrap();
+        assert_eq!((z.entry_floor, z.entry_ceiling, z.exit_floor), (dec!(0.51), dec!(0.50), dec!(0.50)));
+        assert_eq!(Zone::from_book(&b, &[], &t, dec!(0.01)), None);
+        assert_eq!(fallback_price(&b, &[], dec!(0), dec!(10), dec!(0.01), dec!(0.51), &t), None);
+        assert_eq!(fallback_price(&b, &[], dec!(0), dec!(10), dec!(0.001), dec!(0.505), &t), Some(dec!(0.504)));
     }
 
     /// Near zero the band reaches below the grid: the floor is one tick, never 0.
