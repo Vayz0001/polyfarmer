@@ -3388,6 +3388,10 @@ pub struct EditParams {
     focus: String,
 }
 
+/// The edit drawer for a leg that is gone: the alert, and a Close button that
+/// takes focus so it stays inside the drawer.
+const MISSING_LEG_DRAWER: &str = r##"<div class="drawer-head"><div><div class="muted drawer-kicker">Edit leg</div><h3>Leg not found</h3></div><button type="button" class="btn ghost icon" data-action="drawer-close" aria-label="Close" data-autofocus><svg class="i sm"><use href="#i-x"/></svg></button></div><div class="drawer-body"><div class="alert err" role="alert"><svg class="i"><use href="#i-warn"/></svg><span>This market leg no longer exists.</span></div></div>"##;
+
 /// GET /markets/{id}/edit — the edit drawer for one leg.
 pub async fn edit_form(
     State(state): State<WebState>,
@@ -3397,10 +3401,7 @@ pub async fn edit_form(
 ) -> Html<String> {
     match edit_template(&state, &session, &id, None, None).await {
         Some(t) => render(&EditTemplate { focus_expires: p.focus == "expires", ..t }),
-        None => Html(
-            "<div class=\"drawer-body\"><div class=\"alert err\">This market leg no longer exists.</div></div>"
-                .to_string(),
-        ),
+        None => Html(MISSING_LEG_DRAWER.to_string()),
     }
 }
 
@@ -3443,7 +3444,7 @@ pub async fn edit_submit(
         async move {
             match edit_template(&state, &session, &id, Some(msg), Some(form)).await {
                 Some(t) => render(&t).into_response(),
-                None => Html("This market leg no longer exists.").into_response(),
+                None => Html(MISSING_LEG_DRAWER).into_response(),
             }
         }
     };

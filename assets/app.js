@@ -375,18 +375,73 @@
     else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
   }
 
-  // ── drawer (edit leg) ───────────────────────────────────────────────────
+  // ── drawer (edit leg, Discord alerts) ───────────────────────────────────
   // The closed drawer is inert (no Tab stops, no Enter-submit of its hidden
-  // form). Opening focuses its first field once it's visible; every way of
-  // closing it returns focus to the button that opened it (found by id, as
-  // the table may have refreshed meanwhile).
+  // form). A button outside it that loads into it (an opener) slides it open
+  // on the click, with a placeholder (#pf-drawer-loading) until the answer
+  // lands; then its first field takes focus. A form inside it swaps in its
+  // answer without the placeholder. Every way of closing it returns focus to
+  // the opener (found by id, as the table may have refreshed meanwhile).
   var drawerOpener = null;
+  // The opener's request in flight; only its answer may fill the drawer.
+  // Closing, or another opener, aborts it: its late answer never shows, and
+  // htmx would hold a new click on the same button until that answer ended.
+  var drawerLoad = null;
+  // A hung connection shows the error instead of the placeholder for good.
+  var DRAWER_LOAD_TIMEOUT_MS = 15000;
+  // When it last opened, and how long the rest of a double-click on its
+  // opener is ignored inside it.
+  var drawerOpenedAt = 0, DRAWER_DOUBLE_CLICK_MS = 400;
   function drawerIsOpen() { var d = $("#pf-drawer"); return !!d && d.classList.contains("open"); }
-  function drawerOpen() {
+  function isDrawerOpener(detail) {
+    var d = $("#pf-drawer");
+    return !!(d && detail.target === d && detail.elt && !d.contains(detail.elt));
+  }
+  function drawerShow() {
     var d = $("#pf-drawer"); $("#pf-drawer-scrim").hidden = false;
     d.removeAttribute("inert"); d.setAttribute("aria-hidden", "false");
+    d.classList.add("open");
+    drawerOpenedAt = performance.now();
+  }
+  // A form's answer (HX-Trigger: {"pf-saved": "…"}) closes the drawer only
+  // while that form is still in it; the toast and refresh always happen.
+  function drawerSaved(e) {
+    if ($("#pf-drawer").contains(e.target)) drawerClose();
+    toast((e.detail && e.detail.value) || "Saved", "", "info", 3000);
+    if (window.htmx) htmx.trigger(document.body, "pf:state");
+  }
+  function drawerFill(templateId) {
+    var d = $("#pf-drawer");
+    // A removed form may still have a save in flight. Its answer then lands on
+    // the detached form and never bubbles to the body, so it listens itself.
+    $$("form", d).forEach(function (f) { f.addEventListener("pf-saved", drawerSaved, { once: true }); });
+    d.replaceChildren($("#" + templateId).content.cloneNode(true));
+    $("[data-action='drawer-close']", d).focus({ preventScroll: true });
+  }
+  function drawerLoading(xhr) {
+    var stale = drawerLoad; drawerLoad = xhr;
+    if (stale) stale.abort();
+    var d = $("#pf-drawer");
+    d.setAttribute("aria-busy", "true");
+    drawerShow();
+    drawerFill("pf-drawer-loading");
+    xhr.addEventListener("loadend", function () {
+      if (drawerLoad !== xhr) return;
+      drawerLoad = null;
+      // Still the placeholder: an error status, a timeout or no connection.
+      if (d.getAttribute("aria-busy") !== "true") return;
+      d.removeAttribute("aria-busy");
+      drawerFill("pf-drawer-failed");
+    });
+  }
+  // Content landed (only ever into the open drawer, see the beforeSwap
+  // guard). Its first field takes focus on the next frame, after htmx has
+  // finished restoring focus for the swap.
+  function drawerLoaded() {
+    var d = $("#pf-drawer");
+    d.removeAttribute("aria-busy");
     requestAnimationFrame(function () {
-      d.classList.add("open");
+      if (!drawerIsOpen()) return;
       var f = $("[data-autofocus]", d) || $("input:not([type=hidden])", d);
       if (f) {
         f.focus({ preventScroll: true });
@@ -396,6 +451,9 @@
   }
   function drawerClose() {
     var d = $("#pf-drawer"); if (!d || !drawerIsOpen()) return;
+    var load = drawerLoad; drawerLoad = null;
+    if (load) load.abort();
+    d.removeAttribute("aria-busy");
     d.classList.remove("open"); d.setAttribute("aria-hidden", "true"); d.setAttribute("inert", "");
     $("#pf-drawer-scrim").hidden = true;
     var back = drawerOpener && document.getElementById(drawerOpener); drawerOpener = null;
@@ -403,17 +461,44 @@
   }
   function initDrawer() {
     if (!$("#pf-drawer")) return;
-    $("#pf-drawer-scrim").addEventListener("click", drawerClose);
+    // The second click of a double-click on an opener lands on the scrim the
+    // first one showed: it must not close the drawer straight away.
+    $("#pf-drawer-scrim").addEventListener("click", function (e) { if (e.detail <= 1) drawerClose(); });
+    // Row Edit buttons sit under the drawer, so that second click can land on
+    // a field in it. Its mousedown would focus the field and its click would
+    // toggle a checkbox or label: both are dropped.
+    function dropDoubleClickRest(e) {
+      if (e.detail > 1 && performance.now() - drawerOpenedAt < DRAWER_DOUBLE_CLICK_MS) { e.preventDefault(); e.stopPropagation(); }
+    }
+    $("#pf-drawer").addEventListener("mousedown", dropDoubleClickRest, true);
+    $("#pf-drawer").addEventListener("click", dropDoubleClickRest, true);
     document.addEventListener("keydown", function (e) {
       var modal = $("#pf-modal");
       if (!drawerIsOpen() || (modal && !modal.hidden)) return;   // the dialog handles its own keys
       if (e.key === "Escape") drawerClose();
       else if (e.key === "Tab") trapTab(e, $("#pf-drawer"));
     });
-    document.body.addEventListener("htmx:beforeRequest", function (e) {
-      if (e.detail.target && e.detail.target.id === "pf-drawer" && e.detail.elt && e.detail.elt.id && !$("#pf-drawer").contains(e.detail.elt)) drawerOpener = e.detail.elt.id;
+    document.body.addEventListener("htmx:configRequest", function (e) {
+      if (isDrawerOpener(e.detail)) e.detail.timeout = DRAWER_LOAD_TIMEOUT_MS;
     });
-    document.body.addEventListener("htmx:afterSwap", function (e) { if (e.target.id === "pf-drawer" && e.target.innerHTML.trim()) drawerOpen(); });
+    // On beforeSend, not beforeRequest: a request another listener cancels
+    // must not leave the placeholder up.
+    document.body.addEventListener("htmx:beforeSend", function (e) {
+      if (!isDrawerOpener(e.detail)) return;
+      drawerOpener = e.detail.elt.id || null;
+      drawerLoading(e.detail.xhr);
+    });
+    // Only the current opener's answer, or the answer to a form still in the
+    // open drawer, may fill it. A save answered after the drawer was closed
+    // (or showed something else) must not reopen it or replace its content;
+    // its HX-Trigger (toast, refresh) has already run by now.
+    document.body.addEventListener("htmx:beforeSwap", function (e) {
+      var d = e.detail, drawer = $("#pf-drawer");
+      if (!drawer || d.target !== drawer || d.xhr === drawerLoad) return;
+      var elt = d.requestConfig && d.requestConfig.elt;
+      if (!(drawerIsOpen() && elt && drawer.contains(elt))) d.shouldSwap = false;
+    });
+    document.body.addEventListener("htmx:afterSwap", function (e) { if (e.target.id === "pf-drawer" && e.target.innerHTML.trim()) drawerLoaded(); });
     // Errors from a row action (server sends HX-Trigger: {"pf-error": "…"}). A
     // toast, because the panel's own banner is replaced by the next refresh.
     document.body.addEventListener("pf-error", function (e) {
@@ -427,11 +512,7 @@
     document.body.addEventListener("pf-warn", function (e) {
       toast("Partly done", (e.detail && e.detail.value) || "", "caution", -1);
     });
-    document.body.addEventListener("pf-saved", function (e) {
-      drawerClose();
-      toast((e.detail && e.detail.value) || "Saved", "", "info", 3000);
-      if (window.htmx) htmx.trigger(document.body, "pf:state");
-    });
+    document.body.addEventListener("pf-saved", drawerSaved);
   }
 
   var pollTrigger = /(?:^|,)\s*every\s/;

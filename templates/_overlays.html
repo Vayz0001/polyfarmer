@@ -44,3 +44,35 @@
 
 <div id="pf-drawer-scrim" class="drawer-scrim" hidden></div>
 <aside id="pf-drawer" class="drawer" aria-hidden="true" inert></aside>
+{#- What the drawer shows from an opener's click until its answer lands, and
+    when that answer fails (app.js "drawer"). Sized like the drawers they stand
+    in for, so nothing jumps when the content arrives. #}
+<template id="pf-drawer-loading">
+  <div class="drawer-head">
+    <div>
+      <div class="muted drawer-kicker">Loading…</div>
+      <h3 aria-hidden="true"><span class="skel drawer-skel-title"></span><br><span class="skel drawer-skel-title"></span></h3>
+    </div>
+    <button type="button" class="btn ghost icon" data-action="drawer-close" aria-label="Close"><svg class="i sm"><use href="#i-x"/></svg></button>
+  </div>
+  <div class="drawer-body" aria-hidden="true">
+    <div class="field"><span class="skel drawer-skel-label"></span><span class="skel drawer-skel-input"></span></div>
+    <div class="field"><span class="skel drawer-skel-label"></span><span class="skel drawer-skel-input"></span></div>
+    <div class="field"><span class="skel drawer-skel-label"></span><span class="skel drawer-skel-input"></span></div>
+    <div class="field"><span class="skel drawer-skel-label"></span><span class="skel drawer-skel-input"></span></div>
+  </div>
+  <div class="drawer-foot" aria-hidden="true"><span class="skel drawer-skel-btn"></span><span class="skel drawer-skel-btn"></span></div>
+</template>
+<template id="pf-drawer-failed">
+  <div class="drawer-head">
+    <div>
+      <div class="muted drawer-kicker">Not loaded</div>
+      <h3>Couldn't open this</h3>
+    </div>
+    <button type="button" class="btn ghost icon" data-action="drawer-close" aria-label="Close"><svg class="i sm"><use href="#i-x"/></svg></button>
+  </div>
+  <div class="drawer-body">
+    <div class="alert err" role="alert"><svg class="i"><use href="#i-warn"/></svg><span>Couldn't load this. Close it and try again.</span></div>
+  </div>
+  <div class="drawer-foot"><span></span><button type="button" class="btn" data-action="drawer-close">Close</button></div>
+</template>

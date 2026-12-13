@@ -509,14 +509,24 @@ body:has(#pf-drawer.open) .toasts { right: 436px; }
 .drawer-scrim { position: fixed; inset: 0; z-index: 1050; background: rgba(4, 6, 9, .5); }
 /* Closed: off-screen AND hidden once the slide-out ends (its shadow used to
    show along the right edge, and its fields stayed reachable with Tab). */
-.drawer { position: fixed; top: 0; right: 0; bottom: 0; z-index: 1060; width: 420px; background: var(--panel); border-left: 1px solid var(--line-2); box-shadow: var(--pop); display: flex; flex-direction: column; transform: translateX(100%); visibility: hidden; transition: transform .22s var(--ease), visibility 0s linear .22s; }
-.drawer.open { transform: none; visibility: visible; transition: transform .22s var(--ease); }
+.drawer { position: fixed; top: 0; right: 0; bottom: 0; z-index: 1060; width: 420px; background: var(--panel); border-left: 1px solid var(--line-2); box-shadow: var(--pop); display: flex; flex-direction: column; transform: translateX(100%); visibility: hidden; transition: transform .15s var(--ease), visibility 0s linear .15s; }
+.drawer.open { transform: none; visibility: visible; transition: transform .15s var(--ease); }
 .drawer-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; padding: 16px; border-bottom: 1px solid var(--line); }
 .drawer-head h3 { font-size: 14px; font-weight: 600; line-height: 1.35; }
 .drawer-body { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 14px; }
 .drawer-foot { display: flex; gap: 8px; justify-content: space-between; padding: 12px 16px; border-top: 1px solid var(--line); }
 .notify-drawer-foot { flex-wrap: wrap; }
 .notify-drawer-foot .help { flex-basis: 100%; }
+/* The placeholder from an opener's click until the content lands (app.js "drawer"). */
+.drawer-kicker { font-size: 11.5px; }
+/* Two title lines, as most market names wrap in the drawer. */
+.drawer-skel-title { width: 300px; vertical-align: middle; }
+.drawer-skel-title + br + .drawer-skel-title { width: 180px; }
+.drawer-skel-label { width: 35%; }
+.drawer-skel-input { width: 100%; height: 34px; border-radius: var(--r-sm); }
+.drawer-skel-btn { width: 96px; height: 30px; border-radius: var(--r-sm); }
+/* Closed while loading: the placeholder stays in the hidden drawer until the next open replaces it. */
+.drawer:not(.open) .skel { animation: none; }
 
 /* tooltips (CSS-only, keyboard accessible) */
 .tip { position: relative; display: inline-grid; place-items: center; width: 14px; height: 14px; border-radius: 50%; border: 1px solid var(--line-2); color: var(--faint); font: 600 9px/1 var(--sans); cursor: help; vertical-align: middle; }

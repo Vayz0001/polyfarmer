@@ -1718,6 +1718,31 @@ async fn safeguards_use_the_same_names_everywhere() {
     assert!(drawer.contains("left</span>"), "time left shown");
 }
 
+/// The edit drawer for a leg that is gone says so as an alert and can be
+/// closed from inside it, so focus has somewhere to go.
+#[tokio::test]
+async fn edit_drawer_for_a_missing_leg_has_an_alert_and_a_close_button() {
+    let (app, pw, _, _) = app_with_leg(polyfarmer::types::OrderStatus::Idle);
+    let cookie = login(&app, &pw).await;
+    let (status, drawer, _) = get_authed(&app, &cookie, "/markets/nope/edit").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(drawer.contains(r#"role="alert""#) && drawer.contains("This market leg no longer exists."), "{drawer}");
+    assert!(drawer.contains(r#"data-action="drawer-close""#), "{drawer}");
+}
+
+/// Saving a leg that was deleted meanwhile answers with the same closable
+/// drawer, not bare text.
+#[tokio::test]
+async fn saving_a_missing_leg_answers_with_an_alert_and_a_close_button() {
+    let (app, pw, _, _) = app_with_leg(polyfarmer::types::OrderStatus::Idle);
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    let body = format!("csrf={csrf}&order_size=100&distance_cents=2");
+    let (status, drawer) = post_form(&app, &cookie, "/markets/nope/edit", body).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(drawer.contains(r#"role="alert""#) && drawer.contains("This market leg no longer exists."), "{drawer}");
+    assert!(drawer.contains(r#"data-action="drawer-close""#), "{drawer}");
+}
+
 /// Settings → Defaults for new markets: shows the built-in values, saves
 /// valid ones (and refuses others, keeping what was typed), resets; the
 /// new-order form's "Save as my defaults" saves its size and safeguards.
