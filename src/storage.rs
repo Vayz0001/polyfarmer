@@ -139,9 +139,8 @@ const ALERT_ROTATE_BYTES: u64 = 10 * 1024 * 1024;
 pub fn append_alert(path: &Path, alert: &Alert) -> Result<()> {
     if let Ok(meta) = fs::metadata(path) {
         if meta.len() >= ALERT_ROTATE_BYTES {
-            let rotated = path.with_extension("json.1");
             // Ignore rename error — worst case we keep appending to the same file
-            let _ = fs::rename(path, &rotated);
+            let _ = fs::rename(path, rotated_alerts(path));
         }
     }
 
@@ -153,6 +152,11 @@ pub fn append_alert(path: &Path, alert: &Alert) -> Result<()> {
     Ok(())
 }
 
+/// Where [`append_alert`] moves a full log: `alerts.json` -> `alerts.json.1`.
+pub fn rotated_alerts(path: &Path) -> PathBuf {
+    path.with_extension("json.1")
+}
+
 /// Read up to `limit` most-recent alerts from alerts.json (newline-delimited
 /// JSON), returned **newest first**. Missing file → empty. Unparseable lines
 /// are skipped so one bad line never breaks the feed.
@@ -161,6 +165,13 @@ pub fn append_alert(path: &Path, alert: &Alert) -> Result<()> {
 /// this runs per page view, so it starts with a small tail and widens it only if
 /// the tail didn't hold `limit` parsable alerts.
 pub fn read_recent_alerts(path: &Path, limit: usize) -> Vec<Alert> {
+    read_recent_alerts_where(path, limit, |_| true)
+}
+
+/// [`read_recent_alerts`], counting only the alerts `keep` accepts: up to
+/// `limit` of them, newest first, however far back they are. It stops as
+/// soon as the tail it has read holds `limit`.
+pub fn read_recent_alerts_where(path: &Path, limit: usize, keep: impl Fn(&Alert) -> bool) -> Vec<Alert> {
     use std::io::{Read, Seek, SeekFrom};
 
     const INITIAL_TAIL: u64 = 64 * 1024;
@@ -180,13 +191,77 @@ pub fn read_recent_alerts(path: &Path, limit: usize) -> Vec<Alert> {
         let text = String::from_utf8_lossy(&buf);
         // A tail that doesn't begin at the file start may begin mid-line: drop its first line.
         let text: &str = if start > 0 { text.split_once('\n').map(|(_, rest)| rest).unwrap_or("") } else { &text };
-        let alerts: Vec<Alert> =
-            text.lines().rev().filter_map(|l| serde_json::from_str::<Alert>(l.trim()).ok()).take(limit).collect();
+        let alerts: Vec<Alert> = text
+            .lines()
+            .rev()
+            .filter_map(|l| serde_json::from_str::<Alert>(l.trim()).ok())
+            .filter(&keep)
+            .take(limit)
+            .collect();
         // Enough alerts, or we have read the whole file: done (newest first).
         if alerts.len() >= limit || start == 0 {
             return alerts;
         }
         want = want.saturating_mul(4);
+    }
+}
+
+// ── bell.json ─────────────────────────────────────────────────────────────────
+
+/// bell.json: up to when the owner has seen the alerts in the bell, shared by
+/// every device that opens the dashboard.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct BellFile {
+    seen: chrono::DateTime<chrono::Utc>,
+}
+
+/// The bell's seen marker from bell.json: `Ok(None)` when there is no file
+/// yet, an error when it can't be read or parsed.
+pub fn load_bell_seen(path: &Path) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+    match fs::read_to_string(path) {
+        Ok(raw) => Ok(Some(serde_json::from_str::<BellFile>(&raw)?.seen)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Save the bell's seen marker to bell.json, atomically and owner-only.
+pub fn save_bell_seen(path: &Path, seen: chrono::DateTime<chrono::Utc>) -> Result<()> {
+    let data = serde_json::to_string(&BellFile { seen })? + "\n";
+    crate::fsutil::write_private_atomic(path, data.as_bytes())
+}
+
+#[cfg(test)]
+mod bell_tests {
+    use super::*;
+
+    fn tmp() -> PathBuf {
+        std::env::temp_dir().join(format!("pf-bell-{}.json", uuid::Uuid::new_v4()))
+    }
+
+    #[test]
+    fn the_seen_marker_round_trips() {
+        let path = tmp();
+        assert_eq!(load_bell_seen(&path).unwrap(), None, "no file: never seen");
+        let seen = chrono::Utc::now();
+        save_bell_seen(&path, seen).unwrap();
+        assert_eq!(load_bell_seen(&path).unwrap(), Some(seen));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn an_unreadable_marker_is_an_error_not_a_default() {
+        for bad in ["", "not json", r#"{"seen":5}"#, r#"{"seen":"yesterday"}"#] {
+            let path = tmp();
+            fs::write(&path, bad).unwrap();
+            assert!(load_bell_seen(&path).is_err(), "{bad:?}");
+            let _ = fs::remove_file(&path);
+        }
     }
 }
 
@@ -256,6 +331,25 @@ mod tail_tests {
         assert_eq!(got.len(), 3);
         assert_eq!(got[0].message, "event 9 — some typical message text here");
         let _ = fs::remove_file(&p);
+    }
+
+    /// Only the alerts it keeps count towards the limit, however many others
+    /// come after them.
+    #[test]
+    fn a_filtered_read_reaches_back_past_the_others() {
+        let p = tmp();
+        append_alert(&p, &Alert::new(AlertLevel::Warn, AlertKind::Fill, None, "the fill")).unwrap();
+        write_alerts_appending(&p, 3000);
+        let got = read_recent_alerts_where(&p, 5, |a| a.kind == AlertKind::Fill);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].message, "the fill");
+        let _ = fs::remove_file(&p);
+    }
+
+    fn write_alerts_appending(path: &Path, n: usize) {
+        for i in 0..n {
+            append_alert(path, &Alert::new(AlertLevel::Info, AlertKind::Other, None, format!("event {i}"))).unwrap();
+        }
     }
 
     #[test]

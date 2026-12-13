@@ -58,7 +58,8 @@
           <div class="qhint" id="pf-search-hint" hidden></div>
         </form>
         {% endif %}
-        <button type="button" class="bell" id="pf-bell" aria-label="Alerts" title="Alerts"><svg class="i sm"><use href="#i-bell"/></svg><span class="badge-count" id="pf-bell-count" hidden>0</span></button>
+        {#- The count comes from the first "bell" event on /events (app.js renderBadge); hidden until then, so it never shows 0 first. #}
+        <button type="button" class="bell" id="pf-bell" aria-label="Alerts" title="Alerts" aria-haspopup="dialog" aria-expanded="false" aria-controls="pf-bell-pop"><svg class="i sm"><use href="#i-bell"/></svg><span class="badge-count" id="pf-bell-count" aria-hidden="true" hidden></span></button>
       </div>
       <main class="page">
         {% block content %}{% endblock %}

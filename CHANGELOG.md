@@ -21,6 +21,16 @@ anything may change between releases.
   every alert, "Off" none). A red toast stays until you dismiss it, however many others arrive after it. A bulk
   Pause or Delete that couldn't be saved is now red. Each level also has its own shape, in rows and toasts, so colour
   isn't the only signal. The Activity filters are now All, Needs attention (red and amber) and Errors (red).
+- **The bell is an inbox, and its count is the same on every device.** The floating Alerts window is gone. The bell
+  now opens a panel right under it, with two tabs: "Needs you" (red and amber alerts, opened first when any are new)
+  and "All", and a link to all activity. It closes with Esc, a click outside it or its close button, and no longer
+  reopens by itself on the next page. The count on the bell is the red and amber alerts you haven't seen yet, however
+  many routine alerts came after them, and it no longer resets when you change page. Opening the panel marks them
+  seen once its list has loaded, and closing it marks what arrived while it was open, on every device at once: open
+  it on the Mac and the phone's bell clears too. A panel left open marks nothing more by itself, so your other
+  devices keep counting new alerts. The bot keeps when you last looked in a new small file, `bell.json`, in the data
+  folder. Without it (a fresh install), the bell counts the last day's alerts only. If the list can't load, the panel
+  says so with a Retry button, and nothing is marked seen.
 - **The reward-zone fallback may place right next to the zone edge.** It used to keep a full tick of room inside
   the edge of the estimated reward zone. Now a new order may take any price strictly inside it. For example, with the
   zone edge at 14.5c it may now rest at 15c with enough depth ahead, where before it waited. A price exactly on the

@@ -2,7 +2,10 @@
 //!   * `alert` — every engine alert, as JSON (feed row + toast);
 //!   * `state` — "something the UI shows just changed" (markets, order
 //!     statuses, engine phase, connection health). Pages re-fetch the affected
-//!     fragments on it instead of blind fixed-interval polling.
+//!     fragments on it instead of blind fixed-interval polling;
+//!   * `bell` — what the bell shows, `{"seen": rfc3339 or null, "count": n}`:
+//!     first on every stream, then whenever it changes (an alert that needs
+//!     the owner, or any device opening the bell). Pages display the latest.
 //!
 //! Every live stream (this one and the market page's book) ends once its
 //! session stops being signed in: see [`while_signed_in`].
@@ -21,9 +24,9 @@ use tokio::sync::broadcast::error::RecvError;
 use tower_sessions::session::Id;
 use tower_sessions::Session;
 
-use super::activity::alert_payload;
+use super::activity::{alert_payload, bell_payload};
 use super::auth::is_authenticated;
-use super::state::WebState;
+use super::state::{BellView, WebState};
 
 /// How often the watcher fingerprints engine state for changes.
 const WATCH_INTERVAL: Duration = Duration::from_secs(1);
@@ -103,6 +106,10 @@ async fn signed_in(state: &WebState, id: Option<Id>) -> bool {
     is_authenticated(&current, state).await
 }
 
+fn bell_event(view: &BellView) -> Event {
+    Event::default().event("bell").data(bell_payload(view).to_string())
+}
+
 /// GET /events
 pub async fn stream(
     State(state): State<WebState>,
@@ -110,25 +117,39 @@ pub async fn stream(
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let alerts = state.alert_tx.subscribe();
     let changes = state.state_tx.subscribe();
-    let stream = futures_util::stream::unfold((alerts, changes), |(mut alerts, mut changes)| async move {
-        loop {
-            tokio::select! {
-                r = alerts.recv() => match r {
-                    Ok(alert) => {
-                        let ev = Event::default().event("alert").data(alert_payload(&alert).to_string());
-                        return Some((Ok(ev), (alerts, changes)));
-                    }
-                    Err(RecvError::Lagged(_)) => continue,
-                    Err(RecvError::Closed) => return None,
-                },
-                r = changes.recv() => match r {
-                    Ok(()) | Err(RecvError::Lagged(_)) => {
-                        return Some((Ok(Event::default().event("state").data("1")), (alerts, changes)));
-                    }
-                    Err(RecvError::Closed) => return None,
-                },
+    let mut bell = state.bell.subscribe();
+    bell.mark_unchanged();
+    // Computed now, after subscribing: a change after it is sent too, and
+    // the never-seen 24 hour window is current.
+    let first = bell_event(&state.bell.view(chrono::Utc::now()));
+    let changed =
+        futures_util::stream::unfold((alerts, changes, bell), |(mut alerts, mut changes, mut bell)| async move {
+            loop {
+                tokio::select! {
+                    r = alerts.recv() => match r {
+                        Ok(alert) => {
+                            let ev = Event::default().event("alert").data(alert_payload(&alert).to_string());
+                            return Some((Ok(ev), (alerts, changes, bell)));
+                        }
+                        Err(RecvError::Lagged(_)) => continue,
+                        Err(RecvError::Closed) => return None,
+                    },
+                    r = changes.recv() => match r {
+                        Ok(()) | Err(RecvError::Lagged(_)) => {
+                            return Some((Ok(Event::default().event("state").data("1")), (alerts, changes, bell)));
+                        }
+                        Err(RecvError::Closed) => return None,
+                    },
+                    r = bell.changed() => match r {
+                        Ok(()) => {
+                            let ev = bell_event(&bell.borrow_and_update());
+                            return Some((Ok(ev), (alerts, changes, bell)));
+                        }
+                        Err(_) => return None,
+                    },
+                }
             }
-        }
-    });
+        });
+    let stream = futures_util::stream::once(std::future::ready(Ok(first))).chain(changed);
     Sse::new(while_signed_in(state, &session, stream)).keep_alive(KeepAlive::default())
 }

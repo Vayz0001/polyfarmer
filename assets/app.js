@@ -166,36 +166,46 @@
       '<span class="feed-time" data-ts="' + esc(a.ts) + '"></span>';
     return row;
   }
+  function prependRow(feed, a) {
+    var empty = $(".feed-empty", feed); if (empty) empty.remove();
+    var compact = feed.classList.contains("compact");
+    var row = feedRow(a, compact);
+    if (compact && !$(".feed-day", feed)) {
+      feed.insertBefore(row, feed.firstChild);
+    } else {
+      var first = feed.firstElementChild;
+      if (!first || !first.classList.contains("feed-day") || first.dataset.day !== "Today") {
+        var d = document.createElement("div");
+        d.className = "feed-day"; d.dataset.day = "Today"; d.textContent = "Today";
+        feed.insertBefore(d, feed.firstChild);
+      }
+      $('.feed-day[data-day="Today"]', feed).insertAdjacentElement("afterend", row);
+    }
+    var limit = parseInt(feed.dataset.limit || "0", 10);
+    if (limit) $$(".feed-row", feed).slice(limit).forEach(function (r) { r.remove(); });
+    return row;
+  }
   function prependFeeds(a) {
     $$(".pf-feed").forEach(function (feed) {
-      var empty = $(".feed-empty", feed); if (empty) empty.remove();
-      var compact = feed.classList.contains("compact");
-      var row = feedRow(a, compact);
-      if (compact && !$(".feed-day", feed)) {
-        feed.insertBefore(row, feed.firstChild);
-      } else {
-        var first = feed.firstElementChild;
-        if (!first || !first.classList.contains("feed-day") || first.dataset.day !== "Today") {
-          var d = document.createElement("div");
-          d.className = "feed-day"; d.dataset.day = "Today"; d.textContent = "Today";
-          feed.insertBefore(d, feed.firstChild);
-        }
-        $('.feed-day[data-day="Today"]', feed).insertAdjacentElement("afterend", row);
-      }
-      var limit = parseInt(feed.dataset.limit || "0", 10);
-      if (limit) $$(".feed-row", feed).slice(limit).forEach(function (r) { r.remove(); });
+      if (feed.closest("#pf-bell-pop")) return;   // the bell's lists take theirs in bellTake
+      prependRow(feed, a);
     });
+    bellTake(a);
     applyActivityFilter();
     PF.relTime();
   }
 
   // ── live events (one SSE stream: alerts + state changes) ───────────────
   var stateTimer = null, eventsEs = null, heldAlerts = null;
-  // A row with the same timestamp in any feed means "already here". Live rows
-  // go to #pf-win-feed even before the Alerts window is first loaded, but rows
-  // past a feed's limit or a window reload are gone, so this is best-effort.
+  // A row with the same timestamp in any feed means "already here". Rows past
+  // a feed's limit, or in the bell's lists once it closes, are gone, so this
+  // is best-effort.
   function alertShown(ts) {
-    return $$(".pf-feed .feed-time[data-ts]").some(function (el) { return el.getAttribute("data-ts") === ts; });
+    // Not the bell's lists: they hold their own copies (bellTake), and a row
+    // there must not keep an alert from the page's feeds or its toast.
+    return $$(".pf-feed .feed-time[data-ts]").some(function (el) {
+      return el.getAttribute("data-ts") === ts && !el.closest("#pf-bell-pop");
+    });
   }
   function showAlert(alert, live) {
     if (alertShown(alert.ts)) return;
@@ -207,7 +217,6 @@
       if (el) { el.classList.add("att-" + a.attention); $(".t", el).insertAdjacentHTML("afterbegin", attDot(a.attention)); }
     }
     prependFeeds(a);
-    bumpBell(a);
   }
   function connectEvents() {
     if (eventsEs || !window.EventSource || !$("#status-strip")) return;
@@ -216,6 +225,11 @@
       var a; try { a = JSON.parse(e.data); } catch (_) { return; }
       if (heldAlerts) heldAlerts.push(a); else showAlert(a, true);
     });
+    es.addEventListener("bell", function (e) {
+      var d; try { d = JSON.parse(e.data); } catch (_) { return; }
+      bellUpdate(d);
+    });
+    es.addEventListener("open", bellStreamOpened);
     es.addEventListener("state", function () {
       // Coalesce bursts (a replace = cancel + place) into one refresh.
       clearTimeout(stateTimer);
@@ -226,8 +240,9 @@
 
   // Alerts sent while the tab was hidden never reached it: its stream was
   // closed and /events has no replay. On return they are read back from the
-  // alert log (/activity/recent, the newest 100) and go to the feeds and the
-  // bell as if they had arrived live, without toasts (they are not new now).
+  // alert log (/activity/recent, the newest 100) and go to the feeds as if
+  // they had arrived live, without toasts (they are not new now). The bell
+  // needs nothing: the reopened stream's first event is its state.
   // Alerts the reopened stream delivers meanwhile wait, so none shows twice
   // and the feeds stay in order. The cutoff is in server time (the Date
   // header, whole seconds) and reaches back a little further; rows the tab
@@ -325,55 +340,224 @@
     if (MV) mvConnect();
   }
 
-  // ── alerts window (draggable, resizable, remembers position) ───────────
-  var unread = 0, winLoaded = false;
-  function bumpBell(a) {
-    var win = $("#pf-win"), badge = $("#pf-bell-count");
-    if (!badge || (win && !win.hidden)) return;
-    if (!needsOwner(a)) return;
-    unread++; badge.textContent = unread > 99 ? "99+" : unread; badge.hidden = false;
+  // ── bell: the Alerts popover ────────────────────────────────────────────
+  // The server owns the bell (Bell in src/web/state.rs): the "seen" marker
+  // shared by every device, and the alerts that need the owner. Every
+  // /events stream opens with its state and sends it again on each change
+  // ("bell": {seen, count}); the page shows the latest and adds nothing up.
+  // Alerts are marked seen only when the owner looks: when the lists the
+  // owner opened finish loading, and when the popover closes while loaded,
+  // up to the newest row of Needs you. That list comes from the bell itself,
+  // the same alerts it counts; All comes from the log and can hold one the
+  // bell hasn't taken yet. A popover left open, or reloaded after a dropped
+  // stream, marks nothing, so other devices keep counting what comes in. It
+  // never reopens by itself after navigation.
+  var BELL_TIMEOUT_MS = 15000, NEVER_SEEN_WINDOW_MS = 24 * 3600 * 1000;
+  var bellState = null;      // the latest "bell" event: { seen: ms or null, count }
+  var bellLoad = null;       // the open popover's load in flight
+  var bellLoaded = false;    // the open popover shows its lists
+  var bellHeld = [];         // live alerts that came while its lists loaded
+  var bellCut = null;        // rows after this (ms) are new: the marker as the popover opened
+  var bellTab = "needs";
+  var seenPosted = 0;        // a mark posted and not yet echoed (ms)
+  var seenWait = null;       // ends that state if no echo comes
+  var SEEN_ECHO_MS = 3000;
+  var eventsOpened = false;
+  function bellPop() { return $("#pf-bell-pop"); }
+  function bellIsOpen() { var p = bellPop(); return !!p && !p.hidden; }
+  function capCount(n) { return n > 99 ? "99+" : String(n); }
+  // Hidden until the first "bell" event, while the open popover shows its
+  // lists, and while a mark is posted but not yet echoed; else the server's count.
+  function renderBadge() {
+    var badge = $("#pf-bell-count"), btn = $("#pf-bell"); if (!badge || !btn) return;
+    var echoed = !seenPosted || (bellState && bellState.seen !== null && bellState.seen >= seenPosted);
+    var n = bellState && !bellLoaded && echoed ? bellState.count : 0;
+    badge.textContent = capCount(n);
+    badge.hidden = n === 0;
+    var label = n === 0 ? "Alerts" : n + (n === 1 ? " alert needs" : " alerts need") + " attention";
+    btn.setAttribute("aria-label", label); btn.title = label;
   }
-  function initWindow() {
-    var win = $("#pf-win"), bell = $("#pf-bell"), bar = $("#pf-win-bar");
-    if (!win || !bell) return;
-    function save() { setPref("pf-win", JSON.stringify({ open: !win.hidden, left: win.style.left, top: win.style.top, w: win.style.width, h: win.style.height })); }
-    function clamp() {
-      var r = win.getBoundingClientRect();
-      if (r.left > innerWidth - 80) win.style.left = innerWidth - 80 + "px";
-      if (r.top > innerHeight - 40) win.style.top = innerHeight - 40 + "px";
-      if (r.left < 0) win.style.left = "8px";
-      if (r.top < 0) win.style.top = "8px";
+  function bellUpdate(d) {
+    var seen = d.seen == null ? null : Date.parse(d.seen);
+    if (typeof d.count !== "number" || (seen !== null && isNaN(seen))) return;
+    bellState = { seen: seen, count: d.count };
+    if (seenPosted && seen !== null && seen >= seenPosted) endPosted();
+    if (bellIsOpen() && bellCut === null) {
+      bellCut = cutOf(bellState);
+      if (bellLoaded) markNewRows();
     }
-    function open() {
-      win.hidden = false;
-      if (!win.style.left) { win.style.left = Math.max(8, innerWidth - win.offsetWidth - 20) + "px"; win.style.top = "52px"; }
-      clamp();
-      if (!winLoaded) {
-        winLoaded = true;
-        fetchFragment("/activity/recent").then(function (html) {
-          $("#pf-win-feed").innerHTML = html; normaliseRows($("#pf-win-feed")); PF.relTime($("#pf-win-feed"));
-        }).catch(function () { winLoaded = false; });
-      }
-      unread = 0; $("#pf-bell-count").hidden = true; bell.classList.add("active"); save();
-    }
-    function close() { win.hidden = true; bell.classList.remove("active"); save(); }
-    bell.addEventListener("click", function () { win.hidden ? open() : close(); });
-    $("#pf-win-x").addEventListener("click", close);
-    try {
-      var s = JSON.parse(pref("pf-win", "{}"));
-      if (s.left) win.style.left = s.left; if (s.top) win.style.top = s.top;
-      if (s.w) win.style.width = s.w; if (s.h) win.style.height = s.h;
-      if (s.open) open();
-    } catch (_) {}
-    var drag = false, ox = 0, oy = 0;
-    bar.addEventListener("mousedown", function (e) {
-      if (e.target.closest("button, a")) return;
-      drag = true; var r = win.getBoundingClientRect(); ox = e.clientX - r.left; oy = e.clientY - r.top;
-      document.body.style.userSelect = "none"; e.preventDefault();
+    renderBadge();
+  }
+  function cutOf(state) { return state.seen !== null ? state.seen : Date.now() - NEVER_SEEN_WINDOW_MS; }
+  // Up to `ts` (an alert's own time, from the server) is seen. keepalive: a
+  // close that navigates away still sends it.
+  function markSeen(ts) {
+    var t = Date.parse(ts); if (isNaN(t)) return;
+    if (bellState && bellState.seen !== null && t <= bellState.seen) return;
+    if (t <= seenPosted) return;
+    var csrf = $('form[action="/logout"] input[name="csrf"]'); if (!csrf) return;
+    endPosted();
+    seenPosted = t;
+    fetch("/alerts/seen", { method: "POST", body: new URLSearchParams({ csrf: csrf.value, ts: ts }), keepalive: true, signal: AbortSignal.timeout(BELL_TIMEOUT_MS) })
+      .then(function (r) {
+        if (r.status !== 204) throw new Error("seen " + r.status);
+        // Saved, but the echo may never match (the server's clock clamped
+        // the time): the badge must not stay hidden for good.
+        if (seenPosted === t) seenWait = setTimeout(function () { endPosted(); renderBadge(); }, SEEN_ECHO_MS);
+      })
+      // Not saved: the badge shows the server's count again.
+      .catch(function () { if (seenPosted === t) { endPosted(); renderBadge(); } });
+  }
+  function endPosted() { clearTimeout(seenWait); seenWait = null; seenPosted = 0; }
+  // A row that needs the owner and came after the marker as the popover opened.
+  function markIfNew(row) {
+    if (bellCut === null) return;
+    var att = row.dataset.att, time = $(".feed-time", row);
+    var t = time ? Date.parse(time.getAttribute("data-ts")) : NaN;
+    if ((att === "action" || att === "heads_up") && t > bellCut) row.classList.add("unseen");
+  }
+  function markNewRows() {
+    $$(".feed-row", bellPop()).forEach(markIfNew);
+    showNeedsCount($$(".feed-row.unseen", $("#pf-bell-needs")).length);
+  }
+  function showNeedsCount(n) {
+    var el = $("#pf-bell-needs-count"); if (!el) return;
+    el.textContent = capCount(n); el.hidden = n === 0;
+    var sr = document.createElement("span"); sr.className = "sr-only"; sr.textContent = " new";
+    el.appendChild(sr);
+  }
+  // A live alert for the open popover: inserted into each list that doesn't
+  // show it yet (Needs you takes only alerts that need the owner), or held
+  // while the lists load. Nothing is marked seen until the owner closes it.
+  function bellTake(a) {
+    if (!bellIsOpen()) return;
+    if (!bellLoaded) { if (bellLoad) bellHeld.push(a); return; }
+    $$(".pf-feed", bellPop()).forEach(function (feed) {
+      if (feed.dataset.only === "needs" && !needsOwner(a)) return;
+      if ($$(".feed-time[data-ts]", feed).some(function (el) { return el.getAttribute("data-ts") === a.ts; })) return;
+      markIfNew(prependRow(feed, a));
     });
-    document.addEventListener("mousemove", function (e) { if (drag) { win.style.left = e.clientX - ox + "px"; win.style.top = e.clientY - oy + "px"; } });
-    document.addEventListener("mouseup", function () { if (drag) { drag = false; document.body.style.userSelect = ""; clamp(); save(); } });
-    if (window.ResizeObserver) new ResizeObserver(function () { if (!win.hidden) save(); }).observe(win);
+    showNeedsCount($$(".feed-row.unseen", $("#pf-bell-needs")).length);
+  }
+  function newestNeeds() {
+    var newest = "", best = -Infinity;
+    $$(".feed-time[data-ts]", $("#pf-bell-needs")).forEach(function (el) {
+      var ts = el.getAttribute("data-ts"), t = Date.parse(ts);
+      if (t > best) { best = t; newest = ts; }
+    });
+    return newest;
+  }
+  function selectBellTab(tab, focus) {
+    var pop = bellPop(); bellTab = tab;
+    $$("[data-bell-tab]", pop).forEach(function (b) {
+      var on = b.dataset.bellTab === tab;
+      b.setAttribute("aria-selected", on ? "true" : "false"); b.tabIndex = on ? 0 : -1;
+      document.getElementById(b.getAttribute("aria-controls")).hidden = !on;
+      if (on && focus) b.focus();
+    });
+    $(".bell-body", pop).scrollTop = 0;
+  }
+  function bellLists(templateId) {
+    [$("#pf-bell-needs"), $("#pf-bell-all")].forEach(function (f) { f.replaceChildren($("#" + templateId).content.cloneNode(true)); });
+  }
+  // `mark`: the owner asked for these lists (open, Retry), so what they show
+  // is seen once loaded; a reload on its own (stream reopened) is not.
+  function loadBell(mark) {
+    var pop = bellPop(), needs = $("#pf-bell-needs"), all = $("#pf-bell-all");
+    if (bellLoad) bellLoad.abort();
+    var ctl = new AbortController(), timer = setTimeout(function () { ctl.abort(); }, BELL_TIMEOUT_MS);
+    var load = (bellLoad = { abort: function () { clearTimeout(timer); ctl.abort(); } });
+    bellLoaded = false; bellHeld = [];
+    bellLists("pf-bell-loading");
+    renderBadge();
+    function list(url) {
+      return fetchFragmentResponse(url, ctl.signal).then(function (r) {
+        if (!r.ok) throw new Error(url + " " + r.status);
+        return r.text();
+      });
+    }
+    Promise.all([list("/activity/recent?only=needs"), list("/activity/recent")]).then(function (html) {
+      if (bellLoad !== load) return;   // closed or reloaded meanwhile
+      clearTimeout(timer); bellLoad = null;
+      needs.innerHTML = html[0]; all.innerHTML = html[1];
+      normaliseRows(needs); normaliseRows(all);
+      bellLoaded = true;
+      var held = bellHeld; bellHeld = [];
+      held.forEach(bellTake);
+      markNewRows();
+      PF.relTime(pop);
+      renderBadge();
+      if (mark) markSeen(newestNeeds());
+    }).catch(function (e) {
+      if (bellLoad !== load) return;
+      bellLoad = null; bellHeld = [];
+      load.abort();   // the other request too
+      if (e && e.message === "session ended") return;
+      bellLists("pf-bell-failed");
+    });
+  }
+  // Under the bell, its right edge on the bell's.
+  function placeBell() {
+    var pop = bellPop(), r = $("#pf-bell").getBoundingClientRect();
+    pop.style.top = Math.round(r.bottom + 6) + "px";
+    pop.style.right = Math.max(8, Math.round(document.documentElement.clientWidth - r.right)) + "px";
+  }
+  function openBell() {
+    var pop = bellPop(), btn = $("#pf-bell");
+    drawerClose();
+    placeBell();
+    pop.hidden = false;
+    btn.setAttribute("aria-expanded", "true"); btn.classList.add("active");
+    bellCut = bellState ? cutOf(bellState) : null;
+    showNeedsCount(bellState ? bellState.count : 0);
+    selectBellTab(!bellState || bellState.count > 0 ? "needs" : "all", true);
+    loadBell(true);
+  }
+  // Every way of closing it (Esc, outside click, X, the bell, leaving the
+  // page, the drawer or the confirm dialog opening) marks what it showed.
+  function closeBell(returnFocus) {
+    var pop = bellPop(), btn = $("#pf-bell"); if (!pop || pop.hidden) return;
+    if (bellLoaded) markSeen(newestNeeds());
+    var load = bellLoad; bellLoad = null;
+    if (load) load.abort();
+    bellLoaded = false; bellHeld = []; bellCut = null;
+    pop.hidden = true;
+    $$(".pf-feed", pop).forEach(function (f) { f.replaceChildren(); });
+    btn.setAttribute("aria-expanded", "false"); btn.classList.remove("active");
+    renderBadge();
+    if (returnFocus) btn.focus({ preventScroll: true });
+  }
+  // A stream (re)opened: alerts may have been missed meanwhile, so an open
+  // popover reads its lists again. Its first event is the bell's state.
+  function bellStreamOpened() {
+    if (eventsOpened && bellIsOpen()) loadBell(false);
+    eventsOpened = true;
+  }
+  function initBell() {
+    var pop = bellPop(), btn = $("#pf-bell"); if (!pop || !btn) return;
+    try { localStorage.removeItem("pf-win"); } catch (e) {}   // the old floating window's saved place
+    btn.addEventListener("click", function () { if (bellIsOpen()) closeBell(true); else openBell(); });
+    $("#pf-bell-x").addEventListener("click", function () { closeBell(true); });
+    pop.addEventListener("click", function (e) {
+      var tab = e.target.closest("[data-bell-tab]");
+      if (tab) { selectBellTab(tab.dataset.bellTab, false); return; }
+      if (e.target.closest("[data-bell-retry]")) { $('[data-bell-tab="' + bellTab + '"]', pop).focus(); loadBell(true); }
+    });
+    $(".bell-tabs", pop).addEventListener("keydown", function (e) {
+      if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+      e.preventDefault();
+      selectBellTab(bellTab === "needs" ? "all" : "needs", true);
+    });
+    document.addEventListener("pointerdown", function (e) {
+      if (bellIsOpen() && !pop.contains(e.target) && !btn.contains(e.target)) closeBell(true);
+    });
+    document.addEventListener("keydown", function (e) {
+      var modal = $("#pf-modal");
+      if (e.key === "Escape" && bellIsOpen() && !(modal && !modal.hidden)) closeBell(true);
+    });
+    // Back from the back/forward cache must not bring the page back with it open.
+    window.addEventListener("pagehide", function () { closeBell(false); });
+    window.addEventListener("resize", function () { if (bellIsOpen()) placeBell(); });
   }
 
   // ── confirm modal (replaces window.confirm for hx-confirm) ─────────────
@@ -386,6 +570,7 @@
     document.addEventListener("htmx:confirm", function (e) {
       if (!e.detail.question) return;
       e.preventDefault();
+      closeBell(false);   // one Esc must not close both
       $("#pf-modal-q").textContent = e.detail.question;
       // The action's own name ("Remove") on the button; Cancel has focus, so
       // Enter or Space never confirms by accident.
@@ -449,6 +634,7 @@
     return !!(d && detail.target === d && detail.elt && !d.contains(detail.elt));
   }
   function drawerShow() {
+    closeBell(false);   // the drawer takes the focus
     var d = $("#pf-drawer"); $("#pf-drawer-scrim").hidden = false;
     d.removeAttribute("inert"); d.setAttribute("aria-hidden", "false");
     d.classList.add("open");
@@ -2351,7 +2537,7 @@
     initDrawer();
     initMarketsBulk();
     initShare();
-    initWindow();
+    initBell();
     mvInit();
     initStreams();
     syncExpiry();

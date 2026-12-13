@@ -1,13 +1,34 @@
 <div id="pf-toasts" class="toasts" aria-live="polite"></div>
 
-<div id="pf-win" class="win" hidden>
-  <div class="win-bar" id="pf-win-bar">
-    <span class="t">Alerts</span>
-    <a href="/activity">View all</a>
-    <button type="button" class="btn ghost icon" id="pf-win-x" aria-label="Close"><svg class="i sm"><use href="#i-x"/></svg></button>
+{#- The bell's popover (app.js "bell"): alerts that need the owner, and all of them. #}
+<div id="pf-bell-pop" class="bell-pop" role="dialog" aria-labelledby="pf-bell-title" hidden>
+  <div class="bell-head">
+    <h2 id="pf-bell-title">Alerts</h2>
+    <button type="button" class="btn ghost icon" id="pf-bell-x" aria-label="Close alerts"><svg class="i sm"><use href="#i-x"/></svg></button>
   </div>
-  <div class="win-body"><div class="feed compact pf-feed" id="pf-win-feed"></div></div>
+  <div class="bell-tabs" role="tablist" aria-label="Which alerts">
+    <button type="button" role="tab" id="pf-bell-tab-needs" data-bell-tab="needs" aria-controls="pf-bell-needs" aria-selected="true">Needs you<span class="bell-tab-count" id="pf-bell-needs-count" hidden></span></button>
+    <button type="button" role="tab" id="pf-bell-tab-all" data-bell-tab="all" aria-controls="pf-bell-all" aria-selected="false" tabindex="-1">All</button>
+  </div>
+  <div class="bell-body">
+    <div id="pf-bell-needs" class="feed compact pf-feed" role="tabpanel" aria-labelledby="pf-bell-tab-needs" data-only="needs" data-limit="100"></div>
+    <div id="pf-bell-all" class="feed compact pf-feed" role="tabpanel" aria-labelledby="pf-bell-tab-all" data-limit="100" hidden></div>
+  </div>
+  <div class="bell-foot"><a href="/activity">View all activity</a></div>
 </div>
+<template id="pf-bell-loading">
+  <div class="bell-skel" aria-busy="true" aria-label="Loading alerts">
+    <div class="bell-skel-row"><span class="skel"></span><span class="skel"></span></div>
+    <div class="bell-skel-row"><span class="skel"></span><span class="skel"></span></div>
+    <div class="bell-skel-row"><span class="skel"></span><span class="skel"></span></div>
+  </div>
+</template>
+<template id="pf-bell-failed">
+  <div class="bell-failed" role="alert">
+    <span>Couldn't load the alerts.</span>
+    <button type="button" class="btn sm" data-bell-retry>Retry</button>
+  </div>
+</template>
 
 <div id="pf-modal" class="modal" hidden>
   <div class="modal-card" role="alertdialog" aria-modal="true" aria-labelledby="pf-modal-q">

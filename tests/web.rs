@@ -3594,6 +3594,7 @@ async fn next_from(events: &mut EventStream, within: std::time::Duration) -> Res
 async fn the_event_stream_ends_at_its_next_event_after_logout() {
     let (app, state, cookie, csrf, _) = signed_in_app().await;
     let mut events = open_events(&app, &cookie).await;
+    next_bell(&mut events).await; // every stream opens with the bell's state
     state.state_tx.send(()).unwrap();
     let first = next_from(&mut events, std::time::Duration::from_secs(2)).await;
     assert!(matches!(&first, Ok(Some(t)) if t.contains("event: state")), "signed in, it streams: {first:?}");
@@ -3611,6 +3612,7 @@ async fn an_idle_event_stream_ends_within_seconds_after_logout() {
     let (app, _state, cookie, csrf, _) = signed_in_app().await;
     tokio::time::pause(); // after the login: its password hashing must not race the clock
     let mut events = open_events(&app, &cookie).await;
+    next_bell(&mut events).await; // every stream opens with the bell's state
     let (status, _) = post_form(&app, &cookie, "/logout", format!("csrf={csrf}")).await;
     assert!(status.is_redirection());
     let after = next_from(&mut events, std::time::Duration::from_secs(15)).await;
@@ -3623,6 +3625,7 @@ async fn the_event_stream_of_another_session_ends_after_a_password_change() {
     let (app, state, owner, csrf, pw) = signed_in_app().await;
     let (other, _) = authed_with_csrf(&app, &pw).await;
     let mut events = open_events(&app, &other).await;
+    next_bell(&mut events).await; // every stream opens with the bell's state
 
     let form = format!("csrf={csrf}&current={pw}&password=a-brand-new-password&confirm=a-brand-new-password");
     let (status, page) = post_form(&app, &owner, "/setup/password", form).await;
@@ -5952,4 +5955,377 @@ async fn renew_of_a_paused_expired_leg_keeps_it_paused() {
     let row = farms_row(&body, "m0-yes");
     assert!(row.contains(r#"<span class="pill paused""#) && row.contains(">Paused<"), "{row}");
     assert!(!row.contains("-renew") && !row.contains(">paused<") && row.contains(">6d 23h<"), "{row}");
+}
+
+// ── The bell: alerts that need the owner, newer than a shared "seen" marker ──
+
+use polyfarmer::types::{Alert, AlertKind, AlertLevel};
+
+/// An alert `mins` minutes old.
+fn alert_ago(mins: i64, level: AlertLevel, kind: AlertKind, msg: &str) -> Alert {
+    Alert { ts: chrono::Utc::now() - chrono::Duration::minutes(mins), ..Alert::new(level, kind, None, msg) }
+}
+
+/// `n` routine "Order replaced" alerts, the newest `mins` minutes old.
+fn routine_ago(n: usize, mins: i64) -> Vec<Alert> {
+    (0..n)
+        .map(|i| {
+            let ts = chrono::Utc::now() - chrono::Duration::minutes(mins) - chrono::Duration::seconds((n - i) as i64);
+            Alert {
+                ts,
+                ..Alert::new(AlertLevel::Info, AlertKind::OrderPlaced, None, format!("Order replaced · X {i}"))
+            }
+        })
+        .collect()
+}
+
+/// A signed-in app with its own data dir holding `alerts` (oldest first, as
+/// the engine appends them) and, if given, `bell` as bell.json:
+/// (router, state, data dir, cookie, CSRF token).
+async fn bell_app(alerts: &[Alert], bell: Option<&str>) -> (Router, WebState, std::path::PathBuf, String, String) {
+    let dir = unique_dir();
+    let store = CredentialStore::open(dir.clone()).unwrap();
+    let pw = "test-password-123".to_string();
+    store.set_password(&pw).unwrap();
+    let alerts_file = dir.join("alerts.json");
+    for a in alerts {
+        polyfarmer::storage::append_alert(&alerts_file, a).unwrap();
+    }
+    if let Some(bell) = bell {
+        std::fs::write(dir.join("bell.json"), bell).unwrap();
+    }
+    let state = bell_state(store, &alerts_file);
+    let app = router(state.clone());
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    (app, state, dir, cookie, csrf)
+}
+
+fn bell_state(store: CredentialStore, alerts_file: &std::path::Path) -> WebState {
+    let (alert_tx, _) = tokio::sync::broadcast::channel(16);
+    WebState::with_config(
+        Arc::new(store),
+        empty_engine(),
+        None,
+        alert_tx,
+        alerts_file.to_path_buf(),
+        Arc::new(tokio::sync::Notify::new()),
+    )
+}
+
+/// The `bell` event in a chunk of the stream, if it holds one.
+fn bell_event(text: &str) -> Option<serde_json::Value> {
+    let mut lines = text.lines().skip_while(|l| *l != "event: bell");
+    lines.next()?;
+    let data = lines.find_map(|l| l.strip_prefix("data: "))?;
+    Some(serde_json::from_str(data).unwrap())
+}
+
+/// The next `bell` event on `events` within two seconds.
+async fn next_bell(events: &mut EventStream) -> serde_json::Value {
+    loop {
+        let got = next_from(events, std::time::Duration::from_secs(2)).await;
+        let Ok(Some(text)) = got else { panic!("no bell event: {got:?}") };
+        if let Some(bell) = bell_event(&text) {
+            return bell;
+        }
+    }
+}
+
+/// What the bell shows, as a page gets it: the first event of a new stream.
+async fn bell_of(app: &Router, cookie: &str) -> serde_json::Value {
+    next_bell(&mut open_events(app, cookie).await).await
+}
+
+fn bell_seen(bell: &serde_json::Value) -> Option<chrono::DateTime<chrono::Utc>> {
+    bell["seen"].as_str().map(|s| chrono::DateTime::parse_from_rfc3339(s).unwrap().to_utc())
+}
+
+async fn mark_seen(app: &Router, cookie: &str, csrf: &str, ts: chrono::DateTime<chrono::Utc>) -> StatusCode {
+    post_form(app, cookie, "/alerts/seen", format!("csrf={csrf}&ts={}", enc(&ts.to_rfc3339()))).await.0
+}
+
+/// The feed rows of the bell's Needs you list.
+async fn needs_rows(app: &Router, cookie: &str) -> Vec<String> {
+    let (status, needs, _) = get_authed(app, cookie, "/activity/recent?only=needs").await;
+    assert_eq!(status, StatusCode::OK);
+    needs.lines().filter(|l| l.contains("feed-row")).map(str::to_string).collect()
+}
+
+/// Only action and heads_up alerts newer than the marker count: not older
+/// ones, and never routine or resolved ones.
+#[tokio::test]
+async fn the_bell_counts_alerts_that_need_the_owner_newer_than_the_seen_marker() {
+    use AlertKind::*;
+    use AlertLevel::*;
+    let seen = chrono::Utc::now() - chrono::Duration::minutes(60);
+    let alerts = [
+        alert_ago(90, Error, Engine, "Engine start aborted"),
+        alert_ago(70, Warn, Paused, "Auto-paused · X"),
+        alert_ago(30, Warn, Fill, "Order filled · X"),
+        alert_ago(25, Info, OrderPlaced, "Order placed · X"),
+        alert_ago(20, Info, Summary, "Hourly summary"),
+        alert_ago(15, Info, Connection, "WS connected"),
+        alert_ago(10, Info, Expired, "Expired · X"),
+        alert_ago(5, Error, Rejected, "Order placement failed"),
+    ];
+    let marker = format!(r#"{{"seen":"{}"}}"#, seen.to_rfc3339());
+    let (app, _, _, cookie, _) = bell_app(&alerts, Some(&marker)).await;
+    let bell = bell_of(&app, &cookie).await;
+    assert_eq!(bell["count"], 3, "the fill, the expiry and the rejection: {bell}");
+    assert_eq!(bell_seen(&bell), Some(seen), "{bell}");
+}
+
+/// A busy bot writes hundreds of routine alerts after one that needs the
+/// owner: it still counts, and it is still in the Needs you list.
+#[tokio::test]
+async fn an_alert_that_needs_the_owner_stays_counted_behind_400_routine_ones() {
+    let seen = chrono::Utc::now() - chrono::Duration::hours(12);
+    let mut alerts = vec![alert_ago(600, AlertLevel::Warn, AlertKind::Paused, "Auto-paused · X")];
+    alerts.extend(routine_ago(400, 60));
+    let marker = format!(r#"{{"seen":"{}"}}"#, seen.to_rfc3339());
+    let (app, _, _, cookie, _) = bell_app(&alerts, Some(&marker)).await;
+    let rows = needs_rows(&app, &cookie).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].contains("att-heads_up"), "{rows:?}");
+    assert_eq!(bell_of(&app, &cookie).await["count"], 1);
+}
+
+/// After a restart the bell reads what needs the owner back from the log,
+/// and from the rotated log when the current one holds too few.
+#[tokio::test]
+async fn the_bell_is_seeded_from_the_rotated_log_too() {
+    let dir = unique_dir();
+    let store = CredentialStore::open(dir.clone()).unwrap();
+    store.set_password("test-password-123").unwrap();
+    let alerts_file = dir.join("alerts.json");
+    let rotated = polyfarmer::storage::rotated_alerts(&alerts_file);
+    let old = alert_ago(90, AlertLevel::Error, AlertKind::Rejected, "Order placement failed");
+    polyfarmer::storage::append_alert(&rotated, &old).unwrap();
+    for a in routine_ago(5, 10) {
+        polyfarmer::storage::append_alert(&alerts_file, &a).unwrap();
+    }
+    let app = router(bell_state(store, &alerts_file));
+    let cookie = login(&app, "test-password-123").await;
+    let rows = needs_rows(&app, &cookie).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].contains("att-action"), "{rows:?}");
+    assert_eq!(bell_of(&app, &cookie).await["count"], 1);
+}
+
+/// A live alert counts the moment it is sent, before it reaches the log,
+/// and every open stream gets the new count; a routine one changes nothing.
+#[tokio::test]
+async fn a_live_alert_raises_the_count_on_every_stream() {
+    let (app, state, _, cookie, _) = bell_app(&[], None).await;
+    let mut events = open_events(&app, &cookie).await;
+    assert_eq!(next_bell(&mut events).await["count"], 0, "the first event is the bell");
+    let routine = Alert::new(AlertLevel::Info, AlertKind::OrderPlaced, None, "Order placed · X");
+    state.alert_tx.send(routine).unwrap();
+    let fill = Alert::new(AlertLevel::Warn, AlertKind::Fill, None, "Order filled · X");
+    state.alert_tx.send(fill).unwrap();
+    assert_eq!(next_bell(&mut events).await["count"], 1);
+    assert_eq!(bell_of(&app, &cookie).await["count"], 1, "a new stream starts with it");
+    assert_eq!(needs_rows(&app, &cookie).await.len(), 1);
+}
+
+/// Never seen (no bell.json), or a bell.json that can't be read: only the
+/// last 24 hours count, so a fresh install doesn't show hundreds. The page
+/// still loads.
+#[tokio::test]
+async fn a_missing_or_unreadable_marker_counts_the_last_day_only() {
+    use AlertKind::*;
+    use AlertLevel::*;
+    let alerts = [
+        alert_ago(30 * 60, Error, Rejected, "Order placement failed"),
+        alert_ago(25 * 60, Warn, Paused, "Auto-paused · X"),
+        alert_ago(120, Warn, Fill, "Order filled · X"),
+        alert_ago(60, Error, Engine, "Engine start aborted"),
+        alert_ago(30, Info, OrderPlaced, "Order placed · X"),
+    ];
+    for bell in [None, Some("not json"), Some(r#"{"seen":5}"#), Some("")] {
+        let (app, _, _, cookie, _) = bell_app(&alerts, bell).await;
+        let got = bell_of(&app, &cookie).await;
+        assert_eq!(got["count"], 2, "{bell:?}: {got}");
+        assert!(got["seen"].is_null(), "{bell:?}: {got}");
+        let (status, _, _) = get_authed(&app, &cookie, "/").await;
+        assert_eq!(status, StatusCode::OK, "{bell:?}");
+    }
+}
+
+/// A marker in the future on disk (a clock correction, a restored backup) is
+/// read as now, so alerts after now still count.
+#[tokio::test]
+async fn a_marker_in_the_future_on_disk_loads_as_now() {
+    let before = chrono::Utc::now();
+    let marker = format!(r#"{{"seen":"{}"}}"#, (before + chrono::Duration::days(1)).to_rfc3339());
+    let (app, state, _, cookie, _) = bell_app(&[], Some(&marker)).await;
+    let seen = bell_seen(&bell_of(&app, &cookie).await).unwrap();
+    assert!(seen >= before && seen <= chrono::Utc::now(), "{seen}");
+    let mut events = open_events(&app, &cookie).await;
+    next_bell(&mut events).await;
+    state.alert_tx.send(Alert::new(AlertLevel::Error, AlertKind::Rejected, None, "Order placement failed")).unwrap();
+    assert_eq!(next_bell(&mut events).await["count"], 1);
+}
+
+/// A mark is saved to bell.json and read back by a restarted app; an older
+/// mark is ignored, and one in the future counts as now.
+#[tokio::test]
+async fn the_seen_marker_round_trips_and_only_moves_forward() {
+    let (app, _, dir, cookie, csrf) = bell_app(&[], None).await;
+    let newer = chrono::Utc::now() - chrono::Duration::minutes(5);
+    let older = newer - chrono::Duration::minutes(30);
+    assert_eq!(mark_seen(&app, &cookie, &csrf, newer).await, StatusCode::NO_CONTENT);
+    assert_eq!(bell_seen(&bell_of(&app, &cookie).await), Some(newer));
+    assert_eq!(mark_seen(&app, &cookie, &csrf, older).await, StatusCode::NO_CONTENT);
+    assert_eq!(bell_seen(&bell_of(&app, &cookie).await), Some(newer), "an older mark is ignored");
+
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("bell.json")).unwrap()).unwrap();
+    assert_eq!(saved["seen"].as_str().map(|s| chrono::DateTime::parse_from_rfc3339(s).unwrap()), Some(newer.into()));
+    let restarted = bell_state(CredentialStore::open(dir.clone()).unwrap(), &dir.join("alerts.json"));
+    let app2 = router(restarted);
+    let cookie2 = login(&app2, "test-password-123").await;
+    assert_eq!(bell_seen(&bell_of(&app2, &cookie2).await), Some(newer), "read back after a restart");
+
+    let before = chrono::Utc::now();
+    assert_eq!(mark_seen(&app, &cookie, &csrf, before + chrono::Duration::days(1)).await, StatusCode::NO_CONTENT);
+    let clamped = bell_seen(&bell_of(&app, &cookie).await).unwrap();
+    assert!(clamped >= before && clamped <= chrono::Utc::now(), "a future mark is clamped to now: {clamped}");
+}
+
+/// The browser reads times to the millisecond: marking the first of two
+/// alerts in the same millisecond clears both.
+#[tokio::test]
+async fn alerts_in_the_same_millisecond_are_seen_together() {
+    let first = alert_ago(5, AlertLevel::Warn, AlertKind::Fill, "Order filled · X");
+    let mut second = Alert::new(AlertLevel::Error, AlertKind::Rejected, None, "Order placement failed");
+    let ms = first.ts.timestamp_millis();
+    second.ts = chrono::DateTime::from_timestamp_millis(ms).unwrap() + chrono::Duration::microseconds(700);
+    let mut first = first;
+    first.ts = chrono::DateTime::from_timestamp_millis(ms).unwrap() + chrono::Duration::microseconds(100);
+    let (app, _, _, cookie, csrf) = bell_app(&[first.clone(), second], None).await;
+    assert_eq!(bell_of(&app, &cookie).await["count"], 2);
+    assert_eq!(mark_seen(&app, &cookie, &csrf, first.ts).await, StatusCode::NO_CONTENT);
+    assert_eq!(bell_of(&app, &cookie).await["count"], 0);
+}
+
+/// Two devices marking at once can't lose the newer mark.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_marks_keep_the_newest() {
+    let (app, _, dir, cookie, csrf) = bell_app(&[], None).await;
+    let base = chrono::Utc::now() - chrono::Duration::hours(1);
+    // Out of order on purpose: the newest is neither first nor last.
+    let offsets = [7, 3, 19, 1, 12, 0, 15, 9, 4, 18, 2, 11, 6, 16, 8, 13, 5, 17, 10, 14];
+    let mut set = tokio::task::JoinSet::new();
+    for m in offsets {
+        let (app, cookie, csrf) = (app.clone(), cookie.clone(), csrf.clone());
+        set.spawn(async move { mark_seen(&app, &cookie, &csrf, base + chrono::Duration::minutes(m)).await });
+    }
+    for status in set.join_all().await {
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+    let newest = base + chrono::Duration::minutes(19);
+    assert_eq!(bell_seen(&bell_of(&app, &cookie).await), Some(newest));
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("bell.json")).unwrap()).unwrap();
+    assert_eq!(saved["seen"].as_str().map(|s| chrono::DateTime::parse_from_rfc3339(s).unwrap()), Some(newest.into()));
+}
+
+/// Marking seen is a dashboard write: without the session's CSRF token it is
+/// refused and the marker stays.
+#[tokio::test]
+async fn marking_seen_needs_the_csrf_token() {
+    let (app, _, dir, cookie, _) = bell_app(&[], None).await;
+    let ts = enc(&chrono::Utc::now().to_rfc3339());
+    for body in [format!("ts={ts}"), format!("csrf=wrong&ts={ts}")] {
+        let (status, _) = post_form(&app, &cookie, "/alerts/seen", body.clone()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    }
+    assert!(bell_of(&app, &cookie).await["seen"].is_null());
+    assert!(!dir.join("bell.json").exists());
+}
+
+/// Signed out, the bell's routes send the browser to the login page like
+/// every other dashboard route.
+#[tokio::test]
+async fn the_bell_routes_need_a_login() {
+    let (app, _, _, _, _) = bell_app(&[], None).await;
+    let res = app.clone().oneshot(Request::builder().uri("/login").body(Body::empty()).unwrap()).await.unwrap();
+    let anonymous = session_cookie(&res).unwrap();
+    let csrf = extract_csrf(&body_string(res).await);
+    let ts = enc(&chrono::Utc::now().to_rfc3339());
+    let (status, location, _) = post_no_follow(&app, &anonymous, "/alerts/seen", format!("csrf={csrf}&ts={ts}")).await;
+    assert!(status.is_redirection(), "{status}");
+    assert_eq!(location.as_deref(), Some("/login"));
+    let res =
+        app.oneshot(Request::builder().uri("/activity/recent?only=needs").body(Body::empty()).unwrap()).await.unwrap();
+    assert!(res.status().is_redirection(), "{}", res.status());
+    assert_eq!(res.headers().get(header::LOCATION).unwrap(), "/login");
+}
+
+/// A mark that moves the marker reaches every open stream as the bell's new
+/// state: the marker and the count left after it.
+#[tokio::test]
+async fn marking_seen_tells_every_open_stream() {
+    let fill = alert_ago(2, AlertLevel::Warn, AlertKind::Fill, "Order filled · X");
+    let later = alert_ago(1, AlertLevel::Error, AlertKind::Rejected, "Order placement failed");
+    let (app, _, _, cookie, csrf) = bell_app(&[fill.clone(), later], None).await;
+    let mut first = open_events(&app, &cookie).await;
+    let mut second = open_events(&app, &cookie).await;
+    for events in [&mut first, &mut second] {
+        assert_eq!(next_bell(events).await["count"], 2, "both unseen to start with");
+    }
+    assert_eq!(mark_seen(&app, &cookie, &csrf, fill.ts).await, StatusCode::NO_CONTENT);
+    for events in [&mut first, &mut second] {
+        let data = next_bell(events).await;
+        assert_eq!(bell_seen(&data), Some(fill.ts), "{data}");
+        assert_eq!(data["count"], 1, "the rejection after it is still unseen: {data}");
+    }
+    // A mark that doesn't move the marker sends nothing.
+    assert_eq!(mark_seen(&app, &cookie, &csrf, fill.ts).await, StatusCode::NO_CONTENT);
+    assert_eq!(next_from(&mut first, std::time::Duration::from_millis(300)).await, Err(()));
+}
+
+/// Every page's bell is a button for the Alerts popover; its count comes as
+/// the first event of the page's stream.
+#[tokio::test]
+async fn the_page_renders_the_bell_and_its_count() {
+    let alerts = [alert_ago(3, AlertLevel::Warn, AlertKind::Expired, "Expired · X")];
+    let (app, _, _, cookie, _) = bell_app(&alerts, None).await;
+    let (_, page, _) = get_authed(&app, &cookie, "/").await;
+    let bell = page.split("<button").find(|b| b.contains(r#"id="pf-bell""#)).expect("the bell");
+    assert!(bell.contains(r#"aria-expanded="false""#) && bell.contains(r#"aria-controls="pf-bell-pop""#), "{bell}");
+    assert!(
+        page.contains(r#"id="pf-bell-pop""#) && !page.contains(r#"id="pf-win""#),
+        "the popover replaces the window"
+    );
+    assert_eq!(bell_of(&app, &cookie).await["count"], 1);
+    let (status, _, _) = get_authed(&app, &cookie, "/alerts/bell").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "the stream replaces the old count route");
+}
+
+/// The popover's Needs you tab lists only action and heads_up rows, and says
+/// so when there are none.
+#[tokio::test]
+async fn the_needs_you_list_has_only_alerts_that_need_the_owner() {
+    use AlertKind::*;
+    use AlertLevel::*;
+    let alerts = [
+        alert_ago(9, Info, OrderPlaced, "Order placed · X"),
+        alert_ago(8, Warn, Fill, "Order filled · X"),
+        alert_ago(7, Info, Connection, "WS connected"),
+        alert_ago(6, Error, Rejected, "Order placement failed"),
+    ];
+    let (app, _, _, cookie, _) = bell_app(&alerts, None).await;
+    let rows = needs_rows(&app, &cookie).await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows[0].contains("att-action") && rows[1].contains("att-heads_up"), "{rows:?}");
+    let (_, all, _) = get_authed(&app, &cookie, "/activity/recent").await;
+    assert_eq!(all.lines().filter(|l| l.contains("feed-row")).count(), 4, "{all}");
+
+    let (app, _, _, cookie, _) = bell_app(&alerts[..1], None).await;
+    let (_, none, _) = get_authed(&app, &cookie, "/activity/recent?only=needs").await;
+    assert!(none.contains("You're all caught up.") && !none.contains("feed-row"), "{none}");
+    let (status, _, _) = get_authed(&app, &cookie, "/activity/recent?only=bogus").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }

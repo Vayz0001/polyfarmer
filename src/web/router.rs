@@ -81,6 +81,7 @@ pub fn router(state: WebState) -> Router {
         .route("/positions/table", get(positions::table))
         .route("/activity", get(activity::page))
         .route("/activity/recent", get(activity::recent))
+        .route("/alerts/seen", post(activity::mark_seen))
         .route("/rewards", get(rewards::page))
         .route("/rewards/kpis", get(rewards::kpis))
         .route("/rewards/table", get(rewards::table))

@@ -1,14 +1,17 @@
 //! Shared web state: credential store, live engine state, caches for slow
-//! upstream reads, the live order-book hub, and a tiny login rate-limiter.
+//! upstream reads, the live order-book hub, a tiny login rate-limiter and the
+//! bell's shared seen marker.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use polymarket_client_sdk_v2::clob::types::response::UserRewardsEarningResponse;
 use rust_decimal::Decimal;
-use tokio::sync::{broadcast, mpsc, Notify, RwLock};
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{broadcast, mpsc, watch, Notify, RwLock};
 
 use crate::cache::TtlCache;
 use crate::creds::CredentialStore;
@@ -18,9 +21,11 @@ use crate::engine::ws_manager::AppState;
 use crate::notify::Notifications;
 use crate::rewards::lp_rank::{self, LpRank};
 use crate::rewards::portfolio::{Activity, Position};
-use crate::sync_ext::RwLockExt;
+use crate::storage::{load_bell_seen, read_recent_alerts_where, rotated_alerts, save_bell_seen};
+use crate::sync_ext::{LockExt, RwLockExt};
 use crate::types::{Alert, WsCommand};
 
+use super::activity::{needs_owner, WINDOW_LIMIT};
 use super::book_hub::BookHub;
 use super::limiter::AttemptLimiter;
 use super::session_store::BoundedSessionStore;
@@ -86,6 +91,8 @@ pub struct WebState {
     /// shared with the engine's alerter. Without [`Self::with_notifications`]
     /// nothing can be sent: the settings still load and save.
     pub notify: Notifications,
+    /// The bell's shared seen marker (`bell.json` in the data directory).
+    pub bell: Arc<Bell>,
 }
 
 pub struct Caches {
@@ -123,6 +130,191 @@ impl Default for Caches {
             // An hour after a success, five minutes after a failure (see `LpRank::ttl`).
             lp_rank: Arc::new(TtlCache::new(lp_rank::REFRESH_EVERY).with_ttl_for(LpRank::ttl)),
             min_order_size: Arc::new(TtlCache::new(MIN_ORDER_TTL)),
+        }
+    }
+}
+
+/// The bell's marker file, in the data directory beside alerts.json.
+const BELL_FILE: &str = "bell.json";
+/// With no marker yet (a fresh install, or bell.json unreadable), the bell
+/// counts only this far back, so it doesn't open on hundreds of old alerts.
+const NEVER_SEEN_WINDOW: chrono::TimeDelta = chrono::TimeDelta::hours(24);
+
+/// What the bell shows, as one absolute value: every device displays the
+/// latest one it was sent (`/events` → `bell`) and adds nothing up itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BellView {
+    /// Up to when the owner has seen the alerts; `None` if never.
+    pub seen: Option<DateTime<Utc>>,
+    /// Kept alerts that need the owner newer than `seen` (or, never seen,
+    /// newer than [`NEVER_SEEN_WINDOW`] ago).
+    pub count: usize,
+}
+
+struct BellState {
+    seen: Option<DateTime<Utc>>,
+    /// The newest [`WINDOW_LIMIT`] alerts that need the owner, newest first,
+    /// however many routine ones came after them.
+    needs: Vec<Alert>,
+}
+
+impl BellState {
+    fn view(&self, now: DateTime<Utc>) -> BellView {
+        // Whole milliseconds, as the browser reads times: two alerts in one
+        // millisecond are seen together everywhere.
+        let cutoff = self.seen.unwrap_or(now - NEVER_SEEN_WINDOW).timestamp_millis();
+        let count = self.needs.iter().filter(|a| a.ts.timestamp_millis() > cutoff).count();
+        BellView { seen: self.seen, count }
+    }
+
+    /// Add `alerts` (any order) to the kept ones: one copy of each, the
+    /// newest [`WINDOW_LIMIT`].
+    fn merge(&mut self, alerts: impl IntoIterator<Item = Alert>) {
+        for alert in alerts {
+            if !self.needs.iter().any(|a| a.ts == alert.ts && a.message == alert.message) {
+                self.needs.push(alert);
+            }
+        }
+        self.needs.sort_by_key(|a| std::cmp::Reverse(a.ts));
+        self.needs.truncate(WINDOW_LIMIT);
+    }
+}
+
+/// The bell, owned by the server: the "seen" marker shared by every device
+/// (bell.json) and the alerts that need the owner (action and heads_up),
+/// seeded from the alert log and kept current by a task that follows the
+/// live alerts. Opening the bell on the Mac clears it on the phone too.
+pub struct Bell {
+    path: PathBuf,
+    alerts_file: PathBuf,
+    /// Never held across an await.
+    state: std::sync::Mutex<BellState>,
+    /// Marks from two devices at once save one after the other, so the newer
+    /// always wins and disk and memory agree.
+    saving: tokio::sync::Mutex<()>,
+    published: watch::Sender<BellView>,
+}
+
+impl Bell {
+    /// Read the marker at `path` and the alerts that need the owner from
+    /// `alerts_file`, then follow `alerts` (on the current Tokio runtime; a
+    /// bell made outside one only shows what it read). A missing marker
+    /// means never seen; so does one that can't be read (logged), and the
+    /// next mark replaces it. One in the future (a clock correction, a
+    /// restored backup) is read as now and saved so, else the next restart
+    /// would read it as a later now and skip the alerts in between.
+    pub fn load(path: PathBuf, alerts_file: PathBuf, alerts: &broadcast::Sender<Alert>) -> Arc<Self> {
+        let now = Utc::now();
+        let mut seen = load_bell_seen(&path).unwrap_or_else(|e| {
+            tracing::warn!("{} can't be read ({e:#}): the bell counts the last day's alerts", path.display());
+            None
+        });
+        if seen.is_some_and(|s| s > now) {
+            seen = Some(now);
+            if let Err(e) = save_bell_seen(&path, now) {
+                tracing::warn!("{}: couldn't save the marker clamped to now: {e:#}", path.display());
+            }
+        }
+        // Subscribed before the log is read, so no alert falls between the two.
+        let live = alerts.subscribe();
+        let mut state = BellState { seen, needs: Vec::new() };
+        state.merge(read_needs(&alerts_file));
+        let (published, _) = watch::channel(state.view(now));
+        let bell = Arc::new(Self {
+            path,
+            alerts_file,
+            state: std::sync::Mutex::new(state),
+            saving: tokio::sync::Mutex::new(()),
+            published,
+        });
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(follow(Arc::downgrade(&bell), live));
+        }
+        bell
+    }
+
+    /// What the bell shows as of `now`.
+    pub fn view(&self, now: DateTime<Utc>) -> BellView {
+        self.state.lock_or_recover().view(now)
+    }
+
+    /// The kept alerts that need the owner, newest first: the Needs you list.
+    pub fn needs(&self) -> Vec<Alert> {
+        self.state.lock_or_recover().needs.clone()
+    }
+
+    /// Changes of [`Self::view`].
+    pub fn subscribe(&self) -> watch::Receiver<BellView> {
+        self.published.subscribe()
+    }
+
+    /// Change the state and publish the result under one lock, so two
+    /// changes at once can't publish their views in the wrong order.
+    fn update(&self, change: impl FnOnce(&mut BellState)) {
+        let mut state = self.state.lock_or_recover();
+        change(&mut state);
+        self.published.send_replace(state.view(Utc::now()));
+    }
+
+    fn take(&self, alerts: Vec<Alert>) {
+        self.update(|state| state.merge(alerts));
+    }
+
+    /// Move the marker forward to `to` (a time in the future counts as `now`)
+    /// and publish it. A mark at or before the marker changes nothing:
+    /// `Ok(false)`. A failed save leaves the marker where it was. It runs to
+    /// the end even if the caller is dropped (a browser leaving mid-save), so
+    /// disk, memory and what streams were told always agree.
+    pub async fn mark_seen(self: &Arc<Self>, to: DateTime<Utc>, now: DateTime<Utc>) -> eyre::Result<bool> {
+        let bell = Arc::clone(self);
+        tokio::spawn(async move { bell.save_seen(to.min(now)).await }).await?
+    }
+
+    async fn save_seen(&self, to: DateTime<Utc>) -> eyre::Result<bool> {
+        let _saving = self.saving.lock().await;
+        if self.state.lock_or_recover().seen.is_some_and(|s| s >= to) {
+            return Ok(false);
+        }
+        let path = self.path.clone();
+        tokio::task::spawn_blocking(move || save_bell_seen(&path, to)).await??;
+        self.update(|state| state.seen = Some(to));
+        Ok(true)
+    }
+}
+
+/// The newest [`WINDOW_LIMIT`] alerts that need the owner in the log, and in
+/// the rotated log when the current one holds fewer (a restart just after a
+/// rotation keeps them).
+fn read_needs(alerts_file: &Path) -> Vec<Alert> {
+    let mut needs = read_recent_alerts_where(alerts_file, WINDOW_LIMIT, needs_owner);
+    if needs.len() < WINDOW_LIMIT {
+        let older = read_recent_alerts_where(&rotated_alerts(alerts_file), WINDOW_LIMIT - needs.len(), needs_owner);
+        needs.extend(older);
+    }
+    needs
+}
+
+/// Keep `bell` current with every live alert that needs the owner. Ends when
+/// the bell or the alert channel is gone.
+async fn follow(bell: Weak<Bell>, mut live: broadcast::Receiver<Alert>) {
+    loop {
+        let received = live.recv().await;
+        let Some(bell) = bell.upgrade() else { return };
+        match received {
+            Ok(alert) if needs_owner(&alert) => bell.take(vec![alert]),
+            Ok(_) => {}
+            // Fell behind: the alerts dropped are the oldest in the channel,
+            // and the alerter writes each one to the log right after sending
+            // it, so they are in the log by now, while the newest are still
+            // queued here. Reading the log again and merging finds them all.
+            Err(RecvError::Lagged(_)) => {
+                let file = bell.alerts_file.clone();
+                match tokio::task::spawn_blocking(move || read_needs(&file)).await {
+                    Ok(needs) => bell.take(needs),
+                    Err(e) => tracing::warn!("bell: couldn't read the alert log again: {e}"),
+                }
+            }
+            Err(RecvError::Closed) => return,
         }
     }
 }
@@ -192,6 +384,7 @@ impl WebState {
     ) -> Self {
         let (state_tx, _) = broadcast::channel(16);
         let notify = Notifications::load(store.dir().to_path_buf(), None);
+        let bell = Bell::load(store.dir().join(BELL_FILE), alerts_file.clone(), &alert_tx);
         Self {
             store,
             engine,
@@ -210,6 +403,7 @@ impl WebState {
             book_hub: BookHub::new(),
             secure_cookies: false,
             notify,
+            bell,
         }
     }
 
@@ -233,5 +427,91 @@ impl WebState {
 
     pub fn set_wallet_address(&self, addr: Option<String>) {
         *self.proxy_wallet.write_or_recover() = addr;
+    }
+}
+
+#[cfg(test)]
+mod bell_tests {
+    use super::*;
+    use crate::types::{AlertKind, AlertLevel};
+
+    fn tmp_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pf-bell-state-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn bell_in(dir: &Path, marker: &Path) -> (Arc<Bell>, broadcast::Sender<Alert>) {
+        let (alerts, _) = broadcast::channel(16);
+        (Bell::load(marker.to_path_buf(), dir.join("alerts.json"), &alerts), alerts)
+    }
+
+    /// A marker in the future on disk loads as now and is saved as now, so a
+    /// second restart doesn't move it later.
+    #[tokio::test]
+    async fn a_future_marker_is_saved_as_now_at_load() {
+        let dir = tmp_dir();
+        let marker = dir.join("bell.json");
+        save_bell_seen(&marker, Utc::now() + chrono::TimeDelta::days(1)).unwrap();
+        let before = Utc::now();
+        let (bell, _alerts) = bell_in(&dir, &marker);
+        let seen = bell.view(Utc::now()).seen.unwrap();
+        assert!(seen >= before && seen <= Utc::now(), "{seen}");
+        assert_eq!(load_bell_seen(&marker).unwrap(), Some(seen), "the file holds the clamped time");
+    }
+
+    /// A save that fails leaves the marker where it was and publishes nothing.
+    #[tokio::test]
+    async fn a_failed_save_moves_nothing() {
+        let dir = tmp_dir();
+        let (bell, _alerts) = bell_in(&dir, &dir.join("missing-dir").join("bell.json"));
+        let published = bell.subscribe();
+        let now = Utc::now();
+        assert!(bell.mark_seen(now, now).await.is_err());
+        assert_eq!(bell.view(now).seen, None);
+        assert!(!published.has_changed().unwrap(), "nothing was published");
+    }
+
+    /// A mark whose caller is dropped mid-save (the browser left) still
+    /// completes: memory, disk and what is published agree.
+    #[tokio::test]
+    async fn a_mark_dropped_mid_save_still_completes() {
+        use futures_util::FutureExt;
+        let dir = tmp_dir();
+        let (bell, _alerts) = bell_in(&dir, &dir.join("bell.json"));
+        let mut published = bell.subscribe();
+        let now = Utc::now();
+        let to = now - chrono::TimeDelta::minutes(1);
+        assert!(bell.mark_seen(to, now).now_or_never().is_none(), "dropped before the save ends");
+        tokio::time::timeout(std::time::Duration::from_secs(5), published.changed()).await.unwrap().unwrap();
+        assert_eq!(published.borrow().seen, Some(to));
+        assert_eq!(bell.view(now).seen, Some(to));
+        assert_eq!(load_bell_seen(&dir.join("bell.json")).unwrap(), Some(to));
+    }
+
+    /// A live alert that needs the owner is kept and counted; routine ones
+    /// are not; the kept list holds the newest, each once.
+    #[tokio::test]
+    async fn the_follower_keeps_the_newest_alerts_that_need_the_owner() {
+        let dir = tmp_dir();
+        let (bell, alerts) = bell_in(&dir, &dir.join("bell.json"));
+        let mut published = bell.subscribe();
+        let fill = Alert::new(AlertLevel::Warn, AlertKind::Fill, None, "Order filled");
+        alerts.send(Alert::new(AlertLevel::Info, AlertKind::OrderPlaced, None, "Order placed")).unwrap();
+        alerts.send(fill.clone()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), published.changed()).await.unwrap().unwrap();
+        assert_eq!(published.borrow_and_update().count, 1);
+        let mut state = BellState { seen: None, needs: vec![fill.clone()] };
+        let older: Vec<Alert> = (0..WINDOW_LIMIT + 5)
+            .map(|i| Alert {
+                ts: fill.ts - chrono::TimeDelta::seconds(i as i64 + 1),
+                ..Alert::new(AlertLevel::Error, AlertKind::Rejected, None, format!("Rejected {i}"))
+            })
+            .collect();
+        state.merge(older.into_iter().chain([fill.clone()]));
+        assert_eq!(state.needs.len(), WINDOW_LIMIT);
+        assert_eq!((state.needs[0].ts, &state.needs[0].message), (fill.ts, &fill.message), "newest first");
+        assert_eq!(state.needs.iter().filter(|a| a.message == fill.message).count(), 1, "once");
+        assert!(state.needs.windows(2).all(|w| w[0].ts >= w[1].ts));
     }
 }

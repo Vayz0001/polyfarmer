@@ -12,6 +12,8 @@
 //!     reward history. Nothing is traded. Uses `data-demo/` (password: demo-password).
 //!     Optional: DEMO_WALLET=0x… to show that wallet's public positions/fills.
 //!     Optional: DEMO_MARKETS=N to add N synthetic one-leg farms.
+//!     Optional: DEMO_ALERTS_EVERY=N sends a live sample alert every N seconds,
+//!     a heads-up and a routine one in turn (for the bell and toasts).
 
 #![expect(
     clippy::print_stdout,
@@ -250,7 +252,39 @@ async fn seed_demo(state: &WebState, dir: &str) -> eyre::Result<()> {
             mk(3, AlertLevel::Info, AlertKind::Summary, None, "Hourly summary: 3 active markets, 3 live orders".into()),
         ] {
             let _ = append_alert(&alerts_path, &a);
+            // The bell read the log before they were written: it takes them
+            // from the alert channel, as it would from the engine.
+            let _ = state.alert_tx.send(a);
         }
+    }
+
+    let alerts_every = match std::env::var("DEMO_ALERTS_EVERY") {
+        Ok(value) => Some(value.parse::<u64>().wrap_err("DEMO_ALERTS_EVERY must be a number of seconds")?),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(err) => return Err(err).wrap_err("read DEMO_ALERTS_EVERY"),
+    };
+    if let Some(secs) = alerts_every.filter(|s| *s > 0) {
+        let (alert_tx, path) = (state.alert_tx.clone(), alerts_path.clone());
+        tokio::spawn(async move {
+            let mut n: u64 = 0;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+                n = n.wrapping_add(1);
+                let alert = if n % 2 == 1 {
+                    Alert::new(
+                        AlertLevel::Warn,
+                        AlertKind::Paused,
+                        None,
+                        format!("Auto-paused · Demo {n}\nBest bid moved"),
+                    )
+                } else {
+                    Alert::new(AlertLevel::Info, AlertKind::OrderPlaced, None, format!("Order replaced · Demo {n}"))
+                };
+                // As the engine's alerter: sent live, then written to the log.
+                let _ = alert_tx.send(alert.clone());
+                let _ = append_alert(&path, &alert);
+            }
+        });
     }
 
     // Keep the demo "alive": fresh heartbeats + real books every few seconds.
