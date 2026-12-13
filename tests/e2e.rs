@@ -233,6 +233,9 @@ async fn e2e_complete_server_and_trading_lifecycle() {
         client.get(format!("{}/events", server.base_url)).header(header::COOKIE, &session_cookie).send().await.unwrap();
     assert_eq!(sse_res.status(), StatusCode::OK);
     assert_eq!(sse_res.headers().get(header::CONTENT_TYPE).unwrap(), "text/event-stream");
+    // Every stream opens with the bell's state.
+    let first = sse_res.chunk().await.unwrap().expect("the bell's state");
+    assert!(String::from_utf8_lossy(&first).contains("event: bell"));
 
     server
         .state

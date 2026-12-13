@@ -2,21 +2,27 @@
 //! new events arrive live over `/events` (see `events.rs`).
 
 use askama::Template;
-use axum::extract::State;
-use axum::response::Html;
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
+use axum::response::{Html, IntoResponse, Response};
+use axum::Form;
+use chrono::{DateTime, Utc};
+use serde::Deserialize;
 use tower_sessions::Session;
 
 use crate::engine::placer::readable_error;
 use crate::storage::read_recent_alerts;
 use crate::types::{Alert, AlertKind, AlertLevel, Attention};
 
+use super::auth::verify_csrf;
 use super::shell::{render, shell, Shell};
-use super::state::WebState;
+use super::state::{BellView, WebState};
 
 /// How many recent events the feed loads on page open.
 const FEED_LIMIT: usize = 300;
-/// How many the floating Alerts window loads.
-const WINDOW_LIMIT: usize = 100;
+/// How many rows each list in the bell's popover shows; the bell keeps as
+/// many alerts that need the owner.
+pub(super) const WINDOW_LIMIT: usize = 100;
 
 pub(super) fn level_str(level: &AlertLevel) -> &'static str {
     match level {
@@ -81,6 +87,17 @@ pub(super) fn alert_payload(alert: &Alert) -> serde_json::Value {
         payload["market"] = serde_json::Value::String(market.clone());
     }
     payload
+}
+
+/// Whether `alert` asks something of the owner (action or heads_up): what the
+/// bell counts and its Needs you list shows.
+pub(super) fn needs_owner(alert: &Alert) -> bool {
+    matches!(alert.attention(), Attention::Action | Attention::HeadsUp)
+}
+
+/// JSON payload for the bell's state (`/events` → `bell`).
+pub(super) fn bell_payload(view: &BellView) -> serde_json::Value {
+    serde_json::json!({ "seen": view.seen.map(|s| s.to_rfc3339()), "count": view.count })
 }
 
 /// Day bucket label for a timestamp, relative to now (UTC).
@@ -174,27 +191,88 @@ struct ActivityTemplate {
     shell: Shell,
     groups: Vec<DayGroup>,
     has_any: bool,
+    /// Rows that need the owner only (the bell's Needs you list): its own
+    /// empty text. Never on the Activity page.
+    needs_only: bool,
 }
 
-/// Just the feed rows — for the floating Alerts window's initial load.
+/// Just the feed rows — for the bell's popover.
 #[derive(Template)]
 #[template(path = "_activity_feed.html")]
 struct ActivityFeedTemplate {
     groups: Vec<DayGroup>,
     has_any: bool,
+    needs_only: bool,
 }
 
-/// GET /activity/recent — rows for the floating Alerts window (live events
-/// are then pushed over `/events`).
-pub async fn recent(State(state): State<WebState>) -> Html<String> {
-    let groups = group_by_day(read_recent_alerts(&state.alerts_file, WINDOW_LIMIT));
-    render(&ActivityFeedTemplate { has_any: !groups.is_empty(), groups })
+/// Which rows `/activity/recent` lists.
+#[derive(Deserialize, Default, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum RecentList {
+    /// The newest alerts, whatever they are.
+    #[default]
+    All,
+    /// The alerts that need the owner (action and heads_up) the bell keeps
+    /// and counts.
+    Needs,
+}
+
+#[derive(Deserialize)]
+pub struct RecentQuery {
+    #[serde(default)]
+    only: RecentList,
+}
+
+/// GET /activity/recent — rows for the bell's popover (`?only=needs` for its
+/// Needs you list), and the log a tab reads back on its return. Live events
+/// are then pushed over `/events`.
+pub async fn recent(State(state): State<WebState>, Query(q): Query<RecentQuery>) -> Html<String> {
+    let alerts = match q.only {
+        RecentList::All => read_recent_alerts(&state.alerts_file, WINDOW_LIMIT),
+        RecentList::Needs => state.bell.needs(),
+    };
+    let groups = group_by_day(alerts);
+    render(&ActivityFeedTemplate { has_any: !groups.is_empty(), groups, needs_only: q.only == RecentList::Needs })
 }
 
 /// GET /activity — the full event-log timeline.
 pub async fn page(State(state): State<WebState>, session: Session) -> Html<String> {
     let groups = group_by_day(read_recent_alerts(&state.alerts_file, FEED_LIMIT));
-    render(&ActivityTemplate { shell: shell(&session, "activity").await, has_any: !groups.is_empty(), groups })
+    render(&ActivityTemplate {
+        shell: shell(&session, "activity").await,
+        has_any: !groups.is_empty(),
+        groups,
+        needs_only: false,
+    })
+}
+
+#[derive(Deserialize)]
+pub struct SeenForm {
+    /// Missing reads as empty, so it is refused like a wrong one.
+    #[serde(default)]
+    csrf: String,
+    /// The newest alert the popover showed (rfc3339): the server's time, not
+    /// the device's clock.
+    ts: String,
+}
+
+/// POST /alerts/seen — the popover loaded: the owner has seen the alerts up
+/// to `ts`. The marker only moves forward; when it moves, every open stream
+/// hears the bell's new state (`bell`). 204 whether it moved or not.
+pub async fn mark_seen(State(state): State<WebState>, session: Session, Form(form): Form<SeenForm>) -> Response {
+    if !verify_csrf(&session, &form.csrf).await {
+        return (StatusCode::FORBIDDEN, "Invalid session. Reload the page.").into_response();
+    }
+    let Ok(ts) = DateTime::parse_from_rfc3339(&form.ts) else {
+        return (StatusCode::BAD_REQUEST, "Not a time.").into_response();
+    };
+    match state.bell.mark_seen(ts.to_utc(), Utc::now()).await {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => {
+            tracing::warn!("bell: couldn't save the seen marker: {e:#}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "Couldn't save that the alerts were seen.").into_response()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -391,7 +469,7 @@ mod tests {
             Alert::new(AlertLevel::Info, AlertKind::OrderCancelled, Some("0xab"), "Order cancelled · X\ndepth"),
             Alert::new(AlertLevel::Warn, AlertKind::Fill, Some("0xab"), "Order filled · X: BUY filled."),
         ]);
-        let html = ActivityFeedTemplate { has_any: true, groups }.render().unwrap();
+        let html = ActivityFeedTemplate { has_any: true, groups, needs_only: false }.render().unwrap();
         let rows: Vec<&str> = html.lines().filter(|l| l.contains("feed-row")).collect();
         assert_eq!(rows.len(), 2, "{html}");
         assert!(rows[0].contains("att-routine") && rows[0].contains(r#"data-att="routine""#), "{}", rows[0]);

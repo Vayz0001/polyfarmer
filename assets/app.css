@@ -466,8 +466,8 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
 .feed.compact .feed-row { grid-template-columns: 8px 1fr auto; padding: 8px 12px; }
 .feed.compact .feed-cat { display: none; }
 
-/* ── Overlays: toasts, alerts window, confirm modal, drawer ─────────────── */
-/* Bottom-right: clear of the page's top-right buttons and the Alerts window;
+/* ── Overlays: toasts, the bell's popover, confirm modal, drawer ───────── */
+/* Bottom-right: clear of the page's top-right buttons and the bell's popover;
    above the drawer (1050/1060) and beside it while it's open. */
 /* Toasts that stay are never dropped (app.js), so a tall stack scrolls, and
    stops short of the top bar so its buttons and the bell stay clear. The
@@ -482,12 +482,27 @@ body:has(#pf-drawer.open) .toasts { right: 436px; }
 .toast .t { font-weight: 550; } .toast .t > .dot { display: inline-block; margin-right: 7px; vertical-align: 1px; } .toast .b { color: var(--muted); font-size: 12px; margin-top: 1px; }
 .toast .x { position: absolute; top: 6px; right: 6px; }
 
-.win { position: fixed; z-index: 900; width: 380px; height: 440px; min-width: 280px; min-height: 220px; max-width: 96vw; max-height: 90vh; display: flex; flex-direction: column; background: var(--panel); border-radius: var(--r); box-shadow: var(--pop); overflow: hidden; resize: both; }
-.win-bar { display: flex; align-items: center; gap: 8px; height: 36px; padding: 0 6px 0 12px; border-bottom: 1px solid var(--line); background: var(--panel-2); cursor: move; user-select: none; }
-.win-bar .t { font-weight: 600; font-size: 12px; }
-.win-bar a { margin-left: auto; font-size: 11.5px; color: var(--muted); }
-.win-body { flex: 1; overflow-y: auto; }
-.win-body .feed-day { top: 0; }
+/* The bell's popover (app.js "bell"), placed under the bell. Below the
+   drawer (1050/1060): opening either closes the other. */
+.bell-pop { position: fixed; z-index: 900; top: calc(var(--strip-h) + 6px); right: 20px; width: 420px; max-width: calc(100vw - 16px); max-height: 75vh; display: flex; flex-direction: column; background: var(--panel); border-radius: var(--r); box-shadow: var(--pop); overflow: hidden; }
+.bell-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 6px 6px 14px; }
+.bell-head h2 { font-size: 13px; font-weight: 600; }
+.bell-tabs { display: flex; gap: 4px; padding: 0 8px; border-bottom: 1px solid var(--line); }
+.bell-tabs [role="tab"] { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 6px; margin-bottom: -1px; border: 0; border-bottom: 2px solid transparent; background: none; color: var(--muted); font-size: 12px; font-weight: 550; cursor: pointer; }
+.bell-tabs [role="tab"]:hover { color: var(--fg); }
+.bell-tabs [role="tab"][aria-selected="true"] { color: var(--fg); border-bottom-color: var(--accent); }
+.bell-tabs [role="tab"]:focus-visible { outline: 2px solid var(--accent-line); outline-offset: -2px; border-radius: var(--r-sm) var(--r-sm) 0 0; }
+.bell-tab-count { min-width: 16px; height: 16px; padding: 0 4px; display: inline-grid; place-items: center; border-radius: 8px; background: var(--ask-solid); color: #fff; font: 600 10px/1 var(--mono); }
+.bell-body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.bell-body .feed-day { top: 0; }
+/* New since the popover opened: a left accent and a stronger title. */
+.feed-row.unseen { box-shadow: inset 2px 0 0 var(--accent); }
+.feed-row.unseen .feed-title { font-weight: 650; }
+.bell-foot { padding: 8px 14px; border-top: 1px solid var(--line); text-align: center; font-size: 12px; }
+.bell-skel-row { display: grid; gap: 7px; padding: 11px 12px 11px 32px; border-bottom: 1px solid var(--line); }
+.bell-skel-row .skel { width: 72%; }
+.bell-skel-row .skel + .skel { width: 44%; height: 10px; }
+.bell-failed { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 18px 14px; color: var(--muted); }
 
 .modal { position: fixed; inset: 0; z-index: 1100; display: grid; place-items: center; background: rgba(4, 6, 9, .6); backdrop-filter: blur(2px); }
 .modal-card { width: 420px; max-width: 92vw; background: var(--panel); border-radius: 10px; box-shadow: var(--pop); padding: 18px; }
