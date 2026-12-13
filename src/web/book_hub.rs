@@ -156,6 +156,28 @@ impl BookHub {
     }
 }
 
+#[cfg(test)]
+impl BookHub {
+    /// A hub that never connects: subscriptions are counted, and books come
+    /// only from [`BookHub::feed`].
+    pub(crate) fn offline() -> Self {
+        let hub = Self::new();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let _ = hub.inner.cmd_tx.set(tx);
+        hub
+    }
+
+    /// Apply one market WebSocket message, as if Polymarket had sent it.
+    pub(crate) fn feed(&self, message: &str) {
+        handle_message(&self.inner, message);
+    }
+
+    /// How many viewers hold `token` now.
+    pub(crate) fn watchers(&self, token: &str) -> usize {
+        self.inner.refs.lock_or_recover().get(token).copied().unwrap_or(0)
+    }
+}
+
 /// The connection task: idle while nothing is watched; otherwise connected,
 /// subscribed to every watched token, applying snapshots + deltas.
 async fn run(inner: Arc<Inner>, mut cmd_rx: mpsc::UnboundedReceiver<Cmd>) {

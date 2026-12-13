@@ -13,6 +13,15 @@ anything may change between releases.
   the edge of the estimated reward zone. Now a new order may take any price strictly inside it. For example, with the
   zone edge at 14.5c it may now rest at 15c with enough depth ahead, where before it waited. A price exactly on the
   edge earns nothing, so it is still never used. With the switch off, nothing changes.
+- **Switching Yes/No on a market page is instant.** The page's live order book now streams both outcomes, so the other
+  side's ladder is already there when you switch: no grey "Loading", no reconnect. The price chart stays on screen
+  until the new side's chart arrives.
+- **Edit, Extend and a market's Discord alerts open on the click.** The side drawer used to wait for the bot's answer
+  before it moved, a full round trip with no feedback. It now slides in at once, in 0.15s instead of 0.22s, with a
+  placeholder until the form arrives. Closing it while it loads keeps it closed, and if the answer fails or takes
+  over 15 seconds, the drawer says so instead of waiting for good. A save answered after you closed the drawer no
+  longer reopens it or replaces what it shows now (the "Changes saved" message still appears), and double-clicking a
+  button that opens it no longer closes it again.
 
 ## [0.2.1] - 2026-12-12
 
