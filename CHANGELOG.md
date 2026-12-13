@@ -9,6 +9,18 @@ anything may change between releases.
 
 ### Changed
 
+- **Alert colours mean the same thing everywhere.** Each alert now gets one of four levels from what happened, never
+  from the words in its message: red "needs you" (errors, a cancel that can't be confirmed), amber "heads-up" (fills,
+  auto-pauses, expiry, a lost connection), green "resolved" (the feed or heartbeat is back, or a cancel that couldn't
+  be confirmed now is) and grey "routine" (placed, replaced, routine cancels, manual pause, resume or delete, bot
+  start and stop). "Cancel confirmed" is marked as resolving in the alert log with a new optional `resolves` key,
+  which older versions ignore; it still goes to Discord under the Orders toggle. The Activity page, the
+  Overview feed, the Alerts window, toasts and Discord all use it. A routine depth cancel is no longer amber, a manual
+  pause no longer looks like an auto-pause, and a fill is amber on Discord as in the app, instead of green. Only red
+  and amber alerts count on the bell. With the default toast setting only they toast ("Everything" still toasts
+  every alert, "Off" none). A red toast stays until you dismiss it, however many others arrive after it. A bulk
+  Pause or Delete that couldn't be saved is now red. Each level also has its own shape, in rows and toasts, so colour
+  isn't the only signal. The Activity filters are now All, Needs attention (red and amber) and Errors (red).
 - **The reward-zone fallback may place right next to the zone edge.** It used to keep a full tick of room inside
   the edge of the estimated reward zone. Now a new order may take any price strictly inside it. For example, with the
   zone edge at 14.5c it may now rest at 15c with enough depth ahead, where before it waited. A price exactly on the

@@ -266,6 +266,79 @@ pub enum AlertKind {
     Other,
 }
 
+/// How much an alert asks of the owner. It alone decides an alert's colour
+/// and icon, whether it toasts and whether it counts on the bell, in the app
+/// and on Discord alike. Derived from the alert's kind and level, and whether
+/// it resolves a problem told before ([`Alert::resolves`]), never from its
+/// text, and never stored: a line with no kind (`Other`) gets it from its
+/// level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Attention {
+    /// The owner must act or check: an error, a cancel that can't be confirmed.
+    Action,
+    /// Worth knowing now: a fill, an auto-pause, an expiry, a lost connection.
+    HeadsUp,
+    /// A problem cleared: the feed or the heartbeat is back, a cancel is confirmed.
+    Resolved,
+    /// Normal churn: placed, replaced, routine cancels, manual pauses.
+    Routine,
+}
+
+impl Attention {
+    pub fn of(kind: AlertKind, level: AlertLevel) -> Self {
+        use AlertKind::{
+            Connection, Engine, Expired, Fill, OrderCancelled, OrderPlaced, Other, Paused, Rejected, Summary,
+        };
+        use AlertLevel::{Error, Info, Warn};
+        // Every kind is named, so a new one can't be left unclassified.
+        match (kind, level) {
+            (_, Error) | (Rejected, _) => Self::Action,
+            (Fill | Expired, _) => Self::HeadsUp,
+            (Summary, _) => Self::Routine,
+            // Only sent after a loss was told: "WS connected", "Heartbeat recovered".
+            (Connection, Info) => Self::Resolved,
+            (OrderPlaced | OrderCancelled | Paused | Connection | Engine | Other, Warn) => Self::HeadsUp,
+            (OrderPlaced | OrderCancelled | Paused | Engine | Other, Info) => Self::Routine,
+        }
+    }
+
+    /// [`Self::of`] for an alert that may resolve a problem told before
+    /// ([`Alert::resolves`]): `Resolved`, unless it is an error itself.
+    pub fn of_resolving(kind: AlertKind, level: AlertLevel, resolves: bool) -> Self {
+        match (level, resolves) {
+            (AlertLevel::Error, _) | (_, false) => Self::of(kind, level),
+            (_, true) => Self::Resolved,
+        }
+    }
+
+    /// As the browser reads it: the `/events` field, the `att-` row class and `data-att`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Action => "action",
+            Self::HeadsUp => "heads_up",
+            Self::Resolved => "resolved",
+            Self::Routine => "routine",
+        }
+    }
+
+    /// The words for the row's icon, so its colour isn't the only signal.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Action => "Needs you",
+            Self::HeadsUp => "Heads-up",
+            Self::Resolved => "Resolved",
+            Self::Routine => "Routine",
+        }
+    }
+}
+
+impl std::fmt::Display for Attention {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Alert {
     pub ts: DateTime<Utc>,
@@ -277,6 +350,11 @@ pub struct Alert {
     /// when it concerns no single market.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub market: Option<String>,
+    /// A problem told before has cleared: a cancel that couldn't be confirmed
+    /// now is ([`Attention::Resolved`]). Written only when true, so a line
+    /// without it reads as false and an older binary ignores the key.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resolves: bool,
     /// Live notification metadata; not part of the Activity record.
     #[serde(skip)]
     pub leg: Option<LegInfo>,
@@ -296,7 +374,19 @@ impl Alert {
     /// An alert stamped now. `market` is the condition id of the one market it
     /// concerns, if any, in any case: it is stored lowercased.
     pub fn new(level: AlertLevel, kind: AlertKind, market: Option<&str>, msg: impl Into<String>) -> Self {
-        Self { ts: Utc::now(), level, message: msg.into(), kind, market: market.map(str::to_lowercase), leg: None }
+        Self {
+            ts: Utc::now(),
+            level,
+            message: msg.into(),
+            kind,
+            market: market.map(str::to_lowercase),
+            resolves: false,
+            leg: None,
+        }
+    }
+
+    pub fn attention(&self) -> Attention {
+        Attention::of_resolving(self.kind, self.level, self.resolves)
     }
 }
 
@@ -355,6 +445,77 @@ mod alert_tests {
         let a: Alert = serde_json::from_str(line).unwrap();
         assert_eq!((a.kind, a.market), (AlertKind::Other, None));
         assert_eq!(a.message, "WS disconnected");
+    }
+
+    /// Every kind at every level, as the owner's table has it. An error is
+    /// always `Action`.
+    #[test]
+    fn attention_covers_every_kind_and_level() {
+        use AlertKind::*;
+        use AlertLevel::{Error, Info, Warn};
+        use Attention::{Action, HeadsUp, Resolved, Routine};
+        let table = [
+            (Fill, [HeadsUp, HeadsUp]),
+            (OrderPlaced, [Routine, HeadsUp]),
+            (OrderCancelled, [Routine, HeadsUp]),
+            (Paused, [Routine, HeadsUp]),
+            (Expired, [HeadsUp, HeadsUp]),
+            (Rejected, [Action, Action]),
+            (Connection, [Resolved, HeadsUp]),
+            (Engine, [Routine, HeadsUp]),
+            (Summary, [Routine, Routine]),
+            (Other, [Routine, HeadsUp]),
+        ];
+        for (kind, [info, warn]) in table {
+            assert_eq!(Attention::of(kind, Info), info, "{kind:?} info");
+            assert_eq!(Attention::of(kind, Warn), warn, "{kind:?} warn");
+            assert_eq!(Attention::of(kind, Error), Action, "{kind:?} error");
+        }
+        let json: Vec<String> =
+            [Action, HeadsUp, Resolved, Routine].iter().map(|a| serde_json::to_string(a).unwrap()).collect();
+        assert_eq!(json, [r#""action""#, r#""heads_up""#, r#""resolved""#, r#""routine""#]);
+        assert!([Action, HeadsUp, Resolved, Routine]
+            .iter()
+            .all(|a| format!("\"{a}\"") == serde_json::to_string(a).unwrap()));
+    }
+
+    /// A line written before alerts could say they resolve something reads
+    /// as not resolving anything.
+    #[test]
+    fn an_old_line_resolves_nothing() {
+        let line = r#"{"ts":"2026-11-30T10:00:00Z","level":"info","message":"Cancel confirmed · X","kind":"order_cancelled","market":"0xabc"}"#;
+        let a: Alert = serde_json::from_str(line).unwrap();
+        assert!(!a.resolves);
+        assert_eq!(a.attention(), Attention::Routine);
+    }
+
+    /// Written only when true, and read back as written.
+    #[test]
+    fn resolves_survives_a_round_trip_and_is_left_out_when_false() {
+        let mut a = Alert::new(AlertLevel::Info, AlertKind::OrderCancelled, Some("0xabc"), "Cancel confirmed · X");
+        assert!(!serde_json::to_string(&a).unwrap().contains("resolves"));
+        a.resolves = true;
+        let line = serde_json::to_string(&a).unwrap();
+        assert!(line.contains(r#""resolves":true"#), "{line}");
+        let back: Alert = serde_json::from_str(&line).unwrap();
+        assert!(back.resolves);
+        assert_eq!((back.kind, back.level), (AlertKind::OrderCancelled, AlertLevel::Info));
+    }
+
+    /// A confirmed cancel the owner was warned about is resolved; a routine
+    /// cancel with the same kind and level stays routine. An error is always
+    /// an error.
+    #[test]
+    fn a_resolving_alert_is_resolved_and_a_routine_cancel_stays_routine() {
+        let mut confirmed =
+            Alert::new(AlertLevel::Info, AlertKind::OrderCancelled, Some("0xabc"), "Cancel confirmed · X");
+        confirmed.resolves = true;
+        assert_eq!(confirmed.attention(), Attention::Resolved);
+        let routine = Alert::new(AlertLevel::Info, AlertKind::OrderCancelled, Some("0xabc"), "Order cancelled · X");
+        assert_eq!(routine.attention(), Attention::Routine);
+        let mut error = Alert::new(AlertLevel::Error, AlertKind::OrderCancelled, None, "x");
+        error.resolves = true;
+        assert_eq!(error.attention(), Attention::Action);
     }
 
     #[test]

@@ -152,6 +152,17 @@ mod tests {
         assert!(!wants(&only("errors"), &a));
     }
 
+    /// "Cancel confirmed" resolves a problem but is still an order event: it
+    /// goes out under the Orders toggle and no other.
+    #[test]
+    fn a_resolving_cancel_follows_the_orders_toggle() {
+        let mut a = alert(AlertLevel::Info, AlertKind::OrderCancelled, Some(FARMED));
+        a.resolves = true;
+        for on in ["fills", "pauses", "orders", "errors", "connection", "engine", "daily_summary"] {
+            assert_eq!(wants(&only(on), &a), on == "orders", "with {on} on");
+        }
+    }
+
     #[test]
     fn a_market_id_in_any_case_matches_its_entry() {
         let a = alert(AlertLevel::Warn, AlertKind::Fill, Some("0xABC"));

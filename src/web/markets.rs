@@ -4831,12 +4831,13 @@ async fn run_bulk(state: &WebState, action: BulkAction, cids: &[String]) -> Told
 /// A bulk action on the markets `cids` (lowercase, each once), with the
 /// engine's executor and alerter found through `engine`, so tests can stand
 /// in for Polymarket. Returns what to tell the owner and the tokens no leg
-/// farms any more. An action that ran is written to Activity once, as info
-/// when all went as asked and a warning otherwise, about no single market,
-/// which never goes to Discord (`notify::route::wants`); fills and errors met
-/// on the way are told as always, and so is a Pause in effect whose save
-/// failed. One refused before it ran (over the cap, a Resume's failed save,
-/// the startup order check) is not written.
+/// farms any more. An action that ran is written to Activity once, about no
+/// single market, which never goes to Discord (`notify::route::wants`): as
+/// info when all went as asked, as an unsaved pause (`Paused`, an error) when
+/// a Pause or Delete is in effect but couldn't be saved, and as a warning
+/// otherwise. Fills and errors met on the way are told as always. One refused
+/// before it ran (over the cap, a Resume's failed save, the startup order
+/// check) is not written.
 async fn bulk_action<E: EngineApi>(
     state: &WebState,
     engine: &E,
@@ -4872,9 +4873,11 @@ async fn bulk_action<E: EngineApi>(
     if let Some((_, alerter)) = engine.running().await {
         match &told {
             Told::Done(summary) => alerter.info(AlertKind::Other, None, summary.clone()),
-            Told::Partly(summary) | Told::Refused(summary) | Told::Unsaved(summary) => {
-                alerter.warn(AlertKind::Other, None, summary.clone())
-            }
+            Told::Partly(summary) | Told::Refused(summary) => alerter.warn(AlertKind::Other, None, summary.clone()),
+            // A pause that wasn't saved, like `LegAlert::unsaved_pause`: it
+            // needs the owner. About no market, a Paused alert goes to no
+            // Discord toggle, as an Other warning doesn't.
+            Told::Unsaved(summary) => alerter.error(AlertKind::Paused, None, summary.clone()),
         }
     }
     (told, unsubscribe)
@@ -9524,8 +9527,8 @@ mod tests {
         use crate::engine::orderbook::TokenBook;
         use crate::engine::test_support::{alerts, assert_paused_for_fill, env, leg, Env, Fake};
         use crate::engine::ws_manager::{AppState, PlacedOrder};
-        use crate::notify::{GlobalToggles, Notifications, NotifySettings};
-        use crate::types::{Alert, AlertKind, AlertLevel, MarketConfig, OrderStatus};
+        use crate::notify::{GlobalToggles, MarketToggles, Notifications, NotifySettings};
+        use crate::types::{Alert, AlertKind, AlertLevel, Attention, MarketConfig, OrderStatus};
         use crate::web::WebState;
 
         /// Never contacted: the transport is a fake.
@@ -9644,7 +9647,8 @@ mod tests {
         /// leaves every leg paused (unpaused again, it would place right after
         /// its order was pulled). The owner is told so after the save error,
         /// with the cancel not confirmed yet and, for a Delete, that nothing
-        /// was removed. Activity gets the same line, as a warning.
+        /// was removed. Activity gets the same line, as an unsaved pause (an
+        /// error).
         #[tokio::test]
         async fn a_bulk_pause_or_delete_whose_save_fails_says_the_legs_stay_paused() {
             let paused = "2 legs are paused now, but this wasn't saved: a restart uses the last saved settings. 1 \
@@ -9667,7 +9671,7 @@ mod tests {
                 let lines = activity(&e.dir.join("alerts.json"));
                 let line: Vec<_> =
                     lines.iter().map(|a| (a.level, a.kind, a.market.as_deref(), a.message.as_str())).collect();
-                assert_eq!(line, [(AlertLevel::Warn, AlertKind::Other, None, said.as_str())], "{action:?}");
+                assert_eq!(line, [(AlertLevel::Error, AlertKind::Paused, None, said.as_str())], "{action:?}");
             }
         }
 
@@ -9861,6 +9865,42 @@ mod tests {
             alerter.error(AlertKind::Engine, None, "Engine stopped");
             assert!(notify.flush(Duration::from_secs(5)).await);
             assert!(posted.try_recv().is_ok(), "the fake Discord gets what the owner asked for");
+        }
+
+        /// A bulk Pause or Delete whose save fails needs the owner (a restart
+        /// would undo it), as a pause that couldn't be saved does. Like every
+        /// bulk action, it still goes to no Discord toggle, even with every
+        /// alert on for its markets.
+        #[tokio::test]
+        async fn an_unsaved_bulk_action_needs_the_owner_and_still_skips_discord() {
+            for action in [BulkAction::Pause, BulkAction::Delete] {
+                let (e, web, _) = farming(2).await;
+                e.state.write().await.markets_writer = Arc::new(|_, _| Err(eyre::eyre!("disk full")));
+                let dir = e.dir.join("n");
+                std::fs::create_dir_all(&dir).unwrap();
+                let global = GlobalToggles { connection: true, engine: true, daily_summary: true };
+                let mut settings =
+                    NotifySettings { webhook: Some(WEBHOOK.parse().unwrap()), global, ..Default::default() };
+                for i in 0..2 {
+                    let all = MarketToggles { fills: true, pauses: true, orders: true, errors: true };
+                    settings.set_market(&cid(i), all);
+                }
+                settings.save(&dir).unwrap();
+                let (transport, mut posted) = crate::notify::fake_transport();
+                let notify = Notifications::load(dir, Some(transport));
+                let (tx, _rx) = tokio::sync::broadcast::channel(8);
+                let log = e.dir.join("alerts-n.json");
+                let alerter = Arc::new(Alerter::new(&log, tx).with_notifications(notify.clone()));
+                let api = Fake::new(dec!(0.01), dec!(0.01));
+                let running = Some((Arc::clone(&api), Arc::clone(&alerter)));
+                let (told, _) = bulk_action(&web, &running, action, &[cid(0), cid(1)]).await;
+                assert!(matches!(told, Told::Unsaved(_)), "{action:?}: {told:?}");
+                let lines = activity(&log);
+                assert_eq!(lines.len(), 1, "{action:?}: {lines:?}");
+                assert_eq!((lines[0].attention(), lines[0].market.as_deref()), (Attention::Action, None), "{action:?}");
+                assert!(notify.flush(Duration::from_secs(5)).await);
+                assert!(posted.try_recv().is_err(), "{action:?}: an unsaved bulk action went to Discord");
+            }
         }
 
         /// Leg `id`'s placement back-off: (retry at, failures in a row, of

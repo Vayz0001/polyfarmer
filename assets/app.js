@@ -78,9 +78,19 @@
 
   // ── toasts ──────────────────────────────────────────────────────────────
   // link (optional): { href, text }, shown after the body.
-  function toast(title, body, tone, ttl, link) {
-    var wrap = $("#pf-toasts"); if (!wrap) return;
+  // says (optional): the full text it reports. A bulk action's own error and
+  // its live alert say the same text: the one already staying on screen is
+  // kept and the other isn't shown (null), and a toast that stays replaces
+  // one that would close anyway.
+  function toast(title, body, tone, ttl, link, says) {
+    var wrap = $("#pf-toasts"); if (!wrap) return null;
+    if (says) {
+      var same = $$(".toast", wrap).filter(function (t) { return t.dataset.says === says; });
+      if (same.some(function (t) { return t.dataset.stays; })) return null;
+      if (ttl === -1) same.forEach(function (t) { t.remove(); });
+    }
     var el = document.createElement("div");
+    if (says) el.dataset.says = says;
     el.className = "toast tone-" + (tone || "pos");
     el.innerHTML = '<span class="bar"></span><div><div class="t">' + esc(title) + "</div>" +
       (body || link ? '<div class="b">' + esc(body) + "</div>" : "") + "</div>" +
@@ -92,19 +102,54 @@
     }
     function dismiss() { el.classList.remove("show"); setTimeout(function () { el.remove(); }, 220); }
     el.onclick = dismiss;
+    var stays = ttl === -1; // stays until dismissed
+    if (stays) el.dataset.stays = "1";
     wrap.appendChild(el);
-    while (wrap.children.length > 4) wrap.firstChild.remove();
+    // Past 4, the oldest toasts that close on their own make room, never the
+    // newest one. One that stays (a problem the owner must see) leaves only
+    // when dismissed, however many pile up: the stack scrolls instead.
+    var closing = $$(".toast:not([data-stays])", wrap).filter(function (t) { return t !== el; });
+    while (wrap.children.length > 4 && closing.length) closing.shift().remove();
+    wrap.scrollTop = wrap.scrollHeight; // the newest in view
     requestAnimationFrame(function () { el.classList.add("show"); });
-    if (ttl !== -1) setTimeout(dismiss, ttl || 6000); // -1: stays until dismissed
+    if (!stays) setTimeout(dismiss, ttl || 6000);
+    return el;
   }
   PF.toast = toast;
 
-  function isFill(a) { return /\bfill/i.test(a.message || ""); }
+  // An alert's attention level comes from the server (Attention in src/types.rs):
+  // action, heads_up, resolved or routine. Only the first two need the owner.
+  var ATT_LABEL = { action: "Needs you", heads_up: "Heads-up", resolved: "Resolved", routine: "Routine" };
+  var ATT_TOAST_TONE = { action: "err", heads_up: "caution", resolved: "pos", routine: "quiet" };
+  // A payload or row without one (a page or server from before attention
+  // levels) reads it from its level, so an error still toasts, counts and
+  // filters as one.
+  var ATT_FROM_LEVEL = { error: "action", warn: "heads_up", info: "routine" };
+  function attentionFrom(level) { return ATT_FROM_LEVEL[level] || "routine"; }
+  function withAttention(a) {
+    return a.attention ? a : Object.assign({}, a, { attention: attentionFrom(a.level) });
+  }
+  function labelDot(dot, att) {
+    var label = ATT_LABEL[att] || "";
+    dot.setAttribute("role", "img"); dot.setAttribute("aria-label", label); dot.title = label;
+  }
+  function normaliseRows(root) {
+    $$(".feed-row:not([data-att])", root).forEach(function (r) {
+      var att = attentionFrom(r.dataset.level);
+      r.dataset.att = att; r.classList.add("att-" + att);
+      var dot = $(".dot", r); if (dot) labelDot(dot, att);
+    });
+  }
+  function attDot(att) {
+    var label = esc(ATT_LABEL[att] || "");
+    return '<span class="dot" role="img" aria-label="' + label + '" title="' + label + '"></span>';
+  }
+  function needsOwner(a) { return a.attention === "action" || a.attention === "heads_up"; }
   function shouldToast(a) {
     var mode = pref("pf-toasts", "important");
     if (mode === "none") return false;
     if (mode === "all") return true;
-    return a.level !== "info" || isFill(a);
+    return needsOwner(a);
   }
 
   // ── live feed rows ──────────────────────────────────────────────────────
@@ -112,9 +157,9 @@
   function feedRow(a, compact) {
     var parts = splitMsg(a.message);
     var row = document.createElement("div");
-    row.className = "feed-row " + a.level + " tone-" + (a.tone || "pos") + " pf-rise";
-    row.dataset.cat = a.category; row.dataset.level = a.level;
-    row.innerHTML = '<span class="dot"></span>' +
+    row.className = "feed-row " + a.level + " att-" + a.attention + " pf-rise";
+    row.dataset.cat = a.category; row.dataset.level = a.level; row.dataset.att = a.attention;
+    row.innerHTML = attDot(a.attention) +
       (compact ? "" : '<span class="feed-cat tag">' + esc(a.category) + "</span>") +
       '<div><div class="feed-title">' + esc(parts[0]) + "</div>" +
       (parts[1] ? '<div class="feed-body">' + esc(parts[1]) + "</div>" : "") + "</div>" +
@@ -152,10 +197,15 @@
   function alertShown(ts) {
     return $$(".pf-feed .feed-time[data-ts]").some(function (el) { return el.getAttribute("data-ts") === ts; });
   }
-  function showAlert(a, live) {
-    if (alertShown(a.ts)) return;
-    var parts = splitMsg(a.message);
-    if (live && shouldToast(a)) toast(parts[0], parts[1], a.tone, a.level === "error" ? 12000 : 6000);
+  function showAlert(alert, live) {
+    if (alertShown(alert.ts)) return;
+    var a = withAttention(alert), parts = splitMsg(a.message);
+    if (live && shouldToast(a)) {
+      // Something the owner must act on stays until dismissed.
+      var el = toast(parts[0], parts[1], ATT_TOAST_TONE[a.attention], a.attention === "action" ? -1 : 6000, null, a.message);
+      // The row's shape too, so the bar's colour isn't the only signal.
+      if (el) { el.classList.add("att-" + a.attention); $(".t", el).insertAdjacentHTML("afterbegin", attDot(a.attention)); }
+    }
     prependFeeds(a);
     bumpBell(a);
   }
@@ -198,9 +248,9 @@
     });
   }
   function rowAlert(row) {
-    var title = $(".feed-title", row), body = $(".feed-body", row), tone = /\btone-(\w+)/.exec(row.className);
+    var title = $(".feed-title", row), body = $(".feed-body", row);
     return {
-      level: row.dataset.level, tone: tone && tone[1], category: row.dataset.cat,
+      level: row.dataset.level, attention: row.dataset.att, category: row.dataset.cat,
       message: title.textContent + (body ? "\n" + body.textContent : ""),
       ts: $(".feed-time", row).getAttribute("data-ts")
     };
@@ -215,6 +265,7 @@
       var cutoff = serverNow - (Date.now() - since) - CATCH_UP_SLACK_MS;
       return r.text().then(function (html) {
         var doc = new DOMParser().parseFromString(html, "text/html");
+        normaliseRows(doc);
         var logged = $$(".feed-row", doc).map(rowAlert);
         logged
           // Ones the stream already brought are shown from there, as live alerts.
@@ -279,7 +330,7 @@
   function bumpBell(a) {
     var win = $("#pf-win"), badge = $("#pf-bell-count");
     if (!badge || (win && !win.hidden)) return;
-    if (a.level === "info" && !isFill(a) && a.tone !== "caution") return;
+    if (!needsOwner(a)) return;
     unread++; badge.textContent = unread > 99 ? "99+" : unread; badge.hidden = false;
   }
   function initWindow() {
@@ -300,7 +351,7 @@
       if (!winLoaded) {
         winLoaded = true;
         fetchFragment("/activity/recent").then(function (html) {
-          $("#pf-win-feed").innerHTML = html; PF.relTime($("#pf-win-feed"));
+          $("#pf-win-feed").innerHTML = html; normaliseRows($("#pf-win-feed")); PF.relTime($("#pf-win-feed"));
         }).catch(function () { winLoaded = false; });
       }
       unread = 0; $("#pf-bell-count").hidden = true; bell.classList.add("active"); save();
@@ -502,7 +553,8 @@
     // Errors from a row action (server sends HX-Trigger: {"pf-error": "…"}). A
     // toast, because the panel's own banner is replaced by the next refresh.
     document.body.addEventListener("pf-error", function (e) {
-      toast("Couldn't do that", (e.detail && e.detail.value) || "", "err", -1);
+      var said = (e.detail && e.detail.value) || "";
+      toast("Couldn't do that", said, "err", -1, null, said);
     });
     document.body.addEventListener("pf-notice", function (e) {
       toast(e.detail.value, "", "info");
@@ -510,7 +562,8 @@
     // A bulk action done only in part (HX-Trigger: {"pf-warn": "…"}): stays
     // until dismissed, like an error, as it names what still needs a look.
     document.body.addEventListener("pf-warn", function (e) {
-      toast("Partly done", (e.detail && e.detail.value) || "", "caution", -1);
+      var said = (e.detail && e.detail.value) || "";
+      toast("Partly done", said, "caution", -1, null, said);
     });
     document.body.addEventListener("pf-saved", drawerSaved);
   }
@@ -929,15 +982,16 @@
   function initPicker() { var more = $(".picker-more"); if (!more) return; more.hidden = false; setPickerDim(true); }
 
   // ── activity filters ────────────────────────────────────────────────────
-  var actLevel = "all", actCat = "all";
+  var actAtt = "all", actCat = "all";
   function applyActivityFilter() {
     var feed = $("#activity-feed"); if (!feed) return;
+    normaliseRows(feed);
     var rows = $$(".feed-row", feed), shown = 0;
     rows.forEach(function (r) {
-      var lv = r.dataset.level;
-      var okLevel = actLevel === "all" || (actLevel === "warn" ? lv === "warn" || lv === "error" : lv === actLevel);
+      var att = r.dataset.att;
+      var okAtt = actAtt === "all" || (actAtt === "attention" ? att === "action" || att === "heads_up" : att === actAtt);
       var okCat = actCat === "all" || r.dataset.cat === actCat;
-      r.hidden = !(okLevel && okCat);
+      r.hidden = !(okAtt && okCat);
       if (!r.hidden) shown++;
     });
     // A day heading shows only while one of its rows does.
@@ -1811,7 +1865,7 @@
       case "pick-wallet": $("#proxy_wallet").value = el.dataset.addr; break;
       case "filter": {
         var kind = el.dataset.kind, v = el.dataset.value;
-        if (kind === "level") actLevel = v; else actCat = v;
+        if (kind === "att") actAtt = v; else actCat = v;
         $$('[data-action="filter"][data-kind="' + kind + '"]').forEach(function (c) { c.classList.toggle("selected", c === el); });
         applyActivityFilter(); break;
       }
@@ -2291,6 +2345,7 @@
     // First, so a failing init below can't leave the Top bar boxes hidden.
     syncStripBoxes();
     syncPrefSegs();
+    normaliseRows(document);
     initTips();
     initModal();
     initDrawer();
@@ -2310,7 +2365,7 @@
     PF.relTime();
     PF.localTimes();
     setInterval(function () { PF.relTime(); }, 30000);
-    document.body.addEventListener("htmx:afterSwap", function (e) { PF.relTime(e.target); PF.localTimes(e.target); applyActivityFilter(); syncExpiry(e.target); chartHover(e.target); syncCopyButtons(e.target); });
+    document.body.addEventListener("htmx:afterSwap", function (e) { normaliseRows(e.target); PF.relTime(e.target); PF.localTimes(e.target); applyActivityFilter(); syncExpiry(e.target); chartHover(e.target); syncCopyButtons(e.target); });
     syncCollapseButtons(); chartHover(document); syncCopyButtons(document);
     watchStripWidth();
   }

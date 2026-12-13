@@ -527,6 +527,7 @@ pub(super) async fn daily_summary_tick(
         ts: now,
         level: AlertLevel::Info,
         kind: AlertKind::Summary,
+        resolves: false,
         title,
         detail: String::new(),
         market: None,

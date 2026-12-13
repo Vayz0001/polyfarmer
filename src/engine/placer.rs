@@ -769,13 +769,8 @@ pub async fn retry_stuck_cancel<A: OrderApi>(
         drop(s);
         info!("Cancel of order {order_id} confirmed on retry");
         if let Some(leg) = leg {
-            leg.headed(
-                alerter,
-                AlertLevel::Info,
-                AlertKind::OrderCancelled,
-                "Cancel confirmed",
-                "The leg can quote again.",
-            );
+            // Resolves the "Can't confirm a cancel" told before.
+            leg.resolved(alerter, AlertKind::OrderCancelled, "Cancel confirmed", "The leg can quote again.");
         }
         return if freed { StuckCancel::Freed } else { StuckCancel::Settled };
     }
@@ -3299,6 +3294,27 @@ mod tests {
         assert!(s.cancel_failures.is_empty());
         drop(s);
         assert!(alerts(&e).contains("Cancel confirmed · leg a"));
+    }
+
+    /// The retry that confirms a cancel the owner was told couldn't be
+    /// confirmed says the problem cleared: Resolved, still an order event.
+    #[tokio::test]
+    async fn a_stuck_cancel_confirmed_on_retry_is_told_as_resolved() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        cancelling(&mut *e.state.write().await, "a", "ord1", 31);
+        e.state.write().await.cancel_failures.insert("a".into(), ("ord1".into(), CANCEL_ALERT_AFTER));
+        assert!(confirm_stuck_cancel(&*api, &e.state, &e.alerter, "a", "ord1").await);
+        let text = alerts(&e);
+        let told: Vec<crate::types::Alert> = text
+            .lines()
+            .map(|line| serde_json::from_str::<crate::types::Alert>(line).unwrap())
+            .filter(|a| a.message.starts_with("Cancel confirmed"))
+            .collect();
+        assert_eq!(told.len(), 1, "{text}");
+        assert_eq!((told[0].kind, told[0].level), (AlertKind::OrderCancelled, AlertLevel::Info));
+        assert!(told[0].resolves, "{text}");
+        assert_eq!(told[0].attention(), crate::types::Attention::Resolved);
     }
 
     /// A cancel went unconfirmed (the leg stays Cancelling) and the order

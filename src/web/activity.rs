@@ -8,7 +8,7 @@ use tower_sessions::Session;
 
 use crate::engine::placer::readable_error;
 use crate::storage::read_recent_alerts;
-use crate::types::{Alert, AlertKind, AlertLevel};
+use crate::types::{Alert, AlertKind, AlertLevel, Attention};
 
 use super::shell::{render, shell, Shell};
 use super::state::WebState;
@@ -66,36 +66,12 @@ pub(super) fn category(alert: &Alert) -> &'static str {
     }
 }
 
-/// Semantic colour tone, separate from severity level so events that are all
-/// `Info` still read differently: a pause/cancel (caution/amber) vs a
-/// placement/resume (positive/green). Errors are always red.
-pub(super) fn tone_for(level: &AlertLevel, msg: &str) -> &'static str {
-    match level {
-        AlertLevel::Error => "err",
-        AlertLevel::Warn => "caution",
-        AlertLevel::Info => {
-            let m = msg.lines().next().unwrap_or("").to_lowercase();
-            if m.contains("pause")
-                || m.contains("cancel")
-                || m.contains("expire")
-                || m.contains("disconnect")
-                || m.contains("shutting")
-                || m.contains("stop")
-            {
-                "caution"
-            } else {
-                "pos"
-            }
-        }
-    }
-}
-
 /// JSON payload for one live alert (`/events` → `alert`).
 /// An alert about no market has no "market" key, as on disk.
 pub(super) fn alert_payload(alert: &Alert) -> serde_json::Value {
     let mut payload = serde_json::json!({
         "level": level_str(&alert.level),
-        "tone": tone_for(&alert.level, &alert.message),
+        "attention": alert.attention(),
         "category": category(alert),
         "message": alert.message,
         "ts": alert.ts.to_rfc3339(),
@@ -124,7 +100,8 @@ pub struct AlertView {
     pub time_hm: String, // "14:32" fallback if JS is off
     pub ts_iso: String,  // rfc3339 for client relative-time + hover title
     pub level: &'static str,
-    pub tone: &'static str, // pos | caution | err — drives colour
+    /// Drives the row's colour and icon ([`Attention`]).
+    pub attention: Attention,
     pub category: &'static str,
     pub title: String,
     pub body: String,
@@ -166,7 +143,7 @@ pub(super) fn alert_view(a: Alert) -> AlertView {
         time_hm: a.ts.format("%H:%M").to_string(),
         ts_iso: a.ts.to_rfc3339(),
         level: level_str(&a.level),
-        tone: tone_for(&a.level, &a.message),
+        attention: a.attention(),
         category: category(&a),
         title,
         body,
@@ -240,10 +217,13 @@ mod tests {
         assert_eq!(category_for("Hourly summary: 3 active markets, 3 live orders"), "engine");
     }
 
+    /// Alerts that are all `Info` still read differently: an expiry is worth
+    /// knowing, a placement is routine.
     #[test]
-    fn pause_and_expiry_read_as_caution() {
-        assert_eq!(tone_for(&AlertLevel::Info, "Paused · X\nOrder cancelled"), "caution");
-        assert_eq!(tone_for(&AlertLevel::Info, "Order placed · X\nBUY"), "pos");
+    fn an_expiry_is_a_heads_up_and_a_placement_is_routine() {
+        assert_eq!(Attention::of(AlertKind::Expired, AlertLevel::Info), Attention::HeadsUp);
+        assert_eq!(Attention::of(AlertKind::Paused, AlertLevel::Warn), Attention::HeadsUp);
+        assert_eq!(Attention::of(AlertKind::OrderPlaced, AlertLevel::Info), Attention::Routine);
     }
 
     /// The kind decides the category, whatever the text says; a line with no
@@ -353,6 +333,69 @@ mod tests {
         let other =
             alert_view(Alert::new(AlertLevel::Info, AlertKind::Engine, None, "Bot started\nerror(5) making it"));
         assert_eq!((other.title.as_str(), other.body.as_str()), ("Bot started", "error(5) making it"));
+    }
+
+    /// The attention level an alert reaches the browser with.
+    fn attention_of(level: AlertLevel, kind: AlertKind, msg: &str) -> serde_json::Value {
+        alert_payload(&Alert::new(level, kind, Some("0xab"), msg))["attention"].clone()
+    }
+
+    /// The kind and level decide how much an alert asks of the owner, never
+    /// its words: a routine cancel is not a warning because it says "cancel",
+    /// and a manual pause is routine while an auto-pause is worth knowing.
+    #[test]
+    fn attention_follows_kind_and_level_not_the_text() {
+        use AlertKind::*;
+        use AlertLevel::{Error, Info, Warn};
+        let cases = [
+            (Info, OrderCancelled, "Order cancelled · X\n$75 of Yes — depth ahead fell below your minimum", "routine"),
+            (Info, OrderPlaced, "Order placed · X\nBUY 100 Yes shares @ 45¢ ($45)", "routine"),
+            (Warn, Fill, "Order filled · X: BUY @ 45¢ filled. The leg is paused: resume it when ready.", "heads_up"),
+            (Info, Paused, "Paused · X\nOrder cancelled — resume from Markets", "routine"),
+            (Warn, Paused, "Auto-paused · X\nBest bid moved past your auto-pause limit", "heads_up"),
+            (Info, Expired, "Expired · X\nOrder cancelled — edit the leg to extend it", "heads_up"),
+            (Info, Connection, "WS connected", "resolved"),
+            (Info, Connection, "Heartbeat recovered — resuming order placement", "resolved"),
+            (Warn, Connection, "WS disconnected (stream ended) — cancelling 3 open orders", "heads_up"),
+            (Error, Engine, "Engine start aborted: could not clear existing orders.", "action"),
+            (Error, Paused, "'X' is paused but the pause could not be saved: disk full", "action"),
+            (Info, Other, "Deleted 1 market.", "routine"),
+        ];
+        for (level, kind, msg, expected) in cases {
+            assert_eq!(attention_of(level, kind, msg), expected, "{kind:?} {level:?}: {msg}");
+        }
+    }
+
+    /// A line written before alerts had a kind, or with kind "other", gets its
+    /// attention from its level alone.
+    #[test]
+    fn an_old_line_gets_its_attention_from_its_level() {
+        let cases = [
+            (r#"{"ts":"2026-11-30T10:00:00Z","level":"info","message":"Paused · X\nOrder cancelled"}"#, "routine"),
+            (r#"{"ts":"2026-11-30T10:00:00Z","level":"warn","message":"WS disconnected"}"#, "heads_up"),
+            (r#"{"ts":"2026-11-30T10:00:00Z","level":"error","message":"Bot started"}"#, "action"),
+            (r#"{"ts":"2026-11-30T10:00:00Z","level":"info","message":"Order filled","kind":"other"}"#, "routine"),
+            (r#"{"ts":"2026-11-30T10:00:00Z","level":"warn","message":"Cancelled","kind":"other"}"#, "heads_up"),
+        ];
+        for (line, expected) in cases {
+            let alert: Alert = serde_json::from_str(line).unwrap();
+            assert_eq!(alert_payload(&alert)["attention"], expected, "{line}");
+        }
+    }
+
+    /// Server-rendered rows carry the attention level as a class and as
+    /// `data-att`, as the browser reads it on rows it builds from `/events`.
+    #[test]
+    fn rendered_rows_carry_the_attention_level() {
+        let groups = group_by_day(vec![
+            Alert::new(AlertLevel::Info, AlertKind::OrderCancelled, Some("0xab"), "Order cancelled · X\ndepth"),
+            Alert::new(AlertLevel::Warn, AlertKind::Fill, Some("0xab"), "Order filled · X: BUY filled."),
+        ]);
+        let html = ActivityFeedTemplate { has_any: true, groups }.render().unwrap();
+        let rows: Vec<&str> = html.lines().filter(|l| l.contains("feed-row")).collect();
+        assert_eq!(rows.len(), 2, "{html}");
+        assert!(rows[0].contains("att-routine") && rows[0].contains(r#"data-att="routine""#), "{}", rows[0]);
+        assert!(rows[1].contains("att-heads_up") && rows[1].contains(r#"data-att="heads_up""#), "{}", rows[1]);
     }
 
     /// As on disk: an alert about no market has no market key at all.
