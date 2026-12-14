@@ -1397,7 +1397,7 @@ async fn remove_before_the_startup_check_is_refused_and_keeps_the_token_checked(
         assert!(matches!(s.order_status.get("mar_leg"), Some(OrderStatus::Idle)), "{phase:?}");
         assert!(!markets_file.exists(), "{phase:?}: markets.json not written");
         assert!(
-            body.contains("The bot is still checking for orders left from its last run — try again in a moment."),
+            body.contains("The engine is still checking for orders left from its last run — try again in a moment."),
             "{phase:?}: {body}"
         );
         assert!(trigger.is_some_and(|t| t.contains("still checking")), "{phase:?}: error toast");
@@ -2017,7 +2017,9 @@ async fn markets_markup_supports_focus_restore_and_clear_names() {
     assert!(table.contains("data-confirm-label=\"Remove\""), "the dialog names the action");
     assert_eq!(table.matches("class=\"actions-col\"").count(), 2, "header + one row");
     assert!(
-        table.contains("title=\"Paused: no order. Resume to quote again. If the bot paused it, Activity says why.\""),
+        table.contains(
+            "title=\"Paused: no order. Resume to place orders again. If the engine paused it, Activity says why.\""
+        ),
         "status explained on hover"
     );
 
@@ -3950,7 +3952,7 @@ async fn the_status_strip_shows_the_api_ping() {
     assert!(body.contains(&ping("idle", "—")), "nothing measured yet: {body}");
     assert!(body.contains("Engine <b>Running</b>") && body.contains("Heartbeat <b>OK</b>"), "{body}");
     assert!(body.contains(
-        "title=\"Time for Polymarket to answer the bot's heartbeat (how fast orders and cancels reach it)\""
+        "title=\"Time for Polymarket to answer the engine's heartbeat (how fast orders and cancels reach it)\""
     ));
     assert!(!body.contains("feed <b") && !body.contains("How old the order book"), "no feed lag item: {body}");
 
@@ -4523,7 +4525,7 @@ mod market_alerts_drawer {
             let cookie = login(&app, &pw).await;
             let drawer = body_string(htmx_request(&app, "GET", ALERTS, Some(&cookie)).await).await;
             assert!(
-                drawer.contains(r#"Webhook and whole-bot alerts: <a href="/setup#notify-panel">Settings</a>"#),
+                drawer.contains(r#"Webhook and general alerts: <a href="/setup#notify-panel">Settings</a>"#),
                 "missing Settings footer"
             );
         }
@@ -4654,7 +4656,7 @@ mod market_alerts_drawer {
         let (cookie, _) = authed_on_settings(&app, &pw).await;
         let drawer = body_string(htmx_request(&app, "GET", ALERTS, Some(&cookie)).await).await;
         assert_eq!(drawer.matches("/setup#notify-panel").count(), 1, "{drawer}");
-        assert!(!drawer.contains("Webhook and whole-bot alerts"), "{drawer}");
+        assert!(!drawer.contains("Webhook and general alerts"), "{drawer}");
     }
 
     #[tokio::test]
@@ -5144,7 +5146,7 @@ async fn bulk_delete_removes_every_leg_of_the_picked_markets() {
     let (app, pw, engine, markets_file, _, _) = app_with_legs(legs);
     let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
     let reply = post_bulk(&app, &cookie, bulk_body(&csrf, "delete", &["0xb000", "0xb001"]), true).await;
-    assert_eq!(reply.toast(), notice("Deleted 2 markets."));
+    assert_eq!(reply.toast(), notice("Removed 2 markets."));
     assert!(!reply.body.contains("Market 0") && !reply.body.contains("Market 1"), "{}", reply.body);
     assert!(reply.body.contains("Market 2"), "{}", reply.body);
     let s = engine.read().await;
@@ -5323,7 +5325,7 @@ async fn bulk_delete_keeps_a_leg_whose_cancel_is_unconfirmed_paused_and_tracked(
     let reply = post_bulk(&app, &cookie, bulk_body(&csrf, "delete", &["0xb000", "0xb001"]), true).await;
     let kept = "Market 0 (Yes): Couldn't cancel its order on Polymarket (the engine is not running). The market is \
                 paused and kept so the order stays tracked — try removing it again";
-    assert_eq!(reply.toast(), partly(&format!("Deleted 1 market. Kept 1: {kept}.")));
+    assert_eq!(reply.toast(), partly(&format!("Removed 1 market. Kept 1: {kept}.")));
     let s = engine.read().await;
     assert_eq!(s.configs.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["m0-yes"]);
     assert!(leg_of(&s, "m0-yes").paused, "kept, paused");
@@ -5346,7 +5348,7 @@ async fn bulk_delete_waits_for_the_startup_order_check() {
     let reply = post_bulk(&app, &cookie, bulk_body(&csrf, "delete", &["0xb000", "0xb001"]), true).await;
     assert_eq!(
         reply.toast(),
-        problem("The bot is still checking for orders left from its last run — try again in a moment.")
+        problem("The engine is still checking for orders left from its last run — try again in a moment.")
     );
     {
         let s = engine.read().await;
@@ -5374,7 +5376,7 @@ async fn bulk_actions_on_100_markets() {
         ("pause", "Paused 100 legs in 100 markets.", 1, (100, 100)),
         ("resume", "Resumed 100 markets.", 2, (100, 0)),
         // One save for the pause, then one per leg deleted, as Remove does.
-        ("delete", "Deleted 100 markets.", 103, (0, 0)),
+        ("delete", "Removed 100 markets.", 103, (0, 0)),
     ] {
         let started = std::time::Instant::now();
         let reply = post_bulk(&app, &cookie, bulk_body(&csrf, action, &cids), true).await;

@@ -242,15 +242,15 @@ async fn seed_demo(state: &WebState, dir: &str) -> eyre::Result<()> {
             ..Alert::new(level, kind, market, msg)
         };
         let mut samples = vec![
-            mk(400, AlertLevel::Info, AlertKind::Engine, None, "Bot started".into()),
-            mk(398, AlertLevel::Info, AlertKind::OrderPlaced, market, format!("Order placed · {label}\nBUY 166.67 Yes shares @ 45¢ ($75)")),
-            mk(220, AlertLevel::Info, AlertKind::OrderPlaced, market, format!("Order replaced · {label}\nBUY 163.04 Yes shares @ 46¢ ($75)")),
-            mk(130, AlertLevel::Warn, AlertKind::Connection, None, "WS disconnected (stream ended) — cancelling 3 open orders".into()),
-            mk(129, AlertLevel::Info, AlertKind::Connection, None, "WS connected".into()),
+            mk(400, AlertLevel::Info, AlertKind::Engine, None, "Engine started".into()),
+            mk(398, AlertLevel::Info, AlertKind::OrderPlaced, market, format!("Order placed · {label}\nBuy 166.67 Yes @ 45¢ · $75")),
+            mk(220, AlertLevel::Info, AlertKind::OrderPlaced, market, format!("Order moved · {label}\nBuy 163.04 Yes @ 46¢ · $75")),
+            mk(130, AlertLevel::Warn, AlertKind::Connection, None, "Price feed lost\nCancelling 3 open orders. Reason: stream ended".into()),
+            mk(129, AlertLevel::Info, AlertKind::Connection, None, "Price feed back".into()),
             mk(64, AlertLevel::Info, AlertKind::OrderCancelled, market, format!("Order cancelled · {label}\n$75 of Yes — depth ahead fell below your minimum")),
-            mk(30, AlertLevel::Warn, AlertKind::Paused, market, format!("Auto-paused · {label}\nBest bid moved past your volatility limit — resume from Markets when stable")),
+            mk(30, AlertLevel::Warn, AlertKind::Paused, market, format!("Auto-paused: price moved · {label}\nBest bid moved past your auto-pause limit. Resume it from Farms to restart from the current price.")),
             mk(12, AlertLevel::Error, AlertKind::Rejected, market, "Order placement failed: not enough balance / allowance".into()),
-            mk(3, AlertLevel::Info, AlertKind::Summary, None, "Hourly summary: 3 active markets, 3 live orders".into()),
+            mk(3, AlertLevel::Info, AlertKind::Summary, None, "Hourly summary: 3 active legs, 3 live orders".into()),
         ];
         samples.extend(legs.fold_samples());
         let history = legs.history(history_len);
@@ -359,7 +359,7 @@ impl SampleLegs {
         let (kind, detail) = if title == "Order cancelled" {
             (AlertKind::OrderCancelled, format!("$75 of {} — depth ahead fell below your minimum", leg.outcome))
         } else {
-            (AlertKind::OrderPlaced, format!("BUY 100 {} shares @ {cents}¢ ($75)", leg.outcome))
+            (AlertKind::OrderPlaced, format!("Buy 100 {} @ {cents}¢ · $75", leg.outcome))
         };
         Alert {
             ts: Utc::now() - ago,
@@ -398,19 +398,19 @@ impl SampleLegs {
             Self::order(m(49, 0), a, "Order cancelled", 39),
             Self::order(m(48, 0), a, "Order placed", 40),
             Self::order(m(47, 30), a, "Order cancelled", 40),
-            Self::order(m(47, 0), a, "Order replaced", 41),
+            Self::order(m(47, 0), a, "Order moved", 41),
             Self::fill(m(46, 0), a, 41),
             Self::order(m(45, 0), a, "Order placed", 41),
-            Self::order(m(44, 0), a, "Order replaced", 41),
+            Self::order(m(44, 0), a, "Order moved", 41),
             Self::order(m(43, 30), no, "Order placed", 59),
-            Self::order(m(43, 0), no, "Order replaced", 60),
+            Self::order(m(43, 0), no, "Order moved", 60),
             Self::order(m(42, 0), b, "Order placed", 22),
             Self::order(m(41, 30), b, "Order cancelled", 22),
             Self::order(m(41, 0), b, "Order placed", 23),
             old(m(40, 0), "Order placed"),
             old(m(39, 30), "Order replaced"),
             Self::order(m(38, 0), a, "Order placed", 42),
-            Self::order(m(32, 0), a, "Order replaced", 43),
+            Self::order(m(32, 0), a, "Order moved", 43),
         ]
     }
 
@@ -431,7 +431,7 @@ impl SampleLegs {
                             AlertLevel::Warn,
                             AlertKind::Paused,
                             Some(&leg.market),
-                            format!("Auto-paused · {}\nBest bid moved", leg.label),
+                            format!("Auto-paused: price moved · {}\nBest bid moved past your auto-pause limit. Resume it from Farms to restart from the current price.", leg.label),
                         )
                     },
                     _ if i % 2 == 0 => Self::order(ago, leg, "Order placed", cents),
@@ -447,11 +447,11 @@ impl SampleLegs {
     fn live(&self, n: u64) -> Alert {
         let cents = 40 + i64::try_from(n % 3).unwrap_or(0);
         match n % 6 {
-            1 | 3 => Self::order(Duration::zero(), &self.a, "Order replaced", cents),
+            1 | 3 => Self::order(Duration::zero(), &self.a, "Order moved", cents),
             2 | 4 => Self::order(Duration::zero(), &self.a, "Order cancelled", cents),
             5 => Self::fill(Duration::zero(), &self.a, cents),
             _ => {
-                Alert::new(AlertLevel::Warn, AlertKind::Paused, None, format!("Auto-paused · Demo {n}\nBest bid moved"))
+                Alert::new(AlertLevel::Warn, AlertKind::Paused, None, format!("Auto-paused: price moved · Demo {n}\nBest bid moved past your auto-pause limit. Resume it from Farms to restart from the current price."))
             }
         }
     }

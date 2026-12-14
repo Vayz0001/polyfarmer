@@ -309,11 +309,11 @@ async fn pause_gone<A: OrderApi>(
         // `pause_for_fill` above. What is sure is the pause.
         let detail = format!(
             "Order {order_id} (BUY @ {}) is no longer on Polymarket: it filled, or was \
-             cancelled outside Polyfarmer. A fill shows in Positions. The leg is paused: resume it from Markets \
+             cancelled outside Polyfarmer. A fill shows in Positions. The leg is paused: resume it from Farms \
              when ready.",
             cents(price)
         );
-        leg.headed(alerter, AlertLevel::Warn, AlertKind::Paused, "Order gone", detail);
+        leg.headed(alerter, AlertLevel::Warn, AlertKind::Paused, "Order missing: leg paused", detail);
     }
 }
 
@@ -670,7 +670,7 @@ pub async fn low_balance(state: &RwLock<AppState>, alerter: &Alerter, config_id:
         "Not enough balance on Polymarket for this order (about ${}). Add funds or lower the size, then Resume.",
         cost.round_dp(2)
     );
-    leg.headed(alerter, AlertLevel::Warn, AlertKind::Paused, "Paused", detail);
+    leg.headed(alerter, AlertLevel::Warn, AlertKind::Paused, "Auto-paused: low balance", detail);
     Outcome::PausedNoBalance
 }
 
@@ -769,8 +769,8 @@ pub async fn retry_stuck_cancel<A: OrderApi>(
         drop(s);
         info!("Cancel of order {order_id} confirmed on retry");
         if let Some(leg) = leg {
-            // Resolves the "Can't confirm a cancel" told before.
-            leg.resolved(alerter, AlertKind::OrderCancelled, "Cancel confirmed", "The leg can quote again.");
+            // Resolves the "Cancel not confirmed" told before.
+            leg.resolved(alerter, AlertKind::OrderCancelled, "Cancel confirmed", "The leg can place orders again.");
         }
         return if freed { StuckCancel::Freed } else { StuckCancel::Settled };
     }
@@ -802,7 +802,7 @@ pub async fn retry_stuck_cancel<A: OrderApi>(
             "Order {order_id} may still be resting on Polymarket. Polyfarmer keeps retrying and won't place a \
              new order for this leg until the old one is confirmed gone — check it on Polymarket."
         );
-        leg.headed(alerter, AlertLevel::Error, AlertKind::Rejected, "Can't confirm a cancel", detail);
+        leg.headed(alerter, AlertLevel::Error, AlertKind::Rejected, "Cancel not confirmed", detail);
     }
     StuckCancel::Unconfirmed
 }
@@ -849,14 +849,9 @@ pub async fn cancel_orphan<A: OrderApi>(
         Fate::Open => {
             error!("Could not confirm cancel of orphan order {order_id}");
             let leg = LegAlert::find(&state.read().await.configs, config_id, "");
-            let message = format!(
-                "An order placed while the market was being changed ({order_id}) could not be confirmed cancelled. \
-                 Check your open orders on Polymarket."
-            );
-            leg.emit(
-                alerter, AlertLevel::Error, AlertKind::Rejected, "Can't confirm a cancel",
+            leg.headed(
+                alerter, AlertLevel::Error, AlertKind::Rejected, "Cancel not confirmed",
                 format!("Order {order_id} was placed while the market was being changed. Check your open orders on Polymarket."),
-                message,
             );
         }
     }
@@ -1324,9 +1319,9 @@ pub async fn run_place<A: OrderApi>(
                         &alerter,
                         AlertLevel::Warn,
                         AlertKind::OrderPlaced,
-                        "Order pulled",
-                        "It reached Polymarket after the market feed dropped or the heartbeat was lost, while every \
-                         order is being taken down. Cancelling it.",
+                        "Cancelling order",
+                        "It reached Polymarket after the price feed was lost or the heartbeat was lost, while every \
+                         order is being cancelled. Cancelling it.",
                     );
                 } else if called_off {
                     info!("Order {order_id} landed after its placement was called off — cancelling it");
@@ -1336,9 +1331,8 @@ pub async fn run_place<A: OrderApi>(
             }
             let leg = LegAlert::find(&s.configs, &config_id, &config_id);
             drop(s);
-            let title = if replaced { "Order replaced" } else { "Order placed" };
-            let detail =
-                format!("BUY {shares} {} shares @ {}¢ (${order_size})", leg.side(), price * Decimal::ONE_HUNDRED);
+            let title = if replaced { "Order moved" } else { "Order placed" };
+            let detail = format!("Buy {shares} {} @ {} · ${order_size}", leg.side(), cents(price));
             leg.priced(Some(price)).headed(&alerter, AlertLevel::Info, AlertKind::OrderPlaced, title, detail);
             Outcome::Placed
         }
@@ -1606,7 +1600,13 @@ async fn fail(
         error!("Could not save the pause of '{}' after {MAX_PLACE_FAILURES} rejected placements: {e}", leg.label);
         leg.clone().unsaved_pause(alerter, e);
     }
-    leg.headed(alerter, AlertLevel::Error, AlertKind::Paused, "Paused", pause_reason(&msg, shares));
+    leg.headed(
+        alerter,
+        AlertLevel::Error,
+        AlertKind::Paused,
+        "Auto-paused: orders rejected",
+        pause_reason(&msg, shares),
+    );
     Outcome::PausedAfterRejections
 }
 
@@ -1798,7 +1798,7 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(e.dir.join("markets.json")).unwrap()).unwrap();
         assert!(saved.len() == 2 && saved[0].paused, "the pause is saved");
         let text = alerts(&e);
-        assert!(text.contains("Paused · leg a") && text.contains("invalid amount"), "{text}");
+        assert!(text.contains("Auto-paused: orders rejected · leg a") && text.contains("invalid amount"), "{text}");
     }
 
     /// The size is in dollars, so a re-peg to a higher price can take an order
@@ -1841,8 +1841,8 @@ mod tests {
         assert_eq!(
             messages.last().map(String::as_str),
             Some(
-                "Paused · leg a\nOrder too small: 4.88 shares, below Polymarket's minimum. Raise the size in \
-                 Edit.\nPolymarket said: order 0x1 is invalid. Size (4.88) lower than the minimum: 5"
+                "Auto-paused: orders rejected · leg a\nOrder too small: 4.88 shares, below Polymarket's minimum. \
+                 Raise the size in Edit.\nPolymarket said: order 0x1 is invalid. Size (4.88) lower than the minimum: 5"
             )
         );
     }
@@ -2174,9 +2174,10 @@ mod tests {
     /// its leg: a pause. One it finds filled is a fill.
     #[tokio::test]
     async fn a_gone_order_is_a_pause_and_a_filled_one_a_fill() {
-        for (filled, title, kind) in
-            [(false, "Order gone · leg a", AlertKind::Paused), (true, "Order filled · leg a", AlertKind::Fill)]
-        {
+        for (filled, title, kind) in [
+            (false, "Order missing: leg paused · leg a", AlertKind::Paused),
+            (true, "Order filled · leg a", AlertKind::Fill),
+        ] {
             let e = env(vec![leg("a", dec!(0.01))]);
             let api = Fake::new(dec!(0.01), dec!(0.01)); // lists nothing
             let live = OrderStatus::Live { order_id: "o1".into(), price: dec!(0.21) };
@@ -2214,7 +2215,53 @@ mod tests {
         e.state.write().await.feed_down = true;
         answer.notify_one();
         assert_eq!(call.await.unwrap(), Outcome::Superseded);
-        assert_eq!(kind_of(&e, "Order pulled · leg a"), (AlertKind::OrderPlaced, Some("0xabc".to_string())));
+        assert_eq!(kind_of(&e, "Cancelling order · leg a"), (AlertKind::OrderPlaced, Some("0xabc".to_string())));
+    }
+
+    /// The alert for an order that lands while every order is being
+    /// cancelled says why it is cancelled, in the words the feed alerts use.
+    #[tokio::test(start_paused = true)]
+    async fn an_order_cancelled_on_landing_says_why() {
+        let e = env_with_book(vec![leg("a", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        let answer = Arc::new(tokio::sync::Notify::new());
+        *api.place_gate.lock().unwrap() = Some(Arc::clone(&answer));
+        let claimed = begin_place(&mut *e.state.write().await, "a", dec!(0.21), Instant::now()).unwrap();
+        let call = tokio::spawn(run_place(
+            Arc::clone(&api),
+            Arc::clone(&e.state),
+            Arc::clone(&e.alerter),
+            "a".into(),
+            claimed,
+            TOKEN.into(),
+            dec!(150),
+            dec!(0.21),
+            dec!(0.01),
+        ));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        e.state.write().await.feed_down = true;
+        answer.notify_one();
+        assert_eq!(call.await.unwrap(), Outcome::Superseded);
+        assert_eq!(
+            message_of(&e, "Cancelling order"),
+            "Cancelling order · leg a\nIt reached Polymarket after the price feed was lost or the heartbeat was lost, \
+             while every order is being cancelled. Cancelling it."
+        );
+    }
+
+    /// The second refusal for want of balance pauses the leg, and the alert
+    /// says it was paused automatically and why.
+    #[tokio::test]
+    async fn a_low_balance_pause_is_told_as_an_auto_pause() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        assert_eq!(low_balance(&e.state, &e.alerter, "a", dec!(32)).await, Outcome::Settling);
+        assert_eq!(low_balance(&e.state, &e.alerter, "a", dec!(32)).await, Outcome::PausedNoBalance);
+        assert_eq!(
+            message_of(&e, "Auto-paused: low balance"),
+            "Auto-paused: low balance · leg a\nNot enough balance on Polymarket for this order (about $32). Add funds \
+             or lower the size, then Resume."
+        );
+        assert_eq!(kind_of(&e, "Auto-paused: low balance"), (AlertKind::Paused, Some("0xabc".to_string())));
     }
 
     /// A market with a placement in flight is left alone (its order may be
@@ -2388,12 +2435,12 @@ mod tests {
         let saved: Vec<MarketConfig> = serde_json::from_str(&file).unwrap();
         assert!(saved[0].paused, "the pause is saved");
         let said = alerts(&e);
-        assert!(said.contains("Order gone · leg a"), "{said}");
+        assert!(said.contains("Order missing: leg paused · leg a"), "{said}");
         for words in [
             "0xorder-1",
             "filled, or was cancelled outside Polyfarmer",
             "A fill shows in Positions",
-            "The leg is paused: resume it from Markets when ready",
+            "The leg is paused: resume it from Farms when ready",
         ] {
             assert!(said.contains(words), "{words:?} in {said}");
         }
@@ -2414,7 +2461,7 @@ mod tests {
         let live = OrderStatus::Live { order_id: "0xorder-1".into(), price: dec!(0.21) };
         let s = e.state.read().await;
         assert_eq!((s.order_status.get("a"), s.configs[0].paused), (Some(&live), false));
-        assert!(!alerts(&e).contains("Order gone"));
+        assert!(!alerts(&e).contains("Order missing"));
     }
 
     /// A leg paused because its order is gone places nothing, however long it
@@ -2468,7 +2515,7 @@ mod tests {
         drop(s);
         let said = alerts(&e);
         assert!(said.contains("'leg a' is paused but the pause could not be saved"), "{said}");
-        assert!(said.contains("Order gone · leg a"), "{said}");
+        assert!(said.contains("Order missing: leg paused · leg a"), "{said}");
     }
 
     /// Only a live order the listing leaves out is looked up: not a listed
@@ -2533,7 +2580,7 @@ mod tests {
         let newer = OrderStatus::Live { order_id: "0xorder-2".into(), price: dec!(0.22) };
         let s = e.state.read().await;
         assert_eq!((s.order_status.get("a"), s.configs[0].paused), (Some(&newer), false));
-        assert!(!alerts(&e).contains("Order gone"));
+        assert!(!alerts(&e).contains("Order missing"));
     }
 
     /// The bot's own sweeps cancel every order while their legs still show
@@ -2572,7 +2619,7 @@ mod tests {
             let file = std::fs::read_to_string(e.dir.join("markets.json")).unwrap();
             let saved: Vec<MarketConfig> = serde_json::from_str(&file).unwrap();
             assert!(!saved[0].paused, "{sweep}: nothing saved");
-            assert!(!alerts(&e).contains("Order gone"), "{sweep}");
+            assert!(!alerts(&e).contains("Order missing"), "{sweep}");
         }
     }
 
@@ -3281,7 +3328,7 @@ mod tests {
             assert!(matches!(e.state.read().await.order_status.get("a"), Some(OrderStatus::Cancelling { .. })));
             assert_eq!(e.state.read().await.cancel_failures.get("a"), Some(&("ord1".to_string(), try_no)));
             let expected = usize::from(try_no >= CANCEL_ALERT_AFTER);
-            assert_eq!(alerts(&e).matches("Can't confirm a cancel").count(), expected, "after try {try_no}");
+            assert_eq!(alerts(&e).matches("Cancel not confirmed").count(), expected, "after try {try_no}");
             // A different alert in between, so the Alerter's repeat filter (which
             // only drops a message identical to the last one) can't hide a second one.
             e.alerter.info(AlertKind::Other, None, format!("unrelated {try_no}"));
@@ -3315,6 +3362,17 @@ mod tests {
         assert_eq!((told[0].kind, told[0].level), (AlertKind::OrderCancelled, AlertLevel::Info));
         assert!(told[0].resolves, "{text}");
         assert_eq!(told[0].attention(), crate::types::Attention::Resolved);
+    }
+
+    /// That resolving alert says what the owner gets back: orders again.
+    #[tokio::test]
+    async fn a_stuck_cancel_confirmed_on_retry_says_the_leg_can_place_orders_again() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        cancelling(&mut *e.state.write().await, "a", "ord1", 31);
+        e.state.write().await.cancel_failures.insert("a".into(), ("ord1".into(), CANCEL_ALERT_AFTER));
+        assert!(confirm_stuck_cancel(&*api, &e.state, &e.alerter, "a", "ord1").await);
+        assert_eq!(message_of(&e, "Cancel confirmed"), "Cancel confirmed · leg a\nThe leg can place orders again.");
     }
 
     /// A cancel went unconfirmed (the leg stays Cancelling) and the order
@@ -3370,7 +3428,7 @@ mod tests {
             api.verify.lock().unwrap().push_back(Err("timeout".into()));
             assert!(!confirm_stuck_cancel(&*api, &e.state, &e.alerter, "a", "ord1").await);
         }
-        assert!(alerts(&e).contains("Can't confirm a cancel · leg a"));
+        assert!(alerts(&e).contains("Cancel not confirmed · leg a"));
         api.fill("ord1");
         assert!(confirm_stuck_cancel(&*api, &e.state, &e.alerter, "a", "ord1").await, "gone");
         assert_paused_for_fill(&e, "a", OrderStatus::Idle, None).await;
@@ -3459,7 +3517,7 @@ mod tests {
         assert!(!confirm_stuck_cancel(&*api, &e.state, &e.alerter, "a", "ord2").await);
         assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
         assert_eq!(e.state.read().await.cancel_failures.get("a").map(|f| f.1), Some(1), "not counted");
-        assert!(!alerts(&e).contains("Can't confirm"));
+        assert!(!alerts(&e).contains("Cancel not confirmed"));
     }
 
     #[tokio::test]
@@ -3500,7 +3558,7 @@ mod tests {
             assert!(!confirm_stuck_cancel(&*api, &e.state, &e.alerter, "a", "ord1").await);
         }
         assert!(e.state.read().await.cancel_failures.is_empty());
-        assert!(!alerts(&e).contains("Can't confirm"));
+        assert!(!alerts(&e).contains("Cancel not confirmed"));
         assert_eq!(api.cancelled.lock().unwrap().len(), 5, "still retried every time");
         // Back online: the next confirmation frees it.
         e.state.write().await.heartbeat_paused = false;
@@ -3514,10 +3572,11 @@ mod tests {
         let api = Fake::new(dec!(0.01), dec!(0.01));
         cancel_orphan(&*api, &e.state, &e.alerter, "a", "orph1").await;
         assert_eq!(*api.cancelled.lock().unwrap(), vec!["orph1".to_string()]);
-        assert!(!alerts(&e).contains("could not be confirmed"));
+        assert!(!alerts(&e).contains("Cancel not confirmed"));
         api.verify.lock().unwrap().push_back(Ok(false));
         cancel_orphan(&*api, &e.state, &e.alerter, "a", "orph2").await;
-        assert!(alerts(&e).contains("(orph2) could not be confirmed cancelled"));
+        assert_eq!(kind_of(&e, "Cancel not confirmed · leg a"), (AlertKind::Rejected, Some("0xabc".to_string())));
+        assert!(alerts(&e).contains("Order orph2 was placed while the market was being changed"));
     }
 
     #[tokio::test]

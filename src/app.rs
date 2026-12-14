@@ -2,7 +2,7 @@
 //! then waits for shutdown and cancels open orders.
 
 use crate::config::Config;
-use crate::engine::alerts::{Alerter, LegAlert};
+use crate::engine::alerts::{count, Alerter, LegAlert};
 use crate::engine::executor::{cancel_orders_for_tokens, shutdown_sweep, Executor, PLACE_LIMIT};
 use crate::engine::placer::{Bulk, OrderApi};
 use crate::engine::ws_manager::AppState;
@@ -367,8 +367,9 @@ pub async fn run() -> Result<()> {
                             .filter(|s| matches!(s, OrderStatus::Live { .. }))
                             .count();
                         alerter2.info(AlertKind::Summary, None, format!(
-                            "Hourly summary: {} active markets, {} live orders",
-                            active, live
+                            "Hourly summary: {}, {}",
+                            count(active, "active leg", "active legs"),
+                            count(live, "live order", "live orders")
                         ));
                     }
                     _ = stop.changed() => {
@@ -379,7 +380,7 @@ pub async fn run() -> Result<()> {
         });
     }
 
-    alerter.info(AlertKind::Engine, None, "Bot started");
+    alerter.info(AlertKind::Engine, None, "Engine started");
     info!("All tasks spawned, bot is running");
 
     // ── Graceful shutdown: Ctrl+C, SIGTERM, or closing the window on Windows ──
@@ -474,7 +475,7 @@ async fn shut_down<A: OrderApi>(state: &RwLock<AppState>, api: &A, alerter: &Ale
         );
         problems.push(format!(
             "Shutting down with {still_placing} order placement(s) still in progress — an order may land on \
-             Polymarket after the bot stops. Check your open orders on Polymarket."
+             Polymarket after the engine stops. Check your open orders on Polymarket."
         ));
     }
     // A placement that came back unclear (a timeout, a network error) and wasn't
@@ -485,7 +486,7 @@ async fn shut_down<A: OrderApi>(state: &RwLock<AppState>, api: &A, alerter: &Ale
         error!("Shutdown: {unclear} market(s) with an unclear placement — its order may land after the final sweep");
         problems.push(format!(
             "Shutting down with {unclear} market(s) where an order placement went unclear — an order may land on \
-             Polymarket after the bot stops. Check your open orders on Polymarket."
+             Polymarket after the engine stops. Check your open orders on Polymarket."
         ));
     }
 
@@ -537,7 +538,7 @@ async fn shut_down<A: OrderApi>(state: &RwLock<AppState>, api: &A, alerter: &Ale
     // 5. Report, once every cancel is out. A leg whose order a cancel above
     //    found filled is paused and saved, even if the sweep ran out of
     //    time: the next start must not quote it.
-    alerter.info(AlertKind::Engine, None, "Bot shutting down — cancelling open orders");
+    alerter.info(AlertKind::Engine, None, "Engine stopping\nCancelling open orders.");
     for problem in problems {
         alerter.error(AlertKind::Engine, None, problem);
     }
@@ -1767,10 +1768,58 @@ mod shutdown_tests {
         let notice: Vec<crate::types::Alert> = text
             .lines()
             .map(|line| serde_json::from_str::<crate::types::Alert>(line).unwrap())
-            .filter(|a| a.message.starts_with("Bot shutting down"))
+            .filter(|a| a.message.starts_with("Engine stopping"))
             .collect();
         assert_eq!(notice.len(), 1, "{text}");
         assert_eq!(notice[0].attention(), crate::types::Attention::Routine);
+    }
+
+    /// The notice is a title line ("Engine stopping") over what it does.
+    #[tokio::test(start_paused = true)]
+    async fn the_shutdown_notice_is_a_title_over_what_it_does() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        tokio::time::timeout(Duration::from_secs(60), shut_down(&e, &exchange())).await.unwrap().unwrap();
+        let text = alerts(&e);
+        let notices: Vec<String> = text
+            .lines()
+            .map(|line| serde_json::from_str::<crate::types::Alert>(line).unwrap())
+            .filter(|a| a.kind == crate::types::AlertKind::Engine)
+            .map(|a| a.message)
+            .collect();
+        assert_eq!(notices, ["Engine stopping\nCancelling open orders."], "{text}");
+    }
+
+    /// Each problem left at the stop says the order may land after the
+    /// engine stops: a placement still out, and one that came back unclear.
+    #[tokio::test(start_paused = true)]
+    async fn the_shutdown_problems_say_after_the_engine_stops() {
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let (api, _take) = a_post_out(&e).await;
+        tokio::time::timeout(Duration::from_secs(60), shut_down(&e, &api)).await.unwrap().unwrap();
+        assert!(
+            alerts(&e).contains(
+                "Shutting down with 1 order placement(s) still in progress — an order may land on Polymarket \
+                 after the engine stops. Check your open orders on Polymarket."
+            ),
+            "{}",
+            alerts(&e)
+        );
+
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let (api, take) = a_post_out(&e).await;
+        api.script(Err("placing the order timed out after 15s"));
+        let shutdown = shut_down(&e, &api);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        take.notify_one();
+        tokio::time::timeout(Duration::from_secs(60), shutdown).await.unwrap().unwrap();
+        assert!(
+            alerts(&e).contains(
+                "Shutting down with 1 market(s) where an order placement went unclear — an order may land on \
+                 Polymarket after the engine stops. Check your open orders on Polymarket."
+            ),
+            "{}",
+            alerts(&e)
+        );
     }
 
     /// A call still out when the wait ends (the fake's POST has no time limit
@@ -1997,7 +2046,7 @@ mod shutdown_tests {
     /// Alerts are written to a file, synchronously: a stalled write blocks
     /// whatever comes after it. Every cancel and listing of the shutdown goes
     /// out before any of its alerts is written (a placement still out, a
-    /// market left unclear, "Bot shutting down"), so a stalled alerts file
+    /// market left unclear, "Engine stopping"), so a stalled alerts file
     /// can hold up the report, never a cancel.
     #[tokio::test(start_paused = true)]
     async fn every_cancel_goes_out_before_any_shutdown_alert_is_written() {
@@ -2022,7 +2071,7 @@ mod shutdown_tests {
             assert!(written.is_empty(), "`{call}` sent after alerts were written: {written:?}");
         }
         let alerts = alerts(&e);
-        for report in [STILL_OUT, UNCLEAR, "Bot shutting down"] {
+        for report in [STILL_OUT, UNCLEAR, "Engine stopping"] {
             assert!(alerts.contains(report), "{report} not reported: {alerts:?}");
         }
     }

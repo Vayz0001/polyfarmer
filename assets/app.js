@@ -1340,7 +1340,7 @@
     readRows();
   }
 
-  // ── "Added to your markets" after Start farming ─────────────────────────
+  // ── "Added to your farms" after Start farming ─────────────────────────
   // The start request answers with a redirect to Markets; note the market in
   // sessionStorage and say so on the next page.
   document.addEventListener("htmx:afterRequest", function (e) {
@@ -1355,7 +1355,7 @@
   function startedToast() {
     var q = null;
     try { q = sessionStorage.getItem("pf-started"); sessionStorage.removeItem("pf-started"); } catch (_) {}
-    if (q !== null) toast("Added to your markets", q, "info", 8000);
+    if (q !== null) toast("Added to your farms", q, "info", 8000);
   }
 
   // ── picker: markets without rewards are tucked away ────────────────────

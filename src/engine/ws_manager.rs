@@ -1,4 +1,4 @@
-use crate::engine::alerts::{Alerter, LegAlert};
+use crate::engine::alerts::{count, Alerter, LegAlert};
 use crate::engine::executor::Executor;
 use crate::engine::orderbook::TokenBook;
 use crate::engine::pairing;
@@ -180,7 +180,7 @@ pub struct AppState {
     /// cleared on resume or pause).
     pub low_balance_paused: HashSet<String>,
     /// Legs whose order was just taken down for a re-peg: their next placement
-    /// is announced as "Order replaced" (`engine::runner`).
+    /// is announced as "Order moved" (`engine::runner`).
     pub repegging: HashSet<String>,
     /// The market feed dropped and hasn't reconnected: books are cleared and
     /// nothing is placed (`placer::begin_place`) until it's back.
@@ -391,7 +391,7 @@ pub fn spawn(
             }
             // Tell the user it's back only if they were told it went down.
             if disconnect_alerted {
-                alerter.info(AlertKind::Connection, None, "WS connected");
+                alerter.info(AlertKind::Connection, None, "Price feed back");
                 disconnect_alerted = false;
             }
             let mut last_heard = std::time::Instant::now();
@@ -478,9 +478,8 @@ pub fn spawn(
                     AlertKind::Connection,
                     None,
                     format!(
-                        "WS disconnected ({}) — cancelling {} open orders",
-                        disconnect_reason,
-                        live_order_ids.len()
+                        "Price feed lost\nCancelling {}. Reason: {disconnect_reason}",
+                        count(live_order_ids.len(), "open order", "open orders")
                     ),
                 );
                 last_feed_alert = Some(now);
@@ -650,7 +649,7 @@ async fn cancel_after_disconnect<A: OrderApi>(
             s.books.clear();
             resolved.iter().map(|id| LegAlert::find(&s.configs, id, id)).collect()
         };
-        // Each resolves the "Can't confirm a cancel" told before
+        // Each resolves the "Cancel not confirmed" told before
         // (`reset_after_bulk_cancel` returns only those).
         for leg in resolved {
             leg.resolved(
@@ -665,8 +664,8 @@ async fn cancel_after_disconnect<A: OrderApi>(
                 AlertKind::Connection,
                 None,
                 format!(
-                    "{} order(s) could not be confirmed cancelled after the disconnect. They are kept as \
-                     cancelling and retried every 30 s; nothing new is placed on those legs until they are gone.",
+                    "{} order(s) could not be confirmed cancelled after the price feed was lost. They are kept \
+                     as cancelling and retried every 30 s; nothing new is placed on those legs until they are gone.",
                     remaining.len()
                 ),
             );
@@ -690,9 +689,9 @@ async fn cancel_after_disconnect<A: OrderApi>(
         alerter.error(
             AlertKind::Connection,
             None,
-            "Could not cancel orders after the disconnect (3 attempts failed). They are kept as cancelling and \
-             retried every 30 s; nothing new is placed on those legs until they are gone. Check your open orders \
-             on Polymarket.",
+            "Could not cancel orders after the price feed was lost (3 attempts failed). They are kept as cancelling \
+             and retried every 30 s; nothing new is placed on those legs until they are gone. Check your open \
+             orders on Polymarket.",
         );
     }
 }
@@ -1251,7 +1250,7 @@ mod book_message_tests {
         send(&e, &api, &n, book_msg(dec!(0.36), dec!(600))).await;
         assert!(e.state.read().await.configs[0].paused, "auto-paused");
         assert_eq!(*api.cancelled.lock().unwrap(), vec!["o1".to_string()]);
-        assert!(alerts(&e).contains("Auto-paused · leg a"));
+        assert!(alerts(&e).contains("Auto-paused: price moved · leg a"));
     }
 
     #[tokio::test]
@@ -1579,6 +1578,23 @@ mod book_message_tests {
         assert_eq!(*fake.cancelled.lock().unwrap(), vec!["o1".to_string()]);
     }
 
+    /// That bulk cancel with no answer is told in the words the feed alerts
+    /// use: after the price feed was lost.
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_disconnect_cancel_says_after_the_price_feed_was_lost() {
+        let (e, fake, _) = live_with_depth(vec![protected_leg()]).await;
+        let requested = stop_for_disconnect(&mut *e.state.write().await);
+        cancel_after_disconnect(&NoBulkAnswer(fake), &e.state, &e.alerter, &requested, &HashMap::new()).await;
+        assert!(
+            alerts(&e).contains(
+                "Could not cancel orders after the price feed was lost (3 attempts failed). They are kept as \
+                 cancelling and retried every 30 s"
+            ),
+            "{}",
+            alerts(&e)
+        );
+    }
+
     /// Unchanged: a disconnect whose bulk cancel is answered frees the leg
     /// whose order it confirmed gone, at once, with no retry left behind.
     #[tokio::test(start_paused = true)]
@@ -1635,7 +1651,7 @@ mod book_message_tests {
         assert!(matches!(&c, Some(OrderStatus::Cancelling { order_id, .. }) if order_id == "o3"), "{c:?}");
         assert!(!s.configs[2].paused);
         drop(s);
-        assert!(alerts(&e).contains("1 order(s) could not be confirmed cancelled after the disconnect"));
+        assert!(alerts(&e).contains("1 order(s) could not be confirmed cancelled after the price feed was lost"));
     }
 
     /// The first try answers that a's order filled and b's is still open;

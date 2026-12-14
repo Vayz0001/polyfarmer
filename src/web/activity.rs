@@ -39,12 +39,15 @@ pub(super) fn level_str(level: &AlertLevel) -> &'static str {
 }
 
 /// A coarse category from the message's first line (its title), for a
-/// scannable tag + filtering. Messages are all ours and stable.
+/// scannable tag + filtering. Only the text before the first " · " is read:
+/// that part is ours and stable, and what follows is a market's name, which
+/// may hold any word.
 pub(super) fn category_for(msg: &str) -> &'static str {
-    let m = msg.lines().next().unwrap_or("").to_lowercase();
+    let first = msg.lines().next().unwrap_or("");
+    let m = first.split_once(" · ").map_or(first, |(title, _)| title).to_lowercase();
     // Connection first: "WS disconnected — cancelling 3 open orders" is about
     // the connection, not an individual order.
-    if m.starts_with("ws ") || m.contains("disconnect") || m.contains("heartbeat") {
+    if m.starts_with("ws ") || m.contains("disconnect") || m.contains("price feed") || m.contains("heartbeat") {
         "connection"
     } else if m.starts_with("hourly summary") {
         "engine"
@@ -563,6 +566,97 @@ mod tests {
         assert_eq!(category_for("Hourly summary: 3 active markets, 3 live orders"), "engine");
     }
 
+    /// Only our words before the first " · " are read: what follows is a
+    /// market's name, and a name holding "order" is no order event.
+    #[test]
+    fn categories_ignore_the_market_name_after_the_dot() {
+        assert_eq!(category_for("Removed 1 market · Will the Fed order a cut?"), "market");
+        assert_eq!(category_for("Removed 1 market · Will the exchange disconnect again?"), "market");
+        assert_eq!(category_for("Paused · Will the heartbeat of the market slow?\nOrder cancelled"), "market");
+    }
+
+    /// Lines read by their text (no kind: bulk summaries, and the no-market
+    /// lines written before kinds) keep their category in the new words.
+    #[test]
+    fn reworded_lines_read_by_their_text_keep_their_category() {
+        let pairs = [
+            ("Deleted 2 markets.", "Removed 2 markets.", "market"),
+            ("Deleted 1 market.", "Removed 1 market · Will X?", "market"),
+            ("Deleted 1 market. Kept 1: X (Yes): live.", "Removed 1 market. Kept 1: X (Yes): live.", "market"),
+            ("WS connected", "Price feed back", "connection"),
+            (
+                "WS disconnected (stream ended) — cancelling 3 open orders",
+                "Price feed lost\nCancelling 3 open orders. Reason: stream ended",
+                "connection",
+            ),
+            (
+                "1 order(s) could not be confirmed cancelled after the disconnect. They are kept.",
+                "1 order(s) could not be confirmed cancelled after the price feed was lost. They are kept.",
+                "connection",
+            ),
+            (
+                "Could not cancel orders after the disconnect (3 attempts failed).",
+                "Could not cancel orders after the price feed was lost (3 attempts failed).",
+                "connection",
+            ),
+            ("Bot started", "Engine started", "engine"),
+            (
+                "Hourly summary: 3 active markets, 1 live orders",
+                "Hourly summary: 3 active legs, 1 live order",
+                "engine",
+            ),
+            (
+                "Shutting down with 1 order placement(s) still in progress — an order may land on Polymarket after \
+                 the bot stops.",
+                "Shutting down with 1 order placement(s) still in progress — an order may land on Polymarket after \
+                 the engine stops.",
+                "order",
+            ),
+        ];
+        for (old, new, expected) in pairs {
+            assert_eq!((category_for(old), category_for(new)), (expected, expected), "{old} / {new}");
+        }
+    }
+
+    /// Every reworded leg alert keeps its category: it is written with a
+    /// kind, which decides it, old words or new.
+    #[test]
+    fn reworded_leg_alerts_keep_their_category() {
+        use AlertKind::*;
+        let pairs = [
+            (
+                OrderPlaced,
+                "Order replaced · X\nBUY 10 Yes shares @ 4.00¢ ($0.40)",
+                "Order moved · X\nBuy 10 Yes @ 4¢ · $0.40",
+            ),
+            (OrderPlaced, "Order pulled · X", "Cancelling order · X"),
+            (Paused, "Order gone · X", "Order missing: leg paused · X"),
+            (Paused, "Paused · X\nNot enough balance", "Auto-paused: low balance · X\nNot enough balance"),
+            (
+                Paused,
+                "Paused · X\n3 placements in a row were rejected.",
+                "Auto-paused: orders rejected · X\n3 placements",
+            ),
+            (Paused, "Auto-paused · X\nBest bid moved", "Auto-paused: price moved · X\nBest bid moved"),
+            (Rejected, "Can't confirm a cancel · X", "Cancel not confirmed · X"),
+            (
+                Rejected,
+                "Order o1 cancel unconfirmed (still live) — will retry via 30s timer",
+                "Cancel not confirmed · X",
+            ),
+            (
+                Rejected,
+                "An order placed while the market was being changed (o1) could not be confirmed cancelled.",
+                "Cancel not confirmed",
+            ),
+            (Engine, "Bot shutting down — cancelling open orders", "Engine stopping\nCancelling open orders."),
+        ];
+        for (kind, old, new) in pairs {
+            let of = |msg: &str| category(&Alert::new(AlertLevel::Info, kind, None, msg));
+            assert_eq!(of(old), of(new), "{kind:?}: {old} / {new}");
+        }
+    }
+
     /// Alerts that are all `Info` still read differently: an expiry is worth
     /// knowing, a placement is routine.
     #[test]
@@ -679,6 +773,28 @@ mod tests {
         let other =
             alert_view(Alert::new(AlertLevel::Info, AlertKind::Engine, None, "Bot started\nerror(5) making it"));
         assert_eq!((other.title.as_str(), other.body.as_str()), ("Bot started", "error(5) making it"));
+    }
+
+    /// An old line with a raw error is cleaned; a line the engine writes now
+    /// (its error already readable, under the new title) reads as written.
+    #[test]
+    fn old_and_new_rejection_pauses_read_the_same_way() {
+        let raw = r#"Status: error(400 Bad Request) making POST call to /order with {"error":"invalid amount"}"#;
+        let said = readable_error(raw);
+        let old = format!(
+            "Paused · X\n3 placements in a row were rejected. Last reason: {raw}\nFix the leg (Edit) and Resume."
+        );
+        let new = format!(
+            "Auto-paused: orders rejected · X\n3 placements in a row were rejected. Last reason: {said}\nFix the leg \
+             (Edit) and Resume."
+        );
+        let body = format!("3 placements in a row were rejected. Last reason: {said}\nFix the leg (Edit) and Resume.");
+        assert_eq!(readable_message(&old), format!("Paused · X\n{body}"));
+        assert_eq!(readable_message(&new), new);
+        let view = alert_view(Alert::new(AlertLevel::Error, AlertKind::Paused, None, new));
+        assert_eq!((view.title.as_str(), view.body), ("Auto-paused: orders rejected · X", body));
+        let feed = "Price feed lost\nCancelling 3 open orders. Reason: stream ended";
+        assert_eq!(readable_message(feed), feed);
     }
 
     /// The attention level an alert reaches the browser with.

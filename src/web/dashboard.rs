@@ -842,7 +842,7 @@ fn leg_row(
         }
     };
     let status_title = match status_label {
-        "Paused" => "Paused: no order. Resume to quote again. If the bot paused it, Activity says why.",
+        "Paused" => "Paused: no order. Resume to place orders again. If the engine paused it, Activity says why.",
         "Pausing" => "Paused: cancelling the order, waiting for Polymarket to confirm it's gone.",
         "Live" => "Your order is resting on the book.",
         "Placing" => "Placing the order on Polymarket…",
@@ -1708,7 +1708,7 @@ mod tests {
         for status in [Some(OrderStatus::Idle), None] {
             let row = paused_with(status.clone());
             assert_eq!((row.status_label, row.status_class), ("Paused", "paused"), "{status:?}");
-            assert!(row.status_title.starts_with("Paused: no order. Resume to quote again."), "{status:?}");
+            assert!(row.status_title.starts_with("Paused: no order. Resume to place orders again."), "{status:?}");
         }
     }
 

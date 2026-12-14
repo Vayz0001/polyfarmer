@@ -427,6 +427,19 @@ pub(crate) fn kind_of(e: &Env, title: &str) -> (AlertKind, Option<String>) {
     (found[0].kind, found[0].market.clone())
 }
 
+/// The whole message of the one alert written whose message starts with
+/// `title`. Fails the test unless exactly one does.
+pub(crate) fn message_of(e: &Env, title: &str) -> String {
+    let text = alerts(e);
+    let found: Vec<Alert> = text
+        .lines()
+        .map(|line| serde_json::from_str::<Alert>(line).unwrap())
+        .filter(|a| a.message.starts_with(title))
+        .collect();
+    assert_eq!(found.len(), 1, "one alert titled {title:?} in {text}");
+    found[0].message.clone()
+}
+
 /// An alerter that writes `e`'s alerts.json and also sends market 0xabc's
 /// fills to Discord, with links to https://bot.example.com. Nothing leaves
 /// the test: each request body it would post comes out of the receiver.
