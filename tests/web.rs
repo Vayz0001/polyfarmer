@@ -6409,11 +6409,15 @@ async fn feed_app(
 }
 
 /// The feed rows in a page or fragment, newest first: each from its opening
-/// tag to its time, its last part.
+/// tag to its time, its last part. Either line ending: a Windows checkout
+/// renders the templates with CRLF.
 fn feed_rows(html: &str) -> Vec<&str> {
     html.split(r#"<div class="feed-row "#)
         .skip(1)
-        .map(|r| r.split_once("</span>\n</div>").map_or(r, |(row, _)| row))
+        .map(|r| {
+            let end = ["</span>\n</div>", "</span>\r\n</div>"].iter().filter_map(|e| r.find(e)).min();
+            end.map_or(r, |at| &r[..at])
+        })
         .collect()
 }
 
