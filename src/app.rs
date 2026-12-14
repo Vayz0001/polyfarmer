@@ -366,11 +366,7 @@ pub async fn run() -> Result<()> {
                         let live    = s.order_status.values()
                             .filter(|s| matches!(s, OrderStatus::Live { .. }))
                             .count();
-                        alerter2.info(AlertKind::Summary, None, format!(
-                            "Hourly summary: {}, {}",
-                            count(active, "active leg", "active legs"),
-                            count(live, "live order", "live orders")
-                        ));
+                        alerter2.info(AlertKind::Summary, None, hourly_summary(active, live));
                     }
                     _ = stop.changed() => {
                         if *stop.borrow() { break; }
@@ -627,6 +623,15 @@ fn load_zone_switches(markets_file: &Path, alerts_file: &Path, configs: &[Market
         info!("Reward zone on for {} markets", on.len());
     }
     Ok(on)
+}
+
+/// The hourly summary: how many legs are unpaused and how many orders are live.
+fn hourly_summary(active: usize, live: usize) -> String {
+    format!(
+        "Hourly summary: {}, {}",
+        count(active, "active leg", "active legs"),
+        count(live, "live order", "live orders")
+    )
 }
 
 /// One Activity alert per leg that `load_markets` paused for an invalid value.
@@ -1107,6 +1112,24 @@ mod link_tests {
     fn setup_link_uses_a_reachable_host() {
         assert_eq!(setup_link("127.0.0.1:8080", "abcd-efgh"), "http://127.0.0.1:8080/welcome?code=abcd-efgh");
         assert_eq!(setup_link("0.0.0.0:8080", "abcd-efgh"), "http://localhost:8080/welcome?code=abcd-efgh");
+    }
+}
+
+#[cfg(test)]
+mod hourly_summary_tests {
+    /// Legs and orders are counted in the right number: none, one, several.
+    #[test]
+    fn the_hourly_summary_counts_legs_and_orders() {
+        let cases = [
+            (0, 0, "Hourly summary: 0 active legs, 0 live orders"),
+            (1, 1, "Hourly summary: 1 active leg, 1 live order"),
+            (2, 2, "Hourly summary: 2 active legs, 2 live orders"),
+            (1, 0, "Hourly summary: 1 active leg, 0 live orders"),
+            (2, 1, "Hourly summary: 2 active legs, 1 live order"),
+        ];
+        for (active, live, expected) in cases {
+            assert_eq!(super::hourly_summary(active, live), expected);
+        }
     }
 }
 

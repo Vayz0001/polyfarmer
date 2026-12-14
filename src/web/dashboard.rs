@@ -843,15 +843,15 @@ fn leg_row(
     };
     let status_title = match status_label {
         "Paused" => "Paused: no order. Resume to place orders again. If the engine paused it, Activity says why.",
-        "Pausing" => "Paused: cancelling the order, waiting for Polymarket to confirm it's gone.",
+        "Pausing" => "Paused: cancelling the order, waiting for Polymarket to confirm the cancel.",
         "Live" => "Your order is resting on the book.",
         "Placing" => "Placing the order on Polymarket…",
-        "Cancelling" => "Cancelling the order: waiting for Polymarket to confirm it's gone.",
+        "Cancelling" => "Cancelling the order: waiting for Polymarket to confirm the cancel.",
         "Expired" if c.paused => {
             "Expired and paused: no order. Renew moves the expiry; it stays paused until you Resume."
         }
         "Expired" => {
-            "Expired: no order. Renew it from the Expires column, or set a new expiry in Edit, to quote again."
+            "Expired: no order. Renew it from the Expires column, or set a new expiry in Edit, to place orders again."
         }
         _ => "No order right now: waiting until your depth and price conditions are met.",
     };
@@ -1697,7 +1697,7 @@ mod tests {
             let row = paused_with(Some(status.clone()));
             assert_eq!((row.status_label, row.status_class), ("Pausing", "busy"), "{status:?}");
             assert_eq!(
-                row.status_title, "Paused: cancelling the order, waiting for Polymarket to confirm it's gone.",
+                row.status_title, "Paused: cancelling the order, waiting for Polymarket to confirm the cancel.",
                 "{status:?}"
             );
             assert!(row.paused, "the Resume button still shows");

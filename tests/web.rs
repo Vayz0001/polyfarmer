@@ -3265,11 +3265,11 @@ async fn edit_without_a_running_bot_says_to_start_it() {
     state.caches.min_order_size.put("123", dec!(5));
     let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
 
-    let not_running = "no live order book to check the size against — start the bot (Settings), then edit.";
+    let not_running = "no live order book to check the size against — start the engine (Settings), then edit.";
     for phase in [EnginePhase::AwaitingWallet, EnginePhase::Error] {
         engine.write().await.engine_phase = phase.clone();
         let (_, out) = post_form(&app, &cookie, "/markets/mar_leg/edit", edit_leg(&csrf, "60", "2", "500")).await;
-        assert!(out.contains("The bot isn") && out.contains(not_running), "{phase:?}: {out}");
+        assert!(out.contains("The engine isn") && out.contains(not_running), "{phase:?}: {out}");
         assert!(!out.contains("loaded yet"), "{phase:?}: {out}");
         assert_eq!(leg_of(&*engine.read().await, "mar_leg").order_size, dec!(100), "{phase:?}: not changed");
     }

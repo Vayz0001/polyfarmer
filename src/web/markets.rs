@@ -4166,8 +4166,8 @@ async fn check_min_order(state: &WebState, cfg: &MarketConfig) -> Result<(), Str
                 "The order book for this market isn't loaded yet — try again in a few seconds."
             }
             EnginePhase::AwaitingWallet | EnginePhase::Error => {
-                "The bot isn't running, so there's no live order book to check the size against — start the bot \
-                 (Settings), then edit."
+                "The engine isn't running, so there's no live order book to check the size against — start the \
+                 engine (Settings), then edit."
             }
         }
         .into());

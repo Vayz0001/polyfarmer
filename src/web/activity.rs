@@ -47,7 +47,7 @@ pub(super) fn category_for(msg: &str) -> &'static str {
     let m = first.split_once(" · ").map_or(first, |(title, _)| title).to_lowercase();
     // Connection first: "WS disconnected — cancelling 3 open orders" is about
     // the connection, not an individual order.
-    if m.starts_with("ws ") || m.contains("disconnect") || m.contains("price feed") || m.contains("heartbeat") {
+    if m.starts_with("ws ") || m.contains("disconnect") || m.contains("heartbeat") {
         "connection"
     } else if m.starts_with("hourly summary") {
         "engine"
@@ -575,85 +575,47 @@ mod tests {
         assert_eq!(category_for("Paused · Will the heartbeat of the market slow?\nOrder cancelled"), "market");
     }
 
-    /// Lines read by their text (no kind: bulk summaries, and the no-market
-    /// lines written before kinds) keep their category in the new words.
+    /// A kept market named after the feed is no connection event: the
+    /// summary reads as the same line with "Deleted" always did.
     #[test]
-    fn reworded_lines_read_by_their_text_keep_their_category() {
+    fn a_bulk_summary_naming_a_price_feed_market_is_not_a_connection_event() {
+        let kept =
+            "Kept 1: Will the BTC price feed change? (Yes): Couldn't cancel its order on Polymarket (it is still \
+                    live).";
+        let (old, new) = (format!("Deleted 1 market. {kept}"), format!("Removed 1 market. {kept}"));
+        assert_eq!((category_for(&old), category_for(&new)), ("order", "order"));
+    }
+
+    /// Lines read by their text keep their category: the `Other` lines the
+    /// engine writes now (bulk summaries, a tick change) as their old words
+    /// did, and lines saved before alerts had a kind as they always did.
+    #[test]
+    fn lines_read_by_their_text_keep_their_category() {
         let pairs = [
             ("Deleted 2 markets.", "Removed 2 markets.", "market"),
             ("Deleted 1 market.", "Removed 1 market · Will X?", "market"),
             ("Deleted 1 market. Kept 1: X (Yes): live.", "Removed 1 market. Kept 1: X (Yes): live.", "market"),
-            ("WS connected", "Price feed back", "connection"),
             (
-                "WS disconnected (stream ended) — cancelling 3 open orders",
-                "Price feed lost\nCancelling 3 open orders. Reason: stream ended",
-                "connection",
-            ),
-            (
-                "1 order(s) could not be confirmed cancelled after the disconnect. They are kept.",
-                "1 order(s) could not be confirmed cancelled after the price feed was lost. They are kept.",
-                "connection",
-            ),
-            (
-                "Could not cancel orders after the disconnect (3 attempts failed).",
-                "Could not cancel orders after the price feed was lost (3 attempts failed).",
-                "connection",
-            ),
-            ("Bot started", "Engine started", "engine"),
-            (
-                "Hourly summary: 3 active markets, 1 live orders",
-                "Hourly summary: 3 active legs, 1 live order",
-                "engine",
-            ),
-            (
-                "Shutting down with 1 order placement(s) still in progress — an order may land on Polymarket after \
-                 the bot stops.",
-                "Shutting down with 1 order placement(s) still in progress — an order may land on Polymarket after \
-                 the engine stops.",
-                "order",
+                "Tick size changed · Will X? 1¢ → 0.1¢. Prices now follow the new tick.",
+                "Tick size changed · Will X? 1¢ → 0.1¢. Prices now follow the new tick.",
+                "event",
             ),
         ];
         for (old, new, expected) in pairs {
             assert_eq!((category_for(old), category_for(new)), (expected, expected), "{old} / {new}");
         }
-    }
-
-    /// Every reworded leg alert keeps its category: it is written with a
-    /// kind, which decides it, old words or new.
-    #[test]
-    fn reworded_leg_alerts_keep_their_category() {
-        use AlertKind::*;
-        let pairs = [
-            (
-                OrderPlaced,
-                "Order replaced · X\nBUY 10 Yes shares @ 4.00¢ ($0.40)",
-                "Order moved · X\nBuy 10 Yes @ 4¢ · $0.40",
-            ),
-            (OrderPlaced, "Order pulled · X", "Cancelling order · X"),
-            (Paused, "Order gone · X", "Order missing: leg paused · X"),
-            (Paused, "Paused · X\nNot enough balance", "Auto-paused: low balance · X\nNot enough balance"),
-            (
-                Paused,
-                "Paused · X\n3 placements in a row were rejected.",
-                "Auto-paused: orders rejected · X\n3 placements",
-            ),
-            (Paused, "Auto-paused · X\nBest bid moved", "Auto-paused: price moved · X\nBest bid moved"),
-            (Rejected, "Can't confirm a cancel · X", "Cancel not confirmed · X"),
-            (
-                Rejected,
-                "Order o1 cancel unconfirmed (still live) — will retry via 30s timer",
-                "Cancel not confirmed · X",
-            ),
-            (
-                Rejected,
-                "An order placed while the market was being changed (o1) could not be confirmed cancelled.",
-                "Cancel not confirmed",
-            ),
-            (Engine, "Bot shutting down — cancelling open orders", "Engine stopping\nCancelling open orders."),
+        let saved_without_a_kind = [
+            ("WS connected", "connection"),
+            ("WS disconnected (stream ended) — cancelling 3 open orders", "connection"),
+            ("1 order(s) could not be confirmed cancelled after the disconnect.", "connection"),
+            ("Bot started", "engine"),
+            ("Bot shutting down — cancelling open orders", "order"),
+            ("Hourly summary: 3 active markets, 3 live orders", "engine"),
+            ("Order replaced · X\nBUY 10 Yes shares @ 4¢ ($0.40)", "order"),
+            ("Auto-paused · X\nBest bid moved", "market"),
         ];
-        for (kind, old, new) in pairs {
-            let of = |msg: &str| category(&Alert::new(AlertLevel::Info, kind, None, msg));
-            assert_eq!(of(old), of(new), "{kind:?}: {old} / {new}");
+        for (line, expected) in saved_without_a_kind {
+            assert_eq!(category_for(line), expected, "{line}");
         }
     }
 

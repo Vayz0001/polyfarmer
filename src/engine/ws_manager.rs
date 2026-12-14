@@ -47,6 +47,12 @@ fn next_backoff_ms(current: u64, lasted: Duration) -> u64 {
     }
 }
 
+/// The alert for a dropped feed: its title line, then how many open orders
+/// are being cancelled and why the feed dropped.
+fn feed_lost(reason: &str, cancelling: usize) -> String {
+    format!("Price feed lost\nCancelling {}. Reason: {reason}", count(cancelling, "open order", "open orders"))
+}
+
 /// Whether a feed alert may go out now (at most one per [`FEED_ALERT_EVERY`]).
 fn feed_alert_due(last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
     last.is_none_or(|t| now.saturating_duration_since(t) >= FEED_ALERT_EVERY)
@@ -474,14 +480,7 @@ pub fn spawn(
             warn!("WS disconnected: {} — cancelling {} bot orders", disconnect_reason, live_order_ids.len());
             let now = std::time::Instant::now();
             if feed_alert_due(last_feed_alert, now) {
-                alerter.warn(
-                    AlertKind::Connection,
-                    None,
-                    format!(
-                        "Price feed lost\nCancelling {}. Reason: {disconnect_reason}",
-                        count(live_order_ids.len(), "open order", "open orders")
-                    ),
-                );
+                alerter.warn(AlertKind::Connection, None, feed_lost(&disconnect_reason, live_order_ids.len()));
                 last_feed_alert = Some(now);
                 disconnect_alerted = true;
             }
@@ -974,6 +973,16 @@ mod feed_health_tests {
         assert!(feed_alert_due(None, t0));
         assert!(!feed_alert_due(Some(t0), t0 + Duration::from_secs(60)));
         assert!(feed_alert_due(Some(t0), t0 + FEED_ALERT_EVERY));
+    }
+
+    #[test]
+    fn a_lost_feed_says_how_many_orders_it_cancels_and_why() {
+        assert_eq!(feed_lost("stream ended", 0), "Price feed lost\nCancelling 0 open orders. Reason: stream ended");
+        assert_eq!(feed_lost("stream ended", 1), "Price feed lost\nCancelling 1 open order. Reason: stream ended");
+        assert_eq!(
+            feed_lost("silent for 30s: Ping · timeout", 2),
+            "Price feed lost\nCancelling 2 open orders. Reason: silent for 30s: Ping · timeout"
+        );
     }
 }
 

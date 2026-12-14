@@ -41,7 +41,7 @@ anything may change between releases.
   long time in the background, it reloads its newest alerts instead of leaving a gap. Order alerts now write two
   optional keys to the alert log, `outcome` and `price`, which older versions ignore.
 - **Alerts use one word per thing.** The service is called the engine, the Farms page is named where alerts send you,
-  and old words ("WS", "Bot", "pulled", "gone", "quote again") are gone. Reworded alert titles, old to new, for
+  and the titles "Order pulled" and "Order gone", "quote again", "WS" and "Bot" are replaced. Reworded alert titles, old to new, for
   anyone searching logs: "Order replaced" → "Order moved"; "Order pulled" → "Cancelling order"; "Order gone" →
   "Order missing: leg paused"; "Paused" after a low balance → "Auto-paused: low balance"; "Paused" after three
   rejections → "Auto-paused: orders rejected"; "Auto-paused" → "Auto-paused: price moved"; "Can't confirm a cancel"
@@ -52,7 +52,8 @@ anything may change between releases.
   "Deleted N market(s)." → "Removed N market(s).", and "Removed 1 market · <name>" when one market went and there is
   nothing else to say. An order placement now reads "Buy 212.5 Yes @ 40¢ · $85". Older lines in the log still load
   and read as before. On the dashboard, the Settings section "Whole bot" is now "General", the fills and positions
-  tag "bot" is now "farmed", and links say "Manage farms" and "All farms".
+  tag "bot" is now "farmed", links say "Manage farms" and "All farms", and the Farms bulk bar's "Delete" button is
+  now "Remove", as the row action and the alert already said.
 - **The reward-zone fallback may place right next to the zone edge.** It used to keep a full tick of room inside
   the edge of the estimated reward zone. Now a new order may take any price strictly inside it. For example, with the
   zone edge at 14.5c it may now rest at 15c with enough depth ahead, where before it waited. A price exactly on the

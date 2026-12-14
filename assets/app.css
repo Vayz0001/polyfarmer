@@ -753,7 +753,7 @@ details.adv summary:hover { color: var(--fg); }
   .settings-grid { grid-template-columns: minmax(0, 1fr) 400px; max-width: none; }
   .password-form { max-width: none; }
 }
-/* A row of checkboxes under its label (Discord alerts, Whole bot). */
+/* A row of checkboxes under its label (Discord alerts, General). */
 .field.checks { flex-flow: row wrap; gap: 6px 18px; }
 .field.checks > :is(.label, .help) { flex-basis: 100%; }
 .field.checks > label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
