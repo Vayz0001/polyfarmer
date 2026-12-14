@@ -41,8 +41,9 @@ anything may change between releases.
   long time in the background, it reloads its newest alerts instead of leaving a gap. Order alerts now write two
   optional keys to the alert log, `outcome` and `price`, which older versions ignore.
 - **Alerts use one word per thing.** The service is called the engine, the Farms page is named where alerts send you,
-  and the titles "Order pulled" and "Order gone", "quote again", "WS" and "Bot" are replaced. Reworded alert titles, old to new, for
-  anyone searching logs: "Order replaced" → "Order moved"; "Order pulled" → "Cancelling order"; "Order gone" →
+  and the old words are replaced: the titles "Order pulled" and "Order gone", the phrase "quote again", "WS" and
+  "Bot". Reworded alert titles, old to new, for anyone searching logs:
+  "Order replaced" → "Order moved"; "Order pulled" → "Cancelling order"; "Order gone" →
   "Order missing: leg paused"; "Paused" after a low balance → "Auto-paused: low balance"; "Paused" after three
   rejections → "Auto-paused: orders rejected"; "Auto-paused" → "Auto-paused: price moved"; "Can't confirm a cancel"
   and "Cancel unconfirmed" → "Cancel not confirmed"; "WS connected" → "Price feed back"; "WS disconnected (…) —
