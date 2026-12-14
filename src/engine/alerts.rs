@@ -137,6 +137,11 @@ impl LegAlert {
     }
 }
 
+/// `n` and its noun: "1 leg", "2 legs".
+pub(crate) fn count(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
 impl Alerter {
     pub fn new(path: &Path, tx: broadcast::Sender<Alert>) -> Self {
         Self { path: path.to_path_buf(), buffer: Mutex::new(VecDeque::new()), tx, last: Mutex::new(None), notify: None }

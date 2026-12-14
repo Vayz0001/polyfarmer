@@ -31,7 +31,7 @@ use tokio::sync::{Notify, OwnedRwLockWriteGuard, RwLock};
 use tower_sessions::Session;
 
 use crate::cache::TtlCache;
-use crate::engine::alerts::Alerter;
+use crate::engine::alerts::{count, Alerter};
 use crate::engine::executor::Executor;
 use crate::engine::placer::{readable_error, Fate, OrderApi};
 use crate::engine::ws_manager::AppState;
@@ -5140,11 +5140,6 @@ async fn bulk_renew(state: &WebState, picked: &[Picked]) -> Result<Ran, String> 
         (false, _) => Told::Partly(summary),
     };
     Ok(Ran { told, unsubscribe: Vec::new(), gone })
-}
-
-/// `n` and its noun: "1 leg", "2 legs".
-fn count(n: usize, one: &str, many: &str) -> String {
-    format!("{n} {}", if n == 1 { one } else { many })
 }
 
 /// `entries` as a bulk summary lists them: the first [`BULK_NAMED`], then
