@@ -19,8 +19,9 @@
       <button type="button" class="chip" data-action="filter" data-kind="cat" data-value="engine">Engine</button>
     </div>
   </div>
-  <div id="activity-feed" class="feed pf-feed">
+  <div id="activity-feed" class="feed pf-feed" data-days data-fold data-clock>
     {% include "_activity_feed.html" %}
+    {% include "_activity_more.html" %}
   </div>
 </section>
 {% endblock %}

@@ -1,0 +1,7 @@
+{#- One alert row (`a`: AlertView). app.js feedRow builds the same row from a live alert, and its fold reads the data attributes. Keep "feed-row" on the first line only: tests count rows by it. #}
+<div class="feed-row {{ a.level }} att-{{ a.attention }}" data-cat="{{ a.category }}" data-level="{{ a.level }}" data-att="{{ a.attention }}" data-kind="{{ a.kind }}"{% if let Some(m) = a.market %} data-market="{{ m }}"{% endif %}{% if let Some(o) = a.outcome %} data-outcome="{{ o }}"{% endif %}{% if let Some(p) = a.price %} data-price="{{ p }}"{% endif %}>
+  <span class="dot" role="img" aria-label="{{ a.attention.label() }}" title="{{ a.attention.label() }}"></span>
+  <span class="feed-cat tag">{{ a.category }}</span>
+  <div><div class="feed-title">{% if let Some(href) = a.href %}<a href="{{ href }}">{{ a.title }}</a>{% else %}{{ a.title }}{% endif %}</div>{% if !a.body.is_empty() %}<div class="feed-body">{{ a.body }}</div>{% endif %}</div>
+  <span class="feed-time" data-ts="{{ a.ts_iso }}" title="{{ a.ts_iso }}">{{ a.time_hms }}</span>
+</div>

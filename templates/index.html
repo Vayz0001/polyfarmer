@@ -29,7 +29,7 @@
     <section class="panel">
       <div class="panel-head">
         <h2>Your book</h2>
-        <a class="meta" href="/markets">Manage markets →</a>
+        <a class="meta" href="/markets">Manage farms →</a>
       </div>
       <div id="overview-book" hx-get="/overview/book" hx-trigger="pf:state from:body, every 10s" hx-swap="innerHTML">
         {% include "_overview_book.html" %}
@@ -61,11 +61,7 @@
         <div class="panel-head"><h2>Recent activity</h2><a class="meta" href="/activity">All →</a></div>
         <div class="feed compact pf-feed" data-limit="6">
           {% for a in alerts %}
-          <div class="feed-row {{ a.level }} att-{{ a.attention }}" data-cat="{{ a.category }}" data-att="{{ a.attention }}">
-            <span class="dot" role="img" aria-label="{{ a.attention.label() }}" title="{{ a.attention.label() }}"></span>
-            <div><div class="feed-title">{{ a.title }}</div>{% if !a.body.is_empty() %}<div class="feed-body">{{ a.body }}</div>{% endif %}</div>
-            <span class="feed-time" data-ts="{{ a.ts_iso }}">{{ a.time_hm }}</span>
-          </div>
+          {% include "_feed_row.html" %}
           {% endfor %}
           {% if alerts.is_empty() %}<div class="feed-empty">Nothing yet — events appear here live.</div>{% endif %}
         </div>

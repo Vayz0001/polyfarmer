@@ -2,18 +2,13 @@
 {% if needs_only %}
 <div class="feed-empty">You're all caught up.</div>
 {% else %}
-<div class="feed-empty">No activity yet. Events show up here live as the bot starts, places orders, pauses, or hits an issue.</div>
+<div class="feed-empty">No activity yet. Events show up here live as the engine starts, places orders, pauses, or hits an issue.</div>
 {% endif %}
 {% else %}
 {% for g in groups %}
 <div class="feed-day" data-day="{{ g.label }}">{{ g.label }}</div>
 {% for a in g.items %}
-<div class="feed-row {{ a.level }} att-{{ a.attention }}" data-cat="{{ a.category }}" data-level="{{ a.level }}" data-att="{{ a.attention }}">
-  <span class="dot" role="img" aria-label="{{ a.attention.label() }}" title="{{ a.attention.label() }}"></span>
-  <span class="feed-cat tag">{{ a.category }}</span>
-  <div><div class="feed-title">{{ a.title }}</div>{% if !a.body.is_empty() %}<div class="feed-body">{{ a.body }}</div>{% endif %}</div>
-  <span class="feed-time" data-ts="{{ a.ts_iso }}" title="{{ a.ts_iso }}">{{ a.time_hm }}</span>
-</div>
+{% include "_feed_row.html" %}
 {% endfor %}
 {% endfor %}
 {% endif %}

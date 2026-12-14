@@ -121,10 +121,12 @@ async fn cancel<A: OrderApi>(
 ) {
     let leg = {
         let mut s = state.write().await;
+        // For its alert: `placed_orders` keeps it while the order is `Live` or already `Cancelling`.
+        let price = s.placed_orders.get(&order_id).map(|o| o.price);
         if !placer::begin_cancel(&mut s, &config_id, &order_id) {
             return;
         }
-        s.configs.iter().find(|c| c.id == config_id).map(|c| (LegAlert::from(c), c.order_size))
+        s.configs.iter().find(|c| c.id == config_id).map(|c| (LegAlert::from(c).priced(price), c.order_size))
     };
     let (api, state, alerter, nudge) = (Arc::clone(api), Arc::clone(state), Arc::clone(alerter), Arc::clone(nudge));
     tokio::spawn(async move {
@@ -142,15 +144,13 @@ async fn cancel<A: OrderApi>(
             Ok(Fate::Filled) => placer::pause_for_fill(&state, &alerter, &config_id, &order_id).await,
             Ok(Fate::Open) => {
                 warn!("Order {order_id} still on the book after a verified cancel — the timer retries it");
-                let message = format!("Order {order_id} cancel unconfirmed (still live) — will retry via 30s timer");
                 let leg = leg.map_or_else(|| LegAlert::unavailable("", None), |(leg, _)| leg);
-                leg.emit(
+                leg.headed(
                     &alerter,
                     AlertLevel::Warn,
                     AlertKind::Rejected,
-                    "Cancel unconfirmed",
-                    format!("Order {order_id} is still live — will retry via 30s timer"),
-                    message,
+                    "Cancel not confirmed",
+                    format!("Order {order_id} is still live. Retrying every 30 s."),
                 );
             }
             Err(e) => error!("Cancel order {order_id} failed (the timer retries it): {e}"),
@@ -168,7 +168,7 @@ const REPEG_TICK_RETRY: std::time::Duration = std::time::Duration::from_secs(10)
 /// undo and can't disturb a cancel someone else started. Then claim the order
 /// (only if the leg still holds it), cancel it, and once it's confirmed gone
 /// hand the leg back to the decision path: Idle, marked as a re-peg (the
-/// "Order replaced" alert), and a nudge so the engine decides — and places —
+/// "Order moved" alert), and a nudge so the engine decides — and places —
 /// straight away. One re-peg per leg at a time; a failed tick read waits
 /// [`REPEG_TICK_RETRY`] before the next. An old order found filled stops the
 /// leg instead (`placer::pause_for_fill`): nothing is re-placed.
@@ -340,12 +340,18 @@ async fn deactivate<A: OrderApi>(
                 alerter,
                 AlertLevel::Warn,
                 AlertKind::Paused,
-                "Auto-paused",
-                "Best bid moved past your auto-pause limit — resume from Markets to restart from the current price",
+                "Auto-paused: price moved",
+                "Best bid moved past your auto-pause limit. Resume it from Farms to restart from the current price.",
             );
         }
         DeactivateReason::Paused => {
-            leg.headed(alerter, AlertLevel::Info, AlertKind::Paused, "Paused", "Order cancelled — resume from Markets");
+            leg.headed(
+                alerter,
+                AlertLevel::Info,
+                AlertKind::Paused,
+                "Paused",
+                "Order cancelled. Resume it from Farms.",
+            );
         }
         DeactivateReason::Expired => {
             leg.headed(
@@ -531,7 +537,7 @@ mod tests {
         // The engine's next decision places it, through every normal check.
         run(&e, &api, &n, vec![d("a", QuoteAction::Place { price: dec!(0.18) })]).await;
         assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.18)]);
-        assert!(alerts(&e).contains("Order replaced · leg a"));
+        assert!(alerts(&e).contains("Order moved · leg a"));
         assert!(!e.state.read().await.repegging.contains("a"));
     }
 
@@ -594,7 +600,7 @@ mod tests {
         let saved: Vec<MarketConfig> =
             serde_json::from_str(&std::fs::read_to_string(e.dir.join("markets.json")).unwrap()).unwrap();
         assert!(saved[0].paused, "saved");
-        assert!(alerts(&e).contains("Auto-paused · leg a"));
+        assert!(alerts(&e).contains("Auto-paused: price moved · leg a"));
         assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
     }
 
@@ -622,7 +628,7 @@ mod tests {
         assert!(saved_leg(&e).paused, "saved");
         assert_eq!(*api.cancelled.lock().unwrap(), vec!["o1".to_string()]);
         assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
-        assert_eq!(alerts(&e).matches("Auto-paused · leg a").count(), 1);
+        assert_eq!(alerts(&e).matches("Auto-paused: price moved · leg a").count(), 1);
         assert!(!alerts(&e).contains("could not be saved"));
     }
 
@@ -640,12 +646,12 @@ mod tests {
         assert_eq!(*api.cancelled.lock().unwrap(), vec!["o1".to_string()]);
         assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
         assert!(alerts(&e).contains("Auto-pause of 'leg a' could not be saved: disk full"));
-        assert_eq!(alerts(&e).matches("Auto-paused · leg a").count(), 1);
+        assert_eq!(alerts(&e).matches("Auto-paused: price moved · leg a").count(), 1);
     }
 
     /// A Resume that wins the lock between the auto-pause's claim and its
     /// save stands: the claimed order is cancelled once, nothing is saved
-    /// over the Resume, and no "Auto-paused" alert or save warning goes out.
+    /// over the Resume, and no "Auto-paused: price moved" alert or save warning goes out.
     /// The engine lock is fair, so a Resume queued while the claim waits
     /// takes the lock right after it, ahead of the save.
     #[tokio::test]
@@ -677,7 +683,7 @@ mod tests {
         assert_eq!(*api.cancelled.lock().unwrap(), vec!["o1".to_string()], "the order the trip claimed");
         assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
         assert!(!e.state.read().await.configs[0].paused && !saved_leg(&e).paused, "the Resume was undone");
-        assert!(!alerts(&e).contains("Auto-paused · leg a"), "the leg is running");
+        assert!(!alerts(&e).contains("Auto-paused: price moved · leg a"), "the leg is running");
         assert!(!alerts(&e).contains("could not be saved"));
     }
 
@@ -744,7 +750,7 @@ mod tests {
         assert_eq!((on_disk.paused, on_disk.benchmark_bid), (false, Some(dec!(0.36))), "undone on disk");
         assert_eq!(*api.cancelled.lock().unwrap(), vec!["o1".to_string()], "the order the trip claimed");
         assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
-        assert!(!alerts(&e).contains("Auto-paused · leg a"), "the leg is running");
+        assert!(!alerts(&e).contains("Auto-paused: price moved · leg a"), "the leg is running");
         assert_eq!(decide_now(&mut *e.state.write().await)[0].action, QuoteAction::Place { price: dec!(0.34) });
     }
 
@@ -817,7 +823,7 @@ mod tests {
         assert_eq!((on_disk.paused, on_disk.benchmark_bid), (true, Some(dec!(0.30))), "saved");
         assert_eq!(*api.cancelled.lock().unwrap(), vec!["o1".to_string()]);
         assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
-        assert_eq!(alerts(&e).matches("Auto-paused · leg a").count(), 1);
+        assert_eq!(alerts(&e).matches("Auto-paused: price moved · leg a").count(), 1);
     }
 
     /// Unchanged: an expiry nobody extended cancels the leg's order, alerted
@@ -913,7 +919,7 @@ mod tests {
         let third = decide(&mut *e.state.write().await);
         run(&e, &api, &n, third).await;
         assert_eq!(*api.placed.lock().unwrap(), vec![dec!(0.28)]);
-        assert!(alerts(&e).contains("Order replaced · leg a"));
+        assert!(alerts(&e).contains("Order moved · leg a"));
     }
 
     /// The leg's order fills, and the book moves before the 30 s order check
@@ -2231,7 +2237,93 @@ mod tests {
 
         e.state.write().await.repegging.insert("a".into());
         run(&e, &api, &n, vec![d("a", QuoteAction::Place { price: dec!(0.20) })]).await;
-        assert_eq!(kind_of(&e, "Order replaced · leg a"), on_market(AlertKind::OrderPlaced));
+        assert_eq!(kind_of(&e, "Order moved · leg a"), on_market(AlertKind::OrderPlaced));
+    }
+
+    /// The outcome and price the one alert titled `title` carries in the log,
+    /// read as written (`None` for a key it doesn't have).
+    fn outcome_and_price(e: &Env, title: &str) -> (Option<String>, Option<rust_decimal::Decimal>) {
+        let text = alerts(e);
+        let found: Vec<serde_json::Value> = text
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|a| a["message"].as_str().is_some_and(|m| m.starts_with(title)))
+            .collect();
+        assert_eq!(found.len(), 1, "one alert titled {title:?} in {text}");
+        let outcome = found[0]["outcome"].as_str().map(str::to_string);
+        (outcome, found[0]["price"].as_str().map(|p| p.parse().unwrap()))
+    }
+
+    /// A placement, a replacement and a routine cancel each tell the leg's
+    /// outcome and the order's price: what the Activity page folds them by.
+    #[tokio::test]
+    async fn place_replace_and_cancel_alerts_carry_the_outcome_and_the_price() {
+        let (e, api, n) = setup(vec![leg_on_market("a")]);
+        e.state.write().await.books.insert(TOKEN.into(), book_at(dec!(0.23), dec!(600)));
+        run(&e, &api, &n, vec![d("a", QuoteAction::Place { price: dec!(0.20) })]).await;
+        assert_eq!(outcome_and_price(&e, "Order placed · leg a"), (Some("Yes".into()), Some(dec!(0.2))));
+
+        let pull = QuoteAction::Cancel { order_id: "0xorder".into(), reason: CancelReason::DepthDropped };
+        run(&e, &api, &n, vec![d("a", pull)]).await;
+        assert_eq!(outcome_and_price(&e, "Order cancelled · leg a"), (Some("Yes".into()), Some(dec!(0.2))));
+
+        {
+            let mut s = e.state.write().await;
+            s.repegging.insert("a".into());
+            s.books.insert(TOKEN.into(), book_at(dec!(0.24), dec!(600)));
+        }
+        run(&e, &api, &n, vec![d("a", QuoteAction::Place { price: dec!(0.21) })]).await;
+        assert_eq!(outcome_and_price(&e, "Order moved · leg a"), (Some("Yes".into()), Some(dec!(0.21))));
+    }
+
+    /// A placement and a move say what was bought: the shares, the outcome,
+    /// the price in cents without trailing zeros, and the size in dollars.
+    #[tokio::test]
+    async fn place_and_move_alerts_say_shares_outcome_price_and_size() {
+        let (e, api, n) = setup(vec![MarketConfig { order_size: dec!(85), ..leg_on_market("a") }]);
+        e.state.write().await.books.insert(TOKEN.into(), book_at(dec!(0.43), dec!(600)));
+        run(&e, &api, &n, vec![d("a", QuoteAction::Place { price: dec!(0.40) })]).await;
+        assert_eq!(message_of(&e, "Order placed · leg a"), "Order placed · leg a\nBuy 212.5 Yes @ 40¢ · $85");
+
+        let pull = QuoteAction::Cancel { order_id: "0xorder".into(), reason: CancelReason::DepthDropped };
+        run(&e, &api, &n, vec![d("a", pull)]).await;
+        {
+            let mut s = e.state.write().await;
+            s.repegging.insert("a".into());
+            s.books.insert(TOKEN.into(), book_at(dec!(0.44), dec!(600)));
+        }
+        run(&e, &api, &n, vec![d("a", QuoteAction::Place { price: dec!(0.41) })]).await;
+        let moved = message_of(&e, "Order moved · leg a");
+        assert!(moved.starts_with("Order moved · leg a\nBuy ") && moved.ends_with(" Yes @ 41¢ · $85"), "{moved}");
+    }
+
+    /// A cancel Polymarket doesn't confirm (the order still rests) is told
+    /// in the usual shape: the leg's title line, then the order and the retry.
+    #[tokio::test]
+    async fn an_unconfirmed_cancel_is_told_in_the_usual_shape() {
+        let (e, api, n) = setup(vec![leg_on_market("a")]);
+        e.state.write().await.order_status.insert("a".into(), live("o1", dec!(0.2)));
+        api.verify.lock().unwrap().push_back(Ok(false)); // still on the book
+        let cancel = QuoteAction::Cancel { order_id: "o1".into(), reason: CancelReason::DepthDropped };
+        run(&e, &api, &n, vec![d("a", cancel)]).await;
+        assert_eq!(
+            message_of(&e, "Cancel not confirmed"),
+            "Cancel not confirmed · leg a\nOrder o1 is still live. Retrying every 30 s."
+        );
+        assert_eq!(kind_of(&e, "Cancel not confirmed"), on_market(AlertKind::Rejected));
+    }
+
+    /// A cancel decided after the order was already marked `Cancelling` (the
+    /// pairing rule, an auto-pause) still tells the order's price.
+    #[tokio::test]
+    async fn a_cancel_of_an_order_already_cancelling_tells_its_price() {
+        let (e, api, n) = setup(vec![leg_on_market("a")]);
+        e.state.write().await.books.insert(TOKEN.into(), book_at(dec!(0.23), dec!(600)));
+        run(&e, &api, &n, vec![d("a", QuoteAction::Place { price: dec!(0.20) })]).await;
+        assert!(placer::begin_cancel(&mut *e.state.write().await, "a", "0xorder"));
+        let pull = QuoteAction::Cancel { order_id: "0xorder".into(), reason: CancelReason::DepthDropped };
+        run(&e, &api, &n, vec![d("a", pull)]).await;
+        assert_eq!(outcome_and_price(&e, "Order cancelled · leg a"), (Some("Yes".into()), Some(dec!(0.2))));
     }
 
     /// A fill found by a pull's cancel is `Fill`, about the leg's market.
@@ -2258,7 +2350,7 @@ mod tests {
         }
         let trip = QuoteAction::Deactivate { order_id: Some("o1".into()), reason: DeactivateReason::Volatility };
         run(&e, &api, &n, vec![d("a", trip)]).await;
-        assert_eq!(kind_of(&e, "Auto-paused · leg a"), on_market(AlertKind::Paused));
+        assert_eq!(kind_of(&e, "Auto-paused: price moved · leg a"), on_market(AlertKind::Paused));
 
         e.state.write().await.configs[1].paused = true;
         let pause = QuoteAction::Deactivate { order_id: None, reason: DeactivateReason::Paused };
@@ -2286,6 +2378,6 @@ mod tests {
         run(&e, &api, &n, vec![d("a", QuoteAction::Place { price: dec!(0.20) })]).await;
         assert!(e.state.read().await.configs[0].paused);
         assert_eq!(kind_of(&e, "Order placement failed"), on_market(AlertKind::Rejected));
-        assert_eq!(kind_of(&e, "Paused · leg a"), on_market(AlertKind::Paused));
+        assert_eq!(kind_of(&e, "Auto-paused: orders rejected · leg a"), on_market(AlertKind::Paused));
     }
 }

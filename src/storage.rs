@@ -206,6 +206,17 @@ pub fn read_recent_alerts_where(path: &Path, limit: usize, keep: impl Fn(&Alert)
     }
 }
 
+/// [`read_recent_alerts_where`] over the log at `path`, continued into its
+/// rotated copy ([`rotated_alerts`]) when the log holds fewer than `limit`
+/// that `keep` accepts: newest first across both.
+pub fn read_recent_alerts_with_rotated(path: &Path, limit: usize, keep: impl Fn(&Alert) -> bool) -> Vec<Alert> {
+    let mut alerts = read_recent_alerts_where(path, limit, &keep);
+    if alerts.len() < limit {
+        alerts.extend(read_recent_alerts_where(&rotated_alerts(path), limit - alerts.len(), &keep));
+    }
+    alerts
+}
+
 // ── bell.json ─────────────────────────────────────────────────────────────────
 
 /// bell.json: up to when the owner has seen the alerts in the bell, shared by

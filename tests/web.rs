@@ -1397,7 +1397,7 @@ async fn remove_before_the_startup_check_is_refused_and_keeps_the_token_checked(
         assert!(matches!(s.order_status.get("mar_leg"), Some(OrderStatus::Idle)), "{phase:?}");
         assert!(!markets_file.exists(), "{phase:?}: markets.json not written");
         assert!(
-            body.contains("The bot is still checking for orders left from its last run — try again in a moment."),
+            body.contains("The engine is still checking for orders left from its last run — try again in a moment."),
             "{phase:?}: {body}"
         );
         assert!(trigger.is_some_and(|t| t.contains("still checking")), "{phase:?}: error toast");
@@ -2017,7 +2017,9 @@ async fn markets_markup_supports_focus_restore_and_clear_names() {
     assert!(table.contains("data-confirm-label=\"Remove\""), "the dialog names the action");
     assert_eq!(table.matches("class=\"actions-col\"").count(), 2, "header + one row");
     assert!(
-        table.contains("title=\"Paused: no order. Resume to quote again. If the bot paused it, Activity says why.\""),
+        table.contains(
+            "title=\"Paused: no order. Resume to place orders again. If the engine paused it, Activity says why.\""
+        ),
         "status explained on hover"
     );
 
@@ -3263,11 +3265,11 @@ async fn edit_without_a_running_bot_says_to_start_it() {
     state.caches.min_order_size.put("123", dec!(5));
     let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
 
-    let not_running = "no live order book to check the size against — start the bot (Settings), then edit.";
+    let not_running = "no live order book to check the size against — start the engine (Settings), then edit.";
     for phase in [EnginePhase::AwaitingWallet, EnginePhase::Error] {
         engine.write().await.engine_phase = phase.clone();
         let (_, out) = post_form(&app, &cookie, "/markets/mar_leg/edit", edit_leg(&csrf, "60", "2", "500")).await;
-        assert!(out.contains("The bot isn") && out.contains(not_running), "{phase:?}: {out}");
+        assert!(out.contains("The engine isn") && out.contains(not_running), "{phase:?}: {out}");
         assert!(!out.contains("loaded yet"), "{phase:?}: {out}");
         assert_eq!(leg_of(&*engine.read().await, "mar_leg").order_size, dec!(100), "{phase:?}: not changed");
     }
@@ -3950,7 +3952,7 @@ async fn the_status_strip_shows_the_api_ping() {
     assert!(body.contains(&ping("idle", "—")), "nothing measured yet: {body}");
     assert!(body.contains("Engine <b>Running</b>") && body.contains("Heartbeat <b>OK</b>"), "{body}");
     assert!(body.contains(
-        "title=\"Time for Polymarket to answer the bot's heartbeat (how fast orders and cancels reach it)\""
+        "title=\"Time for Polymarket to answer the engine's heartbeat (how fast orders and cancels reach it)\""
     ));
     assert!(!body.contains("feed <b") && !body.contains("How old the order book"), "no feed lag item: {body}");
 
@@ -4523,7 +4525,7 @@ mod market_alerts_drawer {
             let cookie = login(&app, &pw).await;
             let drawer = body_string(htmx_request(&app, "GET", ALERTS, Some(&cookie)).await).await;
             assert!(
-                drawer.contains(r#"Webhook and whole-bot alerts: <a href="/setup#notify-panel">Settings</a>"#),
+                drawer.contains(r#"Webhook and general alerts: <a href="/setup#notify-panel">Settings</a>"#),
                 "missing Settings footer"
             );
         }
@@ -4654,7 +4656,7 @@ mod market_alerts_drawer {
         let (cookie, _) = authed_on_settings(&app, &pw).await;
         let drawer = body_string(htmx_request(&app, "GET", ALERTS, Some(&cookie)).await).await;
         assert_eq!(drawer.matches("/setup#notify-panel").count(), 1, "{drawer}");
-        assert!(!drawer.contains("Webhook and whole-bot alerts"), "{drawer}");
+        assert!(!drawer.contains("Webhook and general alerts"), "{drawer}");
     }
 
     #[tokio::test]
@@ -5144,7 +5146,7 @@ async fn bulk_delete_removes_every_leg_of_the_picked_markets() {
     let (app, pw, engine, markets_file, _, _) = app_with_legs(legs);
     let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
     let reply = post_bulk(&app, &cookie, bulk_body(&csrf, "delete", &["0xb000", "0xb001"]), true).await;
-    assert_eq!(reply.toast(), notice("Deleted 2 markets."));
+    assert_eq!(reply.toast(), notice("Removed 2 markets."));
     assert!(!reply.body.contains("Market 0") && !reply.body.contains("Market 1"), "{}", reply.body);
     assert!(reply.body.contains("Market 2"), "{}", reply.body);
     let s = engine.read().await;
@@ -5323,7 +5325,7 @@ async fn bulk_delete_keeps_a_leg_whose_cancel_is_unconfirmed_paused_and_tracked(
     let reply = post_bulk(&app, &cookie, bulk_body(&csrf, "delete", &["0xb000", "0xb001"]), true).await;
     let kept = "Market 0 (Yes): Couldn't cancel its order on Polymarket (the engine is not running). The market is \
                 paused and kept so the order stays tracked — try removing it again";
-    assert_eq!(reply.toast(), partly(&format!("Deleted 1 market. Kept 1: {kept}.")));
+    assert_eq!(reply.toast(), partly(&format!("Removed 1 market. Kept 1: {kept}.")));
     let s = engine.read().await;
     assert_eq!(s.configs.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["m0-yes"]);
     assert!(leg_of(&s, "m0-yes").paused, "kept, paused");
@@ -5346,7 +5348,7 @@ async fn bulk_delete_waits_for_the_startup_order_check() {
     let reply = post_bulk(&app, &cookie, bulk_body(&csrf, "delete", &["0xb000", "0xb001"]), true).await;
     assert_eq!(
         reply.toast(),
-        problem("The bot is still checking for orders left from its last run — try again in a moment.")
+        problem("The engine is still checking for orders left from its last run — try again in a moment.")
     );
     {
         let s = engine.read().await;
@@ -5374,7 +5376,7 @@ async fn bulk_actions_on_100_markets() {
         ("pause", "Paused 100 legs in 100 markets.", 1, (100, 100)),
         ("resume", "Resumed 100 markets.", 2, (100, 0)),
         // One save for the pause, then one per leg deleted, as Remove does.
-        ("delete", "Deleted 100 markets.", 103, (0, 0)),
+        ("delete", "Removed 100 markets.", 103, (0, 0)),
     ] {
         let started = std::time::Instant::now();
         let reply = post_bulk(&app, &cookie, bulk_body(&csrf, action, &cids), true).await;
@@ -6328,4 +6330,355 @@ async fn the_needs_you_list_has_only_alerts_that_need_the_owner() {
     assert!(none.contains("You're all caught up.") && !none.contains("feed-row"), "{none}");
     let (status, _, _) = get_authed(&app, &cookie, "/activity/recent?only=bogus").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+// ── Alert rows: market links, what the fold reads, older pages ──────────────
+
+/// A tracked leg on market `cid` (Yes) whose stored URL ends in `slug`.
+fn leg_on(cid: &str, slug: &str) -> polyfarmer::types::MarketConfig {
+    use rust_decimal_macros::dec;
+    polyfarmer::types::MarketConfig {
+        id: format!("mar_{cid}"),
+        url: format!("https://polymarket.com/event/e/{slug}"),
+        label: format!("Market {cid}"),
+        condition_id: cid.into(),
+        token_id: format!("tok{cid}"),
+        token_label: "Yes".into(),
+        tick_size: dec!(0.01),
+        distance: dec!(0.02),
+        min_depth_between: dec!(500),
+        order_size: dec!(100),
+        expires_at: chrono::Utc::now() + chrono::Duration::days(7),
+        paused: true,
+        benchmark_bid: None,
+        max_volatility: None,
+    }
+}
+
+/// One alerts.json line, as the engine writes it, `secs` after a fixed
+/// start two days ago, with `extra` keys merged in.
+fn log_line(secs: i64, kind: &str, market: Option<&str>, message: &str, extra: serde_json::Value) -> String {
+    let start = chrono::Utc::now().date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc() - chrono::Duration::days(2);
+    let mut line = serde_json::json!({
+        "ts": (start + chrono::Duration::seconds(secs)).to_rfc3339(),
+        "level": "info",
+        "message": message,
+        "kind": kind,
+    });
+    if let Some(m) = market {
+        line["market"] = m.into();
+    }
+    if let serde_json::Value::Object(extra) = extra {
+        for (k, v) in extra {
+            line[k] = v;
+        }
+    }
+    line.to_string()
+}
+
+/// A signed-in app whose engine tracks `legs`, with `lines` (oldest first)
+/// in alerts.json and `rotated` in alerts.json.1: (router, state, cookie).
+async fn feed_app(
+    legs: Vec<polyfarmer::types::MarketConfig>,
+    lines: &[String],
+    rotated: &[String],
+) -> (Router, WebState, String) {
+    let dir = unique_dir();
+    let store = CredentialStore::open(dir.clone()).unwrap();
+    store.set_password("test-password-123").unwrap();
+    let alerts_file = dir.join("alerts.json");
+    let write = |path: &std::path::Path, lines: &[String]| {
+        if !lines.is_empty() {
+            std::fs::write(path, lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+        }
+    };
+    write(&alerts_file, lines);
+    write(&polyfarmer::storage::rotated_alerts(&alerts_file), rotated);
+    let engine = empty_engine();
+    engine.try_write().unwrap().configs = legs;
+    let (alert_tx, _) = tokio::sync::broadcast::channel(16);
+    let state = WebState::with_config(
+        Arc::new(store),
+        engine,
+        None,
+        alert_tx,
+        alerts_file,
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let app = router(state.clone());
+    let cookie = login(&app, "test-password-123").await;
+    (app, state, cookie)
+}
+
+/// The feed rows in a page or fragment, newest first: each from its opening
+/// tag to its time, its last part. Either line ending: a Windows checkout
+/// renders the templates with CRLF.
+fn feed_rows(html: &str) -> Vec<&str> {
+    html.split(r#"<div class="feed-row "#)
+        .skip(1)
+        .map(|r| {
+            let end = ["</span>\n</div>", "</span>\r\n</div>"].iter().filter_map(|e| r.find(e)).min();
+            end.map_or(r, |at| &r[..at])
+        })
+        .collect()
+}
+
+/// A row about a market the bot tracks links to that market's page, as the
+/// Farms table does, on the Activity page, in the bell's list and on the
+/// Overview. A row about no market, about one the bot no longer tracks, or
+/// about one whose stored link can't be opened has no link at all.
+#[tokio::test]
+async fn an_alert_row_links_to_its_market_only_when_the_market_view_can_open_it() {
+    let none = serde_json::json!({});
+    let lines = [
+        log_line(1, "order_placed", Some("0x123"), "Order placed · Odd", none.clone()),
+        log_line(2, "order_placed", Some("0xdef"), "Order placed · Gone", none.clone()),
+        log_line(3, "engine", None, "Bot started", none.clone()),
+        log_line(4, "order_placed", Some("0xabc"), "Order placed · Tracked", none),
+    ];
+    let legs = vec![leg_on("0xabc", "test-market"), leg_on("0x123", "weird%20slug")];
+    let (app, _, cookie) = feed_app(legs, &lines, &[]).await;
+    for path in ["/activity", "/activity/recent", "/"] {
+        let (status, html, _) = get_authed(&app, &cookie, path).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        let rows = feed_rows(&html);
+        assert_eq!(rows.len(), 4, "{path}: {html}");
+        assert!(
+            rows[0].contains(r#"<a href="/markets/view?slug=test-market">Order placed · Tracked</a>"#),
+            "{path}: {}",
+            rows[0]
+        );
+        for row in &rows[1..] {
+            assert!(!row.contains("<a "), "{path}: {row}");
+        }
+    }
+}
+
+/// Each row carries what the browser folds it by: its kind, its market, and
+/// its outcome and price (in cents) when the alert has them. A line written
+/// before alerts had any of them carries only its kind, `other`.
+#[tokio::test]
+async fn rows_carry_the_kind_market_outcome_and_price_the_fold_reads() {
+    let priced = serde_json::json!({"outcome": "Yes", "price": "0.415"});
+    let lines = [
+        r#"{"ts":"2026-11-30T10:00:00Z","level":"info","message":"Order placed · Old"}"#.to_string(),
+        log_line(1, "order_cancelled", Some("0xabc"), "Order cancelled · A", serde_json::json!({})),
+        log_line(2, "order_placed", Some("0xabc"), "Order placed · A", priced),
+    ];
+    let (app, _, cookie) = feed_app(vec![leg_on("0xabc", "test-market")], &lines, &[]).await;
+    let (_, html, _) = get_authed(&app, &cookie, "/activity").await;
+    let rows: Vec<&str> = feed_rows(&html).into_iter().map(|r| r.split('>').next().unwrap()).collect();
+    assert_eq!(rows.len(), 3, "{html}");
+    for attr in
+        [r#"data-kind="order_placed""#, r#"data-market="0xabc""#, r#"data-outcome="Yes""#, r#"data-price="41.5""#]
+    {
+        assert!(rows[0].contains(attr), "{attr}: {}", rows[0]);
+    }
+    assert!(rows[1].contains(r#"data-kind="order_cancelled""#), "{}", rows[1]);
+    assert!(rows[1].contains(r#"data-market="0xabc""#), "{}", rows[1]);
+    assert!(!rows[1].contains("data-outcome") && !rows[1].contains("data-price"), "{}", rows[1]);
+    assert!(rows[2].contains(r#"data-kind="other""#), "{}", rows[2]);
+    assert!(!rows[2].contains("data-market") && !rows[2].contains("data-outcome"), "{}", rows[2]);
+}
+
+/// The `alert` event of a chunk of the stream, if it holds one.
+fn alert_event(text: &str) -> Option<serde_json::Value> {
+    let mut lines = text.lines().skip_while(|l| *l != "event: alert");
+    lines.next()?;
+    let data = lines.find_map(|l| l.strip_prefix("data: "))?;
+    Some(serde_json::from_str(data).unwrap())
+}
+
+/// The next `alert` event on `events` within two seconds.
+async fn next_alert(events: &mut EventStream) -> serde_json::Value {
+    loop {
+        let got = next_from(events, std::time::Duration::from_secs(2)).await;
+        let Ok(Some(text)) = got else { panic!("no alert event: {got:?}") };
+        if let Some(alert) = alert_event(&text) {
+            return alert;
+        }
+    }
+}
+
+/// A live alert reaches the page with what its row needs: the link to its
+/// market when the bot tracks it, and its outcome and price in cents.
+#[tokio::test]
+async fn a_live_alert_carries_its_market_link_outcome_and_price() {
+    let (app, state, cookie) = feed_app(vec![leg_on("0xabc", "test-market")], &[], &[]).await;
+    let mut events = open_events(&app, &cookie).await;
+    let priced = serde_json::json!({"outcome": "Yes", "price": "0.41"});
+    let line = log_line(1, "order_placed", Some("0xabc"), "Order placed · A", priced);
+    state.alert_tx.send(serde_json::from_str(&line).unwrap()).unwrap();
+    let live = next_alert(&mut events).await;
+    assert_eq!(live["href"], "/markets/view?slug=test-market", "{live}");
+    assert_eq!((live["outcome"].as_str(), live["price"].as_str()), (Some("Yes"), Some("41")), "{live}");
+    let gone = Alert::new(AlertLevel::Info, AlertKind::OrderPlaced, Some("0xdef"), "Order placed · Gone");
+    state.alert_tx.send(gone).unwrap();
+    let gone = next_alert(&mut events).await;
+    assert!(gone.get("href").is_none() && gone.get("outcome").is_none() && gone.get("price").is_none(), "{gone}");
+}
+
+/// The Load older link in a page or fragment, if it has one.
+fn older_link(html: &str) -> Option<String> {
+    let at = html.find("/activity/older?before=")?;
+    Some(html[at..].split('"').next()?.replace("&amp;", "&"))
+}
+
+/// The titles of `html`'s rows, newest first.
+fn row_titles(html: &str) -> Vec<String> {
+    feed_rows(html)
+        .iter()
+        .map(|r| {
+            let title = r.split(r#"class="feed-title">"#).nth(1).unwrap();
+            let title = title.strip_prefix("<a ").map_or(title, |t| t.split_once('>').unwrap().1);
+            title.split('<').next().unwrap().to_string()
+        })
+        .collect()
+}
+
+/// The Activity page says how many it shows and loads older alerts 300 at a
+/// time, newest first, from the log and then from the rotated log, and says
+/// so when there is nothing older.
+#[tokio::test]
+async fn older_alerts_load_300_at_a_time_back_into_the_rotated_log() {
+    let line = |secs: i64, name: String| log_line(secs, "order_placed", None, &name, serde_json::json!({}));
+    let rotated: Vec<String> = (0..200).map(|i| line(i, format!("event r{i}"))).collect();
+    let current: Vec<String> = (0..450).map(|i| line(1000 + i, format!("event c{i}"))).collect();
+    let (app, _, cookie) = feed_app(vec![], &current, &rotated).await;
+    let names =
+        |prefix: &'static str, range: std::ops::Range<i64>| range.rev().map(move |i| format!("event {prefix}{i}"));
+
+    let (_, page, _) = get_authed(&app, &cookie, "/activity").await;
+    assert_eq!(row_titles(&page), names("c", 150..450).collect::<Vec<_>>());
+    assert!(page.contains("Showing the newest 300"), "{page}");
+    let next = older_link(&page).expect("a Load older link");
+
+    let (status, second, _) = get_authed(&app, &cookie, &next).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(row_titles(&second), names("c", 0..150).chain(names("r", 50..200)).collect::<Vec<_>>());
+    let last = older_link(&second).expect("more to load");
+
+    let (_, third, _) = get_authed(&app, &cookie, &last).await;
+    assert_eq!(row_titles(&third), names("r", 0..50).collect::<Vec<_>>());
+    assert!(older_link(&third).is_none(), "{third}");
+    assert!(third.contains("Nothing older"), "{third}");
+}
+
+/// Every page of the Activity log, from the first to the end, each as its
+/// row titles, newest first.
+async fn every_page(app: &Router, cookie: &str) -> Vec<Vec<String>> {
+    let (_, first, _) = get_authed(app, cookie, "/activity").await;
+    let mut next = older_link(&first);
+    let mut pages = vec![row_titles(&first)];
+    while let Some(link) = next {
+        let (status, page, _) = get_authed(app, cookie, &link).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        next = older_link(&page);
+        pages.push(row_titles(&page));
+        assert!(pages.len() < 50, "Load older never ends");
+    }
+    pages
+}
+
+/// An alert line named "event {i}" at `secs`.
+fn named_line(i: i64, secs: i64) -> String {
+    log_line(secs, "order_placed", None, &format!("event {i}"), serde_json::json!({}))
+}
+
+/// Two alerts stamped the same time across the first page's edge (the 300th
+/// and 301st newest) both show on the first page, and neither comes back.
+#[tokio::test]
+async fn alerts_stamped_alike_across_a_pages_edge_both_show_once() {
+    // Line i at 10·i seconds; line 99 (the 301st newest) shares line 100's time.
+    let lines: Vec<String> = (0..400).map(|i| named_line(i, if i == 99 { 1000 } else { 10 * i })).collect();
+    let (app, _, cookie) = feed_app(vec![], &lines, &[]).await;
+    let pages = every_page(&app, &cookie).await;
+    assert!(pages[0].contains(&"event 100".to_string()) && pages[0].contains(&"event 99".to_string()), "{pages:?}");
+    assert!(pages[1..].iter().flatten().all(|t| t != "event 100" && t != "event 99"), "{pages:?}");
+}
+
+/// An alert written to the log after one stamped later (two legs at once)
+/// at the first page's edge shows once, on the first page, in time order.
+#[tokio::test]
+async fn an_alert_written_out_of_order_at_a_pages_edge_shows_once() {
+    // Line 99 (the 301st newest) is stamped after line 100 (the 300th).
+    let lines: Vec<String> = (0..400).map(|i| named_line(i, if i == 99 { 1005 } else { 10 * i })).collect();
+    let (app, _, cookie) = feed_app(vec![], &lines, &[]).await;
+    let pages = every_page(&app, &cookie).await;
+    let at = |t: &str| pages[0].iter().position(|x| x == t);
+    assert_eq!((at("event 101"), at("event 99"), at("event 100")), (Some(298), Some(299), Some(300)), "{pages:?}");
+    assert_eq!(pages.iter().flatten().filter(|t| *t == "event 99").count(), 1, "{pages:?}");
+}
+
+/// Load older from the first page to the end of the rotated log, over ties
+/// and alerts written out of order at several places (page edges among
+/// them), shows every alert exactly once.
+#[tokio::test]
+async fn load_older_to_the_end_shows_every_alert_exactly_once() {
+    let secs = |i: i64| -> i64 {
+        let base = 10 * i;
+        match i {
+            // Ties with the next line, at the first and third pages' edges and elsewhere.
+            699 | 99 => base + 10,
+            _ if i % 41 == 0 => base + 10,
+            // Written after a later-stamped line, at the second page's edge and elsewhere.
+            399 => base + 15,
+            _ if i % 53 == 0 => base + 12,
+            _ => base,
+        }
+    };
+    let rotated: Vec<String> = (0..300).map(|i| named_line(i, secs(i))).collect();
+    let current: Vec<String> = (300..1000).map(|i| named_line(i, secs(i))).collect();
+    let (app, _, cookie) = feed_app(vec![], &current, &rotated).await;
+    let mut shown: Vec<String> = every_page(&app, &cookie).await.into_iter().flatten().collect();
+    shown.sort();
+    let mut all: Vec<String> = (0..1000).map(|i| format!("event {i}")).collect();
+    all.sort();
+    assert_eq!(shown, all);
+}
+
+/// The line under the Activity feed: on an empty page it is there, hidden,
+/// for the first live row; its note is no live region (its count changes
+/// with every alert) but describes Load older, which gives up after 15 s.
+#[tokio::test]
+async fn the_activity_footer_waits_hidden_on_an_empty_page_and_describes_load_older() {
+    let footer = |html: &str| -> String {
+        let at = html.find(r#"<div id="activity-more""#).expect("the footer line");
+        html[at..].split("</div>").next().unwrap().to_string()
+    };
+    let (app, _, cookie) = feed_app(vec![], &[], &[]).await;
+    let (_, empty, _) = get_authed(&app, &cookie, "/activity").await;
+    let line = footer(&empty);
+    assert!(line.contains(" hidden>") && !line.contains("role="), "{line}");
+
+    let lines: Vec<String> = (0..301).map(|i| named_line(i, 10 * i)).collect();
+    let (app, _, cookie) = feed_app(vec![], &lines, &[]).await;
+    let (_, page, _) = get_authed(&app, &cookie, "/activity").await;
+    let line = footer(&page);
+    assert!(!line.contains(" hidden") && !line.contains("role="), "{line}");
+    assert!(
+        line.contains(r#"id="activity-more-note""#) && line.contains(r#"aria-describedby="activity-more-note""#),
+        "{line}"
+    );
+    assert!(line.contains(r#"hx-request='{"timeout":15000}'"#), "{line}");
+    let (_, older, _) = get_authed(&app, &cookie, &older_link(&page).unwrap()).await;
+    assert!(!footer(&older).contains(" hidden"), "{older}");
+}
+
+/// A cursor at the very start of the log loads nothing and says so; one that
+/// isn't a time is refused.
+#[tokio::test]
+async fn older_alerts_end_cleanly_and_refuse_a_bad_cursor() {
+    let lines = [log_line(5, "engine", None, "Bot started", serde_json::json!({}))];
+    let (app, _, cookie) = feed_app(vec![], &lines, &[]).await;
+    let (_, page, _) = get_authed(&app, &cookie, "/activity").await;
+    assert!(older_link(&page).is_none() && page.contains("Nothing older"), "{page}");
+    let before = enc(&(chrono::Utc::now() - chrono::Duration::days(3)).to_rfc3339());
+    let (status, none, _) = get_authed(&app, &cookie, &format!("/activity/older?before={before}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(feed_rows(&none).is_empty() && older_link(&none).is_none() && none.contains("Nothing older"), "{none}");
+    for bad in ["/activity/older?before=yesterday", "/activity/older?before=", "/activity/older"] {
+        let (status, _, _) = get_authed(&app, &cookie, bad).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+    }
 }

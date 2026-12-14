@@ -21,7 +21,7 @@ use crate::engine::ws_manager::AppState;
 use crate::notify::Notifications;
 use crate::rewards::lp_rank::{self, LpRank};
 use crate::rewards::portfolio::{Activity, Position};
-use crate::storage::{load_bell_seen, read_recent_alerts_where, rotated_alerts, save_bell_seen};
+use crate::storage::{load_bell_seen, read_recent_alerts_with_rotated, save_bell_seen};
 use crate::sync_ext::{LockExt, RwLockExt};
 use crate::types::{Alert, WsCommand};
 
@@ -286,12 +286,7 @@ impl Bell {
 /// the rotated log when the current one holds fewer (a restart just after a
 /// rotation keeps them).
 fn read_needs(alerts_file: &Path) -> Vec<Alert> {
-    let mut needs = read_recent_alerts_where(alerts_file, WINDOW_LIMIT, needs_owner);
-    if needs.len() < WINDOW_LIMIT {
-        let older = read_recent_alerts_where(&rotated_alerts(alerts_file), WINDOW_LIMIT - needs.len(), needs_owner);
-        needs.extend(older);
-    }
-    needs
+    read_recent_alerts_with_rotated(alerts_file, WINDOW_LIMIT, needs_owner)
 }
 
 /// Keep `bell` current with every live alert that needs the owner. Ends when

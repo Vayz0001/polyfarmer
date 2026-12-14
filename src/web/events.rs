@@ -24,7 +24,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tower_sessions::session::Id;
 use tower_sessions::Session;
 
-use super::activity::{alert_payload, bell_payload};
+use super::activity::{bell_payload, live_payload};
 use super::auth::is_authenticated;
 use super::state::{BellView, WebState};
 
@@ -122,34 +122,38 @@ pub async fn stream(
     // Computed now, after subscribing: a change after it is sent too, and
     // the never-seen 24 hour window is current.
     let first = bell_event(&state.bell.view(chrono::Utc::now()));
-    let changed =
-        futures_util::stream::unfold((alerts, changes, bell), |(mut alerts, mut changes, mut bell)| async move {
+    let links_from = state.clone();
+    let changed = futures_util::stream::unfold(
+        (alerts, changes, bell, links_from),
+        |(mut alerts, mut changes, mut bell, links_from)| async move {
             loop {
                 tokio::select! {
                     r = alerts.recv() => match r {
                         Ok(alert) => {
-                            let ev = Event::default().event("alert").data(alert_payload(&alert).to_string());
-                            return Some((Ok(ev), (alerts, changes, bell)));
+                            let ev = Event::default().event("alert").data(live_payload(&alert, &links_from).await.to_string());
+                            return Some((Ok(ev), (alerts, changes, bell, links_from)));
                         }
                         Err(RecvError::Lagged(_)) => continue,
                         Err(RecvError::Closed) => return None,
                     },
                     r = changes.recv() => match r {
                         Ok(()) | Err(RecvError::Lagged(_)) => {
-                            return Some((Ok(Event::default().event("state").data("1")), (alerts, changes, bell)));
+                            let ev = Event::default().event("state").data("1");
+                            return Some((Ok(ev), (alerts, changes, bell, links_from)));
                         }
                         Err(RecvError::Closed) => return None,
                     },
                     r = bell.changed() => match r {
                         Ok(()) => {
                             let ev = bell_event(&bell.borrow_and_update());
-                            return Some((Ok(ev), (alerts, changes, bell)));
+                            return Some((Ok(ev), (alerts, changes, bell, links_from)));
                         }
                         Err(_) => return None,
                     },
                 }
             }
-        });
+        },
+    );
     let stream = futures_util::stream::once(std::future::ready(Ok(first))).chain(changed);
     Sse::new(while_signed_in(state, &session, stream)).keep_alive(KeepAlive::default())
 }

@@ -4,7 +4,7 @@
 <div class="book-info">
   <span>Value <b class="num">{{ total_value }}</b></span>
   <span>Unrealized P&amp;L <b class="num {{ pnl_tone }}">{{ total_pnl }}</b></span>
-  {% if tracked_count > 0 %}<span class="tag warn" title="Inventory on markets this bot is farming — usually from a filled bid">{{ tracked_count }} from farmed markets</span>{% endif %}
+  {% if tracked_count > 0 %}<span class="tag warn" title="Inventory on markets you farm — usually from a filled bid">{{ tracked_count }} from farmed markets</span>{% endif %}
 </div>
 {% if rows.is_empty() %}
 <div class="empty"><p class="empty-title">No open positions</p><div>Clean book — none of your farming bids are currently filled.</div></div>
@@ -16,7 +16,7 @@
     <tr>
       <td class="mkt">
         <div class="mkt-title">
-          {% if p.tracked %}<span class="tag accent" title="A market this bot farms">bot</span>{% endif %}
+          {% if p.tracked %}<span class="tag accent" title="A market you farm">farmed</span>{% endif %}
           <a class="name" href="/markets/view?slug={{ p.slug }}" title="{{ p.title }}">{{ p.title }}</a>
           {% if p.redeemable %}<span class="tag warn">redeemable</span>{% endif %}
         </div>

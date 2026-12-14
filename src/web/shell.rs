@@ -41,7 +41,7 @@ pub async fn shell(session: &Session, active: &'static str) -> Shell {
 /// goes to the log.
 pub(super) fn render_failed(e: &dyn std::fmt::Display) -> String {
     tracing::error!("template render failed: {e}");
-    "<p>Something went wrong rendering this page. Check the bot's log.</p>".to_string()
+    "<p>Something went wrong rendering this page. Check Polyfarmer's log.</p>".to_string()
 }
 
 /// Render any Askama template.
@@ -1035,7 +1035,7 @@ mod tests {
             "<span class=\"strip-item\" title=\"Trading engine\"><span class=\"dot idle\"></span>Engine <b>No wallet</b></span>",
             "<span class=\"strip-item\" title=\"Engine's market data WebSocket\"><span class=\"dot idle\"></span>Feed <b>—</b></span>",
             "<span class=\"strip-item\" title=\"Auth heartbeat to Polymarket (every 5s)\"><span class=\"dot idle\"></span>Heartbeat <b>—</b></span>",
-            "<span class=\"strip-item\" data-label=\"Ping\" title=\"Time for Polymarket to answer the bot's heartbeat (how fast orders and cancels reach it)\"><span class=\"dot idle\"></span><b class=\"num\">—</b></span>",
+            "<span class=\"strip-item\" data-label=\"Ping\" title=\"Time for Polymarket to answer the engine's heartbeat (how fast orders and cancels reach it)\"><span class=\"dot idle\"></span><b class=\"num\">—</b></span>",
             SEP,
             "<span class=\"strip-item\">Live orders <b class=\"num\">0</b></span>",
             "<span class=\"strip-item\">Markets <b class=\"num\">1</b></span>",

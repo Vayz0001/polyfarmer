@@ -266,6 +266,30 @@ pub enum AlertKind {
     Other,
 }
 
+impl AlertKind {
+    /// Its name as the log and the live payload write it, and a row's `data-kind`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fill => "fill",
+            Self::OrderPlaced => "order_placed",
+            Self::OrderCancelled => "order_cancelled",
+            Self::Paused => "paused",
+            Self::Expired => "expired",
+            Self::Rejected => "rejected",
+            Self::Connection => "connection",
+            Self::Engine => "engine",
+            Self::Summary => "summary",
+            Self::Other => "other",
+        }
+    }
+}
+
+impl std::fmt::Display for AlertKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// How much an alert asks of the owner. It alone decides an alert's colour
 /// and icon, whether it toasts and whether it counts on the bell, in the app
 /// and on Discord alike. Derived from the alert's kind and level, and whether
@@ -355,6 +379,15 @@ pub struct Alert {
     /// without it reads as false and an older binary ignores the key.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub resolves: bool,
+    /// The outcome of the leg a per-leg alert is about ("Yes"), as the leg
+    /// names it. Written only when known, so an older binary ignores the key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    /// The order's price, in price units, on a placed, replaced or routine
+    /// cancelled order's alert: the Activity page shows a folded run of them
+    /// by its range.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price: Option<Decimal>,
     /// Live notification metadata; not part of the Activity record.
     #[serde(skip)]
     pub leg: Option<LegInfo>,
@@ -381,6 +414,8 @@ impl Alert {
             kind,
             market: market.map(str::to_lowercase),
             resolves: false,
+            outcome: None,
+            price: None,
             leg: None,
         }
     }
@@ -551,6 +586,38 @@ mod alert_tests {
         });
         assert_eq!(serde_json::to_string(&alert).unwrap(), line);
         assert!(serde_json::from_str::<Alert>(line).unwrap().leg.is_none());
+    }
+
+    /// An order alert's outcome and price survive the log, the price written
+    /// as every price in this repo's files is (a string, never a float).
+    #[test]
+    fn an_order_alerts_outcome_and_price_round_trip() {
+        let line = r#"{"ts":"2026-11-30T10:00:00Z","level":"info","message":"Order placed · Rain","kind":"order_placed","market":"0xabc","outcome":"Yes","price":"0.41"}"#;
+        let alert: Alert = serde_json::from_str(line).unwrap();
+        assert_eq!(serde_json::to_string(&alert).unwrap(), line);
+        assert_eq!((alert.outcome.as_deref(), alert.price), (Some("Yes"), Some(dec!(0.41))));
+    }
+
+    /// A line without them (every line written before them) still loads, and
+    /// an alert without them writes neither key.
+    #[test]
+    fn an_alert_without_an_outcome_or_price_writes_neither() {
+        let line = r#"{"ts":"2026-11-30T10:00:00Z","level":"info","message":"Order placed · Rain","kind":"order_placed","market":"0xabc"}"#;
+        let alert: Alert = serde_json::from_str(line).unwrap();
+        assert_eq!(serde_json::to_string(&alert).unwrap(), line);
+        let fresh = serde_json::to_string(&Alert::new(AlertLevel::Info, AlertKind::OrderPlaced, None, "x")).unwrap();
+        assert!(!fresh.contains("outcome") && !fresh.contains("price"), "{fresh}");
+        assert_eq!((alert.outcome, alert.price), (None, None));
+    }
+
+    /// The name a row's `data-kind` uses is the one the log and the live
+    /// payload use.
+    #[test]
+    fn a_kinds_name_is_its_serialised_name() {
+        use AlertKind::*;
+        for kind in [Fill, OrderPlaced, OrderCancelled, Paused, Expired, Rejected, Connection, Engine, Summary, Other] {
+            assert_eq!(serde_json::to_value(kind).unwrap(), kind.as_str(), "{kind:?}");
+        }
     }
 
     #[test]

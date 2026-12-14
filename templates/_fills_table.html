@@ -17,7 +17,7 @@
     <tr>
       <td class="nowrap"><span class="feed-time" data-ts="{{ f.ts_iso }}">{{ f.time }}</span></td>
       <td class="mkt">
-        <div class="mkt-title">{% if f.tracked %}<span class="tag accent" title="A market this bot farms — likely one of your resting bids filled">bot</span>{% endif %}<a class="name" href="/markets/view?slug={{ f.slug }}" title="{{ f.title }}">{{ f.title }}</a></div>
+        <div class="mkt-title">{% if f.tracked %}<span class="tag accent" title="A market you farm — likely one of your resting bids filled">farmed</span>{% endif %}<a class="name" href="/markets/view?slug={{ f.slug }}" title="{{ f.title }}">{{ f.title }}</a></div>
         {% if compact %}<div class="mkt-sub"><span class="{% if f.side == "BUY" %}pos{% else %}neg{% endif %}">{{ f.side }}</span> {{ f.size }} {{ f.outcome }}</div>{% endif %}
       </td>
       {% if !compact %}

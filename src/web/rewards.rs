@@ -1177,7 +1177,7 @@ mod tests {
                 .render()
                 .unwrap();
         assert!(
-            html.contains("<span class=\"pill busy\" title=\"Paused: cancelling the order, waiting for Polymarket to confirm it's gone\">Pausing</span>"),
+            html.contains("<span class=\"pill busy\" title=\"Paused: cancelling the order, waiting for Polymarket to confirm the cancel\">Pausing</span>"),
             "{html}"
         );
         assert!(!html.contains("no order"), "{html}");

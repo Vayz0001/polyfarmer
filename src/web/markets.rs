@@ -31,7 +31,7 @@ use tokio::sync::{Notify, OwnedRwLockWriteGuard, RwLock};
 use tower_sessions::Session;
 
 use crate::cache::TtlCache;
-use crate::engine::alerts::Alerter;
+use crate::engine::alerts::{count, Alerter};
 use crate::engine::executor::Executor;
 use crate::engine::placer::{readable_error, Fate, OrderApi};
 use crate::engine::ws_manager::AppState;
@@ -3825,7 +3825,7 @@ pub async fn remove_market(
 
 /// Why a remove waits ([`startup_check_pending`]).
 const STARTUP_CHECK_PENDING: &str =
-    "The bot is still checking for orders left from its last run — try again in a moment.";
+    "The engine is still checking for orders left from its last run — try again in a moment.";
 
 /// Whether removing leg `id` must wait: a wallet is saved but this run's
 /// startup check for orders left by the last run hasn't succeeded yet. Until
@@ -4166,8 +4166,8 @@ async fn check_min_order(state: &WebState, cfg: &MarketConfig) -> Result<(), Str
                 "The order book for this market isn't loaded yet — try again in a few seconds."
             }
             EnginePhase::AwaitingWallet | EnginePhase::Error => {
-                "The bot isn't running, so there's no live order book to check the size against — start the bot \
-                 (Settings), then edit."
+                "The engine isn't running, so there's no live order book to check the size against — start the \
+                 engine (Settings), then edit."
             }
         }
         .into());
@@ -4859,7 +4859,7 @@ async fn bulk_action<E: EngineApi>(
     let ran = match action {
         BulkAction::Pause => bulk_pause(state, engine, &picked).await,
         BulkAction::Resume => bulk_resume(state, engine, &picked).await,
-        BulkAction::Delete => bulk_delete(state, engine, &picked).await,
+        BulkAction::Delete => bulk_delete(state, engine, &picked, gone).await,
         BulkAction::Renew => bulk_renew(state, &picked).await,
     };
     let Ran { mut told, unsubscribe, gone: gone_meanwhile } = match ran {
@@ -5031,8 +5031,15 @@ async fn market_preflight<'m>(
 /// another, once all are paused in one step ([`set_paused`]) so none quotes
 /// while another's order is cancelled. Refused whole, before any change,
 /// while the startup order check is pending (see [`startup_check_pending`]).
-/// A market with a leg kept is named with why.
-async fn bulk_delete<E: EngineApi>(state: &WebState, engine: &E, picked: &[Picked]) -> Result<Ran, String> {
+/// A market with a leg kept is named with why. One market removed, when
+/// that is all there is to say (none of the `gone` markets already removed
+/// when picked), is named instead of counted.
+async fn bulk_delete<E: EngineApi>(
+    state: &WebState,
+    engine: &E,
+    picked: &[Picked],
+    gone: usize,
+) -> Result<Ran, String> {
     for leg in picked.iter().flat_map(|m| &m.legs) {
         if startup_check_pending(state, &leg.id).await {
             return Err(STARTUP_CHECK_PENDING.into());
@@ -5074,13 +5081,21 @@ async fn bulk_delete<E: EngineApi>(state: &WebState, engine: &E, picked: &[Picke
             None => deleted += 1,
         }
     }
-    let mut summary = format!("Deleted {}.", count(deleted, "market", "markets"));
-    if !kept.is_empty() {
-        summary.push_str(&format!(" Kept {}: {}.", kept.len(), named(&kept)));
-    }
-    if !warnings.is_empty() {
-        summary.push_str(&format!(" {}.", named(&warnings)));
-    }
+    let summary = match picked {
+        [m] if deleted == 1 && kept.is_empty() && warnings.is_empty() && gone == 0 => {
+            format!("Removed 1 market · {}", m.label)
+        }
+        _ => {
+            let mut summary = format!("Removed {}.", count(deleted, "market", "markets"));
+            if !kept.is_empty() {
+                summary.push_str(&format!(" Kept {}: {}.", kept.len(), named(&kept)));
+            }
+            if !warnings.is_empty() {
+                summary.push_str(&format!(" {}.", named(&warnings)));
+            }
+            summary
+        }
+    };
     let told = if kept.is_empty() && warnings.is_empty() { Told::Done(summary) } else { Told::Partly(summary) };
     Ok(Ran { told, unsubscribe, gone: 0 })
 }
@@ -5140,11 +5155,6 @@ async fn bulk_renew(state: &WebState, picked: &[Picked]) -> Result<Ran, String> 
         (false, _) => Told::Partly(summary),
     };
     Ok(Ran { told, unsubscribe: Vec::new(), gone })
-}
-
-/// `n` and its noun: "1 leg", "2 legs".
-fn count(n: usize, one: &str, many: &str) -> String {
-    format!("{n} {}", if n == 1 { one } else { many })
 }
 
 /// `entries` as a bulk summary lists them: the first [`BULK_NAMED`], then
@@ -9776,7 +9786,7 @@ mod tests {
             let Told::Partly(said) = told else { panic!("{told:?}") };
             let why = "(Yes): Couldn't cancel its order on Polymarket (it is still live). The market is paused and \
                        kept so the order stays tracked — try removing it again";
-            assert!(said.starts_with("Deleted 98 markets. Kept 2: Market "), "{said}");
+            assert!(said.starts_with("Removed 98 markets. Kept 2: Market "), "{said}");
             assert_eq!(said.matches(why).count(), 2, "{said}");
             let mut tokens = unsubscribe.clone();
             tokens.sort();
@@ -9790,7 +9800,31 @@ mod tests {
             assert!(kept.len() == 2 && kept.iter().all(|c| c.paused), "{kept:?}");
             // The pause, each leg deleted, and each leg kept.
             assert_eq!(saves.load(SeqCst), 1 + 98 + 2);
-            assert!(alerts(&e).contains("Deleted 98 markets. Kept 2:"), "{}", alerts(&e));
+            assert!(alerts(&e).contains("Removed 98 markets. Kept 2:"), "{}", alerts(&e));
+        }
+
+        /// One market removed, with nothing else to say, is named as Farms
+        /// shows it, one string for the toast and the Activity line; the same
+        /// removal with a market already gone is counted.
+        #[tokio::test]
+        async fn a_bulk_delete_of_one_market_names_it() {
+            let (e, web, _) = farming(1).await;
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            let (told, _) = run(&e, &web, &api, BulkAction::Delete, 1).await;
+            let said = "Removed 1 market · Market 0";
+            assert_eq!(told, Told::Done(said.into()));
+            let written: Vec<Alert> = alerts(&e).lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+            let summaries: Vec<(AlertKind, &str)> = written
+                .iter()
+                .filter(|a| a.message.starts_with("Removed"))
+                .map(|a| (a.kind, a.message.as_str()))
+                .collect();
+            assert_eq!(summaries, [(AlertKind::Other, said)]);
+
+            let (e, web, _) = farming(1).await;
+            let cids = [cid(0), cid(7)];
+            let (told, _) = bulk_action(&web, &running(&e, &api), BulkAction::Delete, &cids).await;
+            assert_eq!(told, Told::Done("Removed 1 market. 1 market was already gone.".into()));
         }
 
         /// One leg over the cap and nothing happens: no cancel, no save, no

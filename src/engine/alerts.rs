@@ -2,6 +2,7 @@ use crate::notify::Notifications;
 use crate::storage::append_alert;
 use crate::sync_ext::LockExt;
 use crate::types::{Alert, AlertKind, AlertLevel, LegInfo, MarketConfig};
+use rust_decimal::Decimal;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -49,6 +50,8 @@ pub(crate) struct LegAlert {
     pub label: String,
     pub market: Option<String>,
     outcome: Option<(String, String)>,
+    /// The order's price, for an alert about one order ([`Alert::price`]).
+    price: Option<Decimal>,
 }
 
 impl From<&MarketConfig> for LegAlert {
@@ -58,6 +61,7 @@ impl From<&MarketConfig> for LegAlert {
             label: cfg.label.clone(),
             market: Some(cfg.condition_id.clone()),
             outcome: Some((cfg.token_label.clone(), cfg.slug())),
+            price: None,
         }
     }
 }
@@ -65,7 +69,12 @@ impl From<&MarketConfig> for LegAlert {
 impl LegAlert {
     /// Keep the legacy label and market for alerts with no remaining config.
     pub fn unavailable(label: impl Into<String>, market: Option<String>) -> Self {
-        Self { id: None, label: label.into(), market, outcome: None }
+        Self { id: None, label: label.into(), market, outcome: None, price: None }
+    }
+
+    /// The alert is about the order at `price` (if known): it carries it.
+    pub fn priced(self, price: Option<Decimal>) -> Self {
+        Self { price, ..self }
     }
 
     pub fn find(configs: &[MarketConfig], id: &str, fallback_label: &str) -> Self {
@@ -79,7 +88,7 @@ impl LegAlert {
     /// Emit the usual Activity shape while supplying separate embed parts.
     pub fn headed(self, alerter: &Alerter, level: AlertLevel, kind: AlertKind, title: &str, detail: impl Into<String>) {
         let detail = detail.into();
-        let message = format!("{title} · {}\n{detail}", self.label);
+        let message = self.message(title, &detail);
         self.emit(alerter, level, kind, title, detail, message);
     }
 
@@ -101,13 +110,26 @@ impl LegAlert {
     /// has cleared ([`Alert::resolves`]).
     pub fn resolved(self, alerter: &Alerter, kind: AlertKind, title: &str, detail: impl Into<String>) {
         let detail = detail.into();
-        let message = format!("{title} · {}\n{detail}", self.label);
+        let message = self.message(title, &detail);
         let alert = Alert { resolves: true, ..Alert::new(AlertLevel::Info, kind, self.market.as_deref(), message) };
         self.send(alerter, alert, title, detail);
     }
 
+    /// The usual Activity shape: "{title} · {label}" over the detail, or the
+    /// title alone when the label is empty (a leg already gone), so the first
+    /// line never ends in a dangling separator.
+    fn message(&self, title: &str, detail: &str) -> String {
+        if self.label.is_empty() {
+            format!("{title}\n{detail}")
+        } else {
+            format!("{title} · {}\n{detail}", self.label)
+        }
+    }
+
     /// Send `alert` with this leg's embed parts.
     fn send(self, alerter: &Alerter, mut alert: Alert, title: &str, detail: impl Into<String>) {
+        alert.outcome = self.outcome.as_ref().map(|(side, _)| side.clone());
+        alert.price = self.price;
         alert.leg = self.outcome.map(|(side, slug)| LegInfo {
             label: self.label,
             side,
@@ -124,6 +146,11 @@ impl LegAlert {
         let message = format!("'{}' is paused but the pause could not be saved: {detail}", self.label);
         self.emit(alerter, AlertLevel::Error, AlertKind::Paused, "Pause could not be saved", detail, message);
     }
+}
+
+/// `n` and its noun: "1 leg", "2 legs".
+pub(crate) fn count(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
 }
 
 impl Alerter {
@@ -287,6 +314,26 @@ mod tests {
         assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).count(), 2);
     }
 
+    /// A leg with no label (one already gone) writes its title line alone,
+    /// never "Title · " with nothing after the dot; a labelled one keeps it.
+    #[test]
+    fn an_empty_label_writes_the_title_line_alone() {
+        let (alerter, mut rx, _dir) = alerter();
+        let (title, detail) = ("Cancel not confirmed", "Order 1 is still live. Retrying every 30 s.");
+        LegAlert::unavailable("", None).headed(&alerter, AlertLevel::Warn, AlertKind::Rejected, title, detail);
+        LegAlert::unavailable("", None).resolved(&alerter, AlertKind::OrderCancelled, "Cancel confirmed", "Gone.");
+        LegAlert::unavailable("A", None).headed(&alerter, AlertLevel::Warn, AlertKind::Rejected, title, detail);
+        let messages: Vec<String> = sent(&mut rx).into_iter().map(|(_, _, message)| message).collect();
+        assert_eq!(
+            messages,
+            [
+                "Cancel not confirmed\nOrder 1 is still live. Retrying every 30 s.",
+                "Cancel confirmed\nGone.",
+                "Cancel not confirmed · A\nOrder 1 is still live. Retrying every 30 s.",
+            ]
+        );
+    }
+
     #[test]
     fn the_same_text_kind_and_market_twice_within_the_window_is_one_alert() {
         let (alerter, mut rx, _dir) = alerter();
@@ -409,10 +456,10 @@ mod tests {
                 AlertKind::Paused,
                 "leg auto",
                 "Yes",
-                "Auto-paused",
-                "Best bid moved past your auto-pause limit — resume from Markets to restart from the current price",
+                "Auto-paused: price moved",
+                "Best bid moved past your auto-pause limit. Resume it from Farms to restart from the current price.",
             ),
-            (AlertKind::Paused, "leg manual", "Yes", "Paused", "Order cancelled — resume from Markets"),
+            (AlertKind::Paused, "leg manual", "Yes", "Paused", "Order cancelled. Resume it from Farms."),
             (
                 AlertKind::OrderCancelled,
                 "leg cancel",

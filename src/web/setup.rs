@@ -255,7 +255,7 @@ async fn save_result(state: &WebState, session: &Session, htmx: bool, saved: boo
     }
     // Non-htmx fallback (JS disabled) — full-page re-render with the notice.
     if saved {
-        render(state, session, Some(format!("{message} Restart the bot to switch wallets.")), None)
+        render(state, session, Some(format!("{message} Restart Polyfarmer to switch wallets.")), None)
             .await
             .into_response()
     } else {

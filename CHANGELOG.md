@@ -31,6 +31,30 @@ anything may change between releases.
   devices keep counting new alerts. The bot keeps when you last looked in a new small file, `bell.json`, in the data
   folder. Without it (a fresh install), the bell counts the last day's alerts only. If the list can't load, the panel
   says so with a Retry button, and nothing is marked seen.
+- **Alert rows lead to their market, and Activity is readable on a busy bot.** An alert about a market the bot
+  farms now links to that market's page, on the Activity page, in the bell's panel and on the Overview. Back-to-back
+  routine order moves on one market and outcome (placed, replaced, cancelled, each within 5 minutes of the next) fold
+  into one row, "Order moved ×18 · Yes 39→41¢ · <market>", that opens to show every event; a fill, anything that
+  needs you, another market or a pause of over 5 minutes ends the run. The Activity page shows each alert's time on
+  your clock (hh:mm:ss, the exact UTC time on hover), groups days by your own day instead of UTC's, says how many
+  alerts it shows, and loads older ones 300 at a time with Load older, reaching into the rotated log. Back from a
+  long time in the background, it reloads its newest alerts instead of leaving a gap. Order alerts now write two
+  optional keys to the alert log, `outcome` and `price`, which older versions ignore.
+- **Alerts use one word per thing.** The service is called the engine, the Farms page is named where alerts send you,
+  and the old words are replaced: the titles "Order pulled" and "Order gone", the phrase "quote again", "WS" and
+  "Bot". Reworded alert titles, old to new, for anyone searching logs:
+  "Order replaced" → "Order moved"; "Order pulled" → "Cancelling order"; "Order gone" →
+  "Order missing: leg paused"; "Paused" after a low balance → "Auto-paused: low balance"; "Paused" after three
+  rejections → "Auto-paused: orders rejected"; "Auto-paused" → "Auto-paused: price moved"; "Can't confirm a cancel"
+  and "Cancel unconfirmed" → "Cancel not confirmed"; "WS connected" → "Price feed back"; "WS disconnected (…) —
+  cancelling N open orders" → "Price feed lost" over "Cancelling N open orders. Reason: …"; "Bot started" → "Engine
+  started"; "Bot shutting down — cancelling open orders" → "Engine stopping" over "Cancelling open orders.";
+  "Hourly summary: N active markets" → "Hourly summary: N active legs" (it always counted unpaused legs); a bulk
+  "Deleted N market(s)." → "Removed N market(s).", and "Removed 1 market · <name>" when one market went and there is
+  nothing else to say. An order placement now reads "Buy 212.5 Yes @ 40¢ · $85". Older lines in the log still load
+  and read as before. On the dashboard, the Settings section "Whole bot" is now "General", the fills and positions
+  tag "bot" is now "farmed", links say "Manage farms" and "All farms", and the Farms bulk bar's "Delete" button is
+  now "Remove", as the row action and the alert already said.
 - **The reward-zone fallback may place right next to the zone edge.** It used to keep a full tick of room inside
   the edge of the estimated reward zone. Now a new order may take any price strictly inside it. For example, with the
   zone edge at 14.5c it may now rest at 15c with enough depth ahead, where before it waited. A price exactly on the

@@ -900,4 +900,49 @@ mod tests {
             assert_eq!(split(kind, text), expected, "{text}");
         }
     }
+
+    /// The reworded texts: a title with no market over its detail, a leg's
+    /// title with an empty label, and a bulk removal naming its market.
+    #[test]
+    fn from_text_splits_the_reworded_alerts() {
+        use AlertKind::*;
+        let cases = [
+            (
+                Connection,
+                "Price feed lost\nCancelling 3 open orders. Reason: stream ended",
+                parts("Price feed lost", None, "Cancelling 3 open orders. Reason: stream ended"),
+            ),
+            (Connection, "Price feed back", parts("Price feed back", None, "")),
+            (
+                Engine,
+                "Engine stopping\nCancelling open orders.",
+                parts("Engine stopping", None, "Cancelling open orders."),
+            ),
+            (Engine, "Engine started", parts("Engine started", None, "")),
+            (
+                Other,
+                "Removed 1 market · Fed · Dec: will rates fall?",
+                parts("Removed 1 market", Some("Fed · Dec: will rates fall?"), ""),
+            ),
+            (Other, "Removed 2 markets.", parts("Removed 2 markets.", None, "")),
+            (
+                OrderPlaced,
+                "Order moved · A\nBuy 212.5 Yes @ 40¢ · $85",
+                parts("Order moved", Some("A"), "Buy 212.5 Yes @ 40¢ · $85"),
+            ),
+            (
+                Rejected,
+                "Cancel not confirmed\nOrder 1 is still live. Retrying every 30 s.",
+                parts("Cancel not confirmed", None, "Order 1 is still live. Retrying every 30 s."),
+            ),
+            (
+                Summary,
+                "Hourly summary: 1 active leg, 2 live orders",
+                parts("Hourly summary: 1 active leg, 2 live orders", None, ""),
+            ),
+        ];
+        for (kind, text, expected) in cases {
+            assert_eq!(split(kind, text), expected, "{text}");
+        }
+    }
 }
