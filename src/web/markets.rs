@@ -5471,6 +5471,50 @@ mod tests {
         assert!(retry.contains(r#"hx-vals='{"min":1000,"side":"SELL","outcome":"1"}'"#), "{html}");
     }
 
+    /// The 25k and 50k sizes render, stay selected and travel with Retry and
+    /// Load more like the other sizes.
+    #[tokio::test]
+    async fn trades_web_offers_the_25k_and_50k_sizes() {
+        let sizes = ["100", "1000", "10000", "25000", "50000", "100000"];
+        for (min, label) in [("25000", "$25k+"), ("50000", "$50k+")] {
+            let empty = trades_fixture_market(&format!("trades-empty-{min}"));
+            TRADES.put(
+                &format!("{}:{min}:all:all:", empty.condition_id),
+                Arc::new(market_flow::TradesPage { rows: vec![], next_cursor: None }),
+            );
+            let html = trades_fixture_html(&empty, &format!("min={min}")).await;
+            let radios: Vec<_> = html.split(r#"id="trades-min-"#).skip(1).filter_map(|t| t.split('"').next()).collect();
+            assert_eq!(radios, sizes, "{html}");
+            assert!(
+                html.contains(&format!(
+                    r#"id="trades-min-{min}" type="radio" class="trade-filter" name="min" value="{min}" checked>"#
+                )),
+                "{html}"
+            );
+            assert_checked_trade_choices(
+                &html,
+                &[("min", min), ("side", "all"), ("outcome", "all"), ("sort", "newest")],
+            );
+            assert!(html.contains(&format!("No {label} trades in this market recently.")), "{html}");
+
+            let paged = trades_fixture_market(&format!("trades-paged-{min}"));
+            seed_trades_fixture(
+                &paged,
+                &format!("{min}:SELL:1:"),
+                (market_flow::Side::Sell, 1, "Big Sell"),
+                Some("p2="),
+            );
+            let html = trades_fixture_html(&paged, &format!("min={min}&side=SELL&outcome=1")).await;
+            let more = html.split_once(r#"id="trades-more-button""#).unwrap().1.split_once("</button>").unwrap().0;
+            assert!(more.contains(&format!(r#"hx-vals='{{"min":{min},"side":"SELL","outcome":"1"}}'"#)), "{more}");
+
+            let failed = trades_fixture_market("invalid-condition-fixture");
+            let html = trades_fixture_html(&failed, &format!("min={min}&side=BUY&outcome=0")).await;
+            let retry = html.split_once(r#"id="trades-retry""#).expect("a Retry button").1;
+            assert!(retry.contains(&format!(r#"hx-vals='{{"min":{min},"side":"BUY","outcome":"0"}}'"#)), "{html}");
+        }
+    }
+
     /// A key-shaped slug is refused before any lookup, as a pasted one is.
     #[tokio::test]
     async fn a_key_shaped_slug_is_refused_before_any_lookup() {

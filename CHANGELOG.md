@@ -9,6 +9,8 @@ anything may change between releases.
 
 ### Changed
 
+- **Trades panel: $25k+ and $50k+ size filters.** The minimum trade size choices on the market page are now $100+,
+  $1k+, $10k+, $25k+, $50k+ and $100k+.
 - **Alert colours mean the same thing everywhere.** Each alert now gets one of four levels from what happened, never
   from the words in its message: red "needs you" (errors, a cancel that can't be confirmed), amber "heads-up" (fills,
   auto-pauses, expiry, a lost connection), green "resolved" (the feed or heartbeat is back, or a cancel that couldn't
