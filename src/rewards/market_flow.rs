@@ -32,7 +32,7 @@ pub const HOLDERS_PER_OUTCOME: u32 = 10;
 /// Trades shown per filter.
 pub const TRADES_SHOWN: u32 = 10;
 /// The trade-size filters offered on the market page, in dollars.
-pub const TRADE_FILTERS: [u32; 4] = [100, 1_000, 10_000, 100_000];
+pub const TRADE_FILTERS: [u32; 6] = [100, 1_000, 10_000, 25_000, 50_000, 100_000];
 pub const DEFAULT_TRADE_FILTER: u32 = 100;
 
 /// Holds the build error text instead of panicking; each request reports it.
@@ -422,7 +422,7 @@ pub fn fmt_shares(s: Decimal) -> String {
     }
 }
 
-/// Filter label: "$100+", "$1k+", "$10k+", "$100k+".
+/// Filter label: "$100+", "$1k+", "$10k+", "$25k+", "$50k+", "$100k+".
 pub fn filter_label(usd: u32) -> String {
     if usd >= 1_000 {
         format!("${}k+", usd / 1_000)
@@ -625,7 +625,17 @@ mod tests {
         assert_eq!(trade_filter(Some(10_000)), 10_000);
         assert_eq!(trade_filter(Some(5)), DEFAULT_TRADE_FILTER);
         assert_eq!(trade_filter(None), DEFAULT_TRADE_FILTER);
-        assert_eq!(TRADE_FILTERS.map(filter_label), ["$100+", "$1k+", "$10k+", "$100k+"]);
+        assert_eq!(TRADE_FILTERS.map(filter_label), ["$100+", "$1k+", "$10k+", "$25k+", "$50k+", "$100k+"]);
+    }
+
+    #[test]
+    fn the_25k_and_50k_filters_are_offered() {
+        assert_eq!(trade_filter(Some(25_000)), 25_000);
+        assert_eq!(trade_filter(Some(50_000)), 50_000);
+        assert_eq!((filter_label(25_000), filter_label(50_000)), ("$25k+".to_owned(), "$50k+".to_owned()));
+        for off_list in [24_999, 25_001, 49_999, 50_001] {
+            assert_eq!(trade_filter(Some(off_list)), DEFAULT_TRADE_FILTER, "{off_list}");
+        }
     }
 
     #[test]
