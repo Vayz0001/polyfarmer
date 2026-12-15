@@ -260,7 +260,8 @@ pub async fn redeemable_positions(user: &str) -> Result<Vec<Position>> {
     .await
 }
 
-/// Follows the pages `fetch` returns (it gets the cursor, `None` for the first page) until the last one.
+/// Follows the pages `fetch` returns (it gets the cursor, `None` for the first page) until the last one. A listing
+/// that stops advancing or runs past the page cap is an error, never a partial list.
 async fn collect_redeemable_pages<F, Fut>(mut fetch: F) -> Result<Vec<Position>>
 where
     F: FnMut(Option<String>) -> Fut,
@@ -271,8 +272,13 @@ where
     let mut cursor: Option<String> = None;
     for _ in 0..REDEEMABLE_MAX_PAGES {
         let page = fetch(cursor.take()).await?;
+        let has_more = page.pagination.has_more;
         match absorb_positions_page(&mut all, &mut seen, page) {
             Some(next) => cursor = Some(next),
+            // More pages promised, but this one added nothing (cursor ignored, or upstream looping).
+            None if has_more => {
+                return Err(eyre::eyre!("Polymarket's position listing stopped advancing; try again in a minute."))
+            }
             None => return Ok(all),
         }
     }
@@ -537,6 +543,35 @@ mod tests {
         assert_eq!(pages, 20);
         let err = endless.unwrap_err().to_string();
         assert!(err.contains("Too many resolved positions"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_listing_that_stops_advancing_is_an_error() {
+        // The second page repeats the first (cursor ignored) but still says there is more.
+        let repeated = collect_redeemable_pages(|cursor| async move {
+            Ok(match cursor {
+                None => positions_page(&["1", "2"], true, Some("c1")),
+                Some(_) => positions_page(&["1", "2"], true, Some("c2")),
+            })
+        })
+        .await;
+        let err = repeated.unwrap_err().to_string();
+        assert!(err.contains("stopped advancing"), "{err}");
+
+        // An empty page that says there is more.
+        let empty = collect_redeemable_pages(|_| async { Ok(positions_page(&[], true, Some("c1"))) }).await;
+        assert!(empty.is_err());
+
+        // A repeated row on the last page is fine: the listing ended.
+        let done = collect_redeemable_pages(|cursor| async move {
+            Ok(match cursor {
+                None => positions_page(&["1"], true, Some("c1")),
+                Some(_) => positions_page(&["1"], false, None),
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(done.len(), 1);
     }
 
     #[test]
