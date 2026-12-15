@@ -100,12 +100,13 @@ pub fn builder_headers(
 
 /// Names what is wrong, never the value or the decoder's error (which quotes the offending character).
 fn bad_secret(why: &str) -> RedeemError {
-    RedeemError::Transport(format!("the stored builder secret {why}"))
+    RedeemError::BuilderKeyUnreadable(format!("the stored builder secret {why}"))
 }
 
+/// Only a stored value can fail here (the passphrase); the key id and the signature are always header-safe.
 fn header_value(text: &str, what: &str) -> Result<HeaderValue, RedeemError> {
     HeaderValue::from_str(text)
-        .map_err(|_| RedeemError::Transport(format!("the builder {what} can't be sent as an HTTP header")))
+        .map_err(|_| RedeemError::BuilderKeyUnreadable(format!("the builder {what} can't be sent as an HTTP header")))
 }
 
 /// Marked so that a debug print of the headers (by us or by the HTTP stack) shows "Sensitive" in its place.
@@ -254,6 +255,24 @@ mod tests {
             "bad headers: [redacted] / [redacted] / [redacted] / [redacted]"
         );
         assert_eq!(creds().redact("nothing to hide", &[signature]), "nothing to hide");
+    }
+
+    #[test]
+    fn an_unusable_stored_credential_is_an_unreadable_builder_key() {
+        for bad in ["not base64!", "", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"] {
+            let err = hmac_signature(bad, "1GET/x").expect_err(bad);
+            assert!(matches!(err, RedeemError::BuilderKeyUnreadable(_)), "{bad}: {err:?}");
+        }
+        // A passphrase that can't be an HTTP header value: a line break.
+        let creds = BuilderCreds::new(
+            Uuid::nil(),
+            SecretString::from(SECRET.to_owned()),
+            SecretString::from("zq\nxv".to_owned()),
+        );
+        let err = builder_headers(&creds, 1, "GET", "/x", None).unwrap_err();
+        assert!(matches!(err, RedeemError::BuilderKeyUnreadable(_)), "{err:?}");
+        let shown = format!("{err} {err:?}");
+        assert!(!shown.contains("zq") && !shown.contains("xv"), "{shown}");
     }
 
     #[test]

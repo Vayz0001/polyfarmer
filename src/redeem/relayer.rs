@@ -1051,6 +1051,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unreadable_builder_secret_stops_the_request_before_it_is_sent() {
+        let mock = Mock::json(200, r#"{"nonce":"1"}"#).await;
+        let creds = BuilderCreds::new(
+            KEY_ID.parse().unwrap(),
+            SecretString::from("not base64!".to_owned()),
+            SecretString::from(PASSPHRASE.to_owned()),
+        );
+        let relayer = Relayer::with_http(&mock.base, creds, http_builder().no_proxy()).unwrap();
+        let err = relayer.wallet_nonce(SIGNER).await.unwrap_err();
+        assert!(matches!(err, RedeemError::BuilderKeyUnreadable(_)), "{err:?}");
+        assert!(err.to_string().contains("the stored builder secret isn't valid base64"), "{err}");
+        assert!(mock.seen().is_empty());
+    }
+
+    #[tokio::test]
     async fn a_malformed_transaction_id_is_refused_before_any_request() {
         let mock = Mock::json(200, "{}").await;
         let relayer = mock.relayer();
