@@ -202,6 +202,7 @@ button.ext.copy-more { width: 10px; height: 13px; align-items: center; justify-c
 .tag { display: inline-flex; align-items: center; height: 18px; padding: 0 6px; border-radius: 4px; font-size: 10.5px; font-weight: 600; letter-spacing: .02em; text-transform: uppercase; color: var(--muted); background: var(--panel-2); border: 1px solid var(--line); }
 .tag.accent { color: var(--accent-2); background: var(--accent-bg); border-color: transparent; }
 .tag.warn { color: var(--warn); background: var(--warn-bg); border-color: transparent; }
+.tag.ok { color: var(--bid); background: var(--bid-bg); border-color: transparent; }
 
 /* buttons */
 .btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 30px; padding: 0 12px; border-radius: var(--r-sm); border: 1px solid var(--line-2); background: var(--panel-2); color: var(--fg); font-weight: 550; font-size: 12.5px; cursor: pointer; white-space: nowrap; transition: background .12s, border-color .12s, opacity .12s; }
@@ -310,6 +311,9 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
 .tbl tbody tr:hover td { background: color-mix(in srgb, var(--hover) 55%, transparent); }
 .tbl tr.dim td { opacity: .55; }
 .tbl tr.dim:hover td { opacity: 1; }
+.tbl tr.tbl-group td { height: 26px; padding-block: 0; background: var(--panel-2); color: var(--faint); font-size: 10.5px; font-weight: 550; text-transform: uppercase; letter-spacing: .06em; }
+.tbl tr.tbl-group:hover td { background: var(--panel-2); }
+.tbl tr.tbl-group .num { margin-left: 4px; }
 .tbl .num { text-align: right; }
 .tbl th.num { text-align: right; }
 .tbl td.mkt { max-width: 300px; }
