@@ -116,6 +116,8 @@ pub enum RedeemError {
     BuilderKeyStoreFailed {
         key_id: String,
     },
+    /// `data/builder.enc` exists but can't be read, decrypted or parsed (the reason).
+    BuilderKeyUnreadable(String),
     /// A 4xx other than 401 and 429.
     RelayerRejected {
         status: u16,
@@ -180,6 +182,9 @@ impl std::fmt::Display for RedeemError {
                 "A builder key ({key_id}) was created but couldn't be saved. Revoke it at \
                  polymarket.com/settings?tab=builder."
             ),
+            RedeemError::BuilderKeyUnreadable(why) => {
+                write!(f, "The saved builder key (data/builder.enc) can't be read: {why}. Nothing was sent.")
+            }
             RedeemError::RelayerRejected { status, message } => {
                 write!(f, "Polymarket's relayer refused the request ({status}): {message}")
             }

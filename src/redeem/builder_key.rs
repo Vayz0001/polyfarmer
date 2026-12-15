@@ -94,7 +94,7 @@ pub async fn ensure_builder_key(
 
 /// The stored key, if it belongs to `signer`. A key for another signer (the wallet was replaced) counts as none.
 fn stored_for(store: &CredentialStore, signer: Address) -> Result<Option<BuilderKeyRecord>, RedeemError> {
-    let rec = store.load_builder_key().map_err(|e| RedeemError::Transport(format!("{e:#}")))?;
+    let rec = store.load_builder_key().map_err(|e| RedeemError::BuilderKeyUnreadable(format!("{e:#}")))?;
     Ok(rec.filter(|r| r.signer == signer))
 }
 
@@ -297,6 +297,19 @@ mod tests {
         std::fs::write(dir.join("builder.enc"), b"not an encrypted record").unwrap();
         let e = stored_status(&store, Address::repeat_byte(0xab)).unwrap_err();
         assert!(e.to_string().contains("builder.enc"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The owner is told the saved key is the problem, not the network, and that nothing was sent.
+    #[test]
+    fn an_unreadable_builder_file_says_so_to_the_owner() {
+        let dir = temp_dir();
+        let store = CredentialStore::open(&dir).unwrap();
+        std::fs::write(dir.join("builder.enc"), b"not an encrypted record").unwrap();
+        let shown = stored_status(&store, Address::repeat_byte(0xab)).unwrap_err().to_string();
+        assert!(shown.starts_with("The saved builder key (data/builder.enc) can't be read: "), "{shown}");
+        assert!(shown.ends_with(". Nothing was sent."), "{shown}");
+        assert!(!shown.contains("Couldn't reach Polymarket"), "{shown}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
