@@ -1,8 +1,9 @@
 //! Credential store + crypto.
 //!
-//! Two secrets live here, both under the gitignored `data/` dir:
+//! Three secrets live here, all under the gitignored `data/` dir:
 //!   * the dashboard **admin password** — stored only as an argon2id hash;
-//!   * the wallet **private key** — encrypted at rest with ChaCha20-Poly1305.
+//!   * the wallet **private key** — encrypted at rest with ChaCha20-Poly1305;
+//!   * the Polymarket **builder API key** the relayer needs (`builder.enc`), encrypted the same way.
 //!
 //! Unlock model (default): the encryption key is an auto-generated 32-byte file
 //! (`data/master.key`, perms 0600). This lets the bot resume trading
@@ -15,15 +16,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use alloy::primitives::Address;
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use chacha20poly1305::aead::Aead;
 use chacha20poly1305::{ChaCha20Poly1305, Key, KeyInit, Nonce};
+use chrono::{DateTime, SecondsFormat, Utc};
 use eyre::{eyre, Result, WrapErr};
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use rand::{RngExt, TryRng};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::fsutil::{create_private_dir, write_private_atomic};
@@ -159,6 +163,45 @@ pub struct WalletCreds {
     pub proxy_wallet: String,
 }
 
+/// The plaintext of `builder.enc`, as JSON:
+/// `{"version":1,"signer":"0x<checksummed EOA>","key":"<uuid>","secret":"<base64>","passphrase":"<text>",
+/// "created_at":"<RFC 3339 UTC>"}`.
+#[derive(Serialize, Deserialize)]
+struct BuilderKeyFile {
+    /// Always [`BUILDER_KEY_FILE_VERSION`]; any other value is refused, never guessed at.
+    version: u32,
+    signer: String,
+    key: String,
+    /// Wiped from memory when the record is dropped.
+    secret: Zeroizing<String>,
+    passphrase: Zeroizing<String>,
+    created_at: String,
+}
+
+const BUILDER_KEY_FILE_VERSION: u32 = 1;
+/// Well above a builder.enc plaintext (about 250 bytes).
+const BUILDER_PLAINTEXT_CAPACITY: usize = 4096;
+
+/// A Polymarket builder API key, created for (and only valid with) `signer`'s account.
+pub struct BuilderKeyRecord {
+    pub signer: Address,
+    pub key: Uuid,
+    pub secret: SecretString,
+    pub passphrase: SecretString,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Never prints the secret or the passphrase.
+impl std::fmt::Debug for BuilderKeyRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BuilderKeyRecord")
+            .field("signer", &self.signer)
+            .field("key", &self.key)
+            .field("created_at", &self.created_at)
+            .finish_non_exhaustive()
+    }
+}
+
 // ── Credential store ──────────────────────────────────────────────────────────
 
 pub struct CredentialStore {
@@ -199,6 +242,9 @@ impl CredentialStore {
     }
     fn wallet_path(&self) -> PathBuf {
         self.dir.join("wallet.enc")
+    }
+    fn builder_path(&self) -> PathBuf {
+        self.dir.join("builder.enc")
     }
     fn setup_code_path(&self) -> PathBuf {
         self.dir.join("setup.code")
@@ -340,6 +386,72 @@ impl CredentialStore {
             private_key: SecretString::from(rec.private_key.to_string()),
             proxy_wallet: rec.proxy_wallet.clone(),
         }))
+    }
+
+    // ── builder API key ─────────────────────────────────────────────────────────
+
+    /// Encrypt and store the builder API key, replacing any stored one.
+    pub fn set_builder_key(&self, rec: &BuilderKeyRecord) -> Result<()> {
+        let file = BuilderKeyFile {
+            version: BUILDER_KEY_FILE_VERSION,
+            signer: rec.signer.to_checksum(None),
+            key: rec.key.to_string(),
+            secret: Zeroizing::new(rec.secret.expose_secret().to_owned()),
+            passphrase: Zeroizing::new(rec.passphrase.expose_secret().to_owned()),
+            created_at: rec.created_at.to_rfc3339_opts(SecondsFormat::AutoSi, true),
+        };
+        // Sized up front so the buffer never reallocates, which would leave unwiped copies of the secrets behind.
+        let mut plaintext = Zeroizing::new(Vec::with_capacity(BUILDER_PLAINTEXT_CAPACITY));
+        serde_json::to_writer(&mut *plaintext, &file)?;
+        let key = self.master_key()?;
+        let blob = encrypt(&key, &plaintext)?;
+        write_private_atomic(&self.builder_path(), &blob)
+    }
+
+    /// Load and decrypt the builder API key. `None` only when `builder.enc` doesn't exist: a file that can't be
+    /// read, decrypted or parsed is an error.
+    pub fn load_builder_key(&self) -> Result<Option<BuilderKeyRecord>> {
+        let path = self.builder_path();
+        // Not `try_exists`: it follows links, so a dangling builder.enc link would read as "no key".
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).wrap_err_with(|| format!("can't check whether {} exists", path.display())),
+            Ok(_) => {}
+        }
+        self.read_builder_key(&path)
+            .wrap_err_with(|| format!("can't read the builder key in {}", path.display()))
+            .map(Some)
+    }
+
+    /// Delete the stored builder API key, if any. Nothing else in the data dir is touched.
+    pub fn remove_builder_key(&self) -> Result<()> {
+        let path = self.builder_path();
+        match fs::remove_file(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result.wrap_err_with(|| format!("can't delete {}", path.display())),
+        }
+    }
+
+    fn read_builder_key(&self, path: &Path) -> Result<BuilderKeyRecord> {
+        let blob = fs::read(path)?;
+        let key = self.master_key()?;
+        let plaintext = Zeroizing::new(decrypt(&key, &blob)?);
+        // serde's messages can quote the offending value, which may be a secret: report the position only.
+        let file: BuilderKeyFile = serde_json::from_slice(&plaintext)
+            .map_err(|e| eyre!("not a builder key record (line {}, column {})", e.line(), e.column()))?;
+        if file.version != BUILDER_KEY_FILE_VERSION {
+            return Err(eyre!("unknown version {} (this Polyfarmer reads {BUILDER_KEY_FILE_VERSION})", file.version));
+        }
+        Ok(BuilderKeyRecord {
+            signer: file.signer.parse().map_err(|e| eyre!("bad signer address: {e}"))?,
+            key: file.key.parse().map_err(|e| eyre!("bad key id: {e}"))?,
+            created_at: DateTime::parse_from_rfc3339(&file.created_at)
+                .map_err(|e| eyre!("bad created_at: {e}"))?
+                .with_timezone(&Utc),
+            // `file` (and its Zeroizing copies) is wiped when this function returns.
+            secret: SecretString::from(file.secret.as_str()),
+            passphrase: SecretString::from(file.passphrase.as_str()),
+        })
     }
 }
 
@@ -622,5 +734,234 @@ mod tests {
         );
         let Err(e) = loaded else { return };
         assert!(format!("{e:#}").contains("wallet.enc"), "names the file: {e:#}");
+    }
+
+    // ── builder API key ─────────────────────────────────────────────────────────
+
+    const BUILDER_SECRET: &str = "test-builder-secret-not-real";
+    const BUILDER_PASSPHRASE: &str = "test-builder-passphrase-not-real";
+
+    fn builder_record(signer: Address) -> BuilderKeyRecord {
+        BuilderKeyRecord {
+            signer,
+            key: Uuid::new_v4(),
+            secret: SecretString::from(BUILDER_SECRET),
+            passphrase: SecretString::from(BUILDER_PASSPHRASE),
+            created_at: DateTime::parse_from_rfc3339("2026-12-16T09:58:00Z").unwrap().with_timezone(&Utc),
+        }
+    }
+
+    /// Writes `plaintext` to builder.enc, encrypted as the store does.
+    fn write_builder_plaintext(store: &CredentialStore, plaintext: &str) {
+        let blob = encrypt(&store.master_key().unwrap(), plaintext.as_bytes()).unwrap();
+        fs::write(store.dir().join("builder.enc"), blob).unwrap();
+    }
+
+    #[test]
+    fn builder_key_round_trips_and_survives_a_restart() {
+        let dir = temp_dir();
+        let store = CredentialStore::open(&dir).unwrap();
+        let signer = Address::repeat_byte(0xab);
+        let rec = builder_record(signer);
+        store.set_builder_key(&rec).unwrap();
+
+        for loaded in [store.load_builder_key(), CredentialStore::open(&dir).unwrap().load_builder_key()] {
+            let loaded = loaded.unwrap().unwrap();
+            assert_eq!(loaded.signer, signer);
+            assert_eq!(loaded.key, rec.key);
+            assert_eq!(loaded.secret.expose_secret(), BUILDER_SECRET);
+            assert_eq!(loaded.passphrase.expose_secret(), BUILDER_PASSPHRASE);
+            assert_eq!(loaded.created_at, rec.created_at);
+        }
+
+        // A second key replaces the first.
+        let other = builder_record(Address::repeat_byte(0xcd));
+        store.set_builder_key(&other).unwrap();
+        let loaded = store.load_builder_key().unwrap().unwrap();
+        assert_eq!((loaded.signer, loaded.key), (other.signer, other.key));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The plaintext is the documented schema, and the signer is written checksummed.
+    #[test]
+    fn builder_file_plaintext_is_the_documented_schema() {
+        let dir = temp_dir();
+        let store = CredentialStore::open(&dir).unwrap();
+        let rec = builder_record(Address::repeat_byte(0xab));
+        store.set_builder_key(&rec).unwrap();
+        let blob = fs::read(dir.join("builder.enc")).unwrap();
+        let plaintext = decrypt(&store.master_key().unwrap(), &blob).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&plaintext).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "version": 1,
+                "signer": rec.signer.to_checksum(None),
+                "key": rec.key.to_string(),
+                "secret": BUILDER_SECRET,
+                "passphrase": BUILDER_PASSPHRASE,
+                "created_at": "2026-12-16T09:58:00Z",
+            })
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_builder_file_is_no_builder_key() {
+        let dir = temp_dir();
+        let store = CredentialStore::open(&dir).unwrap();
+        assert!(store.load_builder_key().unwrap().is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A file that is there but can't be used is an error, never "no key": "no key" would create another one.
+    #[test]
+    fn a_corrupt_builder_file_is_an_error() {
+        let dir = temp_dir();
+        let store = CredentialStore::open(&dir).unwrap();
+        let signer = Address::repeat_byte(0xab);
+        let key = Uuid::new_v4();
+        let good = |field: &str, value: serde_json::Value| {
+            let mut json = serde_json::json!({
+                "version": 1, "signer": signer.to_string(), "key": key.to_string(), "secret": BUILDER_SECRET,
+                "passphrase": BUILDER_PASSPHRASE, "created_at": "2026-12-16T09:58:00Z",
+            });
+            json[field] = value;
+            json.to_string()
+        };
+        let bad_plaintexts = [
+            "not json".to_string(),
+            "{}".to_string(),
+            good("signer", "0xnot-an-address".into()),
+            good("key", "not-a-uuid".into()),
+            good("created_at", "yesterday".into()),
+            good("secret", 5.into()),
+        ];
+        for plaintext in &bad_plaintexts {
+            write_builder_plaintext(&store, plaintext);
+            let e = store.load_builder_key().err().unwrap_or_else(|| panic!("{plaintext} loaded"));
+            let text = format!("{e:#}");
+            assert!(text.contains("builder.enc"), "names the file: {text}");
+            assert!(!text.contains(BUILDER_SECRET) && !text.contains(BUILDER_PASSPHRASE), "no secret: {text}");
+        }
+
+        // Not decryptable: tampered, truncated, or written under another master key.
+        let mut blob = encrypt(&store.master_key().unwrap(), good("version", 1.into()).as_bytes()).unwrap();
+        if let Some(last) = blob.last_mut() {
+            *last ^= 1;
+        }
+        for bytes in [blob, b"short".to_vec(), encrypt(&[9u8; KEY_LEN], b"{}").unwrap()] {
+            fs::write(dir.join("builder.enc"), bytes).unwrap();
+            let e = store.load_builder_key().err().unwrap();
+            assert!(format!("{e:#}").contains("builder.enc"), "names the file: {e:#}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_builder_file_of_another_version_is_an_error() {
+        let dir = temp_dir();
+        let store = CredentialStore::open(&dir).unwrap();
+        for version in [0, 2] {
+            let plaintext = serde_json::json!({
+                "version": version, "signer": Address::repeat_byte(0xab).to_string(), "key": Uuid::new_v4().to_string(),
+                "secret": BUILDER_SECRET, "passphrase": BUILDER_PASSPHRASE, "created_at": "2026-12-16T09:58:00Z",
+            });
+            write_builder_plaintext(&store, &plaintext.to_string());
+            let e = store.load_builder_key().err().unwrap();
+            assert!(format!("{e:#}").contains(&format!("version {version}")), "{e:#}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builder_secrets_are_not_in_the_file_or_debug_output() {
+        let dir = temp_dir();
+        let store = CredentialStore::open(&dir).unwrap();
+        let rec = builder_record(Address::repeat_byte(0xab));
+        store.set_builder_key(&rec).unwrap();
+        let bytes = fs::read(dir.join("builder.enc")).unwrap();
+        for plain in [BUILDER_SECRET, BUILDER_PASSPHRASE] {
+            assert!(!bytes.windows(plain.len()).any(|w| w == plain.as_bytes()), "{plain} is in the file");
+        }
+        for debug in [format!("{rec:?}"), format!("{:?}", store.load_builder_key().unwrap())] {
+            assert!(debug.contains(&rec.key.to_string()), "{debug}");
+            assert!(!debug.contains(BUILDER_SECRET) && !debug.contains(BUILDER_PASSPHRASE), "{debug}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// builder.enc is written like the other secrets: owner-only from creation, atomically.
+    #[cfg(unix)]
+    #[test]
+    fn builder_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir();
+        let store = CredentialStore::open(&dir).unwrap();
+        let old = unsafe { libc::umask(0o000) };
+        let written = store.set_builder_key(&builder_record(Address::repeat_byte(0xab)));
+        let rewritten = store.set_builder_key(&builder_record(Address::repeat_byte(0xab)));
+        unsafe { libc::umask(old) };
+        written.unwrap();
+        rewritten.unwrap();
+
+        assert_eq!(fs::metadata(dir.join("builder.enc")).unwrap().permissions().mode() & 0o777, 0o600);
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .filter(|n| n.to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builder_writes_leave_the_master_key_and_wallet_untouched() {
+        let dir = temp_dir();
+        let store = CredentialStore::open(&dir).unwrap();
+        store.set_wallet("0xprivkey", "0xWalletAddr").unwrap();
+        let before = (fs::read(dir.join("master.key")).unwrap(), fs::read(dir.join("wallet.enc")).unwrap());
+
+        store.set_builder_key(&builder_record(Address::repeat_byte(0xab))).unwrap();
+        store.load_builder_key().unwrap().unwrap();
+
+        let after = (fs::read(dir.join("master.key")).unwrap(), fs::read(dir.join("wallet.enc")).unwrap());
+        assert!(before == after, "master.key or wallet.enc changed");
+        let w = store.load_wallet().unwrap().unwrap();
+        assert_eq!((w.expose_key(), w.proxy_wallet.as_str()), ("0xprivkey", "0xWalletAddr"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A builder.enc entry that can't be followed (a dangling link) is there: an error, not "no key".
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_builder_link_is_an_error_not_no_key() {
+        let dir = temp_dir();
+        let store = CredentialStore::open(&dir).unwrap();
+        std::os::unix::fs::symlink(dir.join("gone.enc"), dir.join("builder.enc")).unwrap();
+        let e = store.load_builder_key().err().unwrap();
+        assert!(format!("{e:#}").contains("builder.enc"), "{e:#}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn removing_the_builder_key_deletes_only_builder_enc() {
+        let dir = temp_dir();
+        let store = CredentialStore::open(&dir).unwrap();
+        store.set_password("a-long-enough-password").unwrap();
+        store.set_wallet("0xprivkey", "0xWalletAddr").unwrap();
+        store.set_builder_key(&builder_record(Address::repeat_byte(0xab))).unwrap();
+        let others = ["master.key", "wallet.enc", "admin.json"];
+        let before: Vec<_> = others.iter().map(|f| fs::read(dir.join(f)).unwrap()).collect();
+
+        store.remove_builder_key().unwrap();
+        assert!(!dir.join("builder.enc").exists());
+        assert!(store.load_builder_key().unwrap().is_none());
+        let after: Vec<_> = others.iter().map(|f| fs::read(dir.join(f)).unwrap()).collect();
+        assert!(before == after, "another file changed");
+        store.remove_builder_key().unwrap();
+        assert_eq!(store.load_wallet().unwrap().unwrap().expose_key(), "0xprivkey");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

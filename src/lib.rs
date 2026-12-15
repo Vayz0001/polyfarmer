@@ -10,6 +10,7 @@ pub mod creds;
 pub mod engine;
 pub mod fsutil;
 pub mod notify;
+pub mod redeem;
 pub mod rewards;
 pub mod storage;
 mod sync_ext;

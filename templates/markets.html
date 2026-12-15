@@ -20,11 +20,11 @@
 <div class="alert warn" style="margin-bottom:14px"><svg class="i"><use href="#i-warn"/></svg><span>No wallet configured — nothing will be placed. <a href="/setup">Add it in Settings</a>.</span></div>
 {% endif %}
 
-<form class="panel markets-bulk" id="markets-bulk" hidden
+<form class="panel bulk-bar" id="markets-bulk" hidden
       hx-target="#markets-panel" hx-swap="innerHTML" hx-disabled-elt="#markets-bulk-controls">
   <input type="hidden" name="csrf" value="{{ shell.csrf }}">
-  <fieldset id="markets-bulk-controls" class="markets-bulk-controls" aria-label="Bulk market actions">
-    <span class="markets-bulk-count" role="status"></span>
+  <fieldset id="markets-bulk-controls" class="bulk-controls" aria-label="Bulk market actions">
+    <span class="bulk-count" role="status"></span>
     <button class="btn" type="button" hx-post="/markets/bulk" hx-vals='{"action":"pause"}'>Pause</button>
     <button class="btn" type="button" hx-post="/markets/bulk" hx-vals='{"action":"resume"}' hx-confirm="Resume selected markets?" data-confirm-label="Resume">Resume</button>
     <button class="btn" type="button" hx-post="/markets/bulk" hx-vals='{"action":"renew"}' title="Renew the selected expired legs: each expires your default from now (Settings); paused ones stay paused">Renew expired</button>

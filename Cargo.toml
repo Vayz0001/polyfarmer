@@ -22,7 +22,7 @@ tokio-tungstenite = { version = "0.30", features = ["native-tls"] }
 futures-util = "0.3"
 
 # ── Ethereum signing ──────────────────────────────────────────────────────────
-alloy = { version = "1.0", features = ["signer-local"] }       # pinned by SDK
+alloy = { version = "1.0", features = ["signer-local", "sol-types"] }  # pinned by SDK; sol-types: Router calldata (redeem)
 
 # ── Numbers, time, serde ──────────────────────────────────────────────────────
 rust_decimal = { version = "1.36", features = ["serde"] }
@@ -53,6 +53,12 @@ async-trait = "0.1"      # implement tower-sessions' SessionStore for our bounde
 time = "0.3"             # session expiry timestamps (already a transitive dependency)
 zeroize = { version = "1", features = ["serde"] }  # wipe key material from memory when dropped
 eyre = "0.6"
+
+# ── Closing out resolved positions (redeem) ───────────────────────────────────
+# All three are already in the tree through the SDK and alloy, at the same versions.
+hmac = "0.12"            # builder HMAC for the Polymarket relayer (redeem)
+sha2 = "0.10"            # SHA-256 for that HMAC (redeem)
+base64 = "0.22"          # builder secret in, URL-safe signature out (redeem)
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }

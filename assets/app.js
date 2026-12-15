@@ -1275,69 +1275,120 @@
     $$(".tbl-wrap", e.detail.target).forEach(function (w, i) { if (left[i]) w.scrollLeft = left[i]; });
   });
 
-  // ── Farms bulk actions ──────────────────────────────────────────────────
-  function initMarketsBulk() {
-    var bar = $("#markets-bulk"), panel = $("#markets-panel");
-    if (!bar) return;
-    var count = $(".markets-bulk-count", bar), all;
-    var selected = new Set(), picks = new Map();
+  // ── Bulk selection (Farms, Positions) ───────────────────────────────────
+  // Row selection with a bulk bar. Returns null when the bar isn't on the page.
+  // cfg = {
+  //   bar, panel, clear,   // elements: the <form> bar, the panel htmx re-renders, the Clear button
+  //   keysOf(pick),        // -> selection keys this .bulk-pick stands for (one, or several for a group line)
+  //   countText(keys),     // -> text for .bulk-count from the selected keys
+  //   param,               // request parameter that carries the keys
+  //   question(e, keys),   // optional: rewrites e.detail.question on htmx:confirm
+  //   isBusy(),            // optional: true while the caller owns the bar (e.g. a run in progress);
+  //                        // sync then leaves the bar's visibility and count text alone
+  // }
+  // -> { keys(), selectAll(), clear(), sync() }
+  // A disabled pick is never selectable, doesn't count towards .bulk-all, and keeps the
+  // checked state the server rendered.
+  // Selected keys survive a re-render of the panel while an enabled pick still stands for them.
+  function initBulk(cfg) {
+    var bar = cfg.bar, panel = cfg.panel;
+    if (!bar) return null;
+    var count = $(".bulk-count", bar), all = null, picks = [];
+    var selected = new Set(), selectable = new Set();
+    function keys() { return Array.from(selected); }
     function sync() {
-      var legs = 0, markets = selected.size;
-      picks.forEach(function (pick, cid) {
-        pick.checked = selected.has(cid);
-        if (pick.checked) legs += Number(pick.dataset.legs);
+      picks.forEach(function (pick) {
+        if (pick.disabled) return;
+        var own = cfg.keysOf(pick), n = own.filter(function (k) { return selected.has(k); }).length;
+        pick.checked = n > 0 && n === own.length;
+        pick.indeterminate = n > 0 && n < own.length;
       });
       if (all) {
-        all.checked = markets > 0 && markets === picks.size;
-        all.indeterminate = markets > 0 && markets < picks.size;
+        all.checked = selected.size > 0 && selected.size === selectable.size;
+        all.indeterminate = selected.size > 0 && selected.size < selectable.size;
       }
-      bar.hidden = markets === 0;
-      count.textContent = markets + (markets === 1 ? " market (" : " markets (") +
-        legs + (legs === 1 ? " leg) selected" : " legs) selected");
+      if (cfg.isBusy && cfg.isBusy()) return;
+      bar.hidden = selected.size === 0;
+      count.textContent = cfg.countText(keys());
     }
     function readRows() {
       all = $(".bulk-all", panel);
-      picks.clear();
-      panel.querySelectorAll(".bulk-pick").forEach(function (pick) {
-        picks.set(pick.dataset.cid.toLowerCase(), pick);
+      picks = $$(".bulk-pick", panel);
+      selectable.clear();
+      picks.forEach(function (pick) {
+        if (!pick.disabled) cfg.keysOf(pick).forEach(function (k) { selectable.add(k); });
       });
-      selected.forEach(function (cid) { if (!picks.has(cid)) selected.delete(cid); });
+      selected.forEach(function (k) { if (!selectable.has(k)) selected.delete(k); });
+      sync();
+    }
+    // Table order, not tick order: the confirm names and the posted keys follow it.
+    function selectAll() {
+      selected.clear();
+      selectable.forEach(function (k) { selected.add(k); });
+      sync();
+    }
+    function clear() {
+      selected.clear();
       sync();
     }
     panel.addEventListener("change", function (e) {
       var pick = e.target;
       if (pick === all) {
-        selected.clear();
-        if (pick.checked) picks.forEach(function (_, cid) { selected.add(cid); });
-      } else if (pick.matches(".bulk-pick")) {
-        var cid = pick.dataset.cid.toLowerCase();
-        if (pick.checked) selected.add(cid); else selected.delete(cid);
-      } else return;
-      sync();
+        if (pick.checked) selectAll(); else clear();
+      } else if (pick.matches(".bulk-pick") && !pick.disabled) {
+        var on = pick.checked;
+        cfg.keysOf(pick).forEach(function (k) { if (on) selected.add(k); else selected.delete(k); });
+        sync();
+      }
     });
     panel.addEventListener("htmx:afterSwap", function (e) { if (e.target === panel) readRows(); });
-    $("#markets-bulk-clear").addEventListener("click", function () {
-      selected.clear();
-      sync();
+    cfg.clear.addEventListener("click", function () {
+      clear();
       if (all) all.focus();
     });
-    bar.addEventListener("htmx:confirm", function (e) {
-      if (!e.detail.question) return;
-      var names = [];
-      for (var cid of selected) {
-        if (names.length === 8) break;
-        names.push("“" + picks.get(cid).dataset.label + "”");
-      }
-      var more = selected.size - names.length;
-      e.detail.question = e.detail.elt.dataset.confirmLabel + " " + selected.size +
-        (selected.size === 1 ? " market? " : " markets? ") + names.join("; ") +
-        (more ? "; +" + more + " more" : "");
-    });
+    if (cfg.question) {
+      bar.addEventListener("htmx:confirm", function (e) {
+        if (e.detail.question) cfg.question(e, keys());
+      });
+    }
     bar.addEventListener("htmx:configRequest", function (e) {
       if (!selected.size) { e.preventDefault(); return; }
-      e.detail.parameters.cid = Array.from(selected);
+      e.detail.parameters[cfg.param] = keys();
     });
     readRows();
+    return { keys: keys, selectAll: selectAll, clear: clear, sync: sync };
+  }
+
+  // ── Farms bulk actions ──────────────────────────────────────────────────
+  function initMarketsBulk() {
+    var panel = $("#markets-panel");
+    function cidOf(pick) { return pick.dataset.cid.toLowerCase(); }
+    function picksByCid() {
+      var byCid = new Map();
+      $$(".bulk-pick", panel).forEach(function (pick) { byCid.set(cidOf(pick), pick); });
+      return byCid;
+    }
+    initBulk({
+      bar: $("#markets-bulk"),
+      panel: panel,
+      clear: $("#markets-bulk-clear"),
+      keysOf: function (pick) { return [cidOf(pick)]; },
+      countText: function (cids) {
+        var byCid = picksByCid(), markets = cids.length, legs = 0;
+        cids.forEach(function (cid) { legs += Number(byCid.get(cid).dataset.legs); });
+        return markets + (markets === 1 ? " market (" : " markets (") +
+          legs + (legs === 1 ? " leg) selected" : " legs) selected");
+      },
+      param: "cid",
+      question: function (e, cids) {
+        var byCid = picksByCid();
+        var names = cids.slice(0, 8).map(function (cid) { return "“" + byCid.get(cid).dataset.label + "”"; });
+        var more = cids.length - names.length;
+        e.detail.question = e.detail.elt.dataset.confirmLabel + " " + cids.length +
+          (cids.length === 1 ? " market? " : " markets? ") + names.join("; ") +
+          (more ? "; +" + more + " more" : "");
+      },
+    });
   }
 
   // ── "Added to your farms" after Start farming ─────────────────────────

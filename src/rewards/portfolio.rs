@@ -5,6 +5,7 @@
 //! address — so it needs nothing from the trading engine and changes nothing
 //! about how it trades. A plain `reqwest` client, like `markets_browse`.
 
+use std::collections::HashSet;
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -72,6 +73,27 @@ pub struct Position {
     pub total_cost_usdc: Decimal,
     #[serde(default)]
     pub end_date: Option<String>,
+    /// 0 Yes, 1 No; 999 when Polymarket has no label for it.
+    #[serde(default)]
+    pub outcome_index: Option<u32>,
+    /// The bucket within a multi-market event ("<20", "20-39"…); empty for a single market.
+    #[serde(default)]
+    pub group_item_title: String,
+    #[serde(default)]
+    pub negative_risk: bool,
+    #[serde(default)]
+    pub metadata: PositionMetadata,
+}
+
+/// Which V2 module a position belongs to (`metadata` on a position row).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct PositionMetadata {
+    /// "ctf", "binary", "neg_risk", "combo", "directional"…
+    #[serde(default)]
+    pub module: String,
+    /// 0 legacy CTF, 1 binary, 2 neg_risk, 3 combo, 4 directional.
+    #[serde(default)]
+    pub module_id: Option<u8>,
 }
 
 /// One wallet activity entry (`GET /v2/activity?user=`): TRADE, REWARD,
@@ -214,6 +236,102 @@ pub async fn positions(user: &str, limit: u32) -> Result<Vec<Position>> {
     Ok(rows)
 }
 
+/// Resolved positions are one row per outcome token held, so even a busy wallet has a few hundred. Bounded so an
+/// upstream that keeps saying `has_more` can't loop forever.
+const REDEEMABLE_PAGE_LIMIT: u32 = 100;
+const REDEEMABLE_MAX_PAGES: usize = 20;
+
+/// Every position of `user` the Data API lists as `REDEEMABLE` (resolved, not yet closed out), all pages, rows of any
+/// size. The cursor goes back with the same `user` and `status`: a bare `?cursor=` is refused.
+pub async fn redeemable_positions(user: &str) -> Result<Vec<Position>> {
+    let http = http()?;
+    collect_redeemable_pages(|cursor| async move {
+        let mut req = http.get(format!("{DATA_API}/positions")).query(&[
+            ("user", user),
+            ("status", "REDEEMABLE"),
+            ("limit", &REDEEMABLE_PAGE_LIMIT.to_string()),
+        ]);
+        if let Some(c) = &cursor {
+            req = req.query(&[("cursor", c)]);
+        }
+        let body = req.send().await?.error_for_status()?.bytes().await?;
+        parse_redeemable_page(&body)
+    })
+    .await
+}
+
+/// Follows the pages `fetch` returns (it gets the cursor, `None` for the first page) until the last one. A listing
+/// that stops advancing or runs past the page cap is an error, never a partial list.
+async fn collect_redeemable_pages<F, Fut>(mut fetch: F) -> Result<Vec<Position>>
+where
+    F: FnMut(Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<CursorPage<Position>>>,
+{
+    let mut all: Vec<Position> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..REDEEMABLE_MAX_PAGES {
+        let page = fetch(cursor.take()).await?;
+        let has_more = page.pagination.has_more;
+        match absorb_positions_page(&mut all, &mut seen, page) {
+            Some(next) => cursor = Some(next),
+            // More pages promised, but this one added nothing (cursor ignored, or upstream looping).
+            None if has_more => {
+                return Err(eyre::eyre!("Polymarket's position listing stopped advancing; try again in a minute."))
+            }
+            None => return Ok(all),
+        }
+    }
+    // A partial list would refuse the rest of the selection as already closed.
+    Err(eyre::eyre!(
+        "Too many resolved positions to list (more than {} pages of {REDEEMABLE_PAGE_LIMIT}). Close some out on \
+         polymarket.com, then try again.",
+        REDEEMABLE_MAX_PAGES
+    ))
+}
+
+/// One `/positions` page with its paging block required, unlike [`CursorPage`]'s defaults.
+#[derive(Debug, Deserialize)]
+struct StrictPositionsPage {
+    data: Vec<Position>,
+    pagination: StrictPagination,
+}
+
+#[derive(Debug, Deserialize)]
+struct StrictPagination {
+    has_more: bool,
+    next_cursor: Option<String>,
+}
+
+/// A redeemable listing must be complete, so a body without the page envelope is an error, not an empty page.
+fn parse_redeemable_page(body: &[u8]) -> Result<CursorPage<Position>> {
+    let StrictPositionsPage { data, pagination: StrictPagination { has_more, next_cursor } } =
+        serde_json::from_slice(body)?;
+    if has_more && next_cursor.is_none() {
+        return Err(eyre::eyre!("the Data API says there are more resolved positions but gives no cursor"));
+    }
+    Ok(CursorPage { data, pagination: Pagination { has_more, next_cursor } })
+}
+
+/// Adds the rows of `page` not seen before (by token id). Returns the cursor of the next page, or `None` when paging
+/// should stop: no more pages, no cursor, or a page that added nothing new (cursor ignored, or upstream looping).
+fn absorb_positions_page(
+    all: &mut Vec<Position>,
+    seen: &mut HashSet<String>,
+    page: CursorPage<Position>,
+) -> Option<String> {
+    let before = all.len();
+    for p in page.data {
+        if seen.insert(p.token_id.clone()) {
+            all.push(p);
+        }
+    }
+    match page.pagination.next_cursor {
+        Some(next) if page.pagination.has_more && all.len() > before => Some(next),
+        _ => None,
+    }
+}
+
 /// Marked value of all open positions, in USDC.
 pub async fn value(user: &str) -> Result<Decimal> {
     let resp = http()?.get(format!("{DATA_API}/value")).query(&[("user", user)]).send().await?.error_for_status()?;
@@ -287,6 +405,173 @@ mod tests {
         assert_eq!(p.data[0].total_cost_usdc, Decimal::ZERO);
         let cost: Page<Position> = serde_json::from_str(r#"{"data":[{"total_cost_usdc":12.345}]}"#).unwrap();
         assert_eq!(cost.data[0].total_cost_usdc.to_string(), "12.345");
+    }
+
+    /// The "<20" row of the test wallet's resolved Elon Musk event (Dec 2026), trimmed.
+    const REDEEMABLE_ROW: &str = r#"{"proxy_wallet":"0x3393b07edc7ba5180db56eb0c64f8eb3ed018537",
+        "token_id":"1354238843633885667946301270183060488702138738987191808289943543684087676928",
+        "condition_id":"0x02fe78d67baa3ba0288f333ab8e0efaba6001e00000000000000000000000000",
+        "current_size":10.0,"avg_price":0.0,"total_cost_usdc":0.0,"current_price":0.0,"current_value":0.0,
+        "status":"REDEEMABLE","redeemable":true,"mergeable":false,"negative_risk":true,
+        "metadata":{"module":"neg_risk","module_id":2},"archived":false,
+        "title":"Will Elon Musk post 0-19 tweets from December 8 to December 15, 2026?",
+        "slug":"elon-musk-of-tweets-december-8-december-15-2026-0-19",
+        "event_slug":"elon-musk-of-tweets-december-8-december-15-2026",
+        "event_title":"Elon Musk # tweets December 8 - December 15, 2026?","group_item_title":"<20",
+        "outcome":"Yes","outcome_index":0,"opposite_outcome":"No",
+        "opposite_token_id":"1354238843633885667946301270183060488702138738987191808289943543684087676929",
+        "end_date":"2026-12-15"}"#;
+
+    #[test]
+    fn parses_a_redeemable_v2_row_with_its_module() {
+        let p: Position = serde_json::from_str(REDEEMABLE_ROW).unwrap();
+        assert_eq!(p.token_id, "1354238843633885667946301270183060488702138738987191808289943543684087676928");
+        assert_eq!(p.outcome_index, Some(0));
+        assert_eq!(p.group_item_title, "<20");
+        assert!(p.negative_risk);
+        assert_eq!(p.metadata, PositionMetadata { module: "neg_risk".into(), module_id: Some(2) });
+
+        // An older row without the new fields still parses, with nothing made up.
+        let bare: Position = serde_json::from_str(r#"{"token_id":"1"}"#).unwrap();
+        assert_eq!(bare.outcome_index, None);
+        assert_eq!(bare.metadata, PositionMetadata::default());
+        assert!(!bare.negative_risk);
+        let unlabeled: Position = serde_json::from_str(r#"{"outcome_index":999}"#).unwrap();
+        assert_eq!(unlabeled.outcome_index, Some(999));
+    }
+
+    fn positions_page(tokens: &[&str], has_more: bool, next: Option<&str>) -> CursorPage<Position> {
+        let data: Vec<_> = tokens.iter().map(|t| serde_json::json!({ "token_id": t })).collect();
+        serde_json::from_value(serde_json::json!({
+            "data": data, "pagination": { "has_more": has_more, "next_cursor": next }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn redeemable_paging_follows_the_cursor_and_stops() {
+        let mut all = Vec::new();
+        let mut seen = HashSet::new();
+        let real: CursorPage<Position> = serde_json::from_str(&format!(
+            r#"{{"data":[{REDEEMABLE_ROW}],"pagination":{{"limit":1,"has_more":true,"next_cursor":"Mg=="}}}}"#
+        ))
+        .unwrap();
+        assert_eq!(absorb_positions_page(&mut all, &mut seen, real).as_deref(), Some("Mg=="));
+        assert_eq!(
+            absorb_positions_page(&mut all, &mut seen, positions_page(&["2", "3"], true, Some("Mw=="))).as_deref(),
+            Some("Mw==")
+        );
+        // A page that repeats what we have (cursor ignored) stops, even though it says there is more.
+        assert_eq!(absorb_positions_page(&mut all, &mut seen, positions_page(&["2", "3"], true, Some("Mw=="))), None);
+        assert_eq!(all.len(), 3);
+
+        // The last page: rows kept, no further request.
+        assert_eq!(absorb_positions_page(&mut all, &mut seen, positions_page(&["4"], false, Some("NA=="))), None);
+        // has_more without a cursor: nothing to follow.
+        assert_eq!(absorb_positions_page(&mut all, &mut seen, positions_page(&["5"], true, None)), None);
+        let tokens: Vec<&str> = all.iter().map(|p| p.token_id.as_str()).collect();
+        assert_eq!(tokens[1..], ["2", "3", "4", "5"]);
+
+        // An empty first page.
+        let mut none = Vec::new();
+        assert_eq!(absorb_positions_page(&mut none, &mut HashSet::new(), positions_page(&[], false, None)), None);
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn a_redeemable_page_without_its_envelope_is_an_error() {
+        for body in [
+            "{}",
+            r#"{"error":"internal error"}"#,
+            r#"{"data":[]}"#,
+            r#"{"data":null,"pagination":{"has_more":false}}"#,
+            r#"{"data":[],"pagination":{}}"#,
+            r#"{"pagination":{"has_more":false}}"#,
+            // More pages, but no way to ask for them.
+            r#"{"data":[],"pagination":{"has_more":true}}"#,
+            r#"{"data":[],"pagination":{"has_more":true,"next_cursor":null}}"#,
+            "not json",
+        ] {
+            assert!(parse_redeemable_page(body.as_bytes()).is_err(), "{body}");
+        }
+
+        let last = parse_redeemable_page(br#"{"data":[],"pagination":{"has_more":false}}"#).unwrap();
+        assert!(last.data.is_empty());
+        assert!(!last.pagination.has_more);
+        let real =
+            format!(r#"{{"data":[{REDEEMABLE_ROW}],"pagination":{{"limit":1,"has_more":true,"next_cursor":"Mg=="}}}}"#);
+        let page = parse_redeemable_page(real.as_bytes()).unwrap();
+        assert_eq!(page.data.len(), 1);
+        assert_eq!(page.pagination.next_cursor.as_deref(), Some("Mg=="));
+    }
+
+    #[tokio::test]
+    async fn redeemable_listing_is_complete_or_an_error() {
+        // Two pages, the cursor sent back.
+        let mut asked: Vec<Option<String>> = Vec::new();
+        let rows = collect_redeemable_pages(|cursor| {
+            asked.push(cursor.clone());
+            let page = match cursor.as_deref() {
+                None => positions_page(&["1", "2"], true, Some("c1")),
+                _ => positions_page(&["3"], false, None),
+            };
+            async move { Ok(page) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(rows.iter().map(|p| p.token_id.as_str()).collect::<Vec<_>>(), ["1", "2", "3"]);
+        assert_eq!(asked, [None, Some("c1".to_string())]);
+
+        // A failing second page fails the listing: no partial list.
+        let failed = collect_redeemable_pages(|cursor| async move {
+            match cursor {
+                None => Ok(positions_page(&["1"], true, Some("c1"))),
+                Some(_) => Err(eyre::eyre!("502 Bad Gateway")),
+            }
+        })
+        .await;
+        assert!(failed.is_err());
+
+        // Still more pages after the cap: an error the owner sees, not the first 2000 rows.
+        let mut pages = 0u32;
+        let endless = collect_redeemable_pages(|_| {
+            pages += 1;
+            let token = pages.to_string();
+            async move { Ok(positions_page(&[token.as_str()], true, Some("next"))) }
+        })
+        .await;
+        assert_eq!(pages, 20);
+        let err = endless.unwrap_err().to_string();
+        assert!(err.contains("Too many resolved positions"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_listing_that_stops_advancing_is_an_error() {
+        // The second page repeats the first (cursor ignored) but still says there is more.
+        let repeated = collect_redeemable_pages(|cursor| async move {
+            Ok(match cursor {
+                None => positions_page(&["1", "2"], true, Some("c1")),
+                Some(_) => positions_page(&["1", "2"], true, Some("c2")),
+            })
+        })
+        .await;
+        let err = repeated.unwrap_err().to_string();
+        assert!(err.contains("stopped advancing"), "{err}");
+
+        // An empty page that says there is more.
+        let empty = collect_redeemable_pages(|_| async { Ok(positions_page(&[], true, Some("c1"))) }).await;
+        assert!(empty.is_err());
+
+        // A repeated row on the last page is fine: the listing ended.
+        let done = collect_redeemable_pages(|cursor| async move {
+            Ok(match cursor {
+                None => positions_page(&["1"], true, Some("c1")),
+                Some(_) => positions_page(&["1"], false, None),
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(done.len(), 1);
     }
 
     #[test]
