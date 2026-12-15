@@ -174,6 +174,13 @@ pub async fn begin_session(session: &Session, state: &WebState) {
     let _ = session.insert(AUTH_KEY, true).await;
     let _ = session.insert(SESSION_EPOCH, state.store.session_epoch()).await;
     let _ = session.insert(SESSION_SINCE, unix_now()).await;
+    apply_idle_timeout(session);
+}
+
+/// Give a signed-in session the longer sliding idle timeout. tower-sessions
+/// does not store a session's own expiry: every request starts from the layer's
+/// anonymous timeout, so this has to be applied again on each signed-in request.
+fn apply_idle_timeout(session: &Session) {
     session.set_expiry(Some(Expiry::OnInactivity(time::Duration::seconds(IDLE_TIMEOUT.as_secs() as i64))));
 }
 
@@ -354,6 +361,7 @@ pub async fn require_auth(State(state): State<WebState>, session: Session, req: 
         return send_page_to(&req, "/welcome");
     }
     if is_authenticated(&session, &state).await {
+        apply_idle_timeout(&session);
         next.run(req).await
     } else {
         send_page_to(&req, "/login")
