@@ -184,8 +184,14 @@ async fn simulate_via(
         .map(|call| async move {
             let outcome = t.eth_call(Some(wallet), call.target, call.data.to_vec()).await;
             let result = match outcome.map_err(|e| read_error("the close-out test run", &e))? {
-                // redeem returns nothing; whatever came back, it didn't revert.
-                CallOutcome::Returned(_) => Ok(()),
+                CallOutcome::Returned(reply) if reply.is_empty() => Ok(()),
+                // redeem returns nothing: return data means something else ran, so this is no pass.
+                CallOutcome::Returned(reply) => {
+                    return Err(RedeemError::Transport(format!(
+                        "the close-out test run: unexpected return data 0x{}",
+                        hex::encode(reply)
+                    )))
+                }
                 CallOutcome::Reverted(why) => Err(why),
             };
             Ok::<_, RedeemError>((call.position, Simulation { target: call.target, data: call.data.clone(), result }))
@@ -194,8 +200,8 @@ async fn simulate_via(
     stream::iter(requests).buffered(MAX_IN_FLIGHT).try_collect().await
 }
 
-/// `call` on `to`: its decoded return, or `Err(reason)` when it reverted. A reply that doesn't decode, or no reply at
-/// all, is a [`RedeemError`] naming `what`.
+/// `call` on `to`: its decoded return, or `Err(reason)` when it reverted. A reply that isn't exactly the encoding of
+/// a return value, or no reply at all, is a [`RedeemError`] naming `what`.
 async fn call_or_revert<C: SolCall>(
     t: &impl EthCall,
     from: Option<Address>,
@@ -204,10 +210,21 @@ async fn call_or_revert<C: SolCall>(
     what: &'static str,
 ) -> Result<Result<C::Return, String>, RedeemError> {
     match t.eth_call(from, to, call.abi_encode()).await.map_err(|e| read_error(what, &e))? {
-        CallOutcome::Returned(reply) => C::abi_decode_returns_validate(&reply)
+        CallOutcome::Returned(reply) => decode_exact::<C>(&reply)
             .map(Ok)
-            .map_err(|e| RedeemError::Transport(format!("{what}: unreadable reply: {e}"))),
+            .map_err(|why| RedeemError::Transport(format!("{what}: unreadable reply: {why}"))),
         CallOutcome::Reverted(why) => Ok(Err(why)),
+    }
+}
+
+/// The return value `reply` encodes, only if `reply` is exactly its encoding. alloy's validated decode still accepts
+/// trailing words, a bool word ending in 02 and an array at an odd offset; re-encoding catches all three.
+fn decode_exact<C: SolCall>(reply: &[u8]) -> Result<C::Return, String> {
+    let decoded = C::abi_decode_returns_validate(reply).map_err(|e| e.to_string())?;
+    if C::abi_encode_returns(&decoded) == reply {
+        Ok(decoded)
+    } else {
+        Err(format!("{} bytes that aren't the exact encoding of the answer", reply.len()))
     }
 }
 
@@ -583,6 +600,102 @@ mod tests {
             matches!(&err, RedeemError::Transport(text) if text == "position balances: error sending request: connection refused"),
             "{err:?}"
         );
+    }
+
+    /// `Router.redeem` returns nothing: return data means the node ran something else, so the read fails.
+    #[tokio::test]
+    async fn a_simulation_that_returns_data_is_not_a_pass() {
+        let odd = planned(1).data.to_vec();
+        let fake = Fake::new(move |_, _, data| {
+            if data == odd.as_slice() {
+                returned("deadbeef")
+            } else {
+                Ok(CallOutcome::Returned(Vec::new()))
+            }
+        });
+        let err = simulate_via(&fake, WALLET, &[planned(0), planned(1)]).await.unwrap_err();
+        assert!(matches!(&err, RedeemError::Transport(text) if text.contains("test run")), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn an_approval_is_exactly_one_word_of_zero_or_one() {
+        for bad in [word(2), "ff".repeat(32), word(1) + &word(0), word(1)[2..].to_string()] {
+            let fake = Fake::new(move |_, _, _| returned(&bad));
+            let got = router_approved_via(&fake, WALLET).await;
+            assert!(matches!(got, Err(RedeemError::Transport(_))), "{got:?}");
+        }
+        assert!(router_approved_via(&Fake::new(|_, _, _| returned(&word(1))), WALLET).await.unwrap());
+        assert!(!router_approved_via(&Fake::new(|_, _, _| returned(&word(0))), WALLET).await.unwrap());
+    }
+
+    /// A reply must be exactly the encoding of what it decodes to: no extra words, no odd offsets.
+    #[tokio::test]
+    async fn replies_with_extra_or_misplaced_words_are_errors() {
+        // One id asked, two amounts sent after a length of 1.
+        let extra = format!("{}{}{}{}", word(32), word(1), word(10_000_000), word(20_000_000));
+        let fake = Fake::new(move |_, _, _| returned(&extra));
+        assert!(matches!(balances_via(&fake, WALLET, &[pid(0)]).await, Err(RedeemError::Transport(_))));
+        // The array placed at offset 0x40 instead of 0x20.
+        let moved = format!("{}{}{}{}", word(64), word(0), word(1), word(10_000_000));
+        let fake = Fake::new(move |_, _, _| returned(&moved));
+        assert!(matches!(balances_via(&fake, WALLET, &[pid(0)]).await, Err(RedeemError::Transport(_))));
+        // The exact encoding still reads.
+        let exact = format!("{}{}{}", word(32), word(1), word(10_000_000));
+        let fake = Fake::new(move |_, _, _| returned(&exact));
+        assert_eq!(balances_via(&fake, WALLET, &[pid(0)]).await.unwrap()[&pid(0)], U256::from(10_000_000));
+
+        let two_words = word(10_000_000) + &word(5);
+        let fake = Fake::new(move |_, _, _| returned(&two_words));
+        let amount = U256::from(10_000_000);
+        assert!(matches!(payouts_via(&fake, &[(pid(0), amount)]).await, Err(RedeemError::Transport(_))));
+
+        let owner_word = format!("000000000000000000000000{}", hex::encode(SIGNER));
+        let fake = Fake::new(move |_, _, data| match hex::encode(data).as_str() {
+            "8da5cb5b" => returned(&(owner_word.clone() + &word(0))),
+            _ => returned(&word(0)),
+        });
+        assert!(matches!(wallet_state_via(&fake, WALLET).await, Err(RedeemError::Transport(_))));
+        let fake = Fake::new(move |_, _, data| match hex::encode(data).as_str() {
+            "affed0e0" => returned(&(word(7) + &word(7))),
+            "8da5cb5b" => returned(&format!("000000000000000000000000{}", hex::encode(SIGNER))),
+            _ => returned(&word(0)),
+        });
+        assert!(matches!(wallet_state_via(&fake, WALLET).await, Err(RedeemError::Transport(_))));
+    }
+
+    /// Counts the reads running at once; each takes a moment.
+    #[derive(Default)]
+    struct Slow {
+        running: std::sync::atomic::AtomicUsize,
+        peak: std::sync::atomic::AtomicUsize,
+    }
+
+    impl EthCall for Slow {
+        fn eth_call(
+            &self,
+            _: Option<Address>,
+            _: Address,
+            _: Vec<u8>,
+        ) -> impl Future<Output = eyre::Result<CallOutcome>> + Send {
+            use std::sync::atomic::Ordering::SeqCst;
+            async move {
+                let now = self.running.fetch_add(1, SeqCst) + 1;
+                self.peak.fetch_max(now, SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                self.running.fetch_sub(1, SeqCst);
+                Ok(CallOutcome::Returned(Vec::new()))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn at_most_eight_reads_are_in_flight() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let calls: Vec<PlannedCall> = (0..20).map(planned).collect();
+        let slow = Slow::default();
+        simulate_via(&slow, WALLET, &calls).await.unwrap();
+        assert_eq!(slow.peak.load(SeqCst), MAX_IN_FLIGHT);
+        assert_eq!(MAX_IN_FLIGHT, 8);
     }
 
     #[test]
