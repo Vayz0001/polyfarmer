@@ -11,8 +11,9 @@ anything may change between releases.
 
 - **Dashboard sign-in lasts 24 hours idle.** A signed-in session was meant to last 12 hours without activity, but
   after the first page load it dropped to the 30-minute limit for visitors who have not signed in. Signed-in
-  sessions now stay valid for 24 hours without activity, and each signed-in request starts the 24 hours again. The
-  7-day limit, the 30-minute limit before sign-in and sign-out on restart are unchanged.
+  sessions now stay valid for 24 hours without activity. Every request starts the 24 hours again, including
+  stylesheets, icons and the sign-in page, which used to cut the session back to 30 minutes. The 7-day limit, the
+  30-minute limit before sign-in and sign-out on restart are unchanged.
 - **Trades panel: $25k+ and $50k+ size filters.** The minimum trade size choices on the market page are now $100+,
   $1k+, $10k+, $25k+, $50k+ and $100k+.
 - **Alert colours mean the same thing everywhere.** Each alert now gets one of four levels from what happened, never

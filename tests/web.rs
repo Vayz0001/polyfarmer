@@ -744,6 +744,32 @@ async fn signed_in_requests_keep_the_24_h_idle_limit() {
 }
 
 #[tokio::test]
+async fn public_routes_keep_the_24_h_idle_limit_of_a_signed_in_session() {
+    let (app, pw, sessions) = test_app_with_sessions();
+    let cookie = login(&app, &pw).await;
+    for uri in ["/assets/favicon.svg", "/assets/app.css", "/login", "/welcome"] {
+        let req = Request::builder().uri(uri).header(header::COOKIE, &cookie).body(Body::empty()).unwrap();
+        let (status, set_cookie) = send(&app, req).await;
+        assert!(status.is_success() || status.is_redirection(), "{uri}: {status}");
+        let set_cookie = set_cookie.unwrap_or_default();
+        assert!(set_cookie.contains("Max-Age=86400"), "{uri}: cookie keeps 24 h: {set_cookie}");
+        let left = stored_expiry_secs(&sessions, &cookie).await;
+        assert!((left - 24 * 3600).abs() < 30, "{uri}: record expires in ~24 h, got {left}s");
+    }
+}
+
+#[tokio::test]
+async fn requests_without_a_cookie_create_no_session() {
+    let (app, _, sessions) = test_app_with_sessions();
+    for uri in ["/assets/favicon.svg", "/assets/app.css", "/", "/welcome"] {
+        let (status, set_cookie) = send(&app, Request::builder().uri(uri).body(Body::empty()).unwrap()).await;
+        assert!(status.is_success() || status.is_redirection(), "{uri}: {status}");
+        assert_eq!(set_cookie, None, "{uri} sets no session cookie");
+    }
+    assert!(sessions.is_empty(), "no session stored, got {}", sessions.len());
+}
+
+#[tokio::test]
 async fn anonymous_sessions_keep_the_30_min_limit() {
     let (app, pw, sessions) = test_app_with_sessions();
 

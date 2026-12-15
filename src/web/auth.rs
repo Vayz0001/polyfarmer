@@ -355,13 +355,29 @@ pub async fn logout(session: Session, Form(form): Form<LogoutForm>) -> Redirect 
     Redirect::to("/login")
 }
 
+/// Every route, public ones included: keep a signed-in session on the longer
+/// idle timeout. Without this, any request outside the guard (an asset, the
+/// login page) would save the session with the layer's anonymous timeout.
+/// Must sit inside the session layer. A request with no cookie stays empty, so
+/// nothing is stored for it.
+pub async fn slide_signed_in_session(
+    State(state): State<WebState>,
+    session: Session,
+    req: Request,
+    next: Next,
+) -> Response {
+    if is_authenticated(&session, &state).await {
+        apply_idle_timeout(&session);
+    }
+    next.run(req).await
+}
+
 /// Route guard: first-run → /welcome, unauthenticated → /login, else proceed.
 pub async fn require_auth(State(state): State<WebState>, session: Session, req: Request, next: Next) -> Response {
     if !state.store.is_initialized() {
         return send_page_to(&req, "/welcome");
     }
     if is_authenticated(&session, &state).await {
-        apply_idle_timeout(&session);
         next.run(req).await
     } else {
         send_page_to(&req, "/login")
