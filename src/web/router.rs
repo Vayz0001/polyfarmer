@@ -110,7 +110,9 @@ pub fn router(state: WebState) -> Router {
         .route("/assets/{*path}", get(assets::serve));
 
     let https = state.secure_cookies;
-    let app = Router::new().merge(protected).merge(public).layer(session_layer).with_state(state);
+    let slide = axum::middleware::from_fn_with_state(state.clone(), auth::slide_signed_in_session);
+    // `slide` is added first, so it runs inside the session layer: after the session is loaded, before it is saved.
+    let app = Router::new().merge(protected).merge(public).layer(slide).layer(session_layer).with_state(state);
     // Security headers + CSP, cross-site write filter, body cap, panic containment.
     harden(app, https)
 }

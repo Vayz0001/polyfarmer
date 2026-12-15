@@ -41,7 +41,7 @@ const SESSION_EPOCH: &str = "auth_epoch";
 const SESSION_SINCE: &str = "auth_since";
 
 /// Logged-in sessions expire after this long without activity (sliding).
-pub const IDLE_TIMEOUT: Duration = Duration::from_secs(12 * 3600);
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(24 * 3600);
 /// …and never live longer than this, however active.
 pub const MAX_SESSION_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 /// Visitors who have not logged in (they only hold a CSRF token) are dropped quickly.
@@ -174,6 +174,13 @@ pub async fn begin_session(session: &Session, state: &WebState) {
     let _ = session.insert(AUTH_KEY, true).await;
     let _ = session.insert(SESSION_EPOCH, state.store.session_epoch()).await;
     let _ = session.insert(SESSION_SINCE, unix_now()).await;
+    apply_idle_timeout(session);
+}
+
+/// Give a signed-in session the longer sliding idle timeout. tower-sessions
+/// does not store a session's own expiry: every request starts from the layer's
+/// anonymous timeout, so this has to be applied again on each signed-in request.
+fn apply_idle_timeout(session: &Session) {
     session.set_expiry(Some(Expiry::OnInactivity(time::Duration::seconds(IDLE_TIMEOUT.as_secs() as i64))));
 }
 
@@ -346,6 +353,23 @@ pub async fn logout(session: Session, Form(form): Form<LogoutForm>) -> Redirect 
     }
     let _ = session.flush().await;
     Redirect::to("/login")
+}
+
+/// Every route, public ones included: keep a signed-in session on the longer
+/// idle timeout. Without this, any request outside the guard (an asset, the
+/// login page) would save the session with the layer's anonymous timeout.
+/// Must sit inside the session layer. A request with no cookie stays empty, so
+/// nothing is stored for it.
+pub async fn slide_signed_in_session(
+    State(state): State<WebState>,
+    session: Session,
+    req: Request,
+    next: Next,
+) -> Response {
+    if is_authenticated(&session, &state).await {
+        apply_idle_timeout(&session);
+    }
+    next.run(req).await
 }
 
 /// Route guard: first-run → /welcome, unauthenticated → /login, else proceed.
