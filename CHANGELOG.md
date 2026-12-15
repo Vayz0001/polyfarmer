@@ -71,6 +71,13 @@ anything may change between releases.
   longer reopens it or replaces what it shows now (the "Changes saved" message still appears), and double-clicking a
   button that opens it no longer closes it again.
 
+### Fixed
+
+- **The sign-in card fits phone screens.** On screens narrower than 428 px the sign-in, welcome and starting card
+  stayed 380 px wide, ran off the right edge and the page scrolled sideways; it now shrinks to fit and stays centred.
+  On touch screens the card's fields use 16 px text, so iPhones no longer zoom in when one is tapped. Desktop is
+  unchanged.
+
 ## [0.2.1] - 2026-12-12
 
 ### Added

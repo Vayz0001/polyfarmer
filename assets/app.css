@@ -732,8 +732,14 @@ details.adv summary:hover { color: var(--fg); }
 .adv-body { display: flex; flex-direction: column; gap: 12px; margin-top: 12px; }
 
 /* ── Auth / card pages ───────────────────────────────────────────────────── */
-.card-wrap { min-height: 100vh; display: grid; place-items: center; padding: 24px; background: radial-gradient(800px 400px at 50% -10%, var(--accent-bg), transparent), var(--bg); }
+/* minmax(0, 1fr): an auto column would grow to the card's 380px, so the card's
+   max-width: 100% would never shrink it below that on a narrow screen. */
+.card-wrap { min-height: 100vh; display: grid; grid-template-columns: minmax(0, 1fr); place-items: center; padding: 24px; background: radial-gradient(800px 400px at 50% -10%, var(--accent-bg), transparent), var(--bg); }
 .card { width: 380px; max-width: 100%; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 26px; box-shadow: var(--pop); }
+/* iOS Safari zooms the page into any focused field under 16px. */
+@media (pointer: coarse) {
+  .card .input { font-size: 16px; }
+}
 .card .brand { padding: 0 0 18px; font-size: 15px; }
 .card h1 { font-size: 17px; font-weight: 650; letter-spacing: -.01em; }
 .card .lead { color: var(--muted); margin: 4px 0 16px; }
