@@ -40,20 +40,33 @@ pub fn stored_status(store: &CredentialStore, signer: Address) -> Result<KeyStat
     })
 }
 
+/// Held across "check stored, list, create, store", so close-outs asking at once make one key between them.
+static CREATING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The most of Polymarket's `error` text passed on.
+const MAX_ERROR_CHARS: usize = 200;
+
 /// For a confirmed close-out: the key stored for `signer`, or one key created on Polymarket, stored, and returned.
-/// Never retries and never revokes. The caller runs it at most once per close-out.
+/// Never retries and never revokes.
 pub async fn ensure_builder_key(
     store: &CredentialStore,
     clob: &Client<Authenticated<Normal>>,
     signer: Address,
 ) -> Result<BuilderKeyRecord, RedeemError> {
-    if let Some(rec) = stored_for(store, signer)? {
-        return Ok(rec);
-    }
+    let _creating = CREATING.lock().await;
+    let replaced = match load(store)? {
+        Some(rec) if rec.signer == signer => return Ok(rec),
+        other => other.map(|rec| (rec.key, rec.signer)),
+    };
 
     let listed = match tokio::time::timeout(CALL_LIMIT, clob.builder_api_keys()).await {
         Err(_) => return Err(RedeemError::Timeout("Polymarket's list of builder keys")),
-        Ok(Err(e)) => return Err(RedeemError::Transport(e.to_string())),
+        Ok(Err(e)) => {
+            return Err(match failure(&e) {
+                Failure::Refused(text) => RedeemError::BuilderKeyRefused(text),
+                Failure::Other(text) => RedeemError::Transport(text),
+            })
+        }
         Ok(Ok(listed)) => listed,
     };
     let active: Vec<String> = listed.iter().filter(|k| k.revoked_at.is_none()).map(|k| k.key.to_string()).collect();
@@ -64,14 +77,13 @@ pub async fn ensure_builder_key(
     );
 
     let created = match tokio::time::timeout(CALL_LIMIT, clob.create_builder_api_key()).await {
-        Err(_) => {
-            warn!(
-                "Creating a Polymarket builder key timed out; one may have been made anyway. Any key not in use can \
-                 be revoked at polymarket.com/settings?tab=builder"
-            );
-            return Err(RedeemError::Timeout("Polymarket to create a builder key"));
+        Err(_) => return Err(maybe_created(format!("no reply within {} s", CALL_LIMIT.as_secs()))),
+        Ok(Err(e)) => {
+            return Err(match failure(&e) {
+                Failure::Refused(text) => RedeemError::BuilderKeyRefused(text),
+                Failure::Other(text) => maybe_created(text),
+            })
         }
-        Ok(Err(e)) => return Err(create_error(&e)),
         Ok(Ok(created)) => created,
     };
     // The SDK's fields are private, so this copies each secret once; `created` wipes its copies when dropped here.
@@ -89,36 +101,66 @@ pub async fn ensure_builder_key(
         return Err(RedeemError::BuilderKeyStoreFailed { key_id: rec.key.to_string() });
     }
     info!("Created Polymarket builder key {}", rec.key);
+    if let Some((key, old_signer)) = replaced {
+        warn!(
+            "Replaced builder key {key} of signer {old_signer}, which is no longer this bot's signer. Revoke it at \
+             polymarket.com/settings?tab=builder unless something else uses it"
+        );
+    }
     Ok(rec)
 }
 
 /// The stored key, if it belongs to `signer`. A key for another signer (the wallet was replaced) counts as none.
 fn stored_for(store: &CredentialStore, signer: Address) -> Result<Option<BuilderKeyRecord>, RedeemError> {
-    let rec = store.load_builder_key().map_err(|e| RedeemError::BuilderKeyUnreadable(format!("{e:#}")))?;
-    Ok(rec.filter(|r| r.signer == signer))
+    Ok(load(store)?.filter(|r| r.signer == signer))
 }
 
-/// A 4xx from the create is Polymarket refusing (not eligible, no builder profile...), with its text. Anything else
-/// is a transport problem.
-fn create_error(e: &polymarket_client_sdk_v2::error::Error) -> RedeemError {
+fn load(store: &CredentialStore) -> Result<Option<BuilderKeyRecord>, RedeemError> {
+    store.load_builder_key().map_err(|e| RedeemError::BuilderKeyUnreadable(format!("{e:#}")))
+}
+
+/// A create that failed without a clear refusal: it may have made a key on the account all the same.
+fn maybe_created(why: String) -> RedeemError {
+    warn!(
+        "Creating a Polymarket builder key failed ({why}); one may have been created anyway. Check \
+         polymarket.com/settings?tab=builder and revoke any key not in use"
+    );
+    RedeemError::BuilderKeyMaybeCreated(why)
+}
+
+/// How a builder key call failed, in words safe to show and log.
+enum Failure {
+    /// A 4xx: Polymarket refused (not eligible, no builder profile...). Its `error` text, else the status.
+    Refused(String),
+    /// Anything else: a 5xx, no reply, or a reply that can't be read.
+    Other(String),
+}
+
+/// Never passes a response body on whole: it can hold anything, secrets included. Only the status and
+/// Polymarket's `error` text are kept.
+fn failure(e: &polymarket_client_sdk_v2::error::Error) -> Failure {
     use polymarket_client_sdk_v2::error::{Kind, Status};
     match e.downcast_ref::<Status>() {
-        Some(status) if e.kind() == Kind::Status && status.status_code.is_client_error() => {
-            RedeemError::BuilderKeyRefused(polymarket_text(&status.message, status.status_code.as_u16()))
+        Some(status) if e.kind() == Kind::Status => {
+            let code = status.status_code.as_u16();
+            match (status.status_code.is_client_error(), error_text(&status.message)) {
+                (true, Some(text)) => Failure::Refused(text),
+                (true, None) => Failure::Refused(format!("HTTP {code}")),
+                (false, Some(text)) => Failure::Other(format!("HTTP {code}: {text}")),
+                (false, None) => Failure::Other(format!("HTTP {code}")),
+            }
         }
-        _ => RedeemError::Transport(e.to_string()),
+        _ => Failure::Other(format!("no usable reply ({:?})", e.kind())),
     }
 }
 
-/// The `error` text of a Polymarket error body, else the body itself, else the HTTP status.
-fn polymarket_text(body: &str, status: u16) -> String {
-    let error = serde_json::from_str::<serde_json::Value>(body)
-        .ok()
-        .and_then(|v| v.get("error").and_then(serde_json::Value::as_str).map(str::to_owned));
-    match error.unwrap_or_else(|| body.trim().to_owned()) {
-        text if text.is_empty() => format!("HTTP {status}"),
-        text => text,
-    }
+/// The `error` string of a Polymarket error body: control characters made spaces, trimmed, at most
+/// [`MAX_ERROR_CHARS`]. `None` when there is none.
+fn error_text(body: &str) -> Option<String> {
+    let body: serde_json::Value = serde_json::from_str(body).ok()?;
+    let text: String = body.get("error")?.as_str()?.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.chars().take(MAX_ERROR_CHARS).collect())
 }
 
 #[cfg(test)]
@@ -146,10 +188,11 @@ mod tests {
         std::env::temp_dir().join(format!("polyfarmer-test-{}", Uuid::new_v4()))
     }
 
-    /// A CLOB on loopback with sign-in and the builder key endpoints. `create` is what
-    /// `POST /auth/builder-api-key` answers (status line, body).
+    /// A CLOB on loopback with sign-in and the builder key endpoints. `list` and `create` are what
+    /// `GET` and `POST /auth/builder-api-key` answer (status line, body).
     struct FakeClob {
         url: String,
+        list: (&'static str, String),
         create: (&'static str, String),
         /// Each request as "METHOD /path".
         seen: Mutex<Vec<String>>,
@@ -157,9 +200,14 @@ mod tests {
 
     impl FakeClob {
         async fn start(create: (&'static str, String)) -> Arc<Self> {
+            Self::start_with(Self::listed(), create).await
+        }
+
+        async fn start_with(list: (&'static str, String), create: (&'static str, String)) -> Arc<Self> {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let clob = Arc::new(Self {
                 url: format!("http://{}/", listener.local_addr().unwrap()),
+                list,
                 create,
                 seen: Mutex::new(Vec::new()),
             });
@@ -170,6 +218,16 @@ mod tests {
                 }
             });
             clob
+        }
+
+        /// Two active keys and a revoked one.
+        fn listed() -> (&'static str, String) {
+            let body = serde_json::json!([
+                { "key": ACTIVE[0], "createdAt": "2026-12-01T10:00:00Z", "revokedAt": null },
+                { "key": REVOKED, "createdAt": "2026-12-02T10:00:00Z", "revokedAt": "2026-12-03T10:00:00Z" },
+                { "key": ACTIVE[1], "createdAt": "2026-12-04T10:00:00Z" },
+            ]);
+            ("200 OK", body.to_string())
         }
 
         fn created() -> (&'static str, String) {
@@ -209,15 +267,7 @@ mod tests {
                     })
                     .to_string(),
                 ),
-                ("GET", "/auth/builder-api-key") => (
-                    "200 OK",
-                    serde_json::json!([
-                        { "key": ACTIVE[0], "createdAt": "2026-12-01T10:00:00Z", "revokedAt": null },
-                        { "key": REVOKED, "createdAt": "2026-12-02T10:00:00Z", "revokedAt": "2026-12-03T10:00:00Z" },
-                        { "key": ACTIVE[1], "createdAt": "2026-12-04T10:00:00Z" },
-                    ])
-                    .to_string(),
-                ),
+                ("GET", "/auth/builder-api-key") => self.list.clone(),
                 ("POST", "/auth/builder-api-key") => self.create.clone(),
                 _ => ("404 Not Found", "{}".to_string()),
             };
@@ -402,5 +452,114 @@ mod tests {
         assert_no_secret(&logs.text());
         assert_no_secret(&format!("{e:?} {e}"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What the owner sees and the log holds after `ensure_builder_key` fails against `clob`.
+    async fn failure(clob: &FakeClob) -> (String, String) {
+        let dir = temp_dir();
+        let store = CredentialStore::open(&dir).unwrap();
+        let (client, signer) = signed_in(clob).await;
+        let logs = Captured::default();
+        let e = {
+            let _guard = logs.install();
+            ensure_builder_key(&store, &client, signer).await.unwrap_err()
+        };
+        assert!(store.load_builder_key().unwrap().is_none(), "nothing stored");
+        let _ = std::fs::remove_dir_all(&dir);
+        (format!("{e} | {e:?}"), logs.text())
+    }
+
+    /// A create that fails without a clear refusal may still have made a key: the owner is told so, and where to
+    /// check, instead of "couldn't reach Polymarket".
+    #[tokio::test]
+    async fn a_create_that_may_have_made_a_key_says_so() {
+        for create in
+            [("200 OK", "not json".to_string()), ("200 OK", "{}".to_string()), ("502 Bad Gateway", String::new())]
+        {
+            let clob = FakeClob::start(create.clone()).await;
+            let (shown, logged) = failure(&clob).await;
+            assert_eq!(clob.builder_calls(), ["GET /auth/builder-api-key", "POST /auth/builder-api-key"], "{create:?}");
+            for text in [&shown, &logged] {
+                assert!(text.contains("may have been created"), "{create:?}: {text}");
+                assert!(text.contains("polymarket.com/settings?tab=builder"), "{create:?}: {text}");
+            }
+            assert!(!shown.contains("Couldn't reach Polymarket"), "{shown}");
+        }
+    }
+
+    /// Polymarket's error bodies are never passed on whole: only the status and its `error` text.
+    #[tokio::test]
+    async fn error_bodies_never_reach_errors_or_logs() {
+        let leaky =
+            serde_json::json!({ "error": "bad\nrequest", "secret": SECRET, "passphrase": PASSPHRASE }).to_string();
+        let bare = serde_json::json!({ "secret": SECRET, "passphrase": PASSPHRASE }).to_string();
+        let cases = [
+            (FakeClob::listed(), ("400 Bad Request", leaky.clone()), "bad request"),
+            (FakeClob::listed(), ("500 Internal Server Error", leaky.clone()), "HTTP 500: bad request"),
+            (FakeClob::listed(), ("400 Bad Request", bare.clone()), "HTTP 400"),
+            (FakeClob::listed(), ("500 Internal Server Error", bare.clone()), "HTTP 500"),
+            (("500 Internal Server Error", leaky.clone()), FakeClob::created(), "HTTP 500: bad request"),
+            (("500 Internal Server Error", bare), FakeClob::created(), "HTTP 500"),
+        ];
+        for (list, create, expected) in cases {
+            let clob = FakeClob::start_with(list, create).await;
+            let (shown, logged) = failure(&clob).await;
+            assert!(shown.contains(expected), "{expected}: {shown}");
+            assert_no_secret(&shown);
+            assert_no_secret(&logged);
+        }
+        // Long texts are cut short.
+        let long = serde_json::json!({ "error": "x".repeat(1000) }).to_string();
+        let clob = FakeClob::start(("400 Bad Request", long)).await;
+        let (shown, _) = failure(&clob).await;
+        assert!(shown.contains(&"x".repeat(200)) && !shown.contains(&"x".repeat(201)), "{shown}");
+    }
+
+    /// Only one key is created however many close-outs ask at once.
+    #[tokio::test]
+    async fn concurrent_calls_create_one_key() {
+        let dir = temp_dir();
+        let store = CredentialStore::open(&dir).unwrap();
+        let clob = FakeClob::start(FakeClob::created()).await;
+        let (client, signer) = signed_in(&clob).await;
+        let (a, b) =
+            tokio::join!(ensure_builder_key(&store, &client, signer), ensure_builder_key(&store, &client, signer));
+        assert_eq!((a.unwrap().key, b.unwrap().key), (CREATED.parse().unwrap(), CREATED.parse().unwrap()));
+        assert_eq!(clob.builder_calls(), ["GET /auth/builder-api-key", "POST /auth/builder-api-key"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The owner learns which key was replaced (another signer's), so it can be revoked.
+    #[tokio::test]
+    async fn replacing_another_signers_key_names_it() {
+        let dir = temp_dir();
+        let store = CredentialStore::open(&dir).unwrap();
+        let clob = FakeClob::start(FakeClob::created()).await;
+        let (client, signer) = signed_in(&clob).await;
+        let old = record(Address::repeat_byte(0xcd));
+        store.set_builder_key(&old).unwrap();
+
+        let logs = Captured::default();
+        {
+            let _guard = logs.install();
+            ensure_builder_key(&store, &client, signer).await.unwrap();
+        }
+        let text = logs.text();
+        let line = text.lines().find(|l| l.contains(&old.key.to_string())).unwrap_or_else(|| panic!("{text}"));
+        assert!(line.contains("WARN") && line.contains(&old.signer.to_string()), "{line}");
+        assert_no_secret(&text);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A 4xx on the list means the account can't use builder keys: the same hint as a refused create.
+    #[tokio::test]
+    async fn a_refused_list_carries_the_hint() {
+        let refusal = serde_json::json!({ "error": "account is not eligible for builder api keys" }).to_string();
+        let clob = FakeClob::start_with(("403 Forbidden", refusal), FakeClob::created()).await;
+        let (shown, _) = failure(&clob).await;
+        assert!(shown.contains("account is not eligible for builder api keys"), "{shown}");
+        assert!(shown.contains("Create a builder profile at polymarket.com/settings?tab=builder"), "{shown}");
+        assert!(!shown.contains("Couldn't reach Polymarket"), "{shown}");
+        assert_eq!(clob.builder_calls(), ["GET /auth/builder-api-key"], "nothing created");
     }
 }

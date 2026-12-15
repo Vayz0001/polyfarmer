@@ -179,6 +179,8 @@ struct BuilderKeyFile {
 }
 
 const BUILDER_KEY_FILE_VERSION: u32 = 1;
+/// Well above a builder.enc plaintext (about 250 bytes).
+const BUILDER_PLAINTEXT_CAPACITY: usize = 4096;
 
 /// A Polymarket builder API key, created for (and only valid with) `signer`'s account.
 pub struct BuilderKeyRecord {
@@ -398,7 +400,9 @@ impl CredentialStore {
             passphrase: Zeroizing::new(rec.passphrase.expose_secret().to_owned()),
             created_at: rec.created_at.to_rfc3339_opts(SecondsFormat::AutoSi, true),
         };
-        let plaintext = Zeroizing::new(serde_json::to_vec(&file)?);
+        // Sized up front so the buffer never reallocates, which would leave unwiped copies of the secrets behind.
+        let mut plaintext = Zeroizing::new(Vec::with_capacity(BUILDER_PLAINTEXT_CAPACITY));
+        serde_json::to_writer(&mut *plaintext, &file)?;
         let key = self.master_key()?;
         let blob = encrypt(&key, &plaintext)?;
         write_private_atomic(&self.builder_path(), &blob)
@@ -408,12 +412,24 @@ impl CredentialStore {
     /// read, decrypted or parsed is an error.
     pub fn load_builder_key(&self) -> Result<Option<BuilderKeyRecord>> {
         let path = self.builder_path();
-        if !path.try_exists().wrap_err_with(|| format!("can't check whether {} exists", path.display()))? {
-            return Ok(None);
+        // Not `try_exists`: it follows links, so a dangling builder.enc link would read as "no key".
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).wrap_err_with(|| format!("can't check whether {} exists", path.display())),
+            Ok(_) => {}
         }
         self.read_builder_key(&path)
             .wrap_err_with(|| format!("can't read the builder key in {}", path.display()))
             .map(Some)
+    }
+
+    /// Delete the stored builder API key, if any. Nothing else in the data dir is touched.
+    pub fn remove_builder_key(&self) -> Result<()> {
+        let path = self.builder_path();
+        match fs::remove_file(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result.wrap_err_with(|| format!("can't delete {}", path.display())),
+        }
     }
 
     fn read_builder_key(&self, path: &Path) -> Result<BuilderKeyRecord> {
@@ -914,6 +930,38 @@ mod tests {
         assert!(before == after, "master.key or wallet.enc changed");
         let w = store.load_wallet().unwrap().unwrap();
         assert_eq!((w.expose_key(), w.proxy_wallet.as_str()), ("0xprivkey", "0xWalletAddr"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A builder.enc entry that can't be followed (a dangling link) is there: an error, not "no key".
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_builder_link_is_an_error_not_no_key() {
+        let dir = temp_dir();
+        let store = CredentialStore::open(&dir).unwrap();
+        std::os::unix::fs::symlink(dir.join("gone.enc"), dir.join("builder.enc")).unwrap();
+        let e = store.load_builder_key().err().unwrap();
+        assert!(format!("{e:#}").contains("builder.enc"), "{e:#}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn removing_the_builder_key_deletes_only_builder_enc() {
+        let dir = temp_dir();
+        let store = CredentialStore::open(&dir).unwrap();
+        store.set_password("a-long-enough-password").unwrap();
+        store.set_wallet("0xprivkey", "0xWalletAddr").unwrap();
+        store.set_builder_key(&builder_record(Address::repeat_byte(0xab))).unwrap();
+        let others = ["master.key", "wallet.enc", "admin.json"];
+        let before: Vec<_> = others.iter().map(|f| fs::read(dir.join(f)).unwrap()).collect();
+
+        store.remove_builder_key().unwrap();
+        assert!(!dir.join("builder.enc").exists());
+        assert!(store.load_builder_key().unwrap().is_none());
+        let after: Vec<_> = others.iter().map(|f| fs::read(dir.join(f)).unwrap()).collect();
+        assert!(before == after, "another file changed");
+        store.remove_builder_key().unwrap();
+        assert_eq!(store.load_wallet().unwrap().unwrap().expose_key(), "0xprivkey");
         let _ = fs::remove_dir_all(&dir);
     }
 }
