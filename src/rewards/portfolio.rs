@@ -61,6 +61,15 @@ pub struct Position {
     pub percent_pnl: Decimal,
     #[serde(default)]
     pub redeemable: bool,
+    /// The row's own status: `OPEN`, `REDEEMABLE`…
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub event_title: String,
+    /// What the wallet paid for the shares it holds; 0 when Polymarket
+    /// doesn't know (shares from a split).
+    #[serde(default)]
+    pub total_cost_usdc: Decimal,
     #[serde(default)]
     pub end_date: Option<String>,
 }
@@ -262,6 +271,22 @@ mod tests {
 
     fn payout(ts: i64, usd: &str) -> Activity {
         serde_json::from_value(serde_json::json!({ "timestamp": ts, "type": "REWARD", "usdc_size": usd })).unwrap()
+    }
+
+    #[test]
+    fn parses_a_resolved_v2_position() {
+        // Trimmed from a real `/v2/positions` row (Dec 2026): a lost leg from a split.
+        let pos = r#"{"data":[{"token_id":"135","condition_id":"0x02","current_size":10.0,"avg_price":0.0,
+            "total_cost_usdc":0.0,"current_value":0.0,"status":"REDEEMABLE","redeemable":true,
+            "title":"Will Elon Musk post 0-19 tweets from December 8 to December 15, 2026?",
+            "event_slug":"elon-musk-of-tweets-december-8-december-15-2026",
+            "event_title":"Elon Musk # tweets December 8 - December 15, 2026?","outcome":"Yes"}]}"#;
+        let p: Page<Position> = serde_json::from_str(pos).unwrap();
+        assert_eq!(p.data[0].status, "REDEEMABLE");
+        assert_eq!(p.data[0].event_title, "Elon Musk # tweets December 8 - December 15, 2026?");
+        assert_eq!(p.data[0].total_cost_usdc, Decimal::ZERO);
+        let cost: Page<Position> = serde_json::from_str(r#"{"data":[{"total_cost_usdc":12.345}]}"#).unwrap();
+        assert_eq!(cost.data[0].total_cost_usdc.to_string(), "12.345");
     }
 
     #[test]

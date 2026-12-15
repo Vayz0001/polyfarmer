@@ -9,6 +9,11 @@ anything may change between releases.
 
 ### Changed
 
+- **Positions: resolved positions are grouped and marked Won or Lost; a position with no known cost shows — instead
+  of 0¢.** The table now has Open, Resolved · won and Resolved · lost sections instead of an orange "redeemable" tag.
+  Won rows say how much there is to collect, and the header adds "To collect" when there is any. Lost rows of one
+  event fold into one line with a "Show N" button. Shares from a split, which Polymarket has no entry price for,
+  show — for the average and P&L instead of 0¢ and +$0.00.
 - **Dashboard sign-in lasts 24 hours idle.** A signed-in session was meant to last 12 hours without activity, but
   after the first page load it dropped to the 30-minute limit for visitors who have not signed in. Signed-in
   sessions now stay valid for 24 hours without activity. Every request starts the 24 hours again, including

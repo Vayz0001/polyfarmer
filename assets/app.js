@@ -2271,6 +2271,21 @@
     });
   }
 
+  // ── positions: an event's collapsed lost rows ───────────────────────────
+  // #pos-body re-renders every 15 s with the rows hidden again: remember which
+  // events are open and re-open them after each swap.
+  var lostOpen = new Set();
+  function setLostOpen(btn, open) {
+    var ids = btn.getAttribute("aria-controls").split(" ");
+    ids.forEach(function (id) { var r = document.getElementById(id); if (r) r.hidden = !open; });
+    btn.setAttribute("aria-expanded", String(open));
+    btn.textContent = (open ? "Hide " : "Show ") + ids.length + (open ? " ▴" : " ▾");
+  }
+  document.addEventListener("htmx:afterSwap", function (e) {
+    if (e.target.id !== "pos-body" || !lostOpen.size) return;
+    $$('[data-action="lost-expand"]', e.target).forEach(function (b) { if (lostOpen.has(b.dataset.event)) setLostOpen(b, true); });
+  });
+
   // ── click router (data-action) ──────────────────────────────────────────
   document.addEventListener("click", function (e) {
     var el = e.target.closest("[data-action]"); if (!el) return;
@@ -2296,6 +2311,12 @@
         applyActivityFilter(); break;
       }
       case "picker-toggle": setPickerDim(!!el.dataset.shown); break;
+      case "lost-expand": {
+        var open = el.getAttribute("aria-expanded") !== "true";
+        if (open) lostOpen.add(el.dataset.event); else lostOpen.delete(el.dataset.event);
+        setLostOpen(el, open);
+        break;
+      }
       case "position-tab": {
         var tab = $("#pos-tab");
         if (tab.value === el.dataset.tab || !window.htmx) break;
