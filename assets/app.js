@@ -1283,9 +1283,12 @@
   //   countText(keys),     // -> text for .bulk-count from the selected keys
   //   param,               // request parameter that carries the keys
   //   question(e, keys),   // optional: rewrites e.detail.question on htmx:confirm
+  //   isBusy(),            // optional: true while the caller owns the bar (e.g. a run in progress);
+  //                        // sync then leaves the bar's visibility and count text alone
   // }
   // -> { keys(), selectAll(), clear(), sync() }
-  // A disabled pick is never selectable and doesn't count towards .bulk-all.
+  // A disabled pick is never selectable, doesn't count towards .bulk-all, and keeps the
+  // checked state the server rendered.
   // Selected keys survive a re-render of the panel while an enabled pick still stands for them.
   function initBulk(cfg) {
     var bar = cfg.bar, panel = cfg.panel;
@@ -1295,6 +1298,7 @@
     function keys() { return Array.from(selected); }
     function sync() {
       picks.forEach(function (pick) {
+        if (pick.disabled) return;
         var own = cfg.keysOf(pick), n = own.filter(function (k) { return selected.has(k); }).length;
         pick.checked = n > 0 && n === own.length;
         pick.indeterminate = n > 0 && n < own.length;
@@ -1303,6 +1307,7 @@
         all.checked = selected.size > 0 && selected.size === selectable.size;
         all.indeterminate = selected.size > 0 && selected.size < selectable.size;
       }
+      if (cfg.isBusy && cfg.isBusy()) return;
       bar.hidden = selected.size === 0;
       count.textContent = cfg.countText(keys());
     }
@@ -1316,7 +1321,9 @@
       selected.forEach(function (k) { if (!selectable.has(k)) selected.delete(k); });
       sync();
     }
+    // Table order, not tick order: the confirm names and the posted keys follow it.
     function selectAll() {
+      selected.clear();
       selectable.forEach(function (k) { selected.add(k); });
       sync();
     }
