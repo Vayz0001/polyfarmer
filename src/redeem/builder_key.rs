@@ -63,7 +63,9 @@ pub async fn ensure_builder_key(
         Err(_) => return Err(RedeemError::Timeout("Polymarket's list of builder keys")),
         Ok(Err(e)) => {
             return Err(match failure(&e) {
-                Failure::Refused(text) => RedeemError::BuilderKeyRefused(text),
+                Failure::Refused(text) | Failure::NotFound(text) => RedeemError::BuilderKeyRefused(text),
+                Failure::SignInRejected => RedeemError::ClobSignInRejected,
+                Failure::RateLimited => RedeemError::ClobRateLimited,
                 Failure::Other(text) => RedeemError::Transport(text),
             })
         }
@@ -81,7 +83,9 @@ pub async fn ensure_builder_key(
         Ok(Err(e)) => {
             return Err(match failure(&e) {
                 Failure::Refused(text) => RedeemError::BuilderKeyRefused(text),
-                Failure::Other(text) => maybe_created(text),
+                Failure::SignInRejected => RedeemError::ClobSignInRejected,
+                Failure::RateLimited => RedeemError::ClobRateLimited,
+                Failure::NotFound(text) | Failure::Other(text) => maybe_created(text),
             })
         }
         Ok(Ok(created)) => created,
@@ -130,8 +134,15 @@ fn maybe_created(why: String) -> RedeemError {
 
 /// How a builder key call failed, in words safe to show and log.
 enum Failure {
-    /// A 4xx: Polymarket refused (not eligible, no builder profile...). Its `error` text, else the status.
+    /// A 4xx other than those below: Polymarket refused (not eligible, no builder profile...). Its `error` text,
+    /// else the status.
     Refused(String),
+    /// A 404. The SDK also reports a `null` 2xx reply this way, so on a create it doesn't prove nothing was made.
+    NotFound(String),
+    /// 401: Polymarket didn't accept the CLOB sign-in.
+    SignInRejected,
+    /// 429.
+    RateLimited,
     /// Anything else: a 5xx, no reply, or a reply that can't be read.
     Other(String),
 }
@@ -139,18 +150,18 @@ enum Failure {
 /// Never passes a response body on whole: it can hold anything, secrets included. Only the status and
 /// Polymarket's `error` text are kept.
 fn failure(e: &polymarket_client_sdk_v2::error::Error) -> Failure {
-    use polymarket_client_sdk_v2::error::{Kind, Status};
-    match e.downcast_ref::<Status>() {
-        Some(status) if e.kind() == Kind::Status => {
-            let code = status.status_code.as_u16();
-            match (status.status_code.is_client_error(), error_text(&status.message)) {
-                (true, Some(text)) => Failure::Refused(text),
-                (true, None) => Failure::Refused(format!("HTTP {code}")),
-                (false, Some(text)) => Failure::Other(format!("HTTP {code}: {text}")),
-                (false, None) => Failure::Other(format!("HTTP {code}")),
-            }
-        }
-        _ => Failure::Other(format!("no usable reply ({:?})", e.kind())),
+    use polymarket_client_sdk_v2::error::{Kind, Status, StatusCode};
+    let Some(status) = e.downcast_ref::<Status>().filter(|_| e.kind() == Kind::Status) else {
+        return Failure::Other(format!("no usable reply ({:?})", e.kind()));
+    };
+    let code = status.status_code.as_u16();
+    let text = error_text(&status.message);
+    match status.status_code {
+        StatusCode::UNAUTHORIZED => Failure::SignInRejected,
+        StatusCode::TOO_MANY_REQUESTS => Failure::RateLimited,
+        StatusCode::NOT_FOUND => Failure::NotFound(text.unwrap_or_else(|| format!("HTTP {code}"))),
+        c if c.is_client_error() => Failure::Refused(text.unwrap_or_else(|| format!("HTTP {code}"))),
+        _ => Failure::Other(text.map_or_else(|| format!("HTTP {code}"), |t| format!("HTTP {code}: {t}"))),
     }
 }
 
@@ -473,9 +484,15 @@ mod tests {
     /// check, instead of "couldn't reach Polymarket".
     #[tokio::test]
     async fn a_create_that_may_have_made_a_key_says_so() {
-        for create in
-            [("200 OK", "not json".to_string()), ("200 OK", "{}".to_string()), ("502 Bad Gateway", String::new())]
-        {
+        let creates = [
+            ("200 OK", "not json".to_string()),
+            ("200 OK", "{}".to_string()),
+            // The SDK reports a `null` reply as a 404 it makes up, though the POST reached Polymarket.
+            ("200 OK", "null".to_string()),
+            ("404 Not Found", String::new()),
+            ("502 Bad Gateway", String::new()),
+        ];
+        for create in creates {
             let clob = FakeClob::start(create.clone()).await;
             let (shown, logged) = failure(&clob).await;
             assert_eq!(clob.builder_calls(), ["GET /auth/builder-api-key", "POST /auth/builder-api-key"], "{create:?}");
@@ -561,5 +578,29 @@ mod tests {
         assert!(shown.contains("Create a builder profile at polymarket.com/settings?tab=builder"), "{shown}");
         assert!(!shown.contains("Couldn't reach Polymarket"), "{shown}");
         assert_eq!(clob.builder_calls(), ["GET /auth/builder-api-key"], "nothing created");
+    }
+
+    /// A 401 or 429 is not about the builder profile: the owner gets the real reason, and on a create no "may have
+    /// been created" warning, since Polymarket turned the request away.
+    #[tokio::test]
+    async fn sign_in_and_rate_limit_answers_say_so() {
+        let cases = [
+            ("401 Unauthorized", "Polymarket didn't accept the bot's sign-in"),
+            ("429 Too Many Requests", "Try again in a minute"),
+        ];
+        for (status, expected) in cases {
+            let answer = (status, serde_json::json!({ "error": "nope" }).to_string());
+            for (list, create) in [(answer.clone(), FakeClob::created()), (FakeClob::listed(), answer.clone())] {
+                let clob = FakeClob::start_with(list, create).await;
+                let (shown, logged) = failure(&clob).await;
+                assert!(shown.contains(expected), "{status}: {shown}");
+                assert!(!shown.contains("Create a builder profile"), "{status}: {shown}");
+                assert!(
+                    !shown.contains("may have been created") && !logged.contains("may have been created"),
+                    "{shown}"
+                );
+                assert!(!shown.contains("Couldn't reach Polymarket"), "{shown}");
+            }
+        }
     }
 }

@@ -120,6 +120,10 @@ pub enum RedeemError {
     BuilderKeyUnreadable(String),
     /// Creating a builder key failed without a clear refusal (5xx, no reply, unreadable reply), so one may exist.
     BuilderKeyMaybeCreated(String),
+    /// 401 from the CLOB on a builder key call: it didn't accept the bot's sign-in.
+    ClobSignInRejected,
+    /// 429 from the CLOB on a builder key call.
+    ClobRateLimited,
     /// A 4xx other than 401 and 429.
     RelayerRejected {
         status: u16,
@@ -192,6 +196,12 @@ impl std::fmt::Display for RedeemError {
                 "Creating a Polymarket builder key failed ({why}), and one may have been created anyway. Check \
                  polymarket.com/settings?tab=builder and revoke any key you don't use. Nothing was sent."
             ),
+            RedeemError::ClobSignInRejected => f.write_str(
+                "Polymarket didn't accept the bot's sign-in. Restart the bot, then try again. Nothing was sent.",
+            ),
+            RedeemError::ClobRateLimited => {
+                f.write_str("Polymarket is limiting this bot's requests. Try again in a minute. Nothing was sent.")
+            }
             RedeemError::RelayerRejected { status, message } => {
                 write!(f, "Polymarket's relayer refused the request ({status}): {message}")
             }
