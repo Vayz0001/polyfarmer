@@ -652,8 +652,50 @@ async fn cookie_lifetimes_anonymous_short_logged_in_long() {
         .await
         .unwrap();
     let authed = res.headers().get(header::SET_COOKIE).unwrap().to_str().unwrap().to_string();
-    assert!(authed.contains("Max-Age=43200"), "logged-in idle timeout = 12 h: {authed}");
+    assert!(authed.contains("Max-Age=86400"), "logged-in idle timeout = 24 h: {authed}");
     assert!(authed.contains("HttpOnly") && authed.contains("SameSite=Lax"));
+}
+
+/// Seconds until the stored record behind a `name=id` cookie expires.
+async fn stored_expiry_secs(sessions: &BoundedSessionStore, cookie: &str) -> i64 {
+    use tower_sessions::session::Id;
+    use tower_sessions::SessionStore;
+    let id: Id = cookie.split_once('=').expect("name=value").1.parse().expect("session id");
+    let record = sessions.load(&id).await.unwrap().expect("stored session");
+    (record.expiry_date - time::OffsetDateTime::now_utc()).whole_seconds()
+}
+
+#[tokio::test]
+async fn server_side_expiry_anonymous_30_min_logged_in_24_h() {
+    let store = CredentialStore::open(unique_dir()).unwrap();
+    let pw = "test-password-123";
+    store.set_password(pw).unwrap();
+    let state = WebState::new(Arc::new(store), empty_engine());
+    let sessions = state.sessions.clone();
+    let app = router(state);
+
+    let res = app.clone().oneshot(Request::builder().uri("/login").body(Body::empty()).unwrap()).await.unwrap();
+    let cookie = session_cookie(&res).unwrap();
+    let left = stored_expiry_secs(&sessions, &cookie).await;
+    assert!((left - 30 * 60).abs() < 30, "anonymous record expires in ~30 min, got {left}s");
+
+    let csrf = extract_csrf(&body_string(res).await);
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/login")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("csrf={csrf}&password={pw}")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let authed = session_cookie(&res).unwrap();
+    assert_ne!(authed, cookie, "sign-in rotates the session id");
+    let left = stored_expiry_secs(&sessions, &authed).await;
+    assert!((left - 24 * 3600).abs() < 30, "signed-in record expires in ~24 h, got {left}s");
 }
 
 #[tokio::test]

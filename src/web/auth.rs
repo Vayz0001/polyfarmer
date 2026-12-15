@@ -41,7 +41,7 @@ const SESSION_EPOCH: &str = "auth_epoch";
 const SESSION_SINCE: &str = "auth_since";
 
 /// Logged-in sessions expire after this long without activity (sliding).
-pub const IDLE_TIMEOUT: Duration = Duration::from_secs(12 * 3600);
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(24 * 3600);
 /// …and never live longer than this, however active.
 pub const MAX_SESSION_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 /// Visitors who have not logged in (they only hold a CSRF token) are dropped quickly.

@@ -103,7 +103,7 @@ The short version, since this program holds a wallet key:
 - The wallet key is encrypted with ChaCha20-Poly1305. The encryption key (`data/master.key`) sits **next
   to** the encrypted wallet so the bot can restart unattended. That means anyone who can read your whole
   `data` folder can decrypt the wallet. Protect the machine and its backups, and use a dedicated wallet.
-- Passwords are stored as argon2 hashes, and sessions expire after 12 hours idle or 7 days in total. Failed
+- Passwords are stored as argon2 hashes, and sessions expire after 24 hours idle or 7 days in total. Failed
   logins are throttled. Each address is locked out after 5 failures, for longer each time (30 seconds, then
   60, up to 15 minutes); a reverse proxy on another host counts as one address. Connections over loopback
   (Tailscale Serve, a reverse proxy on the same machine, or the machine itself) all look the same, so there
