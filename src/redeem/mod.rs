@@ -1,0 +1,229 @@
+//! Closing out resolved Polymarket V2 positions from a Deposit Wallet, gasless.
+//!
+//! The owner ticks resolved rows on the Positions tab; only their position ids come from the browser. The server
+//! re-reads the rows (Data API) and the chain, plans one `Router.redeem` call per row ([`plan`]), shows that plan as
+//! a dry run, and on confirmation sends it in batches through Polymarket's relayer, signed by the wallet's owner.
+//! A redeem burns the tokens and mints their payout (0 for a losing outcome) as pUSD to the wallet itself.
+//!
+//! v1 handles Deposit Wallets and V2 binary / neg-risk positions only; everything else is refused with a reason.
+//! Nothing here touches orders or the engine.
+
+use alloy::primitives::{address, Address, B256, U256};
+
+pub mod builder_auth;
+pub mod builder_key;
+pub mod chain;
+pub mod job;
+pub mod plan;
+pub mod relayer;
+
+/// Polygon mainnet.
+pub const POLYGON_CHAIN_ID: u64 = 137;
+/// V2 position operations: `redeem(bytes31 conditionId, uint256 outcomeIndex, uint256 amount)`.
+pub const ROUTER: Address = address!("0x12121212006e4CD160D18e3f00711DA5c3372600");
+/// The V2 ERC-1155 ledger: balances, approvals and `getPayout`.
+pub const POSITION_MANAGER: Address = address!("0x006F54F7f9A22e0000CC2AB60031000000ae9fEF");
+/// The `to` of every Deposit Wallet relayer request; only the relayer may call it.
+pub const DEPOSIT_WALLET_FACTORY: Address = address!("0x00000000000Fb5C9ADea0298D729A0CB3823Cc07");
+/// Calls per relayer batch. A batch is atomic: one failing call reverts all of them.
+pub const MAX_CALLS_PER_BATCH: usize = 15;
+/// Position ids per request (10 batches). The Positions tab lists at most 200 rows, and an unverified builder gets
+/// 100 relayer transactions a day.
+pub const MAX_SELECTED: usize = 150;
+
+/// Why a row is not in the plan. Shown to the owner next to the row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// A selected id is not among the wallet's resolved rows (already closed, or not resolved).
+    NotInPositions,
+    /// The Data API doesn't list it as redeemable, or `getPayout` reverted.
+    NotResolved,
+    /// Module 0, a pre-V2 CTF position: not supported in v1.
+    LegacyCtf,
+    /// Module 3.
+    Combo,
+    /// Module 4.
+    Directional,
+    /// Any other module id; 255 when the Data API gives none.
+    UnknownModule(u8),
+    /// The Data API's outcome index is missing, or neither 0 (Yes) nor 1 (No).
+    UnlabeledOutcome,
+    /// The token id, condition id, module and outcome index don't agree.
+    IdMismatch,
+    /// The on-chain balance is 0 (already redeemed).
+    ZeroBalance,
+    /// A farming leg still targets this condition.
+    TrackedMarket,
+    /// `Router.redeem` simulated from the wallet reverted, with the reason.
+    SimulationFailed(String),
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Refusal::NotInPositions => {
+                f.write_str("Not in your resolved positions any more (already closed, or not resolved yet)")
+            }
+            Refusal::NotResolved => f.write_str("Not resolved on-chain yet"),
+            Refusal::LegacyCtf => f.write_str("Not supported yet: a legacy (pre-V2) position"),
+            Refusal::Combo => f.write_str("Not supported yet: a combo position"),
+            Refusal::Directional => f.write_str("Not supported yet: a directional position"),
+            Refusal::UnknownModule(id) => write!(f, "Not supported yet: unknown position type {id}"),
+            Refusal::UnlabeledOutcome => f.write_str("Its outcome isn't Yes or No"),
+            Refusal::IdMismatch => f.write_str("Polymarket's ids for this position don't agree, so it is left alone"),
+            Refusal::ZeroBalance => f.write_str("The wallet holds none of it any more (already closed)"),
+            Refusal::TrackedMarket => f.write_str("A farm still targets this market. Remove the farm first"),
+            Refusal::SimulationFailed(why) => write!(f, "The test run of this close-out failed: {why}"),
+        }
+    }
+}
+
+/// Why the whole action cannot run. Each variant has a fixed owner-facing message ([`Display`](std::fmt::Display)).
+#[derive(Debug)]
+pub enum RedeemError {
+    EngineNotRunning,
+    /// "Safe", "Proxy", "EOA" or "not a Deposit Wallet".
+    UnsupportedWallet(&'static str),
+    /// `wallet.owner()` is not this bot's signer.
+    OwnerMismatch,
+    WalletPaused,
+    /// `PositionManager.isApprovedForAll(wallet, Router)` is false.
+    RouterNotApproved,
+    NothingSelected,
+    /// More than [`MAX_SELECTED`] ids in one request.
+    TooManySelected {
+        max: usize,
+    },
+    /// A posted id is not a decimal uint256.
+    BadPositionId,
+    /// Every selected row was refused.
+    NothingToClose,
+    /// The confirmed plan digest differs from a fresh plan's.
+    PlanChanged,
+    JobInProgress,
+    NonceMismatch {
+        relayer: U256,
+        chain: U256,
+    },
+    /// Creating a builder key failed (eligibility etc.), with Polymarket's text.
+    BuilderKeyRefused(String),
+    /// A builder key was created but not stored.
+    BuilderKeyStoreFailed {
+        key_id: String,
+    },
+    /// A 4xx other than 401 and 429.
+    RelayerRejected {
+        status: u16,
+        message: String,
+    },
+    /// 401: the builder key was revoked or is invalid.
+    RelayerUnauthorized,
+    /// 429: quota exceeded.
+    RelayerRateLimited,
+    /// `STATE_FAILED` or `STATE_INVALID`. `batch` is the 0-based batch index.
+    BatchFailed {
+        batch: usize,
+        state: String,
+        message: String,
+    },
+    ReceiptReverted {
+        tx: B256,
+    },
+    /// Which call timed out.
+    Timeout(&'static str),
+    /// Network, RPC or decode error text.
+    Transport(String),
+}
+
+impl std::fmt::Display for RedeemError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RedeemError::EngineNotRunning => f.write_str("Start the bot first."),
+            RedeemError::UnsupportedWallet(kind) => {
+                write!(f, "Closing out works only with a Polymarket Deposit Wallet (this wallet: {kind}).")
+            }
+            RedeemError::OwnerMismatch => {
+                f.write_str("This Deposit Wallet's owner isn't this bot's signer, so the bot can't act for it.")
+            }
+            RedeemError::WalletPaused => f.write_str("This Deposit Wallet is paused. Nothing was sent."),
+            RedeemError::RouterNotApproved => f.write_str(
+                "Polymarket's Router isn't allowed to move this wallet's V2 positions. Open polymarket.com with this \
+                 account and accept the approval prompt, then try again.",
+            ),
+            RedeemError::NothingSelected => f.write_str("Select at least one resolved position first."),
+            RedeemError::TooManySelected { max } => write!(f, "Select at most {max} positions at a time."),
+            RedeemError::BadPositionId => f.write_str("That selection can't be read. Reload the page."),
+            RedeemError::NothingToClose => f.write_str("None of the selected positions can be closed out."),
+            RedeemError::PlanChanged => f.write_str("Your positions changed since the check. Check again."),
+            RedeemError::JobInProgress => f.write_str("A close-out is already running. Wait for it to finish."),
+            RedeemError::NonceMismatch { relayer, chain } => write!(
+                f,
+                "The relayer's wallet nonce ({relayer}) doesn't match the chain's ({chain}). Nothing was sent; try \
+                 again in a minute."
+            ),
+            RedeemError::BuilderKeyRefused(message) => write!(
+                f,
+                "Polymarket refused a builder key: {message}. Create a builder profile at \
+                 polymarket.com/settings?tab=builder, then try again."
+            ),
+            RedeemError::BuilderKeyStoreFailed { key_id } => write!(
+                f,
+                "A builder key ({key_id}) was created but couldn't be saved. Revoke it at \
+                 polymarket.com/settings?tab=builder."
+            ),
+            RedeemError::RelayerRejected { status, message } => {
+                write!(f, "Polymarket's relayer refused the request ({status}): {message}")
+            }
+            RedeemError::RelayerUnauthorized => f.write_str(
+                "Polymarket's relayer refused the builder key: it was revoked or is invalid. The next close-out \
+                 creates a new one.",
+            ),
+            RedeemError::RelayerRateLimited => {
+                f.write_str("Polymarket's relayer quota is used up for now. Try again later.")
+            }
+            RedeemError::BatchFailed { batch, state, message } => {
+                write!(f, "Batch {} failed ({state}): {message}", batch.saturating_add(1))
+            }
+            RedeemError::ReceiptReverted { tx } => write!(f, "The close-out transaction {tx} reverted on-chain."),
+            RedeemError::Timeout(what) => write!(f, "Timed out waiting for {what}."),
+            RedeemError::Transport(message) => write!(f, "Couldn't reach Polymarket or Polygon: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for RedeemError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contract_addresses_match_the_docs_checksums() {
+        // Display is the EIP-55 checksum form: a typo in a literal shows up as a case difference.
+        assert_eq!(ROUTER.to_string(), "0x12121212006e4CD160D18e3f00711DA5c3372600");
+        assert_eq!(POSITION_MANAGER.to_string(), "0x006F54F7f9A22e0000CC2AB60031000000ae9fEF");
+        assert_eq!(DEPOSIT_WALLET_FACTORY.to_string(), "0x00000000000Fb5C9ADea0298D729A0CB3823Cc07");
+    }
+
+    #[test]
+    fn owner_facing_texts() {
+        assert_eq!(
+            Refusal::NotInPositions.to_string(),
+            "Not in your resolved positions any more (already closed, or not resolved yet)"
+        );
+        assert_eq!(RedeemError::NothingSelected.to_string(), "Select at least one resolved position first.");
+        assert_eq!(
+            RedeemError::TooManySelected { max: MAX_SELECTED }.to_string(),
+            "Select at most 150 positions at a time."
+        );
+        assert_eq!(RedeemError::BadPositionId.to_string(), "That selection can't be read. Reload the page.");
+        assert_eq!(
+            Refusal::SimulationFailed("BatchCallFailed".into()).to_string(),
+            "The test run of this close-out failed: BatchCallFailed"
+        );
+        assert_eq!(
+            RedeemError::BatchFailed { batch: 1, state: "STATE_FAILED".into(), message: "reverted".into() }.to_string(),
+            "Batch 2 failed (STATE_FAILED): reverted"
+        );
+    }
+}
