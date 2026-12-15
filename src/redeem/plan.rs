@@ -29,6 +29,8 @@ const MODULE_BINARY: u8 = 1;
 const MODULE_NEG_RISK: u8 = 2;
 /// The refusal text of a call that reached `finalize` without a simulation result: never sent unsimulated.
 const NOT_SIMULATED: &str = "not simulated";
+/// The refusal text of a call whose simulation was of other calldata (the balance moved in between, say).
+const SIMULATED_ANOTHER_CALL: &str = "the simulated call differs from the planned one";
 
 impl PositionId {
     /// A decimal uint256, digits only. Anything else is [`Refusal::IdMismatch`].
@@ -106,15 +108,33 @@ impl Selection {
     }
 }
 
-/// Facts read from the chain for the rows (filled by U2; plain data here).
-#[derive(Debug, Clone, Default)]
+/// Facts read from the chain for the rows of one wallet (filled by U2; plain data here).
+#[derive(Debug, Clone)]
 pub struct ChainFacts {
+    /// The wallet every balance and simulation below was read for.
+    pub wallet: Address,
     /// `PositionManager.balanceOf(wallet, id)`.
     pub balances: HashMap<PositionId, U256>,
     /// `getPayout(id, balance)`; `None` = reverted (unresolved).
     pub payouts: HashMap<PositionId, Option<U256>>,
-    /// The `eth_call` result per call; absent = not simulated yet.
-    pub simulation: HashMap<PositionId, Result<(), String>>,
+    /// The `eth_call` per call; absent = not simulated yet.
+    pub simulation: HashMap<PositionId, Simulation>,
+}
+
+impl ChainFacts {
+    /// No facts yet, for `wallet`.
+    pub fn new(wallet: Address) -> Self {
+        Self { wallet, balances: HashMap::new(), payouts: HashMap::new(), simulation: HashMap::new() }
+    }
+}
+
+/// One `eth_call` from the wallet: the exact call simulated, and how it went. A result only counts for a planned call
+/// with the same target and calldata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Simulation {
+    pub target: Address,
+    pub data: Bytes,
+    pub result: Result<(), String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -214,14 +234,16 @@ pub fn precheck(row: &portfolio::Position, tracked: &[String]) -> Result<Positio
 }
 
 /// Rows -> candidate calls (no simulation yet), for exactly the selected ids. `tracked` = condition ids of farming
-/// legs. Rows not selected are ignored; a selected id with no row gets [`Refusal::NotInPositions`].
+/// legs. Rows not selected are ignored; a selected id with no row gets [`Refusal::NotInPositions`]. Facts read for
+/// another wallet are [`RedeemError::WalletMismatch`].
 pub fn candidates(
     wallet: Address,
     selection: &Selection,
     rows: &[portfolio::Position],
     facts: &ChainFacts,
     tracked: &[String],
-) -> Plan {
+) -> Result<Plan, RedeemError> {
+    same_wallet(wallet, facts)?;
     // The first row per selected id wins, so a row listed twice is planned once.
     let mut by_id: HashMap<PositionId, &portfolio::Position> = HashMap::new();
     for row in rows {
@@ -250,7 +272,7 @@ pub fn candidates(
         }
     }
     calls.sort_by_key(|call| (call.condition, call.outcome_index));
-    Plan { wallet, calls, refused }
+    Ok(Plan { wallet, calls, refused })
 }
 
 /// One selected row through steps 1-8.
@@ -301,17 +323,20 @@ fn unlisted_label(id: &PositionId) -> String {
     }
 }
 
-/// Drops the calls whose simulation failed, or never ran, into `refused` as [`Refusal::SimulationFailed`].
-pub fn finalize(plan: Plan, facts: &ChainFacts) -> Plan {
+/// Drops the calls whose simulation failed, never ran, or was of a different call into `refused` as
+/// [`Refusal::SimulationFailed`]. Facts for another wallet than the plan's are refused whole.
+pub fn finalize(plan: Plan, facts: &ChainFacts) -> Result<Plan, RedeemError> {
+    same_wallet(plan.wallet, facts)?;
     let Plan { wallet, calls, mut refused } = plan;
     let mut kept = Vec::with_capacity(calls.len());
     for call in calls {
         let why = match facts.simulation.get(&call.position) {
-            Some(Ok(())) => {
+            Some(sim) if sim.target != call.target || sim.data != call.data => SIMULATED_ANOTHER_CALL.to_string(),
+            Some(Simulation { result: Ok(()), .. }) => {
                 kept.push(call);
                 continue;
             }
-            Some(Err(why)) => why.clone(),
+            Some(Simulation { result: Err(why), .. }) => why.clone(),
             None => NOT_SIMULATED.to_string(),
         };
         refused.push(RefusedRow {
@@ -320,7 +345,16 @@ pub fn finalize(plan: Plan, facts: &ChainFacts) -> Plan {
             reason: Refusal::SimulationFailed(why),
         });
     }
-    Plan { wallet, calls: kept, refused }
+    Ok(Plan { wallet, calls: kept, refused })
+}
+
+/// Balances and simulations only count for the wallet they were read for.
+fn same_wallet(planned: Address, facts: &ChainFacts) -> Result<(), RedeemError> {
+    if facts.wallet == planned {
+        Ok(())
+    } else {
+        Err(RedeemError::WalletMismatch { planned, read: facts.wallet })
+    }
 }
 
 /// `Router.redeem(conditionId, outcomeIndex, amount)` calldata.
@@ -375,13 +409,18 @@ mod tests {
 
     /// Every id holds 10 shares, pays `payout` and simulates fine.
     fn facts(ids: &[PositionId], payout: u64) -> ChainFacts {
-        let mut f = ChainFacts::default();
+        let mut f = ChainFacts::new(WALLET);
         for id in ids {
             f.balances.insert(*id, TEN);
             f.payouts.insert(*id, Some(U256::from(payout)));
-            f.simulation.insert(*id, Ok(()));
+            f.simulation.insert(*id, simulated(*id, TEN, Ok(())));
         }
         f
+    }
+
+    /// The simulation of redeeming `amount` of `id`.
+    fn simulated(id: PositionId, amount: U256, result: Result<(), String>) -> Simulation {
+        Simulation { target: ROUTER, data: redeem_calldata(id.condition(), id.outcome_index(), amount), result }
     }
 
     fn ids_of(rows: &[portfolio::Position]) -> Vec<PositionId> {
@@ -399,13 +438,13 @@ mod tests {
             return Plan { wallet: WALLET, calls: Vec::new(), refused: Vec::new() };
         }
         let ids = ids_of(rows);
-        candidates(WALLET, &select(&ids), rows, &facts(&ids, 0), &[])
+        candidates(WALLET, &select(&ids), rows, &facts(&ids, 0), &[]).unwrap()
     }
 
     /// The refusal `candidates` gives one selected row, healthy chain facts.
     fn refusal_of(r: &portfolio::Position, f: &ChainFacts, tracked: &[String]) -> Refusal {
         let id = pid(&r.token_id);
-        let plan = candidates(WALLET, &select(&[id]), std::slice::from_ref(r), f, tracked);
+        let plan = candidates(WALLET, &select(&[id]), std::slice::from_ref(r), f, tracked).unwrap();
         assert!(plan.calls.is_empty(), "{:?}", plan.calls);
         assert_eq!(plan.refused.len(), 1);
         assert_eq!(plan.refused[0].token_id, r.token_id);
@@ -493,7 +532,7 @@ mod tests {
     fn only_the_selected_rows_are_planned() {
         let rows = elon_rows(29);
         let chosen = elon_id(7, 0);
-        let plan = candidates(WALLET, &select(&[chosen]), &rows, &facts(&ids_of(&rows), 0), &[]);
+        let plan = candidates(WALLET, &select(&[chosen]), &rows, &facts(&ids_of(&rows), 0), &[]).unwrap();
         assert_eq!(plan.wallet, WALLET);
         assert_eq!(plan.calls.len(), 1);
         assert!(plan.refused.is_empty(), "unselected rows are not refused, just left out");
@@ -519,14 +558,14 @@ mod tests {
     fn a_selected_id_without_a_row_is_not_in_positions() {
         let rows = elon_rows(3);
         let gone = elon_id(40, 1);
-        let plan = candidates(WALLET, &select(&[elon_id(1, 0), gone]), &rows, &facts(&ids_of(&rows), 0), &[]);
+        let plan = candidates(WALLET, &select(&[elon_id(1, 0), gone]), &rows, &facts(&ids_of(&rows), 0), &[]).unwrap();
         assert_eq!(plan.calls.len(), 1);
         assert_eq!(plan.refused.len(), 1);
         assert_eq!(plan.refused[0].reason, Refusal::NotInPositions);
         assert_eq!(plan.refused[0].token_id, gone.to_string());
         assert!(!plan.refused[0].label.is_empty());
 
-        let empty = candidates(WALLET, &select(&[gone]), &[], &ChainFacts::default(), &[]);
+        let empty = candidates(WALLET, &select(&[gone]), &[], &ChainFacts::new(WALLET), &[]).unwrap();
         assert!(empty.calls.is_empty());
         assert_eq!(empty.refused.iter().map(|r| &r.reason).collect::<Vec<_>>(), [&Refusal::NotInPositions]);
     }
@@ -553,7 +592,7 @@ mod tests {
         let held = U256::from(9_999_999u64);
         f.balances.insert(id, held);
         f.payouts.insert(id, Some(held));
-        let plan = candidates(WALLET, &select(&[id]), &[r], &f, &[]);
+        let plan = candidates(WALLET, &select(&[id]), &[r], &f, &[]).unwrap();
         assert_eq!(plan.calls[0].amount, held);
         assert_eq!(plan.calls[0].payout, held);
         assert_eq!(plan.calls[0].data, redeem_calldata(id.condition(), 0, held));
@@ -651,7 +690,7 @@ mod tests {
         }
         let tracked = [rows[7].condition_id.clone()];
         let ids = ids_of(&rows);
-        let plan = candidates(WALLET, &select(&ids), &rows, &facts(&ids, 0), &tracked);
+        let plan = candidates(WALLET, &select(&ids), &rows, &facts(&ids, 0), &tracked).unwrap();
         assert!(plan.calls.is_empty());
         assert_eq!(plan.refused.len(), rows.len());
         for r in &rows {
@@ -679,7 +718,7 @@ mod tests {
         let mut f = facts(&ids, 0);
         f.payouts.insert(ids[1], Some(TEN));
         f.payouts.insert(ids[2], Some(U256::from(5u8)));
-        let plan = candidates(WALLET, &select(&ids), &rows, &f, &[]);
+        let plan = candidates(WALLET, &select(&ids), &rows, &f, &[]).unwrap();
         assert_eq!(plan.total_payout(), TEN + U256::from(5u8));
         assert_eq!(plan_all(&[]).total_payout(), U256::ZERO);
     }
@@ -694,7 +733,7 @@ mod tests {
         reversed_rows.reverse();
         let mut reversed_ids = ids.clone();
         reversed_ids.reverse();
-        let again = candidates(WALLET, &select(&reversed_ids), &reversed_rows, &facts(&reversed_ids, 0), &[]);
+        let again = candidates(WALLET, &select(&reversed_ids), &reversed_rows, &facts(&reversed_ids, 0), &[]).unwrap();
         assert_eq!(again.digest(), plan.digest());
 
         let mut expected = WALLET.to_vec();
@@ -706,10 +745,12 @@ mod tests {
 
         let mut f = facts(&ids, 0);
         f.balances.insert(ids[4], TEN - U256::from(1u8));
-        let one_less = candidates(WALLET, &select(&ids), &rows, &f, &[]);
+        let one_less = candidates(WALLET, &select(&ids), &rows, &f, &[]).unwrap();
         assert_ne!(one_less.digest(), plan.digest());
 
-        let other_wallet = candidates(Address::ZERO, &select(&ids), &rows, &facts(&ids, 0), &[]);
+        let mut other_facts = facts(&ids, 0);
+        other_facts.wallet = Address::ZERO;
+        let other_wallet = candidates(Address::ZERO, &select(&ids), &rows, &other_facts, &[]).unwrap();
         assert_ne!(other_wallet.digest(), plan.digest());
     }
 
@@ -725,10 +766,10 @@ mod tests {
         let rows = elon_rows(4);
         let ids = ids_of(&rows);
         let mut f = facts(&ids, 0);
-        let plan = candidates(WALLET, &select(&ids), &rows, &f, &[]);
-        f.simulation.insert(ids[1], Err("BatchCallFailed(0)".into()));
+        let plan = candidates(WALLET, &select(&ids), &rows, &f, &[]).unwrap();
+        f.simulation.insert(ids[1], simulated(ids[1], TEN, Err("BatchCallFailed(0)".into())));
         f.simulation.remove(&ids[3]);
-        let done = finalize(plan, &f);
+        let done = finalize(plan, &f).unwrap();
         assert_eq!(done.calls.iter().map(|c| c.position).collect::<Vec<_>>(), [ids[0], ids[2]]);
         let reasons: Vec<_> = done.refused.iter().map(|r| (r.token_id.clone(), r.reason.clone())).collect();
         assert_eq!(
@@ -747,8 +788,46 @@ mod tests {
         let ids = ids_of(&rows);
         let mut f = facts(&ids, 0);
         f.balances.insert(ids[0], U256::ZERO);
-        let plan = finalize(candidates(WALLET, &select(&ids), &rows, &f, &[]), &f);
+        let plan = finalize(candidates(WALLET, &select(&ids), &rows, &f, &[]).unwrap(), &f).unwrap();
         assert_eq!(plan.calls.len(), 1);
         assert_eq!(plan.refused.iter().map(|r| &r.reason).collect::<Vec<_>>(), [&Refusal::ZeroBalance]);
+    }
+
+    #[test]
+    fn finalize_refuses_a_simulation_of_a_different_call() {
+        let rows = elon_rows(3);
+        let ids = ids_of(&rows);
+        let mut f = facts(&ids, 0);
+        // Simulated while the wallet held 10 shares of ids[1]; planned after it dropped to 9.999999.
+        f.balances.insert(ids[1], U256::from(9_999_999u64));
+        let plan = candidates(WALLET, &select(&ids), &rows, &f, &[]).unwrap();
+        assert_eq!(plan.calls[1].amount, U256::from(9_999_999u64));
+        // The same calldata sent to another contract is not the planned call either.
+        f.simulation.insert(ids[2], Simulation { target: Address::ZERO, ..simulated(ids[2], TEN, Ok(())) });
+        let done = finalize(plan, &f).unwrap();
+        assert_eq!(done.calls.iter().map(|c| c.position).collect::<Vec<_>>(), [ids[0]]);
+        let differs = Refusal::SimulationFailed("the simulated call differs from the planned one".into());
+        assert_eq!(
+            done.refused.iter().map(|r| (r.token_id.clone(), r.reason.clone())).collect::<Vec<_>>(),
+            [(ids[1].to_string(), differs.clone()), (ids[2].to_string(), differs)]
+        );
+    }
+
+    #[test]
+    fn facts_read_for_another_wallet_are_refused() {
+        let rows = elon_rows(2);
+        let ids = ids_of(&rows);
+        let mut other = facts(&ids, 0);
+        other.wallet = Address::ZERO;
+        assert!(matches!(
+            candidates(WALLET, &select(&ids), &rows, &other, &[]),
+            Err(RedeemError::WalletMismatch { planned: WALLET, read: Address::ZERO })
+        ));
+
+        let plan = candidates(WALLET, &select(&ids), &rows, &facts(&ids, 0), &[]).unwrap();
+        assert!(matches!(
+            finalize(plan, &other),
+            Err(RedeemError::WalletMismatch { planned: WALLET, read: Address::ZERO })
+        ));
     }
 }

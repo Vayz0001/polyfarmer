@@ -244,11 +244,8 @@ const REDEEMABLE_MAX_PAGES: usize = 20;
 /// Every position of `user` the Data API lists as `REDEEMABLE` (resolved, not yet closed out), all pages, rows of any
 /// size. The cursor goes back with the same `user` and `status`: a bare `?cursor=` is refused.
 pub async fn redeemable_positions(user: &str) -> Result<Vec<Position>> {
-    let mut all: Vec<Position> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut cursor: Option<String> = None;
     let http = http()?;
-    for _ in 0..REDEEMABLE_MAX_PAGES {
+    collect_redeemable_pages(|cursor| async move {
         let mut req = http.get(format!("{DATA_API}/positions")).query(&[
             ("user", user),
             ("status", "REDEEMABLE"),
@@ -257,13 +254,57 @@ pub async fn redeemable_positions(user: &str) -> Result<Vec<Position>> {
         if let Some(c) = &cursor {
             req = req.query(&[("cursor", c)]);
         }
-        let page = req.send().await?.error_for_status()?.json::<CursorPage<Position>>().await?;
+        let body = req.send().await?.error_for_status()?.bytes().await?;
+        parse_redeemable_page(&body)
+    })
+    .await
+}
+
+/// Follows the pages `fetch` returns (it gets the cursor, `None` for the first page) until the last one.
+async fn collect_redeemable_pages<F, Fut>(mut fetch: F) -> Result<Vec<Position>>
+where
+    F: FnMut(Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<CursorPage<Position>>>,
+{
+    let mut all: Vec<Position> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..REDEEMABLE_MAX_PAGES {
+        let page = fetch(cursor.take()).await?;
         match absorb_positions_page(&mut all, &mut seen, page) {
             Some(next) => cursor = Some(next),
-            None => break,
+            None => return Ok(all),
         }
     }
-    Ok(all)
+    // A partial list would refuse the rest of the selection as already closed.
+    Err(eyre::eyre!(
+        "Too many resolved positions to list (more than {} pages of {REDEEMABLE_PAGE_LIMIT}). Close some out on \
+         polymarket.com, then try again.",
+        REDEEMABLE_MAX_PAGES
+    ))
+}
+
+/// One `/positions` page with its paging block required, unlike [`CursorPage`]'s defaults.
+#[derive(Debug, Deserialize)]
+struct StrictPositionsPage {
+    data: Vec<Position>,
+    pagination: StrictPagination,
+}
+
+#[derive(Debug, Deserialize)]
+struct StrictPagination {
+    has_more: bool,
+    next_cursor: Option<String>,
+}
+
+/// A redeemable listing must be complete, so a body without the page envelope is an error, not an empty page.
+fn parse_redeemable_page(body: &[u8]) -> Result<CursorPage<Position>> {
+    let StrictPositionsPage { data, pagination: StrictPagination { has_more, next_cursor } } =
+        serde_json::from_slice(body)?;
+    if has_more && next_cursor.is_none() {
+        return Err(eyre::eyre!("the Data API says there are more resolved positions but gives no cursor"));
+    }
+    Ok(CursorPage { data, pagination: Pagination { has_more, next_cursor } })
 }
 
 /// Adds the rows of `page` not seen before (by token id). Returns the cursor of the next page, or `None` when paging
@@ -429,6 +470,73 @@ mod tests {
         let mut none = Vec::new();
         assert_eq!(absorb_positions_page(&mut none, &mut HashSet::new(), positions_page(&[], false, None)), None);
         assert!(none.is_empty());
+    }
+
+    #[test]
+    fn a_redeemable_page_without_its_envelope_is_an_error() {
+        for body in [
+            "{}",
+            r#"{"error":"internal error"}"#,
+            r#"{"data":[]}"#,
+            r#"{"data":null,"pagination":{"has_more":false}}"#,
+            r#"{"data":[],"pagination":{}}"#,
+            r#"{"pagination":{"has_more":false}}"#,
+            // More pages, but no way to ask for them.
+            r#"{"data":[],"pagination":{"has_more":true}}"#,
+            r#"{"data":[],"pagination":{"has_more":true,"next_cursor":null}}"#,
+            "not json",
+        ] {
+            assert!(parse_redeemable_page(body.as_bytes()).is_err(), "{body}");
+        }
+
+        let last = parse_redeemable_page(br#"{"data":[],"pagination":{"has_more":false}}"#).unwrap();
+        assert!(last.data.is_empty());
+        assert!(!last.pagination.has_more);
+        let real =
+            format!(r#"{{"data":[{REDEEMABLE_ROW}],"pagination":{{"limit":1,"has_more":true,"next_cursor":"Mg=="}}}}"#);
+        let page = parse_redeemable_page(real.as_bytes()).unwrap();
+        assert_eq!(page.data.len(), 1);
+        assert_eq!(page.pagination.next_cursor.as_deref(), Some("Mg=="));
+    }
+
+    #[tokio::test]
+    async fn redeemable_listing_is_complete_or_an_error() {
+        // Two pages, the cursor sent back.
+        let mut asked: Vec<Option<String>> = Vec::new();
+        let rows = collect_redeemable_pages(|cursor| {
+            asked.push(cursor.clone());
+            let page = match cursor.as_deref() {
+                None => positions_page(&["1", "2"], true, Some("c1")),
+                _ => positions_page(&["3"], false, None),
+            };
+            async move { Ok(page) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(rows.iter().map(|p| p.token_id.as_str()).collect::<Vec<_>>(), ["1", "2", "3"]);
+        assert_eq!(asked, [None, Some("c1".to_string())]);
+
+        // A failing second page fails the listing: no partial list.
+        let failed = collect_redeemable_pages(|cursor| async move {
+            match cursor {
+                None => Ok(positions_page(&["1"], true, Some("c1"))),
+                Some(_) => Err(eyre::eyre!("502 Bad Gateway")),
+            }
+        })
+        .await;
+        assert!(failed.is_err());
+
+        // Still more pages after the cap: an error the owner sees, not the first 2000 rows.
+        let mut pages = 0u32;
+        let endless = collect_redeemable_pages(|_| {
+            pages += 1;
+            let token = pages.to_string();
+            async move { Ok(positions_page(&[token.as_str()], true, Some("next"))) }
+        })
+        .await;
+        assert_eq!(pages, 20);
+        let err = endless.unwrap_err().to_string();
+        assert!(err.contains("Too many resolved positions"), "{err}");
     }
 
     #[test]

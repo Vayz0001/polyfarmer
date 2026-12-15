@@ -98,6 +98,11 @@ pub enum RedeemError {
     BadPositionId,
     /// Every selected row was refused.
     NothingToClose,
+    /// The chain facts were read for another wallet than the one being planned for.
+    WalletMismatch {
+        planned: Address,
+        read: Address,
+    },
     /// The confirmed plan digest differs from a fresh plan's.
     PlanChanged,
     JobInProgress,
@@ -154,6 +159,10 @@ impl std::fmt::Display for RedeemError {
             RedeemError::TooManySelected { max } => write!(f, "Select at most {max} positions at a time."),
             RedeemError::BadPositionId => f.write_str("That selection can't be read. Reload the page."),
             RedeemError::NothingToClose => f.write_str("None of the selected positions can be closed out."),
+            RedeemError::WalletMismatch { planned, read } => write!(
+                f,
+                "The on-chain checks were read for wallet {read}, not {planned}. Nothing was sent; check again."
+            ),
             RedeemError::PlanChanged => f.write_str("Your positions changed since the check. Check again."),
             RedeemError::JobInProgress => f.write_str("A close-out is already running. Wait for it to finish."),
             RedeemError::NonceMismatch { relayer, chain } => write!(
@@ -224,6 +233,16 @@ mod tests {
         assert_eq!(
             RedeemError::BatchFailed { batch: 1, state: "STATE_FAILED".into(), message: "reverted".into() }.to_string(),
             "Batch 2 failed (STATE_FAILED): reverted"
+        );
+    }
+
+    #[test]
+    fn wallet_mismatch_names_both_wallets() {
+        let text = RedeemError::WalletMismatch { planned: ROUTER, read: Address::ZERO }.to_string();
+        assert_eq!(
+            text,
+            "The on-chain checks were read for wallet 0x0000000000000000000000000000000000000000, not \
+             0x12121212006e4CD160D18e3f00711DA5c3372600. Nothing was sent; check again."
         );
     }
 }
