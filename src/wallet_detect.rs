@@ -115,6 +115,20 @@ fn rpc_http() -> Result<reqwest::Client> {
     RPC_HTTP.as_ref().cloned().map_err(|e| eyre!("HTTP client unavailable: {e}"))
 }
 
+/// The client of the strict reads ([`eth_call_any`], [`eth_get_transaction_receipt`]): same time limit, but it never
+/// follows a redirect, so the answer comes from the RPC asked or not at all.
+static STRICT_RPC_HTTP: std::sync::LazyLock<Result<reqwest::Client, String>> = std::sync::LazyLock::new(|| {
+    reqwest::Client::builder()
+        .timeout(PER_REQUEST_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| e.to_string())
+});
+
+fn strict_rpc_http() -> Result<reqwest::Client> {
+    STRICT_RPC_HTTP.as_ref().cloned().map_err(|e| eyre!("HTTP client unavailable: {e}"))
+}
+
 // ── Minimal JSON-RPC client ───────────────────────────────────────────────────
 
 struct Rpc {
@@ -181,7 +195,8 @@ impl Rpc {
         self.call("eth_call", eth_call_params(None, to, data)).await
     }
 
-    /// Like [`Rpc::request`], but a non-2xx status is a server error, whatever its body says.
+    /// Like [`Rpc::request`], but a non-2xx status (a redirect included, with [`strict_rpc_http`]) is a server error,
+    /// whatever its body says.
     async fn request_2xx(&self, method: &str, params: Value) -> Result<Value> {
         let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
         let res = self.client.post(&self.url).json(&body).send().await?;
@@ -345,7 +360,7 @@ fn rpc_urls(configured_rpc: Option<&str>) -> Vec<&str> {
 
 /// [`eth_call_any`] over exactly `urls`, in order.
 async fn eth_call_first(urls: &[&str], from: Option<Address>, to: Address, data: &[u8]) -> Result<CallOutcome> {
-    let client = rpc_http()?;
+    let client = strict_rpc_http()?;
     let mut last_err = eyre!("no RPC configured");
     for url in urls {
         let rpc = Rpc { client: client.clone(), url: (*url).to_string() };
@@ -366,7 +381,7 @@ pub async fn eth_get_transaction_receipt(configured_rpc: Option<&str>, tx: B256)
 
 /// [`eth_get_transaction_receipt`] over exactly `urls`, in order.
 async fn receipt_first(urls: &[&str], tx: B256) -> Result<Option<ReceiptStatus>> {
-    let client = rpc_http()?;
+    let client = strict_rpc_http()?;
     let mut unmined = false;
     let mut last_err = eyre!("no RPC configured");
     for url in urls {
@@ -398,6 +413,9 @@ fn eth_call_params(from: Option<Address>, to: Address, data: &[u8]) -> Value {
 
 /// A JSON-RPC reply to `eth_call`: return data, a revert ([`is_revert_error`]), or an error.
 fn parse_call_reply(reply: &Value) -> Result<CallOutcome> {
+    if reply.get("error").is_some() && reply.get("result").is_some() {
+        return Err(eyre!("RPC reply has both a result and an error"));
+    }
     if let Some(error) = reply.get("error") {
         if !is_revert_error(error) {
             return Err(eyre!("RPC error: {error}"));
@@ -409,7 +427,9 @@ fn parse_call_reply(reply: &Value) -> Result<CallOutcome> {
         }));
     }
     let result = reply.get("result").and_then(Value::as_str).ok_or_else(|| eyre!("RPC reply has no result"))?;
-    let bytes = hex::decode(result.trim_start_matches("0x")).map_err(|e| eyre!("bad hex in eth_call result: {e}"))?;
+    // Exactly one "0x", then even-length hex: "" or "0x0x" is a broken reply, not empty return data.
+    let digits = result.strip_prefix("0x").ok_or_else(|| eyre!("eth_call result {result:?} doesn't start with 0x"))?;
+    let bytes = hex::decode(digits).map_err(|e| eyre!("bad hex in eth_call result: {e}"))?;
     Ok(CallOutcome::Returned(bytes))
 }
 
@@ -665,6 +685,11 @@ mod tests {
 
     impl Node {
         async fn start(status: &'static str, body: String) -> Self {
+            Self::start_with(status, String::new(), body).await
+        }
+
+        /// `headers`: extra header lines, each ending in CRLF.
+        async fn start_with(status: &'static str, headers: String, body: String) -> Self {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}/", listener.local_addr().unwrap());
@@ -672,7 +697,7 @@ mod tests {
             let log = std::sync::Arc::clone(&seen);
             tokio::spawn(async move {
                 while let Ok((mut sock, _)) = listener.accept().await {
-                    let (body, log) = (body.clone(), std::sync::Arc::clone(&log));
+                    let (headers, body, log) = (headers.clone(), body.clone(), std::sync::Arc::clone(&log));
                     tokio::spawn(async move {
                         let mut req = Vec::new();
                         let mut buf = [0u8; 4096];
@@ -696,7 +721,7 @@ mod tests {
                         };
                         log.lock().unwrap().push(serde_json::from_slice(&request).unwrap());
                         let reply = format!(
-                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            "HTTP/1.1 {status}\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
                         );
                         let _ = sock.write_all(reply.as_bytes()).await;
@@ -860,5 +885,64 @@ mod tests {
         assert!(deposit_wallet_check_on(&urls, WALLET).await.is_err());
         let asked = deposit.requests();
         assert_eq!(asked[0]["params"], eth_call_params(None, WALLET, &[0x84, 0xb0, 0x19, 0x6e]));
+    }
+
+    #[test]
+    fn a_result_is_exactly_one_0x_then_even_hex() {
+        for bad in ["", "0x0x", "0x0x00", "00ff", "0x0", "0xzz", "0X00"] {
+            let reply = json!({"jsonrpc":"2.0","id":1,"result": bad});
+            assert!(parse_call_reply(&reply).is_err(), "{bad:?}");
+        }
+        let reply = json!({"jsonrpc":"2.0","id":1,"result":"0x00FF"});
+        assert_eq!(parse_call_reply(&reply).unwrap(), CallOutcome::Returned(vec![0x00, 0xff]));
+    }
+
+    #[test]
+    fn a_reply_with_both_result_and_error_is_malformed() {
+        let both = json!({"jsonrpc":"2.0","id":1,"result":"0x",
+            "error":{"code":3,"message":"execution reverted"}});
+        assert!(parse_call_reply(&both).is_err());
+        let null_error = json!({"jsonrpc":"2.0","id":1,"result":"0x","error":null});
+        assert!(parse_call_reply(&null_error).is_err());
+    }
+
+    #[tokio::test]
+    async fn malformed_replies_move_on_to_the_next_rpc() {
+        let empty = Node::answering(json!({"result": ""})).await;
+        let doubled = Node::answering(json!({"result": "0x0x"})).await;
+        let both = Node::answering(json!({"result":"0x","error":{"code":3,"message":"execution reverted"}})).await;
+        let answering = Node::answering(json!({"result":"0x2a"})).await;
+        let urls = [empty.url.as_str(), &doubled.url, &both.url, &answering.url];
+        assert_eq!(
+            eth_call_first(&urls, None, DEPOSIT_WALLET_FACTORY, &[]).await.unwrap(),
+            CallOutcome::Returned(vec![0x2a])
+        );
+        for node in [&empty, &doubled, &both, &answering] {
+            assert_eq!(node.requests().len(), 1);
+        }
+        let urls = [empty.url.as_str(), &doubled.url, &both.url];
+        assert!(deposit_wallet_check_on(&urls, WALLET).await.is_err());
+    }
+
+    /// A redirect is not an answer: the strict path never follows one to another endpoint.
+    #[tokio::test]
+    async fn a_redirect_moves_on_instead_of_following() {
+        let elsewhere = Node::answering(json!({"result":"0x"})).await;
+        let receipt_elsewhere = Node::answering(json!({"result": null})).await;
+        let redirecting =
+            Node::start_with("307 Temporary Redirect", format!("Location: {}\r\n", elsewhere.url), "{}".into()).await;
+        let redirecting_receipt =
+            Node::start_with("307 Temporary Redirect", format!("Location: {}\r\n", receipt_elsewhere.url), "{}".into())
+                .await;
+        let answering = Node::answering(json!({"result":"0x2a"})).await;
+
+        let urls = [redirecting.url.as_str(), &answering.url];
+        assert_eq!(
+            eth_call_first(&urls, None, DEPOSIT_WALLET_FACTORY, &[]).await.unwrap(),
+            CallOutcome::Returned(vec![0x2a])
+        );
+        assert!(receipt_first(&[redirecting_receipt.url.as_str()], B256::repeat_byte(0x67)).await.is_err());
+        assert!(elsewhere.requests().is_empty());
+        assert!(receipt_elsewhere.requests().is_empty());
     }
 }
