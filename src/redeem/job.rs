@@ -1,1 +1,2212 @@
-//! The close-out job: dry run, start, status and resume, kept in `data/closeout.json`. Filled by unit U5.
+//! The close-out job: the dry run the confirm dialog shows, the run that sends the confirmed plan batch by batch
+//! through the relayer, and its record in `data/closeout.json`, which survives restarts without sending anything twice.
+//!
+//! One job at a time per data directory. Every step is written to the file before and after it happens, so a restart
+//! knows which batch may have been signed. A restarted job never signs again: it only finds out what became of the
+//! batch that was open, then ends. Per-row results ([`row_outcomes`]) and the toast's [`summary`] are derived from the
+//! file alone.
+//!
+//! Nothing here touches orders or the engine; the signer is only used through [`relayer::sign_batch`].
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use alloy::primitives::{Address, Bytes, B256, U256};
+use alloy::signers::local::PrivateKeySigner;
+use chrono::{DateTime, SubsecRound as _, Utc};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use tracing::{error, info, warn};
+use uuid::Uuid;
+
+use super::builder_auth::BuilderCreds;
+use super::builder_key::{self, KeyStatus};
+use super::chain::{self, ReceiptStatus, WalletState};
+use super::plan::{self, ChainFacts, Plan, PlannedCall, PositionId, Selection, Simulation};
+use super::relayer::{self, Relayer, RelayerState, RelayerTx, SubmitReply};
+use super::RedeemError;
+use crate::creds::CredentialStore;
+use crate::engine::executor::Executor;
+use crate::rewards::portfolio;
+use crate::wallet_detect;
+
+/// The job file, in the data directory.
+const JOB_FILE: &str = "closeout.json";
+/// The `version` of the job file format.
+const JOB_FILE_VERSION: u32 = 1;
+/// The whole dry run: every read it makes.
+const DRY_RUN_LIMIT: Duration = Duration::from_secs(45);
+/// A batch's deadline is this long after it is signed (the ts-sdk's `DEPOSIT_WALLET_DEFAULT_DEADLINE_SECONDS`).
+const BATCH_LIFETIME_SECS: u64 = 600;
+/// How often a submitted batch's relayer status is read.
+const POLL_EVERY: Duration = Duration::from_secs(2);
+/// The relayer is asked until this long after the deadline; a batch counts as expired only this long after its
+/// deadline too, so a local clock a little ahead of the chain's can't call a batch dead that a block still takes.
+const DEADLINE_GRACE_SECS: u64 = 60;
+/// How often the wallet's on-chain nonce is read while waiting to learn whether a batch ran.
+const CHAIN_RECHECK: Duration = Duration::from_secs(15);
+/// One chain read during a run: 4 s per RPC request, across the configured RPC and the public fallbacks.
+const CHAIN_STEP_LIMIT: Duration = Duration::from_secs(20);
+/// The relayer's `metadata` field. No project name (B-U3).
+const SUBMIT_METADATA: &str = "Redeem resolved positions";
+/// Row text of a batch whose fate isn't known.
+const UNKNOWN_TEXT: &str = "Unknown: check polymarket.com before trying again";
+/// Summary text when a job ended with batches never sent and no batch failed (the bot restarted mid-job).
+const NOT_SENT_TEXT: &str = "Not sent: the close-out stopped before these were sent";
+
+/// What a close-out needs from the running bot. Built by the web layer; reads no lock itself.
+#[derive(Clone)]
+pub struct RedeemCtx {
+    /// The signer, the CLOB client and the wallet.
+    pub executor: Arc<Executor>,
+    /// The data directory and the builder key.
+    pub store: Arc<CredentialStore>,
+    /// `WebState.polygon_rpc_url`, tried before the public RPCs.
+    pub rpc: Option<String>,
+    /// Condition ids the farming legs target, copied out of the engine state before any await.
+    pub tracked_conditions: Vec<String>,
+}
+
+/// One row of the dialog's Checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Check {
+    pub name: &'static str,
+    pub ok: bool,
+    pub detail: String,
+}
+
+/// Everything the confirm dialog shows. Reads and simulates only: nothing is signed, sent or created.
+#[derive(Debug)]
+pub struct DryRun {
+    pub wallet: Address,
+    pub signer: Address,
+    /// Ids posted. The dialog's N is `plan.calls.len()`, which may be lower.
+    pub selected: usize,
+    /// Wallet type, owner, paused, nonce, approval and builder key, in that order.
+    pub checks: Vec<Check>,
+    /// The finalized (simulated) plan.
+    pub plan: Plan,
+    pub digest: B256,
+    pub pusd_balance: Decimal,
+    /// The first failed check; the dialog shows its message instead of the blue button.
+    pub blocking: Option<RedeemError>,
+}
+
+/// What the run handler needs for the poller and, later, the toast body. Not stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Started {
+    pub job_id: Uuid,
+    pub calls: usize,
+    /// Distinct event titles, in plan order.
+    pub event_titles: Vec<String>,
+}
+
+/// A job as a whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum JobStatus {
+    Running,
+    Done,
+    Failed,
+    Unknown,
+}
+
+/// One batch. A batch is atomic: every call in it shares its state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BatchState {
+    /// Not signed.
+    Planned,
+    /// Written just before signing; may have reached the relayer.
+    Signing,
+    /// The relayer took it (it has a transaction id).
+    Submitted,
+    /// Mined, succeeded, and the batch's balances read 0.
+    Confirmed,
+    /// Refused, failed or reverted: it did not run.
+    Failed,
+    /// Its deadline passed and the wallet's nonce never moved past it: it did not run.
+    Expired,
+    /// Its fate couldn't be established.
+    Unknown,
+}
+
+/// `data/closeout.json`: the active or most recent job. The format is owner-approved (B-design.md); add no fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobRecord {
+    pub version: u32,
+    pub job_id: Uuid,
+    #[serde(with = "checksummed")]
+    pub wallet: Address,
+    #[serde(with = "checksummed")]
+    pub signer: Address,
+    pub plan_digest: B256,
+    pub created_at: DateTime<Utc>,
+    pub status: JobStatus,
+    pub batches: Vec<BatchRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatchRecord {
+    pub index: usize,
+    /// The wallet nonce it was signed with; `None` while planned.
+    #[serde(with = "decimal_opt")]
+    pub nonce: Option<U256>,
+    /// Unix seconds; `None` while planned.
+    pub deadline: Option<u64>,
+    pub calls: Vec<CallRecord>,
+    pub state: BatchState,
+    pub relayer_transaction_id: Option<String>,
+    pub tx_hash: Option<B256>,
+    /// Why it failed, owner-facing.
+    pub error: Option<String>,
+    pub submitted_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallRecord {
+    #[serde(with = "position_decimal")]
+    pub position_id: PositionId,
+    /// The Data API's form: the 31-byte condition, then a zero byte.
+    pub condition_id: B256,
+    pub outcome_index: u8,
+    #[serde(with = "decimal")]
+    pub amount: U256,
+    #[serde(with = "decimal")]
+    pub payout: U256,
+    #[serde(with = "checksummed")]
+    pub target: Address,
+    pub data: Bytes,
+    pub label: String,
+}
+
+/// Per-row result, derived from the job file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowOutcome {
+    /// Its batch is planned, signing or submitted, and the job is running.
+    Closing,
+    /// Its batch is confirmed; `payout` is this row's.
+    Closed { payout: U256 },
+    /// Its batch failed: the batch's error text.
+    Failed { reason: String },
+    /// Planned, in a job that stopped first.
+    NotSent,
+    /// Its batch expired or its fate is unknown.
+    Unknown,
+}
+
+/// For the toast: "Closed {closed} positions · received $X" or "Closed {closed} of {total} · received $X".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobSummary {
+    pub closed: usize,
+    pub total: usize,
+    /// pUSD base units: the payouts of the calls in confirmed batches.
+    pub received: U256,
+    pub first_failure: Option<String>,
+}
+
+/// Reads the dialog shows, for exactly the selected ids. Bounded by 45 s as a whole.
+pub async fn dry_run(ctx: &RedeemCtx, selection: &Selection) -> Result<DryRun, RedeemError> {
+    dry_run_in(ctx, selection).await
+}
+
+/// Re-plans for `selection`, compares the digest, makes sure a builder key exists, writes the job and spawns the run
+/// task. Errors before the spawn mean nothing was sent.
+pub async fn start(ctx: RedeemCtx, selection: Selection, confirmed: B256) -> Result<Started, RedeemError> {
+    start_in(Arc::new(ctx), selection, confirmed).await.map(|(started, _run)| started)
+}
+
+/// The job in `data_dir/closeout.json`, if there is one.
+pub async fn status(data_dir: &Path) -> Result<Option<JobRecord>, RedeemError> {
+    read_job(data_dir).await
+}
+
+/// Finishes a job a previous process left `running`: spawns a task that resolves its open batch and ends it. Never
+/// signs a new batch. Does nothing while this process runs the job, or when none is unfinished.
+pub async fn resume_if_needed(ctx: RedeemCtx) -> Result<(), RedeemError> {
+    resume_in(Arc::new(ctx)).await.map(|_task| ())
+}
+
+/// Per-row results. Pure.
+pub fn row_outcomes(job: &JobRecord) -> HashMap<PositionId, RowOutcome> {
+    let running = job.status == JobStatus::Running;
+    let mut rows = HashMap::new();
+    for batch in &job.batches {
+        for call in &batch.calls {
+            let outcome = match batch.state {
+                BatchState::Confirmed => RowOutcome::Closed { payout: call.payout },
+                BatchState::Failed => RowOutcome::Failed { reason: batch.error.clone().unwrap_or_default() },
+                BatchState::Planned | BatchState::Signing | BatchState::Submitted if running => RowOutcome::Closing,
+                BatchState::Planned => RowOutcome::NotSent,
+                BatchState::Signing | BatchState::Submitted | BatchState::Expired | BatchState::Unknown => {
+                    RowOutcome::Unknown
+                }
+            };
+            rows.insert(call.position_id, outcome);
+        }
+    }
+    rows
+}
+
+/// The toast's numbers. Pure.
+pub fn summary(job: &JobRecord) -> JobSummary {
+    let confirmed = job.batches.iter().filter(|b| b.state == BatchState::Confirmed).flat_map(|b| &b.calls);
+    let (closed, received) = confirmed.fold((0, U256::ZERO), |(n, sum), call| (n + 1, sum.saturating_add(call.payout)));
+    let first_failure = job
+        .batches
+        .iter()
+        .find_map(|b| match b.state {
+            BatchState::Failed => Some(b.error.clone().unwrap_or_default()),
+            BatchState::Expired | BatchState::Unknown => Some(UNKNOWN_TEXT.to_owned()),
+            _ => None,
+        })
+        .or_else(|| {
+            let unsent = job.status != JobStatus::Running && job.batches.iter().any(|b| b.state == BatchState::Planned);
+            unsent.then(|| NOT_SENT_TEXT.to_owned())
+        });
+    JobSummary { closed, total: job.batches.iter().map(|b| b.calls.len()).sum(), received, first_failure }
+}
+
+/// The outside world of a close-out: the chain, the Data API, the relayer, the builder key and the clock. The bot's
+/// is [`RedeemCtx`]; tests use a fake.
+trait World: Send + Sync + 'static {
+    type Relayer: RelayerApi;
+
+    /// The Deposit Wallet.
+    fn wallet(&self) -> Address;
+    fn signer(&self) -> &PrivateKeySigner;
+    fn data_dir(&self) -> &Path;
+    /// Condition ids of the farming legs.
+    fn tracked(&self) -> &[String];
+    fn now(&self) -> DateTime<Utc>;
+    fn is_deposit_wallet(&self) -> impl Future<Output = Result<bool, RedeemError>> + Send;
+    fn wallet_state(&self, wallet: Address) -> impl Future<Output = Result<WalletState, RedeemError>> + Send;
+    /// Fresh, never the page's cache.
+    fn redeemable_rows(&self) -> impl Future<Output = Result<Vec<portfolio::Position>, RedeemError>> + Send;
+    fn balances(
+        &self,
+        wallet: Address,
+        ids: &[PositionId],
+    ) -> impl Future<Output = Result<HashMap<PositionId, U256>, RedeemError>> + Send;
+    fn payouts(
+        &self,
+        items: &[(PositionId, U256)],
+    ) -> impl Future<Output = Result<HashMap<PositionId, Option<U256>>, RedeemError>> + Send;
+    fn router_approved(&self) -> impl Future<Output = Result<bool, RedeemError>> + Send;
+    fn simulate(
+        &self,
+        calls: &[PlannedCall],
+    ) -> impl Future<Output = Result<HashMap<PositionId, Simulation>, RedeemError>> + Send;
+    fn receipt(&self, tx: B256) -> impl Future<Output = Result<Option<ReceiptStatus>, RedeemError>> + Send;
+    fn pusd_balance(&self) -> impl Future<Output = Result<Decimal, RedeemError>> + Send;
+    /// Read-only.
+    fn key_status(&self) -> impl Future<Output = Result<KeyStatus, RedeemError>> + Send;
+    /// A relayer client with the stored key, if one is stored for this signer. Never creates a key.
+    fn stored_relayer(&self) -> impl Future<Output = Result<Option<Self::Relayer>, RedeemError>> + Send;
+    /// A relayer client with the stored key, or with one created now. Never cancelled once started.
+    fn ensure_relayer(&self) -> impl Future<Output = Result<Self::Relayer, RedeemError>> + Send;
+}
+
+/// The three relayer calls a job makes.
+trait RelayerApi: Send + Sync + 'static {
+    fn wallet_nonce(&self, signer: Address) -> impl Future<Output = Result<U256, RedeemError>> + Send;
+    fn submit(&self, body: &str) -> impl Future<Output = Result<SubmitReply, RedeemError>> + Send;
+    fn transaction(&self, id: &str) -> impl Future<Output = Result<RelayerTx, RedeemError>> + Send;
+}
+
+impl RelayerApi for Relayer {
+    fn wallet_nonce(&self, signer: Address) -> impl Future<Output = Result<U256, RedeemError>> + Send {
+        Relayer::wallet_nonce(self, signer)
+    }
+
+    fn submit(&self, body: &str) -> impl Future<Output = Result<SubmitReply, RedeemError>> + Send {
+        Relayer::submit(self, body)
+    }
+
+    fn transaction(&self, id: &str) -> impl Future<Output = Result<RelayerTx, RedeemError>> + Send {
+        Relayer::transaction(self, id)
+    }
+}
+
+impl World for RedeemCtx {
+    type Relayer = Relayer;
+
+    fn wallet(&self) -> Address {
+        self.executor.wallet()
+    }
+
+    fn signer(&self) -> &PrivateKeySigner {
+        &self.executor.signer
+    }
+
+    fn data_dir(&self) -> &Path {
+        self.store.dir()
+    }
+
+    fn tracked(&self) -> &[String] {
+        &self.tracked_conditions
+    }
+
+    fn now(&self) -> DateTime<Utc> {
+        Utc::now()
+    }
+
+    async fn is_deposit_wallet(&self) -> Result<bool, RedeemError> {
+        wallet_detect::deposit_wallet_check(self.wallet(), self.rpc.as_deref())
+            .await
+            .map_err(|e| RedeemError::Transport(format!("the wallet type: {e:#}")))
+    }
+
+    async fn wallet_state(&self, wallet: Address) -> Result<WalletState, RedeemError> {
+        chain::wallet_state(self.rpc.as_deref(), wallet).await
+    }
+
+    async fn redeemable_rows(&self) -> Result<Vec<portfolio::Position>, RedeemError> {
+        portfolio::redeemable_positions(&self.wallet().to_string())
+            .await
+            .map_err(|e| RedeemError::Transport(format!("your resolved positions: {e:#}")))
+    }
+
+    async fn balances(&self, wallet: Address, ids: &[PositionId]) -> Result<HashMap<PositionId, U256>, RedeemError> {
+        chain::balances(self.rpc.as_deref(), wallet, ids).await
+    }
+
+    async fn payouts(&self, items: &[(PositionId, U256)]) -> Result<HashMap<PositionId, Option<U256>>, RedeemError> {
+        chain::payouts(self.rpc.as_deref(), items).await
+    }
+
+    async fn router_approved(&self) -> Result<bool, RedeemError> {
+        chain::router_approved(self.rpc.as_deref(), self.wallet()).await
+    }
+
+    async fn simulate(&self, calls: &[PlannedCall]) -> Result<HashMap<PositionId, Simulation>, RedeemError> {
+        chain::simulate(self.rpc.as_deref(), self.wallet(), calls).await
+    }
+
+    async fn receipt(&self, tx: B256) -> Result<Option<ReceiptStatus>, RedeemError> {
+        chain::receipt(self.rpc.as_deref(), tx).await
+    }
+
+    async fn pusd_balance(&self) -> Result<Decimal, RedeemError> {
+        wallet_detect::pusd_balance(self.wallet(), self.rpc.as_deref())
+            .await
+            .map_err(|e| RedeemError::Transport(format!("the wallet's pUSD balance: {e:#}")))
+    }
+
+    async fn key_status(&self) -> Result<KeyStatus, RedeemError> {
+        let (store, signer) = (Arc::clone(&self.store), self.signer().address());
+        tokio::task::spawn_blocking(move || builder_key::stored_status(&store, signer))
+            .await
+            .map_err(|e| RedeemError::BuilderKeyUnreadable(e.to_string()))?
+    }
+
+    async fn stored_relayer(&self) -> Result<Option<Relayer>, RedeemError> {
+        let (store, signer) = (Arc::clone(&self.store), self.signer().address());
+        // A key stored for another signer counts as none, as in `builder_key`.
+        let record = tokio::task::spawn_blocking(move || store.load_builder_key())
+            .await
+            .map_err(|e| RedeemError::BuilderKeyUnreadable(e.to_string()))?
+            .map_err(|e| RedeemError::BuilderKeyUnreadable(format!("{e:#}")))?
+            .filter(|rec| rec.signer == signer);
+        record
+            .map(|rec| Relayer::new(relayer::RELAYER_URL, BuilderCreds::new(rec.key, rec.secret, rec.passphrase)))
+            .transpose()
+    }
+
+    async fn ensure_relayer(&self) -> Result<Relayer, RedeemError> {
+        let rec = builder_key::ensure_builder_key(&self.store, &self.executor.client, self.signer().address()).await?;
+        Relayer::new(relayer::RELAYER_URL, BuilderCreds::new(rec.key, rec.secret, rec.passphrase))
+    }
+}
+
+async fn dry_run_in<W: World>(world: &W, selection: &Selection) -> Result<DryRun, RedeemError> {
+    tokio::time::timeout(DRY_RUN_LIMIT, check(world, selection))
+        .await
+        .map_err(|_| RedeemError::Timeout("the close-out check"))?
+}
+
+/// The dry run's reads, in two rounds: everything that needs only the wallet, then the plan (and the relayer's
+/// nonce beside it).
+async fn check<W: World>(world: &W, selection: &Selection) -> Result<DryRun, RedeemError> {
+    let wallet = world.wallet();
+    let signer = world.signer().address();
+    let (deposit, state, rows, approved, pusd, key) = tokio::join!(
+        world.is_deposit_wallet(),
+        world.wallet_state(wallet),
+        world.redeemable_rows(),
+        world.router_approved(),
+        world.pusd_balance(),
+        world.key_status(),
+    );
+    let dry = |checks, plan: Plan, pusd_balance, blocking| DryRun {
+        wallet,
+        signer,
+        selected: selection.ids().len(),
+        checks,
+        digest: plan.digest(),
+        plan,
+        pusd_balance,
+        blocking,
+    };
+    if !deposit? {
+        // Not a Deposit Wallet: its owner, nonce and pause state can't be read, so there is nothing to plan.
+        let checks = vec![check_row("Wallet", false, format!("{wallet} is not a Deposit Wallet"))];
+        let plan = Plan { wallet, calls: Vec::new(), refused: Vec::new() };
+        return Ok(dry(checks, plan, pusd?, Some(RedeemError::UnsupportedWallet("not a Deposit Wallet"))));
+    }
+    let (state, rows, approved, pusd, key) = (state?, rows?, approved?, pusd?, key?);
+
+    let relayer_nonce = async {
+        match key {
+            KeyStatus::Stored { .. } => match world.stored_relayer().await? {
+                Some(relayer) => relayer.wallet_nonce(signer).await.map(Some),
+                // Removed since `key_status` read it: the run creates one, as when none was stored.
+                None => Ok(None),
+            },
+            KeyStatus::WillCreate => Ok(None),
+        }
+    };
+    let (plan, relayer_nonce) = tokio::join!(plan_for(world, selection, &rows), relayer_nonce);
+    let plan = plan?;
+
+    let mut checks = Vec::with_capacity(6);
+    let mut blocking = None;
+    let mut add = |row: Check, failure: Option<RedeemError>| {
+        if !row.ok && blocking.is_none() {
+            blocking = failure;
+        }
+        checks.push(row);
+    };
+    add(check_row("Wallet", true, format!("{wallet} · Deposit Wallet")), None);
+    add(
+        check_row(
+            "Owner",
+            state.owner == signer,
+            if state.owner == signer {
+                format!("this bot's signer {signer}")
+            } else {
+                format!("{} is not this bot's signer {signer}", state.owner)
+            },
+        ),
+        Some(RedeemError::OwnerMismatch),
+    );
+    add(
+        check_row("Paused", !state.paused, if state.paused { "yes" } else { "no" }.to_owned()),
+        Some(RedeemError::WalletPaused),
+    );
+    match relayer_nonce {
+        Ok(None) => add(check_row("Wallet nonce", true, format!("on-chain {}", state.nonce)), None),
+        Ok(Some(relayer)) => add(
+            check_row("Wallet nonce", relayer == state.nonce, format!("on-chain {} · relayer {relayer}", state.nonce)),
+            Some(RedeemError::NonceMismatch { relayer, chain: state.nonce }),
+        ),
+        Err(e) => add(check_row("Wallet nonce", false, format!("on-chain {} · relayer: {e}", state.nonce)), Some(e)),
+    }
+    add(
+        check_row(
+            "Approval",
+            approved,
+            if approved {
+                "Polymarket Router may move this wallet's V2 positions"
+            } else {
+                "Polymarket Router may not move this wallet's V2 positions"
+            }
+            .to_owned(),
+        ),
+        Some(RedeemError::RouterNotApproved),
+    );
+    let key_detail = match key {
+        KeyStatus::Stored { key, created_at } => {
+            format!("stored, created {}, key {key}", created_at.format("%Y-%m-%d %H:%M UTC"))
+        }
+        KeyStatus::WillCreate => "none stored, one is created when you confirm".to_owned(),
+    };
+    add(check_row("Builder key", true, key_detail), None);
+
+    if blocking.is_none() && plan.calls.is_empty() {
+        blocking = Some(RedeemError::NothingToClose);
+    }
+    Ok(dry(checks, plan, pusd, blocking))
+}
+
+fn check_row(name: &'static str, ok: bool, detail: String) -> Check {
+    Check { name, ok, detail }
+}
+
+/// Rows and chain facts for exactly the selected ids, then the simulated plan.
+async fn plan_for<W: World>(
+    world: &W,
+    selection: &Selection,
+    rows: &[portfolio::Position],
+) -> Result<Plan, RedeemError> {
+    let wallet = world.wallet();
+    // Only selected rows that can be planned at all are read on-chain.
+    let mut ids: Vec<PositionId> = rows
+        .iter()
+        .filter_map(|row| plan::precheck(row, world.tracked()).ok())
+        .filter(|id| selection.contains(id))
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+
+    let mut facts = ChainFacts::new(wallet);
+    if !ids.is_empty() {
+        facts.balances = world.balances(wallet, &ids).await?;
+        let held: Vec<(PositionId, U256)> =
+            facts.balances.iter().filter(|(_, amount)| !amount.is_zero()).map(|(id, amount)| (*id, *amount)).collect();
+        if !held.is_empty() {
+            facts.payouts = world.payouts(&held).await?;
+        }
+    }
+    let candidates = plan::candidates(wallet, selection, rows, &facts, world.tracked())?;
+    if !candidates.calls.is_empty() {
+        facts.simulation = world.simulate(&candidates.calls).await?;
+    }
+    plan::finalize(candidates, &facts)
+}
+
+async fn start_in<W: World>(
+    world: Arc<W>,
+    selection: Selection,
+    confirmed: B256,
+) -> Result<(Started, tokio::task::JoinHandle<()>), RedeemError> {
+    // Claimed first, so a second click waits for nothing and plans nothing.
+    let slot = RunSlot::claim(world.data_dir()).ok_or(RedeemError::JobInProgress)?;
+    if read_job(world.data_dir()).await?.is_some_and(|job| job.status == JobStatus::Running) {
+        // Left running by an earlier process: `resume_if_needed` finishes it first.
+        return Err(RedeemError::JobInProgress);
+    }
+    let dry = dry_run_in(&*world, &selection).await?;
+    if let Some(blocking) = dry.blocking {
+        return Err(blocking);
+    }
+    if dry.digest != confirmed {
+        return Err(RedeemError::PlanChanged);
+    }
+    let relayer = world.ensure_relayer().await?;
+
+    let job = new_job(&dry, world.now());
+    write_job(world.data_dir(), &job).await?;
+    let mut event_titles: Vec<String> = Vec::new();
+    for call in &dry.plan.calls {
+        if !event_titles.contains(&call.event_title) {
+            event_titles.push(call.event_title.clone());
+        }
+    }
+    let started = Started { job_id: job.job_id, calls: dry.plan.calls.len(), event_titles };
+    info!("Close-out {} started: {} positions in {} batches", job.job_id, started.calls, job.batches.len());
+    let run = tokio::spawn(async move {
+        let _slot = slot;
+        run_job(&*world, &relayer, job).await;
+    });
+    Ok((started, run))
+}
+
+/// The job file for a checked plan: every batch planned.
+fn new_job(dry: &DryRun, now: DateTime<Utc>) -> JobRecord {
+    let batches = dry
+        .plan
+        .batches()
+        .enumerate()
+        .map(|(index, calls)| BatchRecord {
+            index,
+            nonce: None,
+            deadline: None,
+            calls: calls
+                .iter()
+                .map(|call| CallRecord {
+                    position_id: call.position,
+                    condition_id: B256::right_padding_from(call.condition.as_slice()),
+                    outcome_index: call.outcome_index,
+                    amount: call.amount,
+                    payout: call.payout,
+                    target: call.target,
+                    data: call.data.clone(),
+                    label: call.label.clone(),
+                })
+                .collect(),
+            state: BatchState::Planned,
+            relayer_transaction_id: None,
+            tx_hash: None,
+            error: None,
+            submitted_at: None,
+            finished_at: None,
+        })
+        .collect();
+    JobRecord {
+        version: JOB_FILE_VERSION,
+        job_id: Uuid::new_v4(),
+        wallet: dry.wallet,
+        signer: dry.signer,
+        plan_digest: dry.digest,
+        created_at: now.trunc_subsecs(0),
+        status: JobStatus::Running,
+        batches,
+    }
+}
+
+/// Sends the batches one at a time until one doesn't end confirmed, then ends the job.
+async fn run_job<W: World>(world: &W, relayer: &W::Relayer, mut job: JobRecord) {
+    for index in 0..job.batches.len() {
+        if let Err(e) = send_batch(world, relayer, &mut job, index).await {
+            // The file says what may have been sent; the next status read resumes from it.
+            error!("Close-out {} stopped: {e}", job.job_id);
+            return;
+        }
+        if job.batches.get(index).is_none_or(|batch| batch.state != BatchState::Confirmed) {
+            break;
+        }
+    }
+    end_job(world, &mut job).await;
+}
+
+/// Sets the job's final status from its batches and saves it.
+async fn end_job<W: World>(world: &W, job: &mut JobRecord) {
+    job.status = final_status(&job.batches);
+    match write_job(world.data_dir(), job).await {
+        Ok(()) => info!("Close-out {} ended: {:?}", job.job_id, job.status),
+        Err(e) => error!("Close-out {} ended ({:?}) but couldn't be saved: {e}", job.job_id, job.status),
+    }
+}
+
+fn final_status(batches: &[BatchRecord]) -> JobStatus {
+    let any = |state: BatchState| batches.iter().any(|b| b.state == state);
+    if any(BatchState::Unknown) || any(BatchState::Expired) || any(BatchState::Signing) || any(BatchState::Submitted) {
+        JobStatus::Unknown
+    } else if batches.iter().all(|b| b.state == BatchState::Confirmed) {
+        JobStatus::Done
+    } else {
+        // A failed batch, or batches never sent.
+        JobStatus::Failed
+    }
+}
+
+/// One batch: nonce check, `signing` saved, sign, submit, then follow it to its end. `Err` only when the file can't
+/// be saved, which stops the job where it stands.
+async fn send_batch<W: World>(
+    world: &W,
+    relayer: &W::Relayer,
+    job: &mut JobRecord,
+    index: usize,
+) -> Result<(), RedeemError> {
+    let (wallet, signer) = (job.wallet, job.signer);
+    let (relayer_nonce, chain_state) = tokio::join!(
+        step(relayer::REQUEST_TIMEOUT, "the relayer's wallet nonce", relayer.wallet_nonce(signer)),
+        step(CHAIN_STEP_LIMIT, "the wallet's nonce", world.wallet_state(wallet)),
+    );
+    let nonce = match (relayer_nonce, chain_state) {
+        (Ok(relayer), Ok(state)) if relayer == state.nonce => relayer,
+        (Ok(relayer), Ok(state)) => {
+            return finish(
+                world,
+                job,
+                index,
+                BatchState::Failed,
+                Some(RedeemError::NonceMismatch { relayer, chain: state.nonce }),
+            )
+            .await
+        }
+        (Err(e), _) | (_, Err(e)) => return finish(world, job, index, BatchState::Failed, Some(e)).await,
+    };
+    let deadline = unix_secs(world.now()).saturating_add(BATCH_LIFETIME_SECS);
+    let Some(batch) = job.batches.get_mut(index) else { return Ok(()) };
+    batch.nonce = Some(nonce);
+    batch.deadline = Some(deadline);
+    batch.state = BatchState::Signing;
+    let to_sign = relayer::Batch {
+        wallet,
+        nonce,
+        deadline: U256::from(deadline),
+        calls: batch
+            .calls
+            .iter()
+            .map(|call| relayer::Call { target: call.target, value: U256::ZERO, data: call.data.clone() })
+            .collect(),
+    };
+    // Saved before signing: from here on a restart must assume it may have been sent.
+    write_job(world.data_dir(), job).await?;
+
+    let body = match relayer::sign_batch(world.signer(), &to_sign)
+        .and_then(|signature| relayer::submit_body(signer, &to_sign, &signature, SUBMIT_METADATA))
+    {
+        Ok(body) => body,
+        // Nothing left the bot.
+        Err(e) => return finish(world, job, index, BatchState::Failed, Some(e)).await,
+    };
+    match step(relayer::REQUEST_TIMEOUT, "the relayer's answer to the batch", relayer.submit(&body)).await {
+        Ok(reply) => {
+            info!("Close-out {} batch {}: the relayer took it as {}", job.job_id, index + 1, reply.transaction_id);
+            if let Some(batch) = job.batches.get_mut(index) {
+                batch.state = BatchState::Submitted;
+                batch.relayer_transaction_id = Some(reply.transaction_id.clone());
+                batch.submitted_at = Some(world.now().trunc_subsecs(0));
+            }
+            write_job(world.data_dir(), job).await?;
+            follow(world, relayer, job, index, &reply.transaction_id).await
+        }
+        // A definite refusal: the batch was not taken. Never retried.
+        Err(
+            e @ (RedeemError::RelayerRejected { .. }
+            | RedeemError::RelayerUnauthorized
+            | RedeemError::RelayerRateLimited
+            | RedeemError::BuilderKeyUnreadable(_)),
+        ) => finish(world, job, index, BatchState::Failed, Some(e)).await,
+        // No answer: it may have been taken. Never sent again; the chain tells.
+        Err(e) => {
+            warn!("Close-out {} batch {}: no answer from the relayer ({e}); checking on-chain", job.job_id, index + 1);
+            settle_on_chain(world, job, index).await
+        }
+    }
+}
+
+/// Polls the relayer for a submitted batch every 2 s until it ends or `deadline + 60 s`, then settles it.
+async fn follow<W: World>(
+    world: &W,
+    relayer: &W::Relayer,
+    job: &mut JobRecord,
+    index: usize,
+    transaction_id: &str,
+) -> Result<(), RedeemError> {
+    let Some(deadline) = job.batches.get(index).and_then(|b| b.deadline) else {
+        return finish(world, job, index, BatchState::Unknown, None).await;
+    };
+    let poll_until = deadline.saturating_add(DEADLINE_GRACE_SECS);
+    loop {
+        match step(relayer::REQUEST_TIMEOUT, "the relayer's transaction status", relayer.transaction(transaction_id))
+            .await
+        {
+            Ok(tx) => match tx.state {
+                RelayerState::Confirmed => return confirm(world, job, index, tx.tx_hash).await,
+                RelayerState::Failed | RelayerState::Invalid => {
+                    let failure = RedeemError::BatchFailed {
+                        batch: index,
+                        state: tx.state.to_string(),
+                        message: tx.error.unwrap_or_else(|| "no reason given".to_owned()),
+                    };
+                    return finish(world, job, index, BatchState::Failed, Some(failure)).await;
+                }
+                RelayerState::New | RelayerState::Executed | RelayerState::Mined => {}
+            },
+            // An outage: keep asking until the window closes.
+            Err(e) => warn!("Close-out {} batch {}: {e}", job.job_id, index + 1),
+        }
+        if unix_secs(world.now()) >= poll_until {
+            return settle_on_chain(world, job, index).await;
+        }
+        tokio::time::sleep(POLL_EVERY).await;
+    }
+}
+
+/// The relayer says confirmed: the receipt must show success, then the batch's balances must read 0.
+async fn confirm<W: World>(
+    world: &W,
+    job: &mut JobRecord,
+    index: usize,
+    tx_hash: Option<B256>,
+) -> Result<(), RedeemError> {
+    let Some(tx) = tx_hash else { return settle_on_chain(world, job, index).await };
+    if let Some(batch) = job.batches.get_mut(index) {
+        batch.tx_hash = Some(tx);
+    }
+    match step(CHAIN_STEP_LIMIT, "the transaction receipt", world.receipt(tx)).await {
+        Ok(Some(receipt)) if receipt.success => burned(world, job, index).await,
+        Ok(Some(_)) => finish(world, job, index, BatchState::Failed, Some(RedeemError::ReceiptReverted { tx })).await,
+        // Not mined yet as far as this RPC knows, or no RPC answered: the wallet's nonce tells.
+        Ok(None) | Err(_) => settle_on_chain(world, job, index).await,
+    }
+}
+
+/// Settles a batch that may or may not have run, from the chain alone: the wallet's nonce moved past the batch's, so
+/// it ran (then its balances say whether it was this batch); or its deadline (plus grace) passed with the nonce
+/// unmoved, so it never can. Waits for one or the other.
+async fn settle_on_chain<W: World>(world: &W, job: &mut JobRecord, index: usize) -> Result<(), RedeemError> {
+    let Some((nonce, deadline)) = job.batches.get(index).and_then(|b| b.nonce.zip(b.deadline)) else {
+        return finish(world, job, index, BatchState::Unknown, None).await;
+    };
+    let settle_at = deadline.saturating_add(DEADLINE_GRACE_SECS);
+    loop {
+        let read = step(CHAIN_STEP_LIMIT, "the wallet's nonce", world.wallet_state(job.wallet)).await;
+        let past = unix_secs(world.now()) >= settle_at;
+        match read {
+            Ok(state) if state.nonce > nonce => return burned(world, job, index).await,
+            Ok(_) if past => return finish(world, job, index, BatchState::Expired, None).await,
+            Err(e) if past => return finish(world, job, index, BatchState::Unknown, Some(e)).await,
+            Ok(_) => {}
+            Err(e) => warn!("Close-out {} batch {}: {e}", job.job_id, index + 1),
+        }
+        let left = settle_at.saturating_sub(unix_secs(world.now())).max(1);
+        tokio::time::sleep(CHAIN_RECHECK.min(Duration::from_secs(left))).await;
+    }
+}
+
+/// The batch ran: confirmed when every one of its balances now reads 0, else unknown.
+async fn burned<W: World>(world: &W, job: &mut JobRecord, index: usize) -> Result<(), RedeemError> {
+    let ids: Vec<PositionId> =
+        job.batches.get(index).map(|b| b.calls.iter().map(|c| c.position_id).collect()).unwrap_or_default();
+    match step(CHAIN_STEP_LIMIT, "position balances", world.balances(job.wallet, &ids)).await {
+        Ok(balances) if ids.iter().all(|id| balances.get(id).is_some_and(U256::is_zero)) => {
+            finish(world, job, index, BatchState::Confirmed, None).await
+        }
+        Ok(_) => {
+            let still_held = RedeemError::Transport(
+                "the wallet's nonce moved on, but it still holds some of these positions".to_owned(),
+            );
+            finish(world, job, index, BatchState::Unknown, Some(still_held)).await
+        }
+        Err(e) => finish(world, job, index, BatchState::Unknown, Some(e)).await,
+    }
+}
+
+/// Ends batch `index` in `state`, with the owner-facing error if any, and saves the job.
+async fn finish<W: World>(
+    world: &W,
+    job: &mut JobRecord,
+    index: usize,
+    state: BatchState,
+    error: Option<RedeemError>,
+) -> Result<(), RedeemError> {
+    if let Some(batch) = job.batches.get_mut(index) {
+        match (&error, state) {
+            (Some(e), _) => warn!("Close-out {} batch {}: {state:?}: {e}", job.job_id, index + 1),
+            (None, BatchState::Confirmed) => info!("Close-out {} batch {}: confirmed", job.job_id, index + 1),
+            (None, _) => warn!("Close-out {} batch {}: {state:?}", job.job_id, index + 1),
+        }
+        batch.state = state;
+        batch.error = error.map(|e| e.to_string());
+        batch.finished_at = Some(world.now().trunc_subsecs(0));
+    }
+    write_job(world.data_dir(), job).await
+}
+
+/// One run step, bounded. The relayer and RPC clients bound themselves too; this also bounds whatever stands in
+/// for them.
+async fn step<T>(
+    within: Duration,
+    what: &'static str,
+    call: impl Future<Output = Result<T, RedeemError>>,
+) -> Result<T, RedeemError> {
+    tokio::time::timeout(within, call).await.map_err(|_| RedeemError::Timeout(what))?
+}
+
+/// Unix seconds; a clock before 1970 counts as 1970.
+fn unix_secs(at: DateTime<Utc>) -> u64 {
+    u64::try_from(at.timestamp()).unwrap_or(0)
+}
+
+async fn resume_in<W: World>(world: Arc<W>) -> Result<Option<tokio::task::JoinHandle<()>>, RedeemError> {
+    // Held by this process's running job: nothing was interrupted.
+    let Some(slot) = RunSlot::claim(world.data_dir()) else { return Ok(None) };
+    let Some(mut job) = read_job(world.data_dir()).await? else { return Ok(None) };
+    if job.status != JobStatus::Running {
+        return Ok(None);
+    }
+    warn!("Close-out {} was interrupted; finding out what became of its open batch", job.job_id);
+    Ok(Some(tokio::spawn(async move {
+        let _slot = slot;
+        if let Err(e) = settle_interrupted(&*world, &mut job).await {
+            error!("Close-out {} couldn't be finished: {e}", job.job_id);
+            return;
+        }
+        end_job(&*world, &mut job).await;
+    })))
+}
+
+/// The open batch of an interrupted job, settled. Signs nothing.
+async fn settle_interrupted<W: World>(world: &W, job: &mut JobRecord) -> Result<(), RedeemError> {
+    let open = job.batches.iter().position(|b| matches!(b.state, BatchState::Signing | BatchState::Submitted));
+    let Some(index) = open else { return Ok(()) };
+    let submitted = job
+        .batches
+        .get(index)
+        .filter(|b| b.state == BatchState::Submitted)
+        .and_then(|b| b.relayer_transaction_id.clone());
+    let Some(id) = submitted else { return settle_on_chain(world, job, index).await };
+    match world.stored_relayer().await {
+        Ok(Some(relayer)) => follow(world, &relayer, job, index, &id).await,
+        Ok(None) => settle_on_chain(world, job, index).await,
+        Err(e) => {
+            warn!("Close-out {}: can't ask the relayer ({e}); checking on-chain", job.job_id);
+            settle_on_chain(world, job, index).await
+        }
+    }
+}
+
+fn job_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(JOB_FILE)
+}
+
+async fn read_job(data_dir: &Path) -> Result<Option<JobRecord>, RedeemError> {
+    let bytes = match tokio::fs::read(job_path(data_dir)).await {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(RedeemError::JobFile(e.to_string())),
+    };
+    let job: JobRecord = serde_json::from_slice(&bytes).map_err(|e| RedeemError::JobFile(e.to_string()))?;
+    if job.version != JOB_FILE_VERSION {
+        return Err(RedeemError::JobFile(format!("version {} is not one this bot reads", job.version)));
+    }
+    Ok(Some(job))
+}
+
+/// Atomic, 0600, fsynced.
+async fn write_job(data_dir: &Path, job: &JobRecord) -> Result<(), RedeemError> {
+    let bytes = serde_json::to_vec_pretty(job).map_err(|e| RedeemError::JobFile(e.to_string()))?;
+    let path = job_path(data_dir);
+    tokio::task::spawn_blocking(move || crate::fsutil::write_private_atomic(&path, &bytes))
+        .await
+        .map_err(|e| RedeemError::JobFile(e.to_string()))?
+        .map_err(|e| RedeemError::JobFile(format!("{e:#}")))
+}
+
+/// Holds the right to run the job of one data directory; released when dropped.
+struct RunSlot(PathBuf);
+
+/// The data directories whose job a task of this process is running.
+static ACTIVE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+impl RunSlot {
+    fn claim(data_dir: &Path) -> Option<Self> {
+        let mut active = ACTIVE.lock().unwrap_or_else(PoisonError::into_inner);
+        if active.iter().any(|dir| dir == data_dir) {
+            return None;
+        }
+        active.push(data_dir.to_path_buf());
+        Some(Self(data_dir.to_path_buf()))
+    }
+}
+
+impl Drop for RunSlot {
+    fn drop(&mut self) {
+        ACTIVE.lock().unwrap_or_else(PoisonError::into_inner).retain(|dir| dir != &self.0);
+    }
+}
+
+/// Addresses in their EIP-55 checksum form.
+mod checksummed {
+    use alloy::primitives::Address;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(address: &Address, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&address.to_checksum(None))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Address, D::Error> {
+        let text = String::deserialize(d)?;
+        text.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+/// A uint256 as a decimal string.
+mod decimal {
+    use alloy::primitives::U256;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(value: &U256, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&value.to_string())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<U256, D::Error> {
+        let text = String::deserialize(d)?;
+        parse(&text).map_err(serde::de::Error::custom)
+    }
+
+    /// Digits only: no sign, no `0x`, no `_`.
+    pub fn parse(text: &str) -> Result<U256, String> {
+        if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("{text:?} is not a decimal number"));
+        }
+        U256::from_str_radix(text, 10).map_err(|e| format!("{text:?}: {e}"))
+    }
+}
+
+/// An optional uint256 as a decimal string or `null`.
+mod decimal_opt {
+    use alloy::primitives::U256;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(value: &Option<U256>, s: S) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(value) => s.serialize_str(&value.to_string()),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<U256>, D::Error> {
+        Option::<String>::deserialize(d)?
+            .map(|text| super::decimal::parse(&text))
+            .transpose()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// A position id as its decimal string.
+mod position_decimal {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    use crate::redeem::plan::PositionId;
+
+    pub fn serialize<S: Serializer>(id: &PositionId, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&id.to_string())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<PositionId, D::Error> {
+        let text = String::deserialize(d)?;
+        PositionId::parse(&text).map_err(|why| serde::de::Error::custom(format!("position id {text:?}: {why}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{HashSet, VecDeque};
+
+    use alloy::primitives::{address, keccak256};
+
+    use super::*;
+    use crate::redeem::{Refusal, MAX_CALLS_PER_BATCH, ROUTER};
+
+    const WALLET: Address = address!("0x3393b07edc7ba5180db56eb0c64f8eb3ed018537");
+    /// The test wallet's "<20 · Yes" token: module 2 (neg-risk), outcome 0.
+    const ELON_YES: &str = "1354238843633885667946301270183060488702138738987191808289943543684087676928";
+    const EVENT: &str = "Elon Musk # tweets December 8 - December 15, 2026?";
+    /// 10 shares in base units.
+    const TEN: u64 = 10_000_000;
+    const START_NONCE: u64 = 7;
+    const RELAYER_FAILURE: &str = "execution reverted: BatchCallFailed";
+
+    // ── Fixture ────────────────────────────────────────────────────────────────
+
+    /// The `k`-th bucket of the Elon event (its own condition), Yes.
+    fn elon(k: u64) -> PositionId {
+        let base = U256::from_str_radix(ELON_YES, 10).unwrap();
+        PositionId::parse(&(base + U256::from(k) * U256::from(256)).to_string()).unwrap()
+    }
+
+    /// A Data API row exactly as Polymarket shapes it for `id`.
+    fn row(id: PositionId) -> portfolio::Position {
+        let condition = format!("0x{}00", hex::encode(id.condition()));
+        let k = id.condition().as_slice()[30];
+        serde_json::from_value(serde_json::json!({
+            "token_id": id.to_string(), "condition_id": condition, "current_size": 10.0,
+            "status": "REDEEMABLE", "redeemable": true, "negative_risk": true,
+            "metadata": { "module": "neg_risk", "module_id": id.module_byte() },
+            "title": format!("Will Elon Musk post bucket {k} tweets?"),
+            "event_title": EVENT,
+            "group_item_title": format!("b{k:02}"),
+            "outcome": "Yes",
+            "outcome_index": id.outcome_index(),
+        }))
+        .unwrap()
+    }
+
+    fn ids(n: u64) -> Vec<PositionId> {
+        (0..n).map(elon).collect()
+    }
+
+    fn select(ids: &[PositionId]) -> Selection {
+        Selection::parse(&ids.iter().map(ToString::to_string).collect::<Vec<_>>()).unwrap()
+    }
+
+    /// A data directory that is removed when the test ends.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("polyfarmer-closeout-job-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// What the fake relayer does with the next `/submit`.
+    #[derive(Debug, Clone, Copy)]
+    enum Submit {
+        /// Takes it and runs it on the fake chain: nonce + 1, the batch's balances 0, receipt status 1.
+        Execute,
+        /// Takes it, then reports `STATE_FAILED` with [`RELAYER_FAILURE`]; the chain doesn't move.
+        Fail,
+        /// Answers 429.
+        RateLimited,
+        /// Runs it, but the answer never arrives (`Timeout`).
+        TimeoutAfterExecute,
+        /// Never sees it (`Timeout`).
+        TimeoutUnseen,
+        /// Takes it; the relayer says confirmed, but the receipt has status 0 and the chain doesn't move.
+        RevertReceipt,
+        /// Runs it, then never answers at all.
+        HangAfterExecute,
+    }
+
+    struct Chain {
+        deposit: bool,
+        owner: Address,
+        paused: bool,
+        nonce: U256,
+        approved: bool,
+        balances: HashMap<PositionId, U256>,
+        payouts: HashMap<PositionId, U256>,
+        receipts: HashMap<B256, ReceiptStatus>,
+        pusd: Decimal,
+    }
+
+    struct State {
+        chain: Chain,
+        rows: Vec<portfolio::Position>,
+        hang_rows: bool,
+        key_stored: bool,
+        keys_created: usize,
+        /// Added to the chain's nonce in the relayer's answer.
+        relayer_nonce_offset: u64,
+        script: VecDeque<Submit>,
+        /// (nonce, calls) of every `/submit` that reached the fake.
+        submits: Vec<(U256, usize)>,
+        txs: HashMap<String, RelayerTx>,
+        /// The ids of every `balanceOfBatch` read.
+        balance_reads: Vec<Vec<PositionId>>,
+        /// "submit"/"poll" with the open batch's state in the job file at that moment.
+        file_seen: Vec<String>,
+        data_dir: PathBuf,
+    }
+
+    impl State {
+        fn file_state(&self, what: &str) -> String {
+            let job: JobRecord = serde_json::from_slice(&std::fs::read(self.data_dir.join(JOB_FILE)).unwrap()).unwrap();
+            let open: Vec<String> = job
+                .batches
+                .iter()
+                .filter(|b| b.state != BatchState::Planned && b.state != BatchState::Confirmed)
+                .map(|b| format!("{}={:?}", b.index, b.state))
+                .collect();
+            format!("{what}:{}", open.join(","))
+        }
+
+        /// Runs a submitted body on the chain, as the wallet would.
+        fn execute(&mut self, body: &serde_json::Value) {
+            let nonce = U256::from_str_radix(body["nonce"].as_str().unwrap(), 10).unwrap();
+            assert_eq!(nonce, self.chain.nonce, "the wallet refuses another nonce");
+            let calls: Vec<String> = body["depositWalletParams"]["calls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c["data"].as_str().unwrap().to_owned())
+                .collect();
+            for data in &calls {
+                let id = *self
+                    .chain
+                    .balances
+                    .iter()
+                    .find(|(id, amount)| {
+                        format!("{}", plan::redeem_calldata(id.condition(), id.outcome_index(), **amount)) == *data
+                    })
+                    .map(|(id, _)| id)
+                    .unwrap();
+                self.chain.balances.insert(id, U256::ZERO);
+            }
+            self.chain.nonce += U256::from(1);
+        }
+    }
+
+    #[derive(Clone)]
+    struct Fake {
+        state: Arc<Mutex<State>>,
+        signer: PrivateKeySigner,
+        dir: PathBuf,
+        tracked: Vec<String>,
+        t0: tokio::time::Instant,
+        base: DateTime<Utc>,
+    }
+
+    struct FakeRelayer(Arc<Mutex<State>>);
+
+    /// The test wallet's shape: `n` V2 neg-risk Yes rows, 10 shares each, payout 0, healthy wallet, no key stored.
+    fn fake(n: u64, dir: &TempDir) -> Fake {
+        let signer = PrivateKeySigner::random();
+        let ids = ids(n);
+        let chain = Chain {
+            deposit: true,
+            owner: signer.address(),
+            paused: false,
+            nonce: U256::from(START_NONCE),
+            approved: true,
+            balances: ids.iter().map(|id| (*id, U256::from(TEN))).collect(),
+            payouts: ids.iter().map(|id| (*id, U256::ZERO)).collect(),
+            receipts: HashMap::new(),
+            pusd: Decimal::new(1007, 2),
+        };
+        let state = State {
+            chain,
+            rows: ids.iter().map(|id| row(*id)).collect(),
+            hang_rows: false,
+            key_stored: false,
+            keys_created: 0,
+            relayer_nonce_offset: 0,
+            script: VecDeque::new(),
+            submits: Vec::new(),
+            txs: HashMap::new(),
+            balance_reads: Vec::new(),
+            file_seen: Vec::new(),
+            data_dir: dir.0.clone(),
+        };
+        Fake {
+            state: Arc::new(Mutex::new(state)),
+            signer,
+            dir: dir.0.clone(),
+            tracked: Vec::new(),
+            t0: tokio::time::Instant::now(),
+            base: "2026-12-16T10:00:00Z".parse().unwrap(),
+        }
+    }
+
+    impl Fake {
+        fn with<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
+            f(&mut self.state.lock().unwrap())
+        }
+
+        fn submits(&self) -> Vec<(U256, usize)> {
+            self.with(|s| s.submits.clone())
+        }
+
+        fn script(&self, steps: &[Submit]) {
+            self.with(|s| s.script = steps.iter().copied().collect());
+        }
+    }
+
+    impl World for Fake {
+        type Relayer = FakeRelayer;
+
+        fn wallet(&self) -> Address {
+            WALLET
+        }
+        fn signer(&self) -> &PrivateKeySigner {
+            &self.signer
+        }
+        fn data_dir(&self) -> &Path {
+            &self.dir
+        }
+        fn tracked(&self) -> &[String] {
+            &self.tracked
+        }
+        fn now(&self) -> DateTime<Utc> {
+            let elapsed = tokio::time::Instant::now() - self.t0;
+            self.base + chrono::Duration::from_std(elapsed).unwrap()
+        }
+        async fn is_deposit_wallet(&self) -> Result<bool, RedeemError> {
+            Ok(self.with(|s| s.chain.deposit))
+        }
+        async fn wallet_state(&self, wallet: Address) -> Result<WalletState, RedeemError> {
+            assert_eq!(wallet, WALLET);
+            Ok(self.with(|s| WalletState { owner: s.chain.owner, paused: s.chain.paused, nonce: s.chain.nonce }))
+        }
+        async fn redeemable_rows(&self) -> Result<Vec<portfolio::Position>, RedeemError> {
+            if self.with(|s| s.hang_rows) {
+                std::future::pending::<()>().await;
+            }
+            Ok(self.with(|s| s.rows.clone()))
+        }
+        async fn balances(
+            &self,
+            wallet: Address,
+            ids: &[PositionId],
+        ) -> Result<HashMap<PositionId, U256>, RedeemError> {
+            assert_eq!(wallet, WALLET);
+            Ok(self.with(|s| {
+                s.balance_reads.push(ids.to_vec());
+                ids.iter().map(|id| (*id, s.chain.balances.get(id).copied().unwrap_or_default())).collect()
+            }))
+        }
+        async fn payouts(
+            &self,
+            items: &[(PositionId, U256)],
+        ) -> Result<HashMap<PositionId, Option<U256>>, RedeemError> {
+            Ok(self.with(|s| items.iter().map(|(id, _)| (*id, s.chain.payouts.get(id).copied())).collect()))
+        }
+        async fn router_approved(&self) -> Result<bool, RedeemError> {
+            Ok(self.with(|s| s.chain.approved))
+        }
+        async fn simulate(&self, calls: &[PlannedCall]) -> Result<HashMap<PositionId, Simulation>, RedeemError> {
+            let approved = self.with(|s| s.chain.approved);
+            Ok(calls
+                .iter()
+                .map(|c| {
+                    let result = if approved { Ok(()) } else { Err("not approved".to_owned()) };
+                    (c.position, Simulation { target: c.target, data: c.data.clone(), result })
+                })
+                .collect())
+        }
+        async fn receipt(&self, tx: B256) -> Result<Option<ReceiptStatus>, RedeemError> {
+            Ok(self.with(|s| s.chain.receipts.get(&tx).copied()))
+        }
+        async fn pusd_balance(&self) -> Result<Decimal, RedeemError> {
+            Ok(self.with(|s| s.chain.pusd))
+        }
+        async fn key_status(&self) -> Result<KeyStatus, RedeemError> {
+            Ok(if self.with(|s| s.key_stored) {
+                KeyStatus::Stored { key: Uuid::nil(), created_at: self.base }
+            } else {
+                KeyStatus::WillCreate
+            })
+        }
+        async fn stored_relayer(&self) -> Result<Option<FakeRelayer>, RedeemError> {
+            Ok(self.with(|s| s.key_stored).then(|| FakeRelayer(Arc::clone(&self.state))))
+        }
+        async fn ensure_relayer(&self) -> Result<FakeRelayer, RedeemError> {
+            self.with(|s| {
+                if !s.key_stored {
+                    s.key_stored = true;
+                    s.keys_created += 1;
+                }
+            });
+            Ok(FakeRelayer(Arc::clone(&self.state)))
+        }
+    }
+
+    impl RelayerApi for FakeRelayer {
+        async fn wallet_nonce(&self, _signer: Address) -> Result<U256, RedeemError> {
+            let s = self.0.lock().unwrap();
+            Ok(s.chain.nonce + U256::from(s.relayer_nonce_offset))
+        }
+
+        async fn submit(&self, body: &str) -> Result<SubmitReply, RedeemError> {
+            let (step, answer) = self.take(body);
+            if matches!(step, Submit::HangAfterExecute) {
+                std::future::pending::<()>().await;
+            }
+            answer
+        }
+
+        async fn transaction(&self, id: &str) -> Result<RelayerTx, RedeemError> {
+            let mut s = self.0.lock().unwrap();
+            let seen = s.file_state("poll");
+            s.file_seen.push(seen);
+            s.txs.get(id).cloned().ok_or_else(|| RedeemError::Transport(format!("no transaction {id}")))
+        }
+    }
+
+    impl FakeRelayer {
+        /// What the relayer does with `body`, under the lock (never held across an await).
+        fn take(&self, body: &str) -> (Submit, Result<SubmitReply, RedeemError>) {
+            let mut s = self.0.lock().unwrap();
+            let seen = s.file_state("submit");
+            s.file_seen.push(seen);
+            let step = s.script.pop_front().unwrap_or(Submit::Execute);
+            let json: serde_json::Value = serde_json::from_str(body).unwrap();
+            let nonce = U256::from_str_radix(json["nonce"].as_str().unwrap(), 10).unwrap();
+            let calls = json["depositWalletParams"]["calls"].as_array().unwrap().len();
+            if !matches!(step, Submit::TimeoutUnseen) {
+                s.submits.push((nonce, calls));
+            }
+            let id = format!("tx-{}", s.submits.len());
+            let hash = keccak256(body.as_bytes());
+            let tx = |state, error: Option<&str>| RelayerTx {
+                transaction_id: id.clone(),
+                state,
+                tx_hash: (state == RelayerState::Confirmed).then_some(hash),
+                error: error.map(str::to_owned),
+            };
+            match step {
+                Submit::Execute | Submit::TimeoutAfterExecute | Submit::HangAfterExecute => {
+                    s.execute(&json);
+                    s.chain.receipts.insert(hash, ReceiptStatus { success: true, block: 1 });
+                    s.txs.insert(id.clone(), tx(RelayerState::Confirmed, None));
+                }
+                Submit::Fail => {
+                    s.txs.insert(id.clone(), tx(RelayerState::Failed, Some(RELAYER_FAILURE)));
+                }
+                Submit::RevertReceipt => {
+                    s.chain.receipts.insert(hash, ReceiptStatus { success: false, block: 1 });
+                    s.txs.insert(id.clone(), tx(RelayerState::Confirmed, None));
+                }
+                Submit::RateLimited | Submit::TimeoutUnseen => {}
+            }
+            let answer = match step {
+                Submit::RateLimited => Err(RedeemError::RelayerRateLimited),
+                Submit::TimeoutAfterExecute | Submit::TimeoutUnseen => {
+                    Err(RedeemError::Timeout("the relayer's answer to the batch"))
+                }
+                _ => Ok(SubmitReply { transaction_id: id, state: RelayerState::New }),
+            };
+            (step, answer)
+        }
+    }
+
+    async fn job_on_disk(dir: &TempDir) -> JobRecord {
+        status(&dir.0).await.unwrap().unwrap()
+    }
+
+    // ── Selection ──────────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn dry_run_of_the_test_wallet_shape_plans_29_calls_in_two_batches() {
+        let dir = TempDir::new();
+        let world = fake(29, &dir);
+        let selection = select(&ids(29));
+        let dry = dry_run_in(&world, &selection).await.unwrap();
+
+        assert!(dry.blocking.is_none(), "{:?}", dry.blocking);
+        assert_eq!((dry.wallet, dry.signer, dry.selected), (WALLET, world.signer.address(), 29));
+        assert_eq!(dry.plan.calls.len(), 29);
+        assert!(dry.plan.refused.is_empty());
+        assert_eq!(dry.plan.batches().map(<[PlannedCall]>::len).collect::<Vec<_>>(), [15, 14]);
+        assert_eq!(dry.plan.total_payout(), U256::ZERO);
+        assert_eq!(dry.pusd_balance, Decimal::new(1007, 2));
+        let names: Vec<&str> = dry.checks.iter().map(|c| c.name).collect();
+        assert_eq!(names, ["Wallet", "Owner", "Paused", "Wallet nonce", "Approval", "Builder key"]);
+        assert!(dry.checks.iter().all(|c| c.ok), "{:?}", dry.checks);
+        let nonce = dry.checks.iter().find(|c| c.name == "Wallet nonce").unwrap();
+        assert_eq!(nonce.detail, "on-chain 7");
+        let key = dry.checks.iter().find(|c| c.name == "Builder key").unwrap();
+        assert_eq!(key.detail, "none stored, one is created when you confirm");
+
+        // Stable: the same reads give the same digest, and it is the plan's.
+        assert_eq!(dry.digest, dry.plan.digest());
+        assert_eq!(dry_run_in(&world, &selection).await.unwrap().digest, dry.digest);
+        // A dry run creates no key and sends nothing.
+        assert_eq!(world.with(|s| s.keys_created), 0);
+        assert!(world.submits().is_empty());
+    }
+
+    #[tokio::test]
+    async fn one_selected_gives_one_call_and_one_batch() {
+        let dir = TempDir::new();
+        let world = fake(29, &dir);
+        let dry = dry_run_in(&world, &select(&[elon(3)])).await.unwrap();
+        assert_eq!(dry.selected, 1);
+        assert_eq!(dry.plan.calls.len(), 1);
+        assert_eq!(dry.plan.calls[0].position, elon(3));
+        assert_eq!(dry.plan.batches().count(), 1);
+        assert!(dry.blocking.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_selected_id_missing_from_the_data_api_is_refused() {
+        let dir = TempDir::new();
+        let world = fake(29, &dir);
+        world.with(|s| s.rows.retain(|r| r.token_id != elon(2).to_string()));
+        let dry = dry_run_in(&world, &select(&[elon(0), elon(1), elon(2)])).await.unwrap();
+        assert_eq!(dry.plan.calls.iter().map(|c| c.position).collect::<Vec<_>>(), [elon(0), elon(1)]);
+        assert_eq!(dry.plan.refused.len(), 1);
+        assert_eq!(dry.plan.refused[0].token_id, elon(2).to_string());
+        assert_eq!(dry.plan.refused[0].reason, Refusal::NotInPositions);
+        assert!(dry.blocking.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_zero_balance_leaves_nothing_to_close() {
+        let dir = TempDir::new();
+        let world = fake(29, &dir);
+        world.with(|s| s.chain.balances.insert(elon(4), U256::ZERO));
+        let dry = dry_run_in(&world, &select(&[elon(4)])).await.unwrap();
+        assert!(dry.plan.calls.is_empty());
+        assert_eq!(dry.plan.refused.len(), 1);
+        assert_eq!(dry.plan.refused[0].reason, Refusal::ZeroBalance);
+        assert!(matches!(dry.blocking, Some(RedeemError::NothingToClose)), "{:?}", dry.blocking);
+    }
+
+    #[tokio::test]
+    async fn balances_are_read_for_the_selected_ids_only() {
+        let dir = TempDir::new();
+        let world = fake(29, &dir);
+        dry_run_in(&world, &select(&[elon(5), elon(9)])).await.unwrap();
+        let reads = world.with(|s| s.balance_reads.clone());
+        assert_eq!(reads.len(), 1);
+        let read: HashSet<PositionId> = reads[0].iter().copied().collect();
+        assert_eq!(read, HashSet::from([elon(5), elon(9)]));
+    }
+
+    // ── Failing checks ─────────────────────────────────────────────────────────
+
+    /// The check named `name` failed, and `blocking` is set.
+    fn failed_check(dry: &DryRun, name: &str) {
+        let check = dry.checks.iter().find(|c| c.name == name).unwrap();
+        assert!(!check.ok, "{check:?}");
+        assert!(dry.blocking.is_some());
+    }
+
+    #[tokio::test]
+    async fn each_failing_check_blocks_with_its_error() {
+        let dir = TempDir::new();
+        let selection = select(&ids(29));
+
+        let world = fake(29, &dir);
+        world.with(|s| s.chain.deposit = false);
+        let dry = dry_run_in(&world, &selection).await.unwrap();
+        failed_check(&dry, "Wallet");
+        assert!(matches!(dry.blocking, Some(RedeemError::UnsupportedWallet("not a Deposit Wallet"))));
+
+        let world = fake(29, &dir);
+        world.with(|s| s.chain.owner = Address::repeat_byte(9));
+        let dry = dry_run_in(&world, &selection).await.unwrap();
+        failed_check(&dry, "Owner");
+        assert!(matches!(dry.blocking, Some(RedeemError::OwnerMismatch)));
+
+        let world = fake(29, &dir);
+        world.with(|s| s.chain.paused = true);
+        let dry = dry_run_in(&world, &selection).await.unwrap();
+        failed_check(&dry, "Paused");
+        assert!(matches!(dry.blocking, Some(RedeemError::WalletPaused)));
+
+        let world = fake(29, &dir);
+        world.with(|s| s.chain.approved = false);
+        let dry = dry_run_in(&world, &selection).await.unwrap();
+        failed_check(&dry, "Approval");
+        assert!(matches!(dry.blocking, Some(RedeemError::RouterNotApproved)));
+
+        let world = fake(29, &dir);
+        world.with(|s| {
+            s.key_stored = true;
+            s.relayer_nonce_offset = 1;
+        });
+        let dry = dry_run_in(&world, &selection).await.unwrap();
+        failed_check(&dry, "Wallet nonce");
+        let nonce = dry.checks.iter().find(|c| c.name == "Wallet nonce").unwrap();
+        assert_eq!(nonce.detail, "on-chain 7 · relayer 8");
+        assert!(matches!(
+            dry.blocking,
+            Some(RedeemError::NonceMismatch { relayer, chain }) if relayer == U256::from(8) && chain == U256::from(7)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_stored_key_shows_both_nonces() {
+        let dir = TempDir::new();
+        let world = fake(2, &dir);
+        world.with(|s| s.key_stored = true);
+        let dry = dry_run_in(&world, &select(&ids(2))).await.unwrap();
+        assert!(dry.blocking.is_none());
+        let nonce = dry.checks.iter().find(|c| c.name == "Wallet nonce").unwrap();
+        assert_eq!(nonce.detail, "on-chain 7 · relayer 7");
+        let key = dry.checks.iter().find(|c| c.name == "Builder key").unwrap();
+        assert_eq!(key.detail, "stored, created 2026-12-16 10:00 UTC, key 00000000-0000-0000-0000-000000000000");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hanging_data_api_times_the_dry_run_out_at_45_s() {
+        let dir = TempDir::new();
+        let world = fake(2, &dir);
+        world.with(|s| s.hang_rows = true);
+        let began = tokio::time::Instant::now();
+        let err = dry_run_in(&world, &select(&ids(2))).await.unwrap_err();
+        assert!(matches!(err, RedeemError::Timeout(_)), "{err:?}");
+        assert_eq!(began.elapsed(), DRY_RUN_LIMIT);
+    }
+
+    // ── Start ──────────────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn start_for_another_selection_than_the_dialogs_is_plan_changed() {
+        let dir = TempDir::new();
+        let world = Arc::new(fake(29, &dir));
+        let shown = dry_run_in(&*world, &select(&ids(3))).await.unwrap();
+        let err = start_in(Arc::clone(&world), select(&ids(4)), shown.digest).await.unwrap_err();
+        assert!(matches!(err, RedeemError::PlanChanged), "{err:?}");
+        assert!(world.submits().is_empty());
+        assert_eq!(world.with(|s| s.keys_created), 0);
+        assert!(status(&dir.0).await.unwrap().is_none(), "no job is written");
+    }
+
+    #[tokio::test]
+    async fn a_row_gone_between_dialog_and_click_is_plan_changed() {
+        let dir = TempDir::new();
+        let world = Arc::new(fake(29, &dir));
+        let selection = select(&ids(3));
+        let shown = dry_run_in(&*world, &selection).await.unwrap();
+        world.with(|s| s.rows.retain(|r| r.token_id != elon(1).to_string()));
+        let err = start_in(Arc::clone(&world), selection, shown.digest).await.unwrap_err();
+        assert!(matches!(err, RedeemError::PlanChanged), "{err:?}");
+        assert!(world.submits().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failing_check_at_start_is_returned_before_anything_is_sent() {
+        let dir = TempDir::new();
+        let world = Arc::new(fake(3, &dir));
+        let selection = select(&ids(3));
+        let shown = dry_run_in(&*world, &selection).await.unwrap();
+        world.with(|s| s.chain.paused = true);
+        let err = start_in(Arc::clone(&world), selection, shown.digest).await.unwrap_err();
+        assert!(matches!(err, RedeemError::WalletPaused), "{err:?}");
+        assert!(world.submits().is_empty());
+    }
+
+    /// The dialog's dry run, then the click.
+    async fn confirm(world: &Arc<Fake>, selection: Selection) -> (Started, tokio::task::JoinHandle<()>) {
+        let shown = dry_run_in(&**world, &selection).await.unwrap();
+        start_in(Arc::clone(world), selection, shown.digest).await.unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_happy_path_sends_two_batches_in_order_and_records_every_step() {
+        let dir = TempDir::new();
+        let world = Arc::new(fake(29, &dir));
+        let (started, run) = confirm(&world, select(&ids(29))).await;
+        assert_eq!(started.calls, 29);
+        assert_eq!(started.event_titles, [EVENT]);
+        assert_eq!(world.with(|s| s.keys_created), 1, "the confirmed run creates the key");
+        run.await.unwrap();
+
+        assert_eq!(world.submits(), [(U256::from(START_NONCE), 15), (U256::from(START_NONCE + 1), 14)]);
+        assert!(world.submits().iter().all(|(_, calls)| *calls <= MAX_CALLS_PER_BATCH));
+        let seen = world.with(|s| s.file_seen.clone());
+        assert_eq!(seen.first().map(String::as_str), Some("submit:0=Signing"));
+        assert!(seen.contains(&"poll:0=Submitted".to_owned()), "{seen:?}");
+        assert!(seen.contains(&"submit:1=Signing".to_owned()), "{seen:?}");
+        assert!(seen.contains(&"poll:1=Submitted".to_owned()), "{seen:?}");
+
+        // Dialog and start each read the 29 ids; then each batch's ids are re-read after it is confirmed.
+        let reads: Vec<usize> = world.with(|s| s.balance_reads.iter().map(Vec::len).collect());
+        assert_eq!(reads, [29, 29, 15, 14]);
+
+        let job = job_on_disk(&dir).await;
+        assert_eq!(job.job_id, started.job_id);
+        assert_eq!(job.status, JobStatus::Done);
+        assert_eq!((job.wallet, job.signer), (WALLET, world.signer.address()));
+        assert!(job.batches.iter().all(|b| b.state == BatchState::Confirmed && b.tx_hash.is_some()));
+        assert_eq!(job.batches[0].nonce, Some(U256::from(START_NONCE)));
+        assert_eq!(job.batches[1].nonce, Some(U256::from(START_NONCE + 1)));
+        let deadline = job.batches[0].deadline.unwrap();
+        assert_eq!(deadline, u64::try_from(world.base.timestamp()).unwrap() + BATCH_LIFETIME_SECS);
+        assert_eq!(job.batches[0].relayer_transaction_id.as_deref(), Some("tx-1"));
+        assert!(job.batches[0].submitted_at.is_some() && job.batches[0].finished_at.is_some());
+        assert_eq!(summary(&job), JobSummary { closed: 29, total: 29, received: U256::ZERO, first_failure: None });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_relayer_state_failed_stops_the_job_before_the_next_batch() {
+        let dir = TempDir::new();
+        let world = Arc::new(fake(29, &dir));
+        world.script(&[Submit::Fail]);
+        let (_, run) = confirm(&world, select(&ids(29))).await;
+        run.await.unwrap();
+
+        assert_eq!(world.submits().len(), 1);
+        let job = job_on_disk(&dir).await;
+        assert_eq!(job.status, JobStatus::Failed);
+        assert_eq!(job.batches[0].state, BatchState::Failed);
+        assert!(job.batches[0].error.as_deref().unwrap().contains(RELAYER_FAILURE), "{:?}", job.batches[0].error);
+        assert_eq!(job.batches[1].state, BatchState::Planned);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_429_fails_the_job_with_exactly_one_submit() {
+        let dir = TempDir::new();
+        let world = Arc::new(fake(20, &dir));
+        world.script(&[Submit::RateLimited]);
+        let (_, run) = confirm(&world, select(&ids(20))).await;
+        run.await.unwrap();
+
+        assert_eq!(world.submits().len(), 1);
+        let job = job_on_disk(&dir).await;
+        assert_eq!(job.status, JobStatus::Failed);
+        assert_eq!(job.batches[0].state, BatchState::Failed);
+        assert_eq!(job.batches[0].error.as_deref(), Some(RedeemError::RelayerRateLimited.to_string().as_str()));
+        assert_eq!(job.batches[1].state, BatchState::Planned);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reverted_receipt_fails_the_batch() {
+        let dir = TempDir::new();
+        let world = Arc::new(fake(3, &dir));
+        world.script(&[Submit::RevertReceipt]);
+        let (_, run) = confirm(&world, select(&ids(3))).await;
+        run.await.unwrap();
+
+        let job = job_on_disk(&dir).await;
+        assert_eq!(job.status, JobStatus::Failed);
+        let batch = &job.batches[0];
+        assert_eq!(batch.state, BatchState::Failed);
+        let tx = batch.tx_hash.unwrap();
+        assert_eq!(batch.error.as_deref(), Some(RedeemError::ReceiptReverted { tx }.to_string().as_str()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_relayer_nonce_ahead_of_the_chain_stops_before_signing() {
+        let dir = TempDir::new();
+        let world = Arc::new(fake(3, &dir));
+        let (_, run) = confirm(&world, select(&ids(3))).await;
+        // After the click's checks passed, the relayer moves on.
+        world.with(|s| s.relayer_nonce_offset = 1);
+        run.await.unwrap();
+
+        assert!(world.submits().is_empty());
+        let job = job_on_disk(&dir).await;
+        assert_eq!(job.status, JobStatus::Failed);
+        assert_eq!(job.batches[0].state, BatchState::Failed);
+        assert!(job.batches[0].error.as_deref().unwrap().contains("doesn't match the chain's"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_second_start_while_one_runs_is_job_in_progress() {
+        let dir = TempDir::new();
+        let world = Arc::new(fake(3, &dir));
+        let selection = select(&ids(3));
+        let shown = dry_run_in(&*world, &selection).await.unwrap();
+        let (_, run) = start_in(Arc::clone(&world), selection.clone(), shown.digest).await.unwrap();
+        let err = start_in(Arc::clone(&world), selection.clone(), shown.digest).await.unwrap_err();
+        assert!(matches!(err, RedeemError::JobInProgress), "{err:?}");
+        run.await.unwrap();
+        assert_eq!(world.submits().len(), 1);
+
+        // Finished, a new job may start (it finds nothing left to close here).
+        let err = start_in(Arc::clone(&world), selection, shown.digest).await.unwrap_err();
+        assert!(matches!(err, RedeemError::NothingToClose), "{err:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_job_left_running_on_disk_blocks_a_new_start() {
+        let dir = TempDir::new();
+        let world = Arc::new(fake(3, &dir));
+        let selection = select(&ids(3));
+        let shown = dry_run_in(&*world, &selection).await.unwrap();
+        write_job(&dir.0, &stored_job(&[(3, BatchState::Signing, 0)], JobStatus::Running)).await.unwrap();
+        let err = start_in(Arc::clone(&world), selection, shown.digest).await.unwrap_err();
+        assert!(matches!(err, RedeemError::JobInProgress), "{err:?}");
+        assert!(world.submits().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_submit_that_timed_out_after_the_relayer_ran_it_ends_confirmed() {
+        let dir = TempDir::new();
+        let world = Arc::new(fake(3, &dir));
+        world.script(&[Submit::TimeoutAfterExecute]);
+        let (_, run) = confirm(&world, select(&ids(3))).await;
+        run.await.unwrap();
+
+        assert_eq!(world.submits().len(), 1);
+        let job = job_on_disk(&dir).await;
+        assert_eq!(job.batches[0].state, BatchState::Confirmed);
+        assert_eq!(job.batches[0].relayer_transaction_id, None);
+        assert_eq!(job.status, JobStatus::Done);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_submit_the_relayer_never_saw_expires_at_the_deadline() {
+        let dir = TempDir::new();
+        let world = Arc::new(fake(3, &dir));
+        world.script(&[Submit::TimeoutUnseen]);
+        let began = tokio::time::Instant::now();
+        let (_, run) = confirm(&world, select(&ids(3))).await;
+        run.await.unwrap();
+
+        assert!(world.submits().is_empty(), "the fake never took it");
+        assert_eq!(world.with(|s| s.file_seen.len()), 1, "exactly one submit was tried");
+        let job = job_on_disk(&dir).await;
+        assert_eq!(job.batches[0].state, BatchState::Expired);
+        assert_eq!(job.status, JobStatus::Unknown);
+        let waited = began.elapsed().as_secs();
+        assert!(waited >= BATCH_LIFETIME_SECS + DEADLINE_GRACE_SECS, "{waited}");
+        assert!(waited <= BATCH_LIFETIME_SECS + DEADLINE_GRACE_SECS + CHAIN_RECHECK.as_secs(), "{waited}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_relayer_that_never_answers_is_cut_off_at_10_s_and_settled_on_chain() {
+        let dir = TempDir::new();
+        let world = Arc::new(fake(3, &dir));
+        world.script(&[Submit::HangAfterExecute]);
+        let (_, run) = confirm(&world, select(&ids(3))).await;
+        let began = tokio::time::Instant::now();
+        run.await.unwrap();
+
+        assert_eq!(began.elapsed(), relayer::REQUEST_TIMEOUT, "settled by the first on-chain read after the cut-off");
+        assert_eq!(world.submits().len(), 1);
+        let job = job_on_disk(&dir).await;
+        assert_eq!(job.batches[0].state, BatchState::Confirmed);
+        assert_eq!(job.status, JobStatus::Done);
+    }
+
+    // ── Restart ────────────────────────────────────────────────────────────────
+
+    /// A job of `batches` (calls, state, payout per call) of Elon rows, in order, for the fake's wallet.
+    fn stored_job(batches: &[(u64, BatchState, u64)], status: JobStatus) -> JobRecord {
+        let mut next = 0;
+        let base: DateTime<Utc> = "2026-12-16T10:00:00Z".parse().unwrap();
+        let batches = batches
+            .iter()
+            .enumerate()
+            .map(|(index, &(calls, state, payout))| {
+                let calls = (next..next + calls)
+                    .map(|k| {
+                        let id = elon(k);
+                        CallRecord {
+                            position_id: id,
+                            condition_id: B256::right_padding_from(id.condition().as_slice()),
+                            outcome_index: id.outcome_index(),
+                            amount: U256::from(TEN),
+                            payout: U256::from(payout),
+                            target: ROUTER,
+                            data: plan::redeem_calldata(id.condition(), id.outcome_index(), U256::from(TEN)),
+                            label: format!("b{k:02} · Yes"),
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                next += u64::try_from(calls.len()).unwrap();
+                let sent = state != BatchState::Planned;
+                BatchRecord {
+                    index,
+                    nonce: sent.then(|| U256::from(START_NONCE + u64::try_from(index).unwrap())),
+                    deadline: sent.then(|| u64::try_from(base.timestamp()).unwrap() + BATCH_LIFETIME_SECS),
+                    calls,
+                    state,
+                    relayer_transaction_id: matches!(
+                        state,
+                        BatchState::Submitted | BatchState::Confirmed | BatchState::Failed
+                    )
+                    .then(|| format!("tx-{}", index + 1)),
+                    tx_hash: (state == BatchState::Confirmed).then(|| B256::repeat_byte(0xab)),
+                    error: (state == BatchState::Failed).then(|| RELAYER_FAILURE.to_owned()),
+                    submitted_at: sent.then_some(base),
+                    finished_at: None,
+                }
+            })
+            .collect();
+        JobRecord {
+            version: 1,
+            job_id: Uuid::nil(),
+            wallet: WALLET,
+            signer: Address::repeat_byte(1),
+            plan_digest: B256::repeat_byte(0x5e),
+            created_at: base,
+            status,
+            batches,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_a_signing_batch_whose_nonce_was_used_is_confirmed() {
+        let dir = TempDir::new();
+        let world = Arc::new(fake(3, &dir));
+        write_job(&dir.0, &stored_job(&[(3, BatchState::Signing, 0)], JobStatus::Running)).await.unwrap();
+        world.with(|s| {
+            s.chain.nonce = U256::from(START_NONCE + 1);
+            for k in 0..3 {
+                s.chain.balances.insert(elon(k), U256::ZERO);
+            }
+        });
+        resume_in(Arc::clone(&world)).await.unwrap().unwrap().await.unwrap();
+
+        let job = job_on_disk(&dir).await;
+        assert_eq!(job.batches[0].state, BatchState::Confirmed);
+        assert_eq!(job.status, JobStatus::Done);
+        assert!(world.submits().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_a_used_nonce_with_balances_left_is_unknown() {
+        let dir = TempDir::new();
+        let world = Arc::new(fake(3, &dir));
+        write_job(&dir.0, &stored_job(&[(3, BatchState::Signing, 0)], JobStatus::Running)).await.unwrap();
+        world.with(|s| s.chain.nonce = U256::from(START_NONCE + 1));
+        resume_in(Arc::clone(&world)).await.unwrap().unwrap().await.unwrap();
+
+        let job = job_on_disk(&dir).await;
+        assert_eq!(job.batches[0].state, BatchState::Unknown);
+        assert_eq!(job.status, JobStatus::Unknown);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_a_signing_batch_with_an_unused_nonce_waits_for_its_deadline_then_expires() {
+        let dir = TempDir::new();
+        let world = Arc::new(fake(20, &dir));
+        let job = stored_job(&[(15, BatchState::Signing, 0), (5, BatchState::Planned, 0)], JobStatus::Running);
+        write_job(&dir.0, &job).await.unwrap();
+        let began = tokio::time::Instant::now();
+        let resumed = resume_in(Arc::clone(&world)).await.unwrap().unwrap();
+
+        // While it waits, nothing new may start.
+        let selection = select(&ids(20));
+        let err = start_in(Arc::clone(&world), selection, B256::ZERO).await.unwrap_err();
+        assert!(matches!(err, RedeemError::JobInProgress), "{err:?}");
+        resumed.await.unwrap();
+
+        let waited = began.elapsed().as_secs();
+        assert!(waited >= BATCH_LIFETIME_SECS + DEADLINE_GRACE_SECS, "{waited}");
+        let job = job_on_disk(&dir).await;
+        assert_eq!(job.batches[0].state, BatchState::Expired);
+        assert_eq!(job.batches[1].state, BatchState::Planned, "a restarted job never signs again");
+        assert_eq!(job.status, JobStatus::Unknown);
+        assert!(world.submits().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_a_submitted_batch_resumes_polling_its_id() {
+        let dir = TempDir::new();
+        let world = Arc::new(fake(3, &dir));
+        write_job(&dir.0, &stored_job(&[(3, BatchState::Submitted, 0)], JobStatus::Running)).await.unwrap();
+        let hash = B256::repeat_byte(0xcd);
+        world.with(|s| {
+            s.key_stored = true;
+            s.chain.nonce = U256::from(START_NONCE + 1);
+            for k in 0..3 {
+                s.chain.balances.insert(elon(k), U256::ZERO);
+            }
+            s.chain.receipts.insert(hash, ReceiptStatus { success: true, block: 1 });
+            s.txs.insert(
+                "tx-1".to_owned(),
+                RelayerTx {
+                    transaction_id: "tx-1".to_owned(),
+                    state: RelayerState::Confirmed,
+                    tx_hash: Some(hash),
+                    error: None,
+                },
+            );
+        });
+        resume_in(Arc::clone(&world)).await.unwrap().unwrap().await.unwrap();
+
+        assert_eq!(world.with(|s| s.file_seen.clone()), ["poll:0=Submitted"]);
+        let job = job_on_disk(&dir).await;
+        assert_eq!(job.batches[0].state, BatchState::Confirmed);
+        assert_eq!(job.batches[0].tx_hash, Some(hash));
+        assert_eq!(job.status, JobStatus::Done);
+        assert_eq!(world.with(|s| s.keys_created), 0, "resuming never creates a key");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resume_leaves_finished_jobs_and_this_process_s_own_job_alone() {
+        let dir = TempDir::new();
+        let world = Arc::new(fake(3, &dir));
+        assert!(resume_in(Arc::clone(&world)).await.unwrap().is_none(), "no file");
+
+        let done = stored_job(&[(3, BatchState::Confirmed, 0)], JobStatus::Done);
+        write_job(&dir.0, &done).await.unwrap();
+        assert!(resume_in(Arc::clone(&world)).await.unwrap().is_none());
+        assert_eq!(job_on_disk(&dir).await, done);
+
+        let (_, run) = confirm(&Arc::new(fake(3, &dir)), select(&ids(3))).await;
+        assert!(resume_in(Arc::clone(&world)).await.unwrap().is_none(), "the running task owns it");
+        run.await.unwrap();
+    }
+
+    // ── Derived results ────────────────────────────────────────────────────────
+
+    #[test]
+    fn a_confirmed_batch_and_a_failed_one_close_15_of_20() {
+        let job = stored_job(&[(15, BatchState::Confirmed, 2_000_000), (5, BatchState::Failed, 0)], JobStatus::Failed);
+        let rows = row_outcomes(&job);
+        assert_eq!(rows.len(), 20);
+        for k in 0..15 {
+            assert_eq!(rows[&elon(k)], RowOutcome::Closed { payout: U256::from(2_000_000) });
+        }
+        for k in 15..20 {
+            assert_eq!(rows[&elon(k)], RowOutcome::Failed { reason: RELAYER_FAILURE.to_owned() });
+        }
+        assert_eq!(
+            summary(&job),
+            JobSummary {
+                closed: 15,
+                total: 20,
+                received: U256::from(30_000_000),
+                first_failure: Some(RELAYER_FAILURE.to_owned()),
+            }
+        );
+    }
+
+    #[test]
+    fn batches_after_a_failed_one_are_not_sent() {
+        let job = stored_job(
+            &[(15, BatchState::Confirmed, 0), (15, BatchState::Failed, 0), (3, BatchState::Planned, 0)],
+            JobStatus::Failed,
+        );
+        let rows = row_outcomes(&job);
+        for k in 30..33 {
+            assert_eq!(rows[&elon(k)], RowOutcome::NotSent);
+        }
+        assert_eq!(summary(&job).closed, 15);
+    }
+
+    #[test]
+    fn a_running_job_shows_closing_for_unconfirmed_batches() {
+        let job = stored_job(
+            &[(15, BatchState::Confirmed, 0), (15, BatchState::Submitted, 0), (3, BatchState::Planned, 0)],
+            JobStatus::Running,
+        );
+        let rows = row_outcomes(&job);
+        assert_eq!(rows[&elon(0)], RowOutcome::Closed { payout: U256::ZERO });
+        for k in 15..33 {
+            assert_eq!(rows[&elon(k)], RowOutcome::Closing);
+        }
+        let signing = stored_job(&[(2, BatchState::Signing, 0)], JobStatus::Running);
+        assert_eq!(row_outcomes(&signing)[&elon(1)], RowOutcome::Closing);
+    }
+
+    #[test]
+    fn expired_and_unknown_batches_are_unknown() {
+        let job = stored_job(&[(2, BatchState::Expired, 0), (2, BatchState::Unknown, 0)], JobStatus::Unknown);
+        let rows = row_outcomes(&job);
+        assert!(rows.values().all(|r| *r == RowOutcome::Unknown));
+        let s = summary(&job);
+        assert_eq!((s.closed, s.total), (0, 4));
+        assert_eq!(s.first_failure.as_deref(), Some(UNKNOWN_TEXT));
+    }
+
+    #[test]
+    fn a_done_job_with_one_winner_and_ten_losers_received_500() {
+        let mut job = stored_job(&[(11, BatchState::Confirmed, 0)], JobStatus::Done);
+        job.batches[0].calls[0].payout = U256::from(500_000_000u64);
+        assert_eq!(
+            summary(&job),
+            JobSummary { closed: 11, total: 11, received: U256::from(500_000_000u64), first_failure: None }
+        );
+        assert_eq!(row_outcomes(&job)[&elon(0)], RowOutcome::Closed { payout: U256::from(500_000_000u64) });
+    }
+
+    #[test]
+    fn a_job_stopped_with_batches_unsent_says_why() {
+        let job = stored_job(&[(15, BatchState::Confirmed, 0), (3, BatchState::Planned, 0)], JobStatus::Failed);
+        assert_eq!(row_outcomes(&job)[&elon(16)], RowOutcome::NotSent);
+        assert_eq!(summary(&job).first_failure.as_deref(), Some(NOT_SENT_TEXT));
+    }
+
+    // ── Job file ───────────────────────────────────────────────────────────────
+
+    #[test]
+    fn the_job_file_matches_the_approved_format() {
+        let base: DateTime<Utc> = "2026-12-16T10:00:00Z".parse().unwrap();
+        let id = PositionId::parse(ELON_YES).unwrap();
+        let job = JobRecord {
+            version: 1,
+            job_id: "8c0d3c9e-1d2b-4b6f-9f0a-3e2d1c0b9a87".parse().unwrap(),
+            wallet: WALLET,
+            signer: address!("0x00000000000000000000000000000000000000aa"),
+            plan_digest: B256::repeat_byte(0x5e),
+            created_at: base,
+            status: JobStatus::Running,
+            batches: vec![
+                BatchRecord {
+                    index: 0,
+                    nonce: Some(U256::from(12)),
+                    deadline: Some(1_797_400_000),
+                    calls: vec![CallRecord {
+                        position_id: id,
+                        condition_id: B256::right_padding_from(id.condition().as_slice()),
+                        outcome_index: 0,
+                        amount: U256::from(TEN),
+                        payout: U256::ZERO,
+                        target: ROUTER,
+                        data: Bytes::from(vec![0xd2, 0x17]),
+                        label: "<20 · Yes".to_owned(),
+                    }],
+                    state: BatchState::Submitted,
+                    relayer_transaction_id: Some("019b0000-aaaa".to_owned()),
+                    tx_hash: None,
+                    error: None,
+                    submitted_at: Some("2026-12-16T10:00:03Z".parse().unwrap()),
+                    finished_at: None,
+                },
+                BatchRecord {
+                    index: 1,
+                    nonce: None,
+                    deadline: None,
+                    calls: Vec::new(),
+                    state: BatchState::Planned,
+                    relayer_transaction_id: None,
+                    tx_hash: None,
+                    error: None,
+                    submitted_at: None,
+                    finished_at: None,
+                },
+            ],
+        };
+        let golden = r#"{
+  "version": 1,
+  "job_id": "8c0d3c9e-1d2b-4b6f-9f0a-3e2d1c0b9a87",
+  "wallet": "0x3393B07edC7Ba5180Db56eb0c64F8eB3ED018537",
+  "signer": "0x00000000000000000000000000000000000000AA",
+  "plan_digest": "0x5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+  "created_at": "2026-12-16T10:00:00Z",
+  "status": "running",
+  "batches": [
+    {
+      "index": 0,
+      "nonce": "12",
+      "deadline": 1797400000,
+      "calls": [
+        {
+          "position_id": "1354238843633885667946301270183060488702138738987191808289943543684087676928",
+          "condition_id": "0x02fe78d67baa3ba0288f333ab8e0efaba6001e00000000000000000000000000",
+          "outcome_index": 0,
+          "amount": "10000000",
+          "payout": "0",
+          "target": "0x12121212006e4CD160D18e3f00711DA5c3372600",
+          "data": "0xd217",
+          "label": "<20 · Yes"
+        }
+      ],
+      "state": "submitted",
+      "relayer_transaction_id": "019b0000-aaaa",
+      "tx_hash": null,
+      "error": null,
+      "submitted_at": "2026-12-16T10:00:03Z",
+      "finished_at": null
+    },
+    {
+      "index": 1,
+      "nonce": null,
+      "deadline": null,
+      "calls": [],
+      "state": "planned",
+      "relayer_transaction_id": null,
+      "tx_hash": null,
+      "error": null,
+      "submitted_at": null,
+      "finished_at": null
+    }
+  ]
+}"#;
+        assert_eq!(serde_json::to_string_pretty(&job).unwrap(), golden);
+        assert_eq!(serde_json::from_str::<JobRecord>(golden).unwrap(), job);
+    }
+
+    #[tokio::test]
+    async fn the_job_file_round_trips_and_refuses_what_it_does_not_know() {
+        let dir = TempDir::new();
+        assert!(status(&dir.0).await.unwrap().is_none());
+        let job = stored_job(&[(2, BatchState::Submitted, 0), (1, BatchState::Planned, 0)], JobStatus::Running);
+        write_job(&dir.0, &job).await.unwrap();
+        assert_eq!(status(&dir.0).await.unwrap(), Some(job.clone()));
+
+        let path = dir.0.join(JOB_FILE);
+        let text = serde_json::to_string(&job).unwrap();
+        for bad in [
+            text.replace("\"version\":1", "\"version\":2"),
+            text.replace("\"status\":\"running\"", "\"status\":\"paused\""),
+            text.replace("\"index\":0", "\"index\":0,\"extra\":1"),
+            text.replace("\"amount\":\"10000000\"", "\"amount\":\"-1\""),
+            "{".to_owned(),
+        ] {
+            std::fs::write(&path, &bad).unwrap();
+            let err = status(&dir.0).await.unwrap_err();
+            assert!(matches!(err, RedeemError::JobFile(_)), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn job_file_errors_say_which_file() {
+        assert_eq!(
+            RedeemError::JobFile("bad version".into()).to_string(),
+            "The close-out record (data/closeout.json) can't be used: bad version"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_job_file_is_owner_only() {
+        let dir = TempDir::new();
+        write_job(&dir.0, &stored_job(&[(1, BatchState::Planned, 0)], JobStatus::Running)).await.unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(dir.0.join(JOB_FILE)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+}

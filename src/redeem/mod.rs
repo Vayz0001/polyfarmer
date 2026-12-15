@@ -146,6 +146,8 @@ pub enum RedeemError {
     Timeout(&'static str),
     /// Network, RPC or decode error text.
     Transport(String),
+    /// `data/closeout.json` can't be read, parsed or saved (the reason).
+    JobFile(String),
 }
 
 impl std::fmt::Display for RedeemError {
@@ -218,6 +220,7 @@ impl std::fmt::Display for RedeemError {
             RedeemError::ReceiptReverted { tx } => write!(f, "The close-out transaction {tx} reverted on-chain."),
             RedeemError::Timeout(what) => write!(f, "Timed out waiting for {what}."),
             RedeemError::Transport(message) => write!(f, "Couldn't reach Polymarket or Polygon: {message}"),
+            RedeemError::JobFile(why) => write!(f, "The close-out record (data/closeout.json) can't be used: {why}"),
         }
     }
 }
