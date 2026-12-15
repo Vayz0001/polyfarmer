@@ -18,7 +18,7 @@ use reqwest::{Method, StatusCode, Url};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use super::builder_auth::{builder_headers, BuilderCreds};
+use super::builder_auth::{builder_headers, BuilderCreds, POLY_BUILDER_SIGNATURE};
 use super::{RedeemError, DEPOSIT_WALLET_FACTORY, POLYGON_CHAIN_ID};
 
 /// Polymarket's relayer.
@@ -29,6 +29,10 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const REMOTE_TEXT_MAX_CHARS: usize = 300;
 /// Relayer transaction ids are UUIDs; this bounds anything else.
 const TRANSACTION_ID_MAX_LEN: usize = 64;
+/// The most of an answer that is read; the relayer's answers are a few hundred bytes.
+const MAX_ANSWER_BYTES: usize = 64 * 1024;
+/// Stands in for an answer over [`MAX_ANSWER_BYTES`].
+const TOO_LARGE: &str = "an answer over 64 KiB, not read";
 
 const NONCE_PATH: &str = "/v1/account/transactions/params";
 const SUBMIT_PATH: &str = "/submit";
@@ -227,12 +231,13 @@ pub struct Relayer {
 impl Relayer {
     /// A client for the relayer at `base`: [`RELAYER_URL`], or a loopback address in tests.
     pub fn new(base: &str, creds: BuilderCreds) -> Result<Self, RedeemError> {
+        Self::with_http(base, creds, http_builder())
+    }
+
+    /// Tests add loopback-only settings (no proxy, HTTP/2) to [`http_builder`] through this.
+    fn with_http(base: &str, creds: BuilderCreds, http: reqwest::ClientBuilder) -> Result<Self, RedeemError> {
         let base = Url::parse(base).map_err(|e| RedeemError::Transport(format!("bad relayer address: {e}")))?;
-        let http = reqwest::Client::builder()
-            .timeout(REQUEST_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| RedeemError::Transport(format!("HTTP client unavailable: {e}")))?;
+        let http = http.build().map_err(|e| RedeemError::Transport(format!("HTTP client unavailable: {e}")))?;
         Ok(Self { http, base, creds })
     }
 
@@ -241,7 +246,7 @@ impl Relayer {
         const WHAT: &str = "the relayer's wallet nonce";
         let mut url = self.url(NONCE_PATH)?;
         url.query_pairs_mut().append_pair("address", &signer.to_checksum(None)).append_pair("type", "WALLET");
-        let reply: NonceReply = self.send(WHAT, Method::GET, url, None).await?;
+        let (reply, _) = self.send::<NonceReply>(WHAT, Method::GET, url, None).await?;
         parse_decimal_u256(&reply.nonce).ok_or_else(|| bad_reply(WHAT, "not a decimal number"))
     }
 
@@ -250,7 +255,7 @@ impl Relayer {
     pub async fn submit(&self, body: &str) -> Result<SubmitReply, RedeemError> {
         const WHAT: &str = "the relayer's answer to the batch";
         let url = self.url(SUBMIT_PATH)?;
-        let reply: SubmitWire = self.send(WHAT, Method::POST, url, Some(body)).await?;
+        let (reply, _) = self.send::<SubmitWire>(WHAT, Method::POST, url, Some(body)).await?;
         if !is_transaction_id(&reply.transaction_id) {
             return Err(bad_reply(WHAT, "no usable transaction id"));
         }
@@ -265,7 +270,7 @@ impl Relayer {
             return Err(RedeemError::Transport("that relayer transaction id is malformed".to_owned()));
         }
         let url = self.url(&format!("{TRANSACTION_PATH}{id}"))?;
-        let reply: TransactionWire = self.send(WHAT, Method::GET, url, None).await?;
+        let (reply, remote) = self.send::<TransactionWire>(WHAT, Method::GET, url, None).await?;
         if reply.transaction_id != id {
             return Err(bad_reply(WHAT, "another transaction"));
         }
@@ -273,7 +278,7 @@ impl Relayer {
             "" => None,
             hash => Some(hash.parse::<B256>().map_err(|_| bad_reply(WHAT, "a malformed transaction hash"))?),
         };
-        let error = reply.error_msg.map(|text| one_line(&text)).filter(|text| !text.is_empty());
+        let error = reply.error_msg.map(|text| remote.line(&text)).filter(|text| !text.is_empty());
         Ok(RelayerTx { transaction_id: reply.transaction_id, state: reply.state, tx_hash, error })
     }
 
@@ -281,61 +286,103 @@ impl Relayer {
         self.base.join(path).map_err(|e| RedeemError::Transport(format!("bad relayer address: {e}")))
     }
 
-    /// One signed request, time-limited from connect to the last byte, and its 2xx answer decoded. The builder
-    /// headers sign the path actually requested and, for a POST, the exact body sent.
+    /// One signed request, time-limited from connect to the last byte, and its 2xx answer decoded, with the means to
+    /// quote that answer safely. The builder headers sign the path actually requested and, for a POST, the exact body
+    /// sent.
     async fn send<T: DeserializeOwned>(
         &self,
         what: &'static str,
         method: Method,
         url: Url,
         body: Option<&str>,
-    ) -> Result<T, RedeemError> {
+    ) -> Result<(T, RemoteText<'_>), RedeemError> {
         let timestamp = chrono::Utc::now().timestamp();
         let headers = builder_headers(&self.creds, timestamp, method.as_str(), url.path(), body)?;
+        // Always set by builder_headers.
+        let signature = headers.get(POLY_BUILDER_SIGNATURE).and_then(|v| v.to_str().ok()).unwrap_or_default();
+        let remote = RemoteText { creds: &self.creds, signature: signature.to_owned() };
         let mut request = self.http.request(method, url).headers(headers);
         if let Some(body) = body {
             request = request.header(CONTENT_TYPE, "application/json").body(body.to_owned());
         }
         let exchange = async {
-            let response = request.send().await?;
+            let response = request.send().await.map_err(|e| transport_error(what, &e, &remote))?;
             let status = response.status();
-            Ok::<_, reqwest::Error>((status, response.bytes().await?))
+            let answer = read_capped(response).await.map_err(|e| transport_error(what, &e, &remote))?;
+            Ok::<_, RedeemError>((status, answer))
         };
-        let (status, answer) = tokio::time::timeout(REQUEST_TIMEOUT, exchange)
-            .await
-            .map_err(|_| RedeemError::Timeout(what))?
-            .map_err(|e| transport_error(what, &e))?;
-        check_status(status, &answer)?;
-        serde_json::from_slice(&answer).map_err(|e| bad_reply(what, &e.to_string()))
+        let (status, answer) =
+            tokio::time::timeout(REQUEST_TIMEOUT, exchange).await.map_err(|_| RedeemError::Timeout(what))??;
+        check_status(status, || {
+            answer.as_deref().map_or_else(|| TOO_LARGE.to_owned(), |answer| remote.reason(answer))
+        })?;
+        let answer = answer.ok_or_else(|| RedeemError::Transport(format!("{what}: {TOO_LARGE}")))?;
+        let value = serde_json::from_slice(&answer).map_err(|e| bad_reply(what, &remote.line(&e.to_string())))?;
+        Ok((value, remote))
     }
+}
+
+/// The relayer client's HTTP settings.
+fn http_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .timeout(REQUEST_TIMEOUT)
+        // reqwest resends HTTP/2 refusals by default; a signed batch goes out once, and only the job may try again.
+        .retry(reqwest::retry::never())
+        .redirect(reqwest::redirect::Policy::none())
+}
+
+/// The answer's bytes, or `None` once they pass [`MAX_ANSWER_BYTES`]; the rest is never read.
+async fn read_capped(mut response: reqwest::Response) -> Result<Option<Vec<u8>>, reqwest::Error> {
+    let mut answer = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if answer.len().saturating_add(chunk.len()) > MAX_ANSWER_BYTES {
+            return Ok(None);
+        }
+        answer.extend_from_slice(&chunk);
+    }
+    Ok(Some(answer))
 }
 
 /// 2xx passes. 401 is a revoked or invalid builder key, 429 the relayer's quota, any other 4xx a refusal with the
 /// relayer's text (e.g. "batch nonce 7 does not match on-chain nonce 8"). Anything else is an outage.
-fn check_status(status: StatusCode, answer: &[u8]) -> Result<(), RedeemError> {
+fn check_status(status: StatusCode, reason: impl FnOnce() -> String) -> Result<(), RedeemError> {
     match status.as_u16() {
         200..=299 => Ok(()),
         401 => Err(RedeemError::RelayerUnauthorized),
         429 => Err(RedeemError::RelayerRateLimited),
-        code @ 400..=499 => Err(RedeemError::RelayerRejected { status: code, message: reason(answer) }),
-        code => Err(RedeemError::Transport(format!("the relayer answered {code}: {}", reason(answer)))),
+        code @ 400..=499 => Err(RedeemError::RelayerRejected { status: code, message: reason() }),
+        code => Err(RedeemError::Transport(format!("the relayer answered {code}: {}", reason()))),
     }
 }
 
-/// The relayer's `{"error": …}` text, else the whole answer, as one bounded line.
-fn reason(answer: &[u8]) -> String {
-    #[derive(Deserialize)]
-    struct ErrorBody {
-        error: String,
+/// Quotes text that came back from the relayer so it is safe to keep in an error or a log. The builder secret, the
+/// passphrase and this request's signature become "[redacted]" (a server or gateway could echo what it was sent),
+/// and only then is the text cut to one bounded line, so a cut can't leave part of a credential behind.
+struct RemoteText<'a> {
+    creds: &'a BuilderCreds,
+    signature: String,
+}
+
+impl RemoteText<'_> {
+    fn line(&self, text: &str) -> String {
+        one_line(&self.creds.redact(text, &[&self.signature]))
     }
-    let text = match serde_json::from_slice::<ErrorBody>(answer) {
-        Ok(body) => one_line(&body.error),
-        Err(_) => one_line(&String::from_utf8_lossy(answer)),
-    };
-    if text.is_empty() {
-        "no reason given".to_owned()
-    } else {
-        text
+
+    /// The relayer's `{"error": …}` text, else the whole answer.
+    fn reason(&self, answer: &[u8]) -> String {
+        #[derive(Deserialize)]
+        struct ErrorBody {
+            error: String,
+        }
+        let text = match serde_json::from_slice::<ErrorBody>(answer) {
+            Ok(body) => self.line(&body.error),
+            Err(_) => self.line(&String::from_utf8_lossy(answer)),
+        };
+        if text.is_empty() {
+            "no reason given".to_owned()
+        } else {
+            text
+        }
     }
 }
 
@@ -350,18 +397,19 @@ fn one_line(text: &str) -> String {
     line
 }
 
+/// `detail` is fixed text or already quoted through [`RemoteText`].
 fn bad_reply(what: &str, detail: &str) -> RedeemError {
-    RedeemError::Transport(format!("{what} couldn't be read: {}", one_line(detail)))
+    RedeemError::Transport(format!("{what} couldn't be read: {detail}"))
 }
 
-fn transport_error(what: &'static str, error: &reqwest::Error) -> RedeemError {
+fn transport_error(what: &'static str, error: &reqwest::Error, remote: &RemoteText<'_>) -> RedeemError {
     if error.is_timeout() {
         return RedeemError::Timeout(what);
     }
     // reqwest's own text is only the top of the chain ("error sending request"); the cause is further down.
-    let chain: Vec<String> =
-        std::iter::successors(Some(error as &dyn std::error::Error), |e| e.source()).map(ToString::to_string).collect();
-    RedeemError::Transport(format!("{what}: {}", chain.join(": ")))
+    let top: &dyn std::error::Error = error;
+    let chain: Vec<String> = std::iter::successors(Some(top), |e| e.source()).map(ToString::to_string).collect();
+    RedeemError::Transport(format!("{what}: {}", remote.line(&chain.join(": "))))
 }
 
 /// Plain decimal digits that fit a uint256.
@@ -380,6 +428,7 @@ fn is_transaction_id(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use alloy::primitives::{address, b256, bytes, fixed_bytes, keccak256, Bytes, FixedBytes};
@@ -678,15 +727,12 @@ mod tests {
     }
 
     impl Mock {
+        /// `body` may hold [`ECHO_SIGNATURE`], replaced by the request's own signature header.
         async fn start(status: u16, content_type: &'static str, body: &str) -> Self {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let base = format!("http://{}/", listener.local_addr().unwrap());
             let seen = Arc::new(Mutex::new(Vec::new()));
-            let reply = format!(
-                "HTTP/1.1 {status} Mock\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: \
-                 close\r\n\r\n{body}",
-                body.len()
-            );
+            let reply = Reply { status, content_type, body: body.to_owned() };
             let recorder = Arc::clone(&seen);
             tokio::spawn(async move {
                 while let Ok((sock, _)) = listener.accept().await {
@@ -711,11 +757,26 @@ mod tests {
         }
 
         fn relayer(&self) -> Relayer {
-            Relayer::new(&self.base, creds()).unwrap()
+            loopback(&self.base)
         }
     }
 
-    async fn answer(mut sock: tokio::net::TcpStream, reply: String, seen: Arc<Mutex<Vec<Seen>>>) {
+    /// Stands for the request's `POLY_BUILDER_SIGNATURE` in a mock's answer.
+    const ECHO_SIGNATURE: &str = "%SIGNATURE%";
+
+    #[derive(Clone)]
+    struct Reply {
+        status: u16,
+        content_type: &'static str,
+        body: String,
+    }
+
+    /// The production client settings, minus any proxy from the environment: loopback requests stay on loopback.
+    fn loopback(base: &str) -> Relayer {
+        Relayer::with_http(base, creds(), http_builder().no_proxy()).unwrap()
+    }
+
+    async fn answer(mut sock: tokio::net::TcpStream, reply: Reply, seen: Arc<Mutex<Vec<Seen>>>) {
         let mut req = Vec::new();
         let mut buf = [0u8; 4096];
         let head_end = loop {
@@ -743,7 +804,15 @@ mod tests {
             }
         }
         let body = String::from_utf8(req[head_end..].to_vec()).unwrap();
+        let signature = headers.get("poly_builder_signature").cloned().unwrap_or_default();
         seen.lock().unwrap().push(Seen { method, target, headers, body });
+        let Reply { status, content_type, body } = reply;
+        let body = body.replace(ECHO_SIGNATURE, &signature);
+        let reply = format!(
+            "HTTP/1.1 {status} Mock\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: \
+             close\r\n\r\n{body}",
+            body.len()
+        );
         let _ = sock.write_all(reply.as_bytes()).await;
     }
 
@@ -882,7 +951,7 @@ mod tests {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             format!("http://{}/", listener.local_addr().unwrap())
         };
-        let relayer = Relayer::new(&closed, creds()).unwrap();
+        let relayer = loopback(&closed);
         assert!(matches!(relayer.wallet_nonce(SIGNER).await, Err(RedeemError::Transport(_))));
     }
 
@@ -903,7 +972,7 @@ mod tests {
                 let _ = sock.write_all(reply.as_bytes()).await;
             }
         });
-        let relayer = Relayer::new(&base, creds()).unwrap();
+        let relayer = loopback(&base);
         assert!(matches!(relayer.submit("{}").await, Err(RedeemError::Transport(_))));
         assert!(elsewhere.seen().is_empty());
     }
@@ -993,7 +1062,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_silent_relayer_times_out_within_the_limit() {
-        let relayer = Relayer::new(&silent().await, creds()).unwrap();
+        let relayer = loopback(&silent().await);
         let body = submit_body(SIGNER, &body_batch(), &fixed_signature(), METADATA).unwrap();
         let limit = REQUEST_TIMEOUT + Duration::from_millis(10);
 
@@ -1029,5 +1098,160 @@ mod tests {
     fn a_relayer_url_must_parse() {
         assert!(matches!(Relayer::new("not a url", creds()), Err(RedeemError::Transport(_))));
         assert!(Relayer::new(RELAYER_URL, creds()).is_ok());
+    }
+
+    /// A plain-text HTTP/2 server on loopback that refuses every request with RST_STREAM(REFUSED_STREAM), the
+    /// protocol-level refusal reqwest resends by default, and counts the requests (HEADERS frames) it got.
+    async fn refusing_h2() -> (String, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/", listener.local_addr().unwrap());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&requests);
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                tokio::spawn(refuse_streams(sock, Arc::clone(&counter)));
+            }
+        });
+        (base, requests)
+    }
+
+    async fn refuse_streams(mut sock: tokio::net::TcpStream, requests: Arc<AtomicUsize>) {
+        // RFC 9113: frame types, the ACK flag and the REFUSED_STREAM error code.
+        const HEADERS: u8 = 0x1;
+        const RST_STREAM: u8 = 0x3;
+        const SETTINGS: u8 = 0x4;
+        const PING: u8 = 0x6;
+        const ACK: u8 = 0x1;
+        const REFUSED_STREAM: u32 = 0x7;
+        fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+            let [_, a, b, c] = u32::try_from(payload.len()).unwrap().to_be_bytes();
+            let mut out = vec![a, b, c, kind, flags];
+            out.extend_from_slice(&stream.to_be_bytes());
+            out.extend_from_slice(payload);
+            out
+        }
+        let mut preface = [0u8; 24];
+        if sock.read_exact(&mut preface).await.is_err() {
+            return;
+        }
+        assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+        if sock.write_all(&frame(SETTINGS, 0, 0, &[])).await.is_err() {
+            return;
+        }
+        loop {
+            let mut head = [0u8; 9];
+            if sock.read_exact(&mut head).await.is_err() {
+                return;
+            }
+            let [l0, l1, l2, kind, flags, s0, s1, s2, s3] = head;
+            let length = usize::try_from(u32::from_be_bytes([0, l0, l1, l2])).unwrap();
+            let stream = u32::from_be_bytes([s0, s1, s2, s3]) & 0x7fff_ffff;
+            let mut payload = vec![0u8; length];
+            if sock.read_exact(&mut payload).await.is_err() {
+                return;
+            }
+            let reply = match kind {
+                SETTINGS if flags & ACK == 0 => frame(SETTINGS, ACK, 0, &[]),
+                PING if flags & ACK == 0 => frame(PING, ACK, 0, &payload),
+                HEADERS => {
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    frame(RST_STREAM, 0, stream, &REFUSED_STREAM.to_be_bytes())
+                }
+                _ => continue,
+            };
+            if sock.write_all(&reply).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_refused_at_the_protocol_level_is_sent_once() {
+        let (base, requests) = refusing_h2().await;
+        let relayer = Relayer::with_http(&base, creds(), http_builder().no_proxy().http2_prior_knowledge()).unwrap();
+        let body = submit_body(SIGNER, &body_batch(), &fixed_signature(), METADATA).unwrap();
+        let r = tokio::time::timeout(HUNG, relayer.submit(&body)).await.expect("the submit must end");
+        assert!(matches!(r, Err(RedeemError::Transport(_))), "{r:?}");
+        assert_eq!(requests.load(Ordering::SeqCst), 1, "the signed batch went out more than once");
+    }
+
+    #[tokio::test]
+    async fn echoed_credentials_never_reach_an_error() {
+        let echo = format!("{PASSPHRASE} {SECRET} {ECHO_SIGNATURE}");
+        let hidden = |shown: &str, mock: &Mock| {
+            let signature = mock.only().header("poly_builder_signature").to_owned();
+            assert!(!shown.contains(PASSPHRASE) && !shown.contains(SECRET), "{shown}");
+            assert!(!shown.contains(&signature), "{shown}");
+            assert!(shown.contains("[redacted] [redacted] [redacted]"), "{shown}");
+        };
+
+        let mock = Mock::json(400, &format!(r#"{{"error":"bad headers {echo}"}}"#)).await;
+        let err = mock.relayer().submit("{}").await.unwrap_err();
+        assert!(matches!(err, RedeemError::RelayerRejected { status: 400, .. }), "{err:?}");
+        hidden(&format!("{err} {err:?}"), &mock);
+
+        let mock = Mock::start(502, "text/plain", &format!("upstream saw {echo}")).await;
+        let err = mock.relayer().wallet_nonce(SIGNER).await.unwrap_err();
+        assert!(matches!(err, RedeemError::Transport(_)), "{err:?}");
+        hidden(&format!("{err} {err:?}"), &mock);
+
+        // A decode error quotes the unknown state.
+        let mock = Mock::json(200, &format!(r#"{{"transactionID":"{TX_ID}","state":"{echo}"}}"#)).await;
+        let err = mock.relayer().submit("{}").await.unwrap_err();
+        assert!(matches!(err, RedeemError::Transport(_)), "{err:?}");
+        hidden(&format!("{err} {err:?}"), &mock);
+
+        let mock = Mock::json(
+            200,
+            &format!(
+                r#"{{"transaction_id":"{TX_ID}","transaction_hash":"","state":"STATE_FAILED","error_msg":"{echo}"}}"#
+            ),
+        )
+        .await;
+        let tx = mock.relayer().transaction(TX_ID).await.unwrap();
+        hidden(&format!("{tx:?}"), &mock);
+    }
+
+    #[tokio::test]
+    async fn a_cut_never_leaves_part_of_a_secret() {
+        // Redacted first, then cut: the passphrase sits right where the 300-character cut falls.
+        let mock = Mock::json(400, &format!(r#"{{"error":"{}{PASSPHRASE}"}}"#, "x".repeat(290))).await;
+        match mock.relayer().submit("{}").await {
+            Err(RedeemError::RelayerRejected { status: 400, message }) => {
+                assert!(!message.contains(&PASSPHRASE[..8]), "{message}");
+                assert!(message.ends_with("[redacted]"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_oversized_answer_is_not_read_whole() {
+        /// A submit reply padded to exactly `size` bytes.
+        fn reply_of(size: usize) -> String {
+            let head = format!(r#"{{"transactionID":"{TX_ID}","state":"STATE_NEW","pad":""#);
+            let reply = format!("{head}{}\"}}", "x".repeat(size - head.len() - 2));
+            assert_eq!(reply.len(), size);
+            reply
+        }
+        let mock = Mock::json(200, &reply_of(64 * 1024)).await;
+        assert!(mock.relayer().submit("{}").await.is_ok(), "64 KiB is read");
+
+        let mock = Mock::json(200, &reply_of(64 * 1024 + 1)).await;
+        match mock.relayer().submit("{}").await {
+            Err(RedeemError::Transport(text)) => assert!(text.contains("over 64 KiB"), "{text}"),
+            other => panic!("{other:?}"),
+        }
+
+        let pad = "x".repeat(70 * 1024);
+        let mock = Mock::json(400, &format!(r#"{{"error":"{pad}"}}"#)).await;
+        match mock.relayer().submit("{}").await {
+            Err(RedeemError::RelayerRejected { status: 400, message }) => {
+                assert!(message.contains("over 64 KiB"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let mock = Mock::json(401, &pad).await;
+        assert!(matches!(mock.relayer().submit("{}").await, Err(RedeemError::RelayerUnauthorized)));
     }
 }

@@ -20,6 +20,8 @@ pub const POLY_BUILDER_API_KEY: HeaderName = HeaderName::from_static("poly_build
 pub const POLY_BUILDER_PASSPHRASE: HeaderName = HeaderName::from_static("poly_builder_passphrase");
 pub const POLY_BUILDER_SIGNATURE: HeaderName = HeaderName::from_static("poly_builder_signature");
 pub const POLY_BUILDER_TIMESTAMP: HeaderName = HeaderName::from_static("poly_builder_timestamp");
+/// What [`BuilderCreds::redact`] puts in place of a credential.
+pub const REDACTED: &str = "[redacted]";
 
 /// A builder API key. Only the key id is ever printed; the secret and passphrase never leave this type except as
 /// request headers.
@@ -32,6 +34,17 @@ pub struct BuilderCreds {
 impl BuilderCreds {
     pub fn new(key: Uuid, secret: SecretString, passphrase: SecretString) -> Self {
         Self { key, secret, passphrase }
+    }
+
+    /// `text` with the secret, the passphrase and each of `also` replaced by [`REDACTED`]: for text from a server,
+    /// which could echo back what it was sent.
+    pub fn redact(&self, text: &str, also: &[&str]) -> String {
+        [self.secret.expose_secret(), self.passphrase.expose_secret()]
+            .into_iter()
+            .chain(also.iter().copied())
+            // An empty needle would match between every character.
+            .filter(|value| !value.is_empty())
+            .fold(text.to_owned(), |text, value| text.replace(value, REDACTED))
     }
 }
 
@@ -230,5 +243,24 @@ mod tests {
         let shown = format!("{headers:?}");
         assert!(!shown.contains(PASSPHRASE) && !shown.contains("8xh8d0qZ"), "{shown}");
         assert!(shown.contains(KEY_ID), "{shown}");
+    }
+
+    #[test]
+    fn redact_hides_the_secret_the_passphrase_and_the_extras() {
+        let signature = "8xh8d0qZHhBcLLYbsKNeiOW3Z0W2N5yNEq1kCVMe5QE=";
+        let echoed = format!("bad headers: {PASSPHRASE} / {SECRET} / {signature} / {PASSPHRASE}");
+        assert_eq!(
+            creds().redact(&echoed, &[signature]),
+            "bad headers: [redacted] / [redacted] / [redacted] / [redacted]"
+        );
+        assert_eq!(creds().redact("nothing to hide", &[signature]), "nothing to hide");
+    }
+
+    #[test]
+    fn redact_skips_empty_values() {
+        // An empty needle would match between every character.
+        let empty =
+            BuilderCreds::new(Uuid::nil(), SecretString::from(String::new()), SecretString::from(String::new()));
+        assert_eq!(empty.redact("abc", &[""]), "abc");
     }
 }
