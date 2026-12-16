@@ -79,6 +79,13 @@ pub struct MarketConfig {
     /// Max allowed drift from benchmark_bid before auto-pausing (e.g. 0.03 = 3¢)
     #[serde(default)]
     pub max_volatility: Option<Decimal>,
+
+    /// The `expires_at` whose "Expired" alert went out: the expiry is told
+    /// only while this differs from `expires_at`, so once per expiry time,
+    /// across restarts. Extending the leg changes `expires_at`, so its next
+    /// expiry is told again. Absent until a first expiry is told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiry_told: Option<DateTime<Utc>>,
 }
 
 impl MarketConfig {

@@ -179,6 +179,7 @@ async fn seed_demo(state: &WebState, dir: &str) -> eyre::Result<()> {
                 paused: n == 3,
                 benchmark_bid: Some(bb),
                 max_volatility: if n == 1 { Some(dec!(0.05)) } else { None },
+                expiry_told: None,
             });
             let status = match n {
                 3 | 4 => OrderStatus::Idle,
@@ -206,6 +207,7 @@ async fn seed_demo(state: &WebState, dir: &str) -> eyre::Result<()> {
         paused: false,
         benchmark_bid: None,
         max_volatility: None,
+        expiry_told: None,
     }));
 
     {

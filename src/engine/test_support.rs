@@ -377,6 +377,7 @@ pub(crate) fn leg(id: &str, tick: Decimal) -> MarketConfig {
         paused: false,
         benchmark_bid: None,
         max_volatility: None,
+        expiry_told: None,
     }
 }
 

@@ -112,6 +112,13 @@ anything may change between releases.
   stayed 380 px wide, ran off the right edge and the page scrolled sideways; it now shrinks to fit and stays centred.
   On touch screens the card's fields use 16 px text, so iPhones no longer zoom in when one is tapped. Desktop is
   unchanged.
+- **Every leg's expiry is told once, on time.** A leg that was waiting (no order on the book) when it expired never
+  got the "Expired" alert, in Activity or on Discord, although Farms showed it expired. It now does, saying "No order
+  was resting". A leg with an order is cancelled and told at the second it expires, not up to 30 s later. Each expiry
+  is told once: a restart stays quiet for an expiry already told, and tells once one that passed while the bot was
+  off. Extending a leg tells its new expiry again. `markets.json` records which expiry was told (`expiry_told`) on
+  legs that have one. On the first start of this version, legs that had already expired are recorded as told without
+  an alert, and `data/expiry_told.v1` is written so that happens only once.
 
 ## [0.2.1] - 2026-12-12
 

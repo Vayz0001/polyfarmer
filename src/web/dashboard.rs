@@ -1612,6 +1612,7 @@ mod tests {
             paused: false,
             benchmark_bid: None,
             max_volatility: None,
+            expiry_told: None,
         };
         // Live at 18c → 100 / 0.18 = 556 shares, exact.
         assert_eq!(shares_label(&c, Some(dec!(0.18)), Some(dec!(0.20))).as_deref(), Some("556 shares"));
@@ -1639,6 +1640,7 @@ mod tests {
             paused: live_price.is_none(),
             benchmark_bid: None,
             max_volatility: None,
+            expiry_told: None,
         };
         let status = live_price.map(|price| OrderStatus::Live { order_id: format!("o{id}"), price });
         // A 2¢-wide book around `mid`.
@@ -1667,6 +1669,7 @@ mod tests {
                     paused: false,
                     benchmark_bid: None,
                     max_volatility: None,
+                    expiry_told: None,
                 };
                 row = leg_row(&c, 0, Some(&OrderStatus::Idle), None, None, &HashMap::new());
             }
@@ -1711,6 +1714,7 @@ mod tests {
                 paused: true,
                 benchmark_bid: None,
                 max_volatility: None,
+                expiry_told: None,
             };
             leg_row(&c, 0, status.as_ref(), None, None, &HashMap::new())
         };
@@ -1864,6 +1868,7 @@ mod tests {
             paused: true,
             benchmark_bid: None,
             max_volatility: None,
+            expiry_told: None,
         };
         // Best bid 12c - 2c = 10c: 1e28 / 0.10 is past Decimal::MAX.
         let top = (Some(dec!(0.12)), Some(dec!(0.14)));
@@ -1894,6 +1899,7 @@ mod tests {
             paused: true,
             benchmark_bid: Some(dec!(0.5)),
             max_volatility: Some(dec!(0.05)),
+            expiry_told: None,
         }
     }
 
