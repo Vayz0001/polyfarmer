@@ -1391,10 +1391,10 @@ impl Envelope {
     }
 }
 
-/// One batch: nonce check, (for a Safe) the Safe checked again with its own hash of the batch, (for a Proxy) the wallet,
-/// a fresh relay and the gas checked, `signing` saved, sign, (for a Proxy) the relay hub's own check of the signed
-/// request, submit, then follow it to its end. `Err` only when the file can't be saved, which stops the job where it
-/// stands.
+/// One batch: nonce check, (for a Safe) the Safe checked again with its own hash of the batch, (for a Proxy) the
+/// wallet, a fresh relay and the gas checked, `signing` saved, sign, (for a Proxy) the relay hub's own check of the
+/// signed request, submit, then follow it to its end. `Err` only when the file can't be saved, which stops the job
+/// where it stands.
 async fn send_batch<W: World>(
     world: &W,
     relayer: &W::Relayer,
@@ -4795,7 +4795,8 @@ mod tests {
         assert_eq!(started.calls, 16);
         run.await.unwrap();
 
-        // 15 calls, then 1, each signed for the relay at the hub's nonce and accepted by the hub (`assert_proxy_accepts`).
+        // 15 calls, then 1, each signed for the relay at the hub's nonce and accepted by the hub
+        // (`assert_proxy_accepts`).
         assert_eq!(world.submits(), [(U256::from(START_NONCE), 15), (U256::from(START_NONCE + 1), 1)]);
         let seen = world.with(|s| s.file_seen.clone());
         assert_eq!(seen.first().map(String::as_str), Some("submit:0=Signing"));

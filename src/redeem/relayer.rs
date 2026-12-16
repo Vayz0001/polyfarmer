@@ -306,8 +306,8 @@ impl Relayer {
     }
 
     /// The state of a submitted Safe or Proxy transaction (`GET /transaction?id=`, Polymarket's clients' one status
-    /// read for both): an array that must hold exactly that one transaction. Sent without builder headers, as Polymarket's clients send it. A malformed `id` is refused before
-    /// any request.
+    /// read for both): an array that must hold exactly that one transaction. Sent without builder headers, as
+    /// Polymarket's clients send it. A malformed `id` is refused before any request.
     pub async fn safe_transaction(&self, id: &str) -> Result<RelayerTx, RedeemError> {
         if !is_transaction_id(id) {
             return Err(RedeemError::Transport("that relayer transaction id is malformed".to_owned()));
