@@ -852,7 +852,7 @@ mod tests {
         );
         assert_eq!(
             selector("getTransactionHash(address,uint256,bytes,uint8,uint256,uint256,uint256,address,address,uint256)"),
-            hex::encode(&IGnosisSafe::getTransactionHashCall::SELECTOR)
+            hex::encode(IGnosisSafe::getTransactionHashCall::SELECTOR)
         );
     }
 

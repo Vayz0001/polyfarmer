@@ -6,7 +6,8 @@
 //! batch that was open, then ends. Per-row results ([`row_outcomes`]) and the toast's [`summary`] are derived from the
 //! file alone.
 //!
-//! Nothing here touches orders or the engine; the signer is only used through [`relayer::sign_batch`].
+//! Nothing here touches orders or the engine; the signer is only used through [`relayer::sign_batch`] and
+//! [`safe::sign`].
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -14,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use alloy::primitives::{Address, Bytes, Signature, B256, U256};
+use alloy::primitives::{Address, Bytes, B256, U256};
 use alloy::signers::local::PrivateKeySigner;
 use chrono::{DateTime, SubsecRound as _, Utc};
 use polymarket_client_sdk_v2::clob::types::SignatureType;
@@ -25,10 +26,11 @@ use uuid::Uuid;
 
 use super::builder_auth::{self, BuilderCreds};
 use super::builder_key::{self, KeyStatus};
-use super::chain::{self, ReceiptStatus, WalletState};
+use super::chain::{self, ReceiptStatus, SafeState, WalletState};
 use super::plan::{self, ChainFacts, Plan, PlannedCall, PositionId, Selection, Simulation};
 use super::relayer::{self, Relayer, RelayerState, RelayerTx, SubmitReply};
-use super::{RedeemError, MAX_CALLS_PER_BATCH, MAX_SELECTED};
+use super::safe::{self, SafeTx};
+use super::{CloseoutWallet, RedeemError, MAX_CALLS_PER_BATCH, MAX_SELECTED};
 use crate::creds::CredentialStore;
 use crate::engine::executor::Executor;
 use crate::rewards::portfolio;
@@ -71,6 +73,9 @@ const UNKNOWN_TEXT: &str = "Unknown: check polymarket.com before trying again";
 const TOO_LATE_TEXT: &str =
     "The close-out took too long to start this batch. Nothing was sent for it; run a fresh dry run.";
 const NOT_SENT_TEXT: &str = "Not sent: the close-out stopped before these were sent";
+/// Error of a Safe batch whose fate the follow window didn't settle: a Safe transaction carries no deadline.
+const SAFE_UNSETTLED_TEXT: &str = "Polymarket's relayer never said whether this ran, and a Safe transaction has no \
+                                   deadline, so it may still run. Check polymarket.com before trying again.";
 
 /// What a close-out needs from the running bot. Built by the web layer; reads no lock itself.
 #[derive(Clone)]
@@ -100,7 +105,8 @@ pub struct DryRun {
     pub signer: Address,
     /// Ids posted. The dialog's N is `plan.calls.len()`, which may be lower.
     pub selected: usize,
-    /// Wallet type, owner, paused, nonce, approval and builder key, in that order.
+    /// A Deposit Wallet's: wallet type, owner, paused, nonce, approval and builder key, in that order. A Safe's:
+    /// wallet type, owner, guard, nonce, approval, signing and builder key.
     pub checks: Vec<Check>,
     /// The finalized (simulated) plan.
     pub plan: Plan,
@@ -110,6 +116,13 @@ pub struct DryRun {
     pub builder_key: KeyStatus,
     /// The first failed check; the dialog shows its message instead of the blue button.
     pub blocking: Option<RedeemError>,
+}
+
+impl DryRun {
+    /// The kind of wallet the plan runs from.
+    pub fn kind(&self) -> CloseoutWallet {
+        CloseoutWallet::of(self.wallet, self.signer)
+    }
 }
 
 /// What the run handler needs for the poller and, later, the toast body. Not stored.
@@ -174,7 +187,8 @@ pub struct BatchRecord {
     /// The wallet nonce it was signed with; `None` while planned.
     #[serde(with = "decimal_opt")]
     pub nonce: Option<U256>,
-    /// Unix seconds; `None` while planned.
+    /// Unix seconds; `None` while planned. A Safe transaction carries no deadline: for a Safe this is only when the
+    /// bot stops following the batch.
     pub deadline: Option<u64>,
     pub calls: Vec<CallRecord>,
     pub state: BatchState,
@@ -320,6 +334,12 @@ trait World: Send + Sync + 'static {
         items: &[(PositionId, U256)],
     ) -> impl Future<Output = Result<HashMap<PositionId, Option<U256>>, RedeemError>> + Send;
     fn router_approved(&self) -> impl Future<Output = Result<bool, RedeemError>> + Send;
+    /// The wallet's `VERSION()` as a Safe; `None` when no Safe answers there.
+    fn safe_version(&self) -> impl Future<Output = Result<Option<String>, RedeemError>> + Send;
+    fn safe_state(&self, safe: Address) -> impl Future<Output = Result<SafeState, RedeemError>> + Send;
+    fn safe_nonce(&self, safe: Address) -> impl Future<Output = Result<U256, RedeemError>> + Send;
+    /// The Safe's own `getTransactionHash` of `tx`.
+    fn safe_tx_hash(&self, safe: Address, tx: &SafeTx) -> impl Future<Output = Result<B256, RedeemError>> + Send;
     fn simulate(
         &self,
         calls: &[PlannedCall],
@@ -334,11 +354,13 @@ trait World: Send + Sync + 'static {
     fn ensure_relayer(&self) -> impl Future<Output = Result<Self::Relayer, RedeemError>> + Send;
 }
 
-/// The three relayer calls a job makes.
+/// The relayer calls a job makes: a nonce and a status read for each kind of wallet, and the submit.
 trait RelayerApi: Send + Sync + 'static {
     fn wallet_nonce(&self, signer: Address) -> impl Future<Output = Result<U256, RedeemError>> + Send;
     fn submit(&self, body: &str) -> impl Future<Output = Result<SubmitReply, RedeemError>> + Send;
     fn transaction(&self, id: &str) -> impl Future<Output = Result<RelayerTx, RedeemError>> + Send;
+    fn safe_nonce(&self, signer: Address) -> impl Future<Output = Result<U256, RedeemError>> + Send;
+    fn safe_transaction(&self, id: &str) -> impl Future<Output = Result<RelayerTx, RedeemError>> + Send;
 }
 
 impl RelayerApi for Relayer {
@@ -352,6 +374,14 @@ impl RelayerApi for Relayer {
 
     fn transaction(&self, id: &str) -> impl Future<Output = Result<RelayerTx, RedeemError>> + Send {
         Relayer::transaction(self, id)
+    }
+
+    fn safe_nonce(&self, signer: Address) -> impl Future<Output = Result<U256, RedeemError>> + Send {
+        Relayer::safe_nonce(self, signer)
+    }
+
+    fn safe_transaction(&self, id: &str) -> impl Future<Output = Result<RelayerTx, RedeemError>> + Send {
+        Relayer::safe_transaction(self, id)
     }
 }
 
@@ -410,6 +440,22 @@ impl World for RedeemCtx {
         chain::router_approved(self.rpc.as_deref(), self.wallet()).await
     }
 
+    async fn safe_version(&self) -> Result<Option<String>, RedeemError> {
+        chain::safe_version(self.rpc.as_deref(), self.wallet()).await
+    }
+
+    async fn safe_state(&self, safe: Address) -> Result<SafeState, RedeemError> {
+        chain::safe_state(self.rpc.as_deref(), safe).await
+    }
+
+    async fn safe_nonce(&self, safe: Address) -> Result<U256, RedeemError> {
+        chain::safe_nonce(self.rpc.as_deref(), safe).await
+    }
+
+    async fn safe_tx_hash(&self, safe: Address, tx: &SafeTx) -> Result<B256, RedeemError> {
+        chain::safe_transaction_hash(self.rpc.as_deref(), safe, tx).await
+    }
+
     async fn simulate(&self, calls: &[PlannedCall]) -> Result<HashMap<PositionId, Simulation>, RedeemError> {
         chain::simulate(self.rpc.as_deref(), self.wallet(), calls).await
     }
@@ -456,9 +502,17 @@ async fn dry_run_in<W: World>(world: &W, selection: &Selection) -> Result<DryRun
         .map_err(|_| RedeemError::Timeout("the close-out check"))?
 }
 
-/// The dry run's reads, in two rounds: everything that needs only the wallet, then the plan (and the relayer's
-/// nonce beside it).
+/// The dry run of the kind of wallet the bot uses.
 async fn check<W: World>(world: &W, selection: &Selection) -> Result<DryRun, RedeemError> {
+    match CloseoutWallet::of(world.wallet(), world.signer().address()) {
+        CloseoutWallet::DepositWallet => check_deposit_wallet(world, selection).await,
+        CloseoutWallet::Safe => check_safe(world, selection).await,
+    }
+}
+
+/// A Deposit Wallet's dry run, in two rounds: everything that needs only the wallet, then the plan (and the
+/// relayer's nonce beside it).
+async fn check_deposit_wallet<W: World>(world: &W, selection: &Selection) -> Result<DryRun, RedeemError> {
     let wallet = world.wallet();
     let signer = world.signer().address();
     let (deposit, state, rows, approved, pusd, key) = tokio::join!(
@@ -494,16 +548,7 @@ async fn check<W: World>(world: &W, selection: &Selection) -> Result<DryRun, Red
     }
     let (state, rows, approved, pusd, key) = (state?, rows?, approved?, pusd?, key?);
 
-    let relayer_nonce = async {
-        match key {
-            KeyStatus::Stored { .. } => match world.stored_relayer().await? {
-                Some(relayer) => relayer.wallet_nonce(signer).await.map(Some),
-                // Removed since `key_status` read it: the run creates one, as when none was stored.
-                None => Ok(None),
-            },
-            KeyStatus::WillCreate => Ok(None),
-        }
-    };
+    let relayer_nonce = stored_relayer_nonce(world, &key, CloseoutWallet::DepositWallet, signer);
     let (plan, relayer_nonce) = tokio::join!(plan_for(world, selection, &rows), relayer_nonce);
     let plan = plan?;
 
@@ -532,34 +577,99 @@ async fn check<W: World>(world: &W, selection: &Selection) -> Result<DryRun, Red
         check_row("Paused", !state.paused, if state.paused { "yes" } else { "no" }.to_owned()),
         Some(RedeemError::WalletPaused),
     );
-    match relayer_nonce {
-        Ok(None) => add(check_row("Wallet nonce", true, format!("on-chain {}", state.nonce)), None),
-        Ok(Some(relayer)) => add(
-            check_row("Wallet nonce", relayer == state.nonce, format!("on-chain {} · relayer {relayer}", state.nonce)),
-            Some(RedeemError::NonceMismatch { relayer, chain: state.nonce }),
-        ),
-        Err(e) => add(check_row("Wallet nonce", false, format!("on-chain {} · relayer: {e}", state.nonce)), Some(e)),
+    let (row, failure) = nonce_row(state.nonce, relayer_nonce);
+    add(row, failure);
+    add(approval_row(approved), Some(RedeemError::RouterNotApproved));
+    add(key_row(&key), None);
+
+    if blocking.is_none() && plan.calls.is_empty() {
+        blocking = Some(RedeemError::NothingToClose);
     }
-    add(
-        check_row(
-            "Approval",
-            approved,
-            if approved {
-                "Polymarket Router may move this wallet's V2 positions"
-            } else {
-                "Polymarket Router may not move this wallet's V2 positions"
-            }
-            .to_owned(),
-        ),
-        Some(RedeemError::RouterNotApproved),
+    Ok(dry(checks, plan, pusd, key, blocking))
+}
+
+/// A Safe's dry run, in the same two rounds, then the Safe's own hash of the first batch.
+async fn check_safe<W: World>(world: &W, selection: &Selection) -> Result<DryRun, RedeemError> {
+    let safe = world.wallet();
+    let signer = world.signer().address();
+    let (version, state, rows, approved, pusd, key) = tokio::join!(
+        world.safe_version(),
+        world.safe_state(safe),
+        world.redeemable_rows(),
+        world.router_approved(),
+        world.pusd_balance(),
+        world.key_status(),
     );
-    let key_detail = match &key {
-        KeyStatus::Stored { key, created_at } => {
-            format!("stored, created {}, key {key}", created_at.format("%Y-%m-%d %H:%M UTC"))
-        }
-        KeyStatus::WillCreate => "none stored, one is created when you confirm".to_owned(),
+    let dry = |checks, plan: Plan, pusd_balance, builder_key, blocking| DryRun {
+        wallet: safe,
+        signer,
+        selected: selection.ids().len(),
+        checks,
+        digest: CloseoutWallet::Safe.plan_digest(&plan),
+        plan,
+        pusd_balance,
+        builder_key,
+        blocking,
     };
-    add(check_row("Builder key", true, key_detail), None);
+    let version = version?;
+    if version.as_deref() != Some(safe::SAFE_VERSION) {
+        // No Safe 1.3.0 at the signer's Safe address: its owners and nonce mean nothing, so there is nothing to plan.
+        let detail = match &version {
+            None => format!("{safe}: no Gnosis Safe answers at this address"),
+            Some(other) => format!("{safe} is Gnosis Safe {}, not {}", shown_version(other), safe::SAFE_VERSION),
+        };
+        let checks = vec![check_row("Wallet", false, detail)];
+        let plan = Plan { wallet: safe, calls: Vec::new(), refused: Vec::new() };
+        let blocking = Some(RedeemError::UnsupportedWallet(super::NOT_A_SAFE_1_3_0));
+        return Ok(dry(checks, plan, pusd?, key?, blocking));
+    }
+    let (state, rows, approved, pusd, key) = (state?, rows?, approved?, pusd?, key?);
+
+    let relayer_nonce = stored_relayer_nonce(world, &key, CloseoutWallet::Safe, signer);
+    let (plan, relayer_nonce) = tokio::join!(plan_for(world, selection, &rows), relayer_nonce);
+    let plan = plan?;
+    // What the owner would sign for batch 1 must be what the Safe checks the signature against.
+    let signing = match plan.batches().next() {
+        Some(first) => Some(checked_safe_tx(world, safe, &relayer_calls(first), state.nonce).await),
+        None => None,
+    };
+
+    let mut checks = Vec::with_capacity(7);
+    let mut blocking = None;
+    let mut add = |row: Check, failure: Option<RedeemError>| {
+        if !row.ok && blocking.is_none() {
+            blocking = failure;
+        }
+        checks.push(row);
+    };
+    add(check_row("Wallet", true, format!("{safe} · Gnosis Safe {}", safe::SAFE_VERSION)), None);
+    let sole_owner = state.owners == [signer] && state.threshold == U256::from(1u8);
+    let owner_detail = if sole_owner {
+        format!("this bot's signer {signer}, 1 of 1")
+    } else {
+        format!(
+            "{}, {} of {}: not this bot's signer {signer} alone",
+            owner_list(&state.owners),
+            state.threshold,
+            state.owners.len()
+        )
+    };
+    add(check_row("Owner", sole_owner, owner_detail), Some(RedeemError::SafeOwners));
+    let unguarded = state.guard.is_zero();
+    let guard_detail = if unguarded { "none".to_owned() } else { format!("{} checks every transaction", state.guard) };
+    add(check_row("Guard", unguarded, guard_detail), Some(RedeemError::SafeGuardSet));
+    let (row, failure) = nonce_row(state.nonce, relayer_nonce);
+    add(row, failure);
+    add(approval_row(approved), Some(RedeemError::RouterNotApproved));
+    match signing {
+        Some(Ok(_)) => add(check_row("Signing", true, "matches the Safe".to_owned()), None),
+        Some(Err(e @ RedeemError::SafeHashMismatch { safe: theirs, ours })) => {
+            add(check_row("Signing", false, format!("the Safe hashes batch 1 as {theirs}, the bot as {ours}")), Some(e))
+        }
+        Some(Err(e)) => add(check_row("Signing", false, format!("can't be compared with the Safe: {e}")), Some(e)),
+        None => {}
+    }
+    add(key_row(&key), None);
 
     if blocking.is_none() && plan.calls.is_empty() {
         blocking = Some(RedeemError::NothingToClose);
@@ -569,6 +679,101 @@ async fn check<W: World>(world: &W, selection: &Selection) -> Result<DryRun, Red
 
 fn check_row(name: &'static str, ok: bool, detail: String) -> Check {
     Check { name, ok, detail }
+}
+
+/// The wallet's nonce beside the relayer's, when a builder key is stored to ask it with.
+fn nonce_row(chain: U256, relayer: Result<Option<U256>, RedeemError>) -> (Check, Option<RedeemError>) {
+    match relayer {
+        Ok(None) => (check_row("Wallet nonce", true, format!("on-chain {chain}")), None),
+        Ok(Some(relayer)) => (
+            check_row("Wallet nonce", relayer == chain, format!("on-chain {chain} · relayer {relayer}")),
+            Some(RedeemError::NonceMismatch { relayer, chain }),
+        ),
+        Err(e) => (check_row("Wallet nonce", false, format!("on-chain {chain} · relayer: {e}")), Some(e)),
+    }
+}
+
+fn approval_row(approved: bool) -> Check {
+    let detail = if approved {
+        "Polymarket Router may move this wallet's V2 positions"
+    } else {
+        "Polymarket Router may not move this wallet's V2 positions"
+    };
+    check_row("Approval", approved, detail.to_owned())
+}
+
+fn key_row(key: &KeyStatus) -> Check {
+    let detail = match key {
+        KeyStatus::Stored { key, created_at } => {
+            format!("stored, created {}, key {key}", created_at.format("%Y-%m-%d %H:%M UTC"))
+        }
+        KeyStatus::WillCreate => "none stored, one is created when you confirm".to_owned(),
+    };
+    check_row("Builder key", true, detail)
+}
+
+/// The relayer's nonce for `signer`'s wallet of `kind`, when a builder key is stored; `None` when none is (the run
+/// creates one).
+async fn stored_relayer_nonce<W: World>(
+    world: &W,
+    key: &KeyStatus,
+    kind: CloseoutWallet,
+    signer: Address,
+) -> Result<Option<U256>, RedeemError> {
+    match key {
+        KeyStatus::Stored { .. } => match world.stored_relayer().await? {
+            Some(relayer) => relayer_nonce(&relayer, kind, signer).await.map(Some),
+            // Removed since `key_status` read it: the run creates one, as when none was stored.
+            None => Ok(None),
+        },
+        KeyStatus::WillCreate => Ok(None),
+    }
+}
+
+/// A Safe's `VERSION()` for the Wallet row: as it reads when short and plain, else described.
+fn shown_version(version: &str) -> String {
+    if (1..=32).contains(&version.len()) && version.bytes().all(|b| b.is_ascii_graphic()) {
+        version.to_owned()
+    } else {
+        "of another version".to_owned()
+    }
+}
+
+/// Up to three owners, then how many more.
+fn owner_list(owners: &[Address]) -> String {
+    const SHOWN: usize = 3;
+    let mut list: Vec<String> = owners.iter().take(SHOWN).map(ToString::to_string).collect();
+    if owners.len() > SHOWN {
+        list.push(format!("and {} more", owners.len() - SHOWN));
+    }
+    if list.is_empty() {
+        "no owners".to_owned()
+    } else {
+        list.join(", ")
+    }
+}
+
+/// The calls of a planned batch as the relayer and the Safe take them.
+fn relayer_calls(calls: &[PlannedCall]) -> Vec<relayer::Call> {
+    calls.iter().map(|call| relayer::Call { target: call.target, value: U256::ZERO, data: call.data.clone() }).collect()
+}
+
+/// The Safe transaction for `calls` at `nonce`, once the Safe itself hashes it as the bot would sign it. Signs
+/// nothing.
+async fn checked_safe_tx<W: World>(
+    world: &W,
+    safe: Address,
+    calls: &[relayer::Call],
+    nonce: U256,
+) -> Result<SafeTx, RedeemError> {
+    let tx = safe::safe_tx(calls, nonce)?;
+    let ours = safe::digest(safe, &tx);
+    let theirs = step(CHAIN_STEP_LIMIT, "the Safe's transaction hash", world.safe_tx_hash(safe, &tx)).await?;
+    if theirs == ours {
+        Ok(tx)
+    } else {
+        Err(RedeemError::SafeHashMismatch { safe: theirs, ours })
+    }
 }
 
 /// Rows and chain facts for exactly the selected ids, then the simulated plan.
@@ -723,8 +928,9 @@ fn final_status(batches: &[BatchRecord]) -> JobStatus {
 struct Scrub(Vec<String>);
 
 impl Scrub {
-    fn of(signature: &Signature) -> Self {
-        let whole = alloy::hex::encode(signature.as_bytes());
+    /// For a 65-byte signature, r ‖ s ‖ v.
+    fn of(signature: &[u8; 65]) -> Self {
+        let whole = alloy::hex::encode(signature);
         // r and s on their own too: a server may quote either. Longest first, so the whole goes in one piece.
         let parts = [whole.get(..64), whole.get(64..128)].into_iter().flatten().map(str::to_owned).collect::<Vec<_>>();
         let mut hide = vec![whole.clone()];
@@ -783,8 +989,32 @@ impl<'a> BatchCtx<'a> {
     }
 }
 
-/// One batch: nonce check, `signing` saved, sign, submit, then follow it to its end. `Err` only when the file can't
-/// be saved, which stops the job where it stands.
+/// A batch as its wallet takes it.
+enum Envelope {
+    /// A Deposit Wallet batch.
+    Batch(relayer::Batch),
+    /// A Safe transaction, already hashed alike by the Safe ([`checked_safe_tx`]).
+    Safe(SafeTx),
+}
+
+impl Envelope {
+    /// The signed `/submit` body from `from`, and what takes the signature out of outside text.
+    fn sign(&self, signer: &PrivateKeySigner, from: Address, wallet: Address) -> Result<(String, Scrub), RedeemError> {
+        match self {
+            Self::Batch(batch) => relayer::sign_batch(signer, batch).and_then(|signature| {
+                let scrub = Scrub::of(&signature.as_bytes());
+                relayer::submit_body(from, batch, &signature, SUBMIT_METADATA).map(|body| (body, scrub))
+            }),
+            Self::Safe(tx) => safe::sign(signer, safe::digest(wallet, tx)).and_then(|signature| {
+                safe::submit_body(from, wallet, tx, &signature, SUBMIT_METADATA)
+                    .map(|body| (body, Scrub::of(&signature)))
+            }),
+        }
+    }
+}
+
+/// One batch: nonce check, (for a Safe) the Safe's own hash checked, `signing` saved, sign, submit, then follow it to
+/// its end. `Err` only when the file can't be saved, which stops the job where it stands.
 async fn send_batch<W: World>(
     world: &W,
     relayer: &W::Relayer,
@@ -793,7 +1023,8 @@ async fn send_batch<W: World>(
     held: &RunSlot,
 ) -> Result<(), RedeemError> {
     let none = BatchCtx::new(held);
-    let nonce = match agreed_nonce(world, relayer, job.wallet, job.signer).await {
+    let kind = CloseoutWallet::of(job.wallet, job.signer);
+    let nonce = match agreed_nonce(world, relayer, kind, job.wallet, job.signer).await {
         Ok(nonce) => nonce,
         Err(e) => return finish(world, job, index, BatchState::Failed, Some(e), &none).await,
     };
@@ -803,26 +1034,30 @@ async fn send_batch<W: World>(
         // A suspended host or a clock step: this deadline would make the job file unreadable.
         return finish_text(world, job, index, BatchState::Failed, Some(TOO_LATE_TEXT.to_owned()), &none).await;
     }
+    let Some(batch) = job.batches.get(index) else { return Ok(()) };
+    let calls: Vec<relayer::Call> = batch
+        .calls
+        .iter()
+        .map(|call| relayer::Call { target: call.target, value: U256::ZERO, data: call.data.clone() })
+        .collect();
+    let to_sign = match kind {
+        CloseoutWallet::DepositWallet => {
+            Envelope::Batch(relayer::Batch { wallet, nonce, deadline: U256::from(deadline), calls })
+        }
+        CloseoutWallet::Safe => match checked_safe_tx(world, wallet, &calls, nonce).await {
+            Ok(tx) => Envelope::Safe(tx),
+            // Nothing was signed.
+            Err(e) => return finish(world, job, index, BatchState::Failed, Some(e), &none).await,
+        },
+    };
     let Some(batch) = job.batches.get_mut(index) else { return Ok(()) };
     batch.nonce = Some(nonce);
     batch.deadline = Some(deadline);
     batch.state = BatchState::Signing;
-    let to_sign = relayer::Batch {
-        wallet,
-        nonce,
-        deadline: U256::from(deadline),
-        calls: batch
-            .calls
-            .iter()
-            .map(|call| relayer::Call { target: call.target, value: U256::ZERO, data: call.data.clone() })
-            .collect(),
-    };
     // Saved before signing: from here on a restart must assume it may have been sent.
     write_job(world.data_dir(), job, Some(held)).await?;
 
-    let signed = relayer::sign_batch(world.signer(), &to_sign).and_then(|signature| {
-        relayer::submit_body(signer, &to_sign, &signature, SUBMIT_METADATA).map(|body| (body, Scrub::of(&signature)))
-    });
+    let signed = to_sign.sign(world.signer(), signer, wallet);
     let (body, ctx) = match signed {
         Ok((body, scrub)) => (body, BatchCtx { scrub, held }),
         // Nothing left the bot.
@@ -866,26 +1101,51 @@ async fn send_batch<W: World>(
 async fn agreed_nonce<W: World>(
     world: &W,
     relayer: &W::Relayer,
+    kind: CloseoutWallet,
     wallet: Address,
     signer: Address,
 ) -> Result<U256, RedeemError> {
-    let (relayer_nonce, chain_state) = tokio::join!(
-        step(relayer::REQUEST_TIMEOUT, "the relayer's wallet nonce", relayer.wallet_nonce(signer)),
-        step(CHAIN_STEP_LIMIT, "the wallet's nonce", world.wallet_state(wallet)),
+    let (relayer_nonce, chain_nonce) = tokio::join!(
+        step(relayer::REQUEST_TIMEOUT, "the relayer's wallet nonce", relayer_nonce(relayer, kind, signer)),
+        step(CHAIN_STEP_LIMIT, "the wallet's nonce", wallet_nonce(world, kind, wallet)),
     );
     let relayer_nonce = relayer_nonce?;
-    let mut chain = chain_state?.nonce;
+    let mut chain = chain_nonce?;
     for _ in 0..LAG_REREADS {
         if chain >= relayer_nonce {
             break;
         }
         tokio::time::sleep(LAG_REREAD_GAP).await;
-        chain = step(CHAIN_STEP_LIMIT, "the wallet's nonce", world.wallet_state(wallet)).await?.nonce;
+        chain = step(CHAIN_STEP_LIMIT, "the wallet's nonce", wallet_nonce(world, kind, wallet)).await?;
     }
     if chain == relayer_nonce {
         Ok(chain)
     } else {
         Err(RedeemError::NonceMismatch { relayer: relayer_nonce, chain })
+    }
+}
+
+/// The wallet's own nonce on-chain: a Deposit Wallet's (read with its owner and pause state) or a Safe's.
+async fn wallet_nonce<W: World>(world: &W, kind: CloseoutWallet, wallet: Address) -> Result<U256, RedeemError> {
+    match kind {
+        CloseoutWallet::DepositWallet => world.wallet_state(wallet).await.map(|state| state.nonce),
+        CloseoutWallet::Safe => world.safe_nonce(wallet).await,
+    }
+}
+
+/// The nonce the relayer expects next from `signer`'s wallet of `kind`.
+async fn relayer_nonce<R: RelayerApi>(relayer: &R, kind: CloseoutWallet, signer: Address) -> Result<U256, RedeemError> {
+    match kind {
+        CloseoutWallet::DepositWallet => relayer.wallet_nonce(signer).await,
+        CloseoutWallet::Safe => relayer.safe_nonce(signer).await,
+    }
+}
+
+/// A submitted batch's relayer status, from the endpoint for its kind of wallet.
+async fn relayer_status<R: RelayerApi>(relayer: &R, kind: CloseoutWallet, id: &str) -> Result<RelayerTx, RedeemError> {
+    match kind {
+        CloseoutWallet::DepositWallet => relayer.transaction(id).await,
+        CloseoutWallet::Safe => relayer.safe_transaction(id).await,
     }
 }
 
@@ -913,6 +1173,7 @@ async fn follow<W: World>(
         return finish(world, job, index, BatchState::Unknown, None, ctx).await;
     };
     let poll_until = deadline.saturating_add(DEADLINE_GRACE_SECS);
+    let kind = CloseoutWallet::of(job.wallet, job.signer);
     let mut mined: Option<B256> = None;
     loop {
         if let Some(tx) = mined {
@@ -927,7 +1188,7 @@ async fn follow<W: World>(
                 Err(e) => warn!("Close-out {} batch {}: {}", job.job_id, index + 1, ctx.scrub.text(&e.to_string())),
             }
         } else {
-            let status = relayer.transaction(transaction_id);
+            let status = relayer_status(relayer, kind, transaction_id);
             match step(relayer::REQUEST_TIMEOUT, "the relayer's transaction status", status).await {
                 Ok(tx) => {
                     if let Some(failure) = relayer_failure(index, tx.state, tx.error) {
@@ -967,7 +1228,8 @@ async fn follow<W: World>(
 
 /// Settles a batch that may or may not have run, from the chain alone: the wallet's nonce moved past the batch's, so
 /// it ran (then its balances say whether it was this batch); or its deadline (plus grace) passed with the nonce
-/// unmoved, so it never can. Waits for one or the other.
+/// unmoved, so it never can. Waits for one or the other. A Safe transaction has no deadline: one still unmoved then
+/// is unknown, as it may still run.
 async fn settle_on_chain<W: World>(
     world: &W,
     job: &mut JobRecord,
@@ -977,15 +1239,20 @@ async fn settle_on_chain<W: World>(
     let Some((nonce, deadline)) = job.batches.get(index).and_then(|b| b.nonce.zip(b.deadline)) else {
         return finish(world, job, index, BatchState::Unknown, None, ctx).await;
     };
+    let kind = CloseoutWallet::of(job.wallet, job.signer);
     let settle_at = deadline.saturating_add(DEADLINE_GRACE_SECS);
     loop {
         // Only a read asked after the grace ended can prove the batch is dead: one begun earlier may answer from a
         // block before the deadline, however late it returns.
         let asked_at = unix_secs(world.now());
-        let read = step(CHAIN_STEP_LIMIT, "the wallet's nonce", world.wallet_state(job.wallet)).await;
+        let read = step(CHAIN_STEP_LIMIT, "the wallet's nonce", wallet_nonce(world, kind, job.wallet)).await;
         let past = asked_at >= settle_at;
         match read {
-            Ok(state) if state.nonce > nonce => return burned(world, job, index, ctx).await,
+            Ok(chain) if chain > nonce => return burned(world, job, index, ctx).await,
+            Ok(_) if past && kind == CloseoutWallet::Safe => {
+                let unsettled = Some(SAFE_UNSETTLED_TEXT.to_owned());
+                return finish_text(world, job, index, BatchState::Unknown, unsettled, ctx).await;
+            }
             Ok(_) if past => return finish(world, job, index, BatchState::Expired, None, ctx).await,
             Err(e) if past => return finish(world, job, index, BatchState::Unknown, Some(e), ctx).await,
             Ok(_) => {}
@@ -1436,6 +1703,17 @@ mod tests {
         Error,
     }
 
+    /// What the fake Safe answers to the next `getTransactionHash`.
+    #[derive(Debug, Clone, Copy)]
+    enum HashAnswer {
+        /// Its own hash of the transaction, which is the bot's digest.
+        Same,
+        /// Another hash.
+        Foreign,
+        /// No usable answer.
+        Unreadable,
+    }
+
     struct Chain {
         deposit: bool,
         /// What the bot signed in as, when that proves the wallet's kind.
@@ -1448,6 +1726,11 @@ mod tests {
         payouts: HashMap<PositionId, U256>,
         receipts: HashMap<B256, ReceiptStatus>,
         pusd: Decimal,
+        /// The wallet's `VERSION()` as a Safe.
+        safe_version: Option<String>,
+        safe_owners: Vec<Address>,
+        safe_threshold: U256,
+        safe_guard: Address,
     }
 
     struct State {
@@ -1487,6 +1770,13 @@ mod tests {
         last_signature: Option<String>,
         /// Added to the fake clock: a host suspend or a clock step.
         clock_jump: Duration,
+        /// The bot's wallet.
+        wallet: Address,
+        /// The Safe's answers to the next `getTransactionHash` reads, in order; then `Same`.
+        hash_script: VecDeque<HashAnswer>,
+        hash_reads: usize,
+        /// Every relayer read, by endpoint.
+        relayer_reads: Vec<&'static str>,
     }
 
     impl State {
@@ -1505,12 +1795,7 @@ mod tests {
         fn execute(&mut self, body: &serde_json::Value) {
             let nonce = U256::from_str_radix(body["nonce"].as_str().unwrap(), 10).unwrap();
             assert_eq!(nonce, self.chain.nonce, "the wallet refuses another nonce");
-            let calls: Vec<String> = body["depositWalletParams"]["calls"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|c| c["data"].as_str().unwrap().to_owned())
-                .collect();
+            let calls = body_calls(body);
             for data in &calls {
                 let id = *self
                     .chain
@@ -1525,6 +1810,70 @@ mod tests {
             }
             self.chain.nonce += U256::from(1);
         }
+    }
+
+    /// The calldata of each call in a submitted body, as `0x…` hex: a Deposit Wallet batch's calls, or a Safe
+    /// transaction's one call or its MultiSend calls, unpacked as MultiSend.sol reads them.
+    fn body_calls(body: &serde_json::Value) -> Vec<String> {
+        if body["type"] != "SAFE" {
+            let calls = body["depositWalletParams"]["calls"].as_array().unwrap();
+            return calls.iter().map(|c| c["data"].as_str().unwrap().to_owned()).collect();
+        }
+        let data: Bytes = body["data"].as_str().unwrap().parse().unwrap();
+        match body["signatureParams"]["operation"].as_str().unwrap() {
+            "0" => {
+                assert_eq!(body["to"], ROUTER.to_checksum(None));
+                vec![data.to_string()]
+            }
+            "1" => {
+                assert_eq!(body["to"], crate::redeem::SAFE_MULTISEND.to_checksum(None));
+                use alloy::sol_types::SolCall as _;
+                let packed = safe::IMultiSend::multiSendCall::abi_decode(&data).unwrap().transactions;
+                let mut calls = Vec::new();
+                let mut rest = packed.as_ref();
+                while !rest.is_empty() {
+                    let (head, tail) = rest.split_at(85);
+                    assert_eq!(head[0], 0, "a Call");
+                    assert_eq!(Address::from_slice(&head[1..21]), ROUTER);
+                    assert_eq!(U256::from_be_slice(&head[21..53]), U256::ZERO);
+                    let len = usize::try_from(U256::from_be_slice(&head[53..85])).unwrap();
+                    let (call, tail) = tail.split_at(len);
+                    calls.push(Bytes::copy_from_slice(call).to_string());
+                    rest = tail;
+                }
+                calls
+            }
+            other => panic!("operation {other}"),
+        }
+    }
+
+    /// GnosisSafe.sol `checkNSignatures` on a submitted Safe body: the packed signature (v > 30) must recover, over
+    /// the eth_sign-prefixed `getTransactionHash`, to the one owner.
+    fn assert_safe_accepts(body: &serde_json::Value, owner: Address) {
+        let field = |name: &str| body["signatureParams"][name].as_str().unwrap().to_owned();
+        let number = |text: String| U256::from_str_radix(&text, 10).unwrap();
+        let tx = SafeTx {
+            to: body["to"].as_str().unwrap().parse().unwrap(),
+            value: U256::ZERO,
+            data: body["data"].as_str().unwrap().parse().unwrap(),
+            operation: field("operation").parse().unwrap(),
+            safeTxGas: number(field("safeTxnGas")),
+            baseGas: number(field("baseGas")),
+            gasPrice: number(field("gasPrice")),
+            gasToken: field("gasToken").parse().unwrap(),
+            refundReceiver: field("refundReceiver").parse().unwrap(),
+            nonce: number(body["nonce"].as_str().unwrap().to_owned()),
+        };
+        let safe_address: Address = body["proxyWallet"].as_str().unwrap().parse().unwrap();
+        let mut signature: Vec<u8> = alloy::hex::decode(body["signature"].as_str().unwrap()).unwrap();
+        assert_eq!(signature.len(), 65);
+        assert!(signature[64] > 30, "an eth_sign signature: v = {}", signature[64]);
+        signature[64] -= 4;
+        let mut prefixed = b"\x19Ethereum Signed Message:\n32".to_vec();
+        prefixed.extend_from_slice(safe::digest(safe_address, &tx).as_slice());
+        let signature = alloy::primitives::Signature::try_from(signature.as_slice()).unwrap();
+        assert_eq!(signature.recover_address_from_prehash(&keccak256(prefixed)).unwrap(), owner, "GS026");
+        assert_eq!(body["from"], owner.to_checksum(None));
     }
 
     #[derive(Clone)]
@@ -1554,6 +1903,10 @@ mod tests {
             payouts: ids.iter().map(|id| (*id, U256::ZERO)).collect(),
             receipts: HashMap::new(),
             pusd: Decimal::new(1007, 2),
+            safe_version: None,
+            safe_owners: Vec::new(),
+            safe_threshold: U256::ZERO,
+            safe_guard: Address::ZERO,
         };
         let state = State {
             chain,
@@ -1579,6 +1932,10 @@ mod tests {
             state_reads_at: Vec::new(),
             last_signature: None,
             clock_jump: Duration::ZERO,
+            wallet: WALLET,
+            hash_script: VecDeque::new(),
+            hash_reads: 0,
+            relayer_reads: Vec::new(),
         };
         Fake {
             state: Arc::new(Mutex::new(state)),
@@ -1608,7 +1965,7 @@ mod tests {
         type Relayer = FakeRelayer;
 
         fn wallet(&self) -> Address {
-            WALLET
+            self.with(|s| s.wallet)
         }
         fn signer(&self) -> &PrivateKeySigner {
             &self.signer
@@ -1657,7 +2014,7 @@ mod tests {
             wallet: Address,
             ids: &[PositionId],
         ) -> Result<HashMap<PositionId, U256>, RedeemError> {
-            assert_eq!(wallet, WALLET);
+            assert_eq!(wallet, self.wallet());
             Ok(self.with(|s| {
                 s.balance_reads.push(ids.to_vec());
                 let stale = s.stale_balances > 0;
@@ -1678,6 +2035,53 @@ mod tests {
         }
         async fn router_approved(&self) -> Result<bool, RedeemError> {
             Ok(self.with(|s| s.chain.approved))
+        }
+        async fn safe_version(&self) -> Result<Option<String>, RedeemError> {
+            Ok(self.with(|s| s.chain.safe_version.clone()))
+        }
+        async fn safe_state(&self, safe: Address) -> Result<SafeState, RedeemError> {
+            assert_eq!(safe, self.wallet());
+            self.with(|s| match s.chain.safe_version {
+                // Nothing answers getOwners() where no Safe is.
+                None => Err(RedeemError::Transport("the Safe's owners: unreadable reply".to_owned())),
+                Some(_) => Ok(SafeState {
+                    owners: s.chain.safe_owners.clone(),
+                    threshold: s.chain.safe_threshold,
+                    guard: s.chain.safe_guard,
+                    nonce: s.chain.nonce,
+                }),
+            })
+        }
+        async fn safe_nonce(&self, safe: Address) -> Result<U256, RedeemError> {
+            assert_eq!(safe, self.wallet());
+            let began = unix_secs(self.now());
+            let delay = self.with(|s| {
+                s.state_reads_at.push(began);
+                s.state_delay
+            });
+            tokio::time::sleep(delay).await;
+            Ok(self.with(|s| {
+                let mut nonce = s.chain.nonce;
+                if s.stale_nonce > 0 {
+                    s.stale_nonce -= 1;
+                    nonce -= U256::from(1);
+                }
+                nonce
+            }))
+        }
+        async fn safe_tx_hash(&self, safe: Address, tx: &SafeTx) -> Result<B256, RedeemError> {
+            assert_eq!(safe, self.wallet());
+            let answer = self.with(|s| {
+                s.hash_reads += 1;
+                s.hash_script.pop_front().unwrap_or(HashAnswer::Same)
+            });
+            match answer {
+                HashAnswer::Same => Ok(safe::digest(safe, tx)),
+                HashAnswer::Foreign => Ok(B256::repeat_byte(0xee)),
+                HashAnswer::Unreadable => {
+                    Err(RedeemError::Transport("the Safe's transaction hash: unreadable reply".to_owned()))
+                }
+            }
         }
         async fn simulate(&self, calls: &[PlannedCall]) -> Result<HashMap<PositionId, Simulation>, RedeemError> {
             let approved = self.with(|s| s.chain.approved);
@@ -1727,8 +2131,19 @@ mod tests {
 
     impl RelayerApi for FakeRelayer {
         async fn wallet_nonce(&self, _signer: Address) -> Result<U256, RedeemError> {
-            let s = self.0.lock().unwrap();
+            let mut s = self.0.lock().unwrap();
+            s.relayer_reads.push("wallet_nonce");
             Ok(s.chain.nonce + U256::from(s.relayer_nonce_offset))
+        }
+
+        async fn safe_nonce(&self, _signer: Address) -> Result<U256, RedeemError> {
+            let mut s = self.0.lock().unwrap();
+            s.relayer_reads.push("safe_nonce");
+            Ok(s.chain.nonce + U256::from(s.relayer_nonce_offset))
+        }
+
+        async fn safe_transaction(&self, id: &str) -> Result<RelayerTx, RedeemError> {
+            self.status("safe_transaction", id)
         }
 
         async fn submit(&self, body: &str) -> Result<SubmitReply, RedeemError> {
@@ -1740,7 +2155,15 @@ mod tests {
         }
 
         async fn transaction(&self, id: &str) -> Result<RelayerTx, RedeemError> {
+            self.status("transaction", id)
+        }
+    }
+
+    impl FakeRelayer {
+        /// A status poll through `endpoint`.
+        fn status(&self, endpoint: &'static str, id: &str) -> Result<RelayerTx, RedeemError> {
             let mut s = self.0.lock().unwrap();
+            s.relayer_reads.push(endpoint);
             let seen = s.file_state("poll");
             s.file_seen.push(seen);
             s.polls += 1;
@@ -1755,9 +2178,7 @@ mod tests {
             }
             Ok(tx)
         }
-    }
 
-    impl FakeRelayer {
         /// What the relayer does with `body`, under the lock (never held across an await).
         fn take(&self, body: &str) -> (Submit, Result<SubmitReply, RedeemError>) {
             let mut s = self.0.lock().unwrap();
@@ -1766,7 +2187,11 @@ mod tests {
             let step = s.script.pop_front().unwrap_or(Submit::Execute);
             let json: serde_json::Value = serde_json::from_str(body).unwrap();
             let nonce = U256::from_str_radix(json["nonce"].as_str().unwrap(), 10).unwrap();
-            let calls = json["depositWalletParams"]["calls"].as_array().unwrap().len();
+            if json["type"] == "SAFE" {
+                assert_eq!(json["proxyWallet"], s.wallet.to_checksum(None));
+                assert_safe_accepts(&json, test_signer().address());
+            }
+            let calls = body_calls(&json).len();
             if !matches!(step, Submit::TimeoutUnseen) {
                 s.submits.push((nonce, calls));
             }
@@ -2571,6 +2996,356 @@ mod tests {
         write_job(&dir.0, &stored_job(&[(3, BatchState::Confirmed, 0)], JobStatus::Done), None).await.unwrap();
         assert!(resume_in(Arc::clone(&world)).await.unwrap().is_none(), "a finished job");
         assert!(!dir.0.join(LOCK_FILE).exists());
+    }
+
+    // ── Safe ───────────────────────────────────────────────────────────────────
+
+    /// The signer's Polymarket Safe: v1.3.0, the signer its one owner, no guard, holding `n` Elon rows.
+    fn fake_safe(n: u64, dir: &TempDir) -> Fake {
+        let world = fake(n, dir);
+        let signer = world.signer.address();
+        let safe = polymarket_client_sdk_v2::derive_safe_wallet(signer, polymarket_client_sdk_v2::POLYGON).unwrap();
+        world.with(|s| {
+            s.wallet = safe;
+            s.chain.deposit = false;
+            s.chain.kind = Some(SignatureType::GnosisSafe);
+            s.chain.safe_version = Some("1.3.0".to_owned());
+            s.chain.safe_owners = vec![signer];
+            s.chain.safe_threshold = U256::from(1);
+        });
+        world
+    }
+
+    fn check_named<'a>(dry: &'a DryRun, name: &str) -> &'a Check {
+        dry.checks.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("no {name} row: {:?}", dry.checks))
+    }
+
+    #[tokio::test]
+    async fn a_safe_dry_run_reads_naturally_and_plans_as_a_deposit_wallet_does() {
+        let dir = TempDir::new();
+        let world = fake_safe(29, &dir);
+        let (safe, signer) = (world.wallet(), world.signer.address());
+        let selection = select(&ids(29));
+        let dry = dry_run_in(&world, &selection).await.unwrap();
+
+        assert!(dry.blocking.is_none(), "{:?}", dry.blocking);
+        assert_eq!(dry.kind(), CloseoutWallet::Safe);
+        assert_eq!((dry.wallet, dry.signer, dry.selected), (safe, signer, 29));
+        assert_eq!(dry.plan.batches().map(<[PlannedCall]>::len).collect::<Vec<_>>(), [15, 14]);
+        let names: Vec<&str> = dry.checks.iter().map(|c| c.name).collect();
+        assert_eq!(names, ["Wallet", "Owner", "Guard", "Wallet nonce", "Approval", "Signing", "Builder key"]);
+        assert!(dry.checks.iter().all(|c| c.ok), "{:?}", dry.checks);
+        assert_eq!(check_named(&dry, "Wallet").detail, format!("{safe} · Gnosis Safe 1.3.0"));
+        assert_eq!(check_named(&dry, "Owner").detail, format!("this bot's signer {signer}, 1 of 1"));
+        assert_eq!(check_named(&dry, "Guard").detail, "none");
+        assert_eq!(check_named(&dry, "Wallet nonce").detail, "on-chain 7");
+        assert_eq!(check_named(&dry, "Signing").detail, "matches the Safe");
+
+        // The digest commits to the kind of wallet, and is stable.
+        assert_eq!(dry.digest, CloseoutWallet::Safe.plan_digest(&dry.plan));
+        assert_ne!(dry.digest, dry.plan.digest());
+        assert_eq!(dry_run_in(&world, &selection).await.unwrap().digest, dry.digest);
+        // The Safe hashed batch 1 (once per dry run); no key, nothing sent, no Deposit Wallet read.
+        assert_eq!(world.with(|s| s.hash_reads), 2);
+        assert_eq!(world.with(|s| s.keys_created), 0);
+        assert!(world.submits().is_empty());
+        assert!(world.with(|s| s.relayer_reads.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn a_safe_with_a_stored_key_compares_the_relayers_safe_nonce() {
+        let dir = TempDir::new();
+        let world = fake_safe(2, &dir);
+        world.with(|s| s.key_stored = true);
+        let dry = dry_run_in(&world, &select(&ids(2))).await.unwrap();
+        assert!(dry.blocking.is_none(), "{:?}", dry.blocking);
+        assert_eq!(check_named(&dry, "Wallet nonce").detail, "on-chain 7 · relayer 7");
+        assert_eq!(world.with(|s| s.relayer_reads.clone()), ["safe_nonce"]);
+    }
+
+    #[tokio::test]
+    async fn each_failing_safe_check_refuses_alone_with_its_own_row() {
+        let dir = TempDir::new();
+        let selection = select(&ids(29));
+        let other = Address::repeat_byte(9);
+        type Setup = fn(&mut State);
+        let cases: [(&str, &str, Setup); 8] = [
+            ("Owner", "SafeOwners", |s| s.chain.safe_owners = vec![Address::repeat_byte(9)]),
+            ("Owner", "SafeOwners", |s| s.chain.safe_owners.push(Address::repeat_byte(9))),
+            ("Owner", "SafeOwners", |s| s.chain.safe_threshold = U256::from(2)),
+            ("Guard", "SafeGuardSet", |s| s.chain.safe_guard = Address::repeat_byte(9)),
+            ("Wallet nonce", "NonceMismatch", |s| {
+                s.key_stored = true;
+                s.relayer_nonce_offset = 1;
+            }),
+            ("Approval", "RouterNotApproved", |s| s.chain.approved = false),
+            ("Signing", "SafeHashMismatch", |s| s.hash_script.push_back(HashAnswer::Foreign)),
+            ("Signing", "Transport", |s| s.hash_script.push_back(HashAnswer::Unreadable)),
+        ];
+        for (row, error, setup) in cases {
+            let world = fake_safe(29, &dir);
+            world.with(setup);
+            let dry = match dry_run_in(&world, &selection).await {
+                Ok(dry) => dry,
+                Err(e) => panic!("{row}: {e:?}"),
+            };
+            let failed: Vec<&str> = dry.checks.iter().filter(|c| !c.ok).map(|c| c.name).collect();
+            assert_eq!(failed, [row], "{error}: {:?}", dry.checks);
+            let blocking = format!("{:?}", dry.blocking);
+            assert!(blocking.starts_with(&format!("Some({error}")), "{row}: {blocking}");
+            assert!(world.submits().is_empty());
+            assert_eq!(world.with(|s| s.keys_created), 0);
+        }
+
+        let world = fake_safe(29, &dir);
+        world.with(|s| s.chain.safe_owners = vec![other, world.signer.address()]);
+        let dry = dry_run_in(&world, &selection).await.unwrap();
+        assert_eq!(
+            check_named(&dry, "Owner").detail,
+            format!(
+                "{other}, {}, 1 of 2: not this bot's signer {} alone",
+                world.signer.address(),
+                world.signer.address()
+            )
+        );
+        let world = fake_safe(29, &dir);
+        world.with(|s| s.chain.safe_guard = other);
+        let dry = dry_run_in(&world, &select(&ids(29))).await.unwrap();
+        assert_eq!(check_named(&dry, "Guard").detail, format!("{other} checks every transaction"));
+        let world = fake_safe(29, &dir);
+        world.with(|s| s.hash_script.push_back(HashAnswer::Foreign));
+        let dry = dry_run_in(&world, &select(&ids(29))).await.unwrap();
+        assert!(check_named(&dry, "Signing")
+            .detail
+            .starts_with(&format!("the Safe hashes batch 1 as {}", B256::repeat_byte(0xee))));
+    }
+
+    #[tokio::test]
+    async fn no_safe_1_3_0_at_the_signers_safe_address_is_refused_before_anything_else() {
+        let dir = TempDir::new();
+        let selection = select(&ids(29));
+        for (version, detail) in [
+            (None, "no Gnosis Safe answers at this address"),
+            (Some("1.4.1"), "is Gnosis Safe 1.4.1, not 1.3.0"),
+            (Some("1.3.0\n<b>"), "is Gnosis Safe of another version, not 1.3.0"),
+        ] {
+            let world = fake_safe(29, &dir);
+            world.with(|s| s.chain.safe_version = version.map(str::to_owned));
+            let dry = dry_run_in(&world, &selection).await.unwrap();
+            assert_eq!(dry.checks.len(), 1, "{:?}", dry.checks);
+            failed_check(&dry, "Wallet");
+            assert!(dry.checks[0].detail.ends_with(detail), "{}", dry.checks[0].detail);
+            assert!(matches!(dry.blocking, Some(RedeemError::UnsupportedWallet(crate::redeem::NOT_A_SAFE_1_3_0))));
+            assert!(dry.plan.calls.is_empty());
+            assert_eq!(world.with(|s| s.hash_reads), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_confirmation_never_starts_a_plan_for_the_other_kind_of_wallet() {
+        let dir = TempDir::new();
+        let world = Arc::new(fake_safe(3, &dir));
+        let selection = select(&ids(3));
+        let shown = dry_run_in(&*world, &selection).await.unwrap();
+        // The same plan's digest as a Deposit Wallet would confirm it.
+        let as_deposit = CloseoutWallet::DepositWallet.plan_digest(&shown.plan);
+        let err = start_in(Arc::clone(&world), selection.clone(), as_deposit).await.unwrap_err();
+        assert!(matches!(err, RedeemError::PlanChanged), "{err:?}");
+        assert!(world.submits().is_empty());
+        assert!(status(&dir.0).await.unwrap().is_none(), "no job is written");
+        start_in(Arc::clone(&world), selection, shown.digest).await.unwrap().1.await.unwrap();
+        assert_eq!(world.submits().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_safe_close_out_runs_batch_by_batch_through_the_safe_endpoints() {
+        let dir = TempDir::new();
+        let world = Arc::new(fake_safe(16, &dir));
+        let (started, run) = confirm(&world, select(&ids(16))).await;
+        assert_eq!(started.calls, 16);
+        run.await.unwrap();
+
+        // 15 calls through MultiSend, then 1 straight to the Router; each accepted by the Safe at its nonce.
+        assert_eq!(world.submits(), [(U256::from(START_NONCE), 15), (U256::from(START_NONCE + 1), 1)]);
+        let seen = world.with(|s| s.file_seen.clone());
+        assert_eq!(seen.first().map(String::as_str), Some("submit:0=Signing"));
+        assert!(seen.contains(&"poll:1=Submitted".to_owned()), "{seen:?}");
+        let reads = world.with(|s| s.relayer_reads.clone());
+        assert!(reads.iter().all(|r| r.starts_with("safe_")), "{reads:?}");
+        assert_eq!(reads.iter().filter(|r| **r == "safe_nonce").count(), 2);
+        // The dialog's and the start's dry runs, then once before each batch.
+        assert_eq!(world.with(|s| s.hash_reads), 4);
+
+        let job = job_on_disk(&dir).await;
+        assert_eq!(job.status, JobStatus::Done);
+        assert_eq!((job.wallet, job.signer), (world.wallet(), world.signer.address()));
+        assert!(job.batches.iter().all(|b| b.state == BatchState::Confirmed && b.tx_hash.is_some()));
+        assert_eq!(summary(&job), JobSummary { closed: 16, total: 16, received: U256::ZERO, first_failure: None });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_runner_refuses_a_batch_the_safe_hashes_otherwise_and_signs_nothing() {
+        for answer in [HashAnswer::Foreign, HashAnswer::Unreadable] {
+            let dir = TempDir::new();
+            let world = Arc::new(fake_safe(29, &dir));
+            // The dialog's and the start's dry runs see the same hash; batch 2 doesn't.
+            world.with(|s| s.hash_script = [HashAnswer::Same, HashAnswer::Same, HashAnswer::Same, answer].into());
+            let (_, run) = confirm(&world, select(&ids(29))).await;
+            run.await.unwrap();
+
+            assert_eq!(world.submits(), [(U256::from(START_NONCE), 15)], "{answer:?}");
+            assert_eq!(world.with(|s| s.file_seen.iter().filter(|f| f.starts_with("submit")).count()), 1);
+            let job = job_on_disk(&dir).await;
+            assert_eq!(job.batches[0].state, BatchState::Confirmed);
+            let refused = &job.batches[1];
+            assert_eq!(refused.state, BatchState::Failed);
+            assert_eq!((refused.nonce, refused.deadline, refused.submitted_at), (None, None, None), "never signing");
+            let error = refused.error.clone().unwrap();
+            match answer {
+                HashAnswer::Foreign => {
+                    assert!(error.starts_with("This Safe hashes the close-out as 0xeeee"), "{error}")
+                }
+                _ => assert!(error.contains("the Safe's transaction hash: unreadable reply"), "{error}"),
+            }
+            assert_eq!(job.status, JobStatus::Failed);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_safe_batch_that_ran_without_an_answer_is_settled_from_the_safe_nonce() {
+        let dir = TempDir::new();
+        let world = Arc::new(fake_safe(3, &dir));
+        world.script(&[Submit::TimeoutAfterExecute]);
+        let (_, run) = confirm(&world, select(&ids(3))).await;
+        run.await.unwrap();
+        let job = job_on_disk(&dir).await;
+        assert_eq!(job.batches[0].state, BatchState::Confirmed);
+        assert_eq!(job.status, JobStatus::Done);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_safe_batch_never_seen_to_run_is_unknown_not_expired() {
+        let dir = TempDir::new();
+        let world = Arc::new(fake_safe(3, &dir));
+        world.script(&[Submit::TimeoutUnseen]);
+        let began = tokio::time::Instant::now();
+        let (_, run) = confirm(&world, select(&ids(3))).await;
+        run.await.unwrap();
+
+        let job = job_on_disk(&dir).await;
+        assert_eq!(job.batches[0].state, BatchState::Unknown, "a Safe transaction has no deadline");
+        assert_eq!(job.batches[0].error.as_deref(), Some(SAFE_UNSETTLED_TEXT));
+        assert_eq!(job.status, JobStatus::Unknown);
+        let waited = began.elapsed().as_secs();
+        assert!(waited >= BATCH_LIFETIME_SECS + DEADLINE_GRACE_SECS, "{waited}");
+        assert!(waited <= BATCH_LIFETIME_SECS + DEADLINE_GRACE_SECS + CHAIN_RECHECK.as_secs(), "{waited}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reverted_safe_receipt_fails_the_batch() {
+        let dir = TempDir::new();
+        let world = Arc::new(fake_safe(3, &dir));
+        world.script(&[Submit::RevertReceipt]);
+        let (_, run) = confirm(&world, select(&ids(3))).await;
+        run.await.unwrap();
+        let job = job_on_disk(&dir).await;
+        assert_eq!(job.batches[0].state, BatchState::Failed);
+        assert!(job.batches[0].error.as_deref().unwrap().contains("reverted on-chain"), "{:?}", job.batches[0].error);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_safe_relayer_nonce_ahead_of_the_chain_stops_before_signing() {
+        let dir = TempDir::new();
+        let world = Arc::new(fake_safe(3, &dir));
+        let (_, run) = {
+            let selection = select(&ids(3));
+            let shown = dry_run_in(&*world, &selection).await.unwrap();
+            // After the dialog: the relayer counts one more Safe transaction than the chain shows.
+            world.with(|s| s.relayer_nonce_offset = 1);
+            start_in(Arc::clone(&world), selection, shown.digest).await.unwrap()
+        };
+        run.await.unwrap();
+        assert!(world.submits().is_empty());
+        let job = job_on_disk(&dir).await;
+        assert_eq!(job.batches[0].state, BatchState::Failed);
+        assert!(
+            job.batches[0].error.as_deref().unwrap().contains("doesn't match the chain's"),
+            "{:?}",
+            job.batches[0].error
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lagging_node_after_a_safe_batch_is_read_again() {
+        let dir = TempDir::new();
+        let world = Arc::new(fake_safe(29, &dir));
+        world.script(&[Submit::ExecuteLagging, Submit::Execute]);
+        let (_, run) = confirm(&world, select(&ids(29))).await;
+        run.await.unwrap();
+        assert_eq!(world.submits(), [(U256::from(START_NONCE), 15), (U256::from(START_NONCE + 1), 14)]);
+        assert_eq!(job_on_disk(&dir).await.status, JobStatus::Done);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_a_submitted_safe_batch_polls_the_safe_endpoint() {
+        let dir = TempDir::new();
+        let world = Arc::new(fake_safe(3, &dir));
+        let mut job = stored_job(&[(3, BatchState::Submitted, 0)], JobStatus::Running);
+        job.wallet = world.wallet();
+        write_job(&dir.0, &job, None).await.unwrap();
+        let hash = B256::repeat_byte(0xcd);
+        world.with(|s| {
+            s.key_stored = true;
+            s.chain.nonce = U256::from(START_NONCE + 1);
+            for k in 0..3 {
+                s.chain.balances.insert(elon(k), U256::ZERO);
+            }
+            s.chain.receipts.insert(hash, ReceiptStatus { success: true, block: 1 });
+            let tx = RelayerTx {
+                transaction_id: "tx-1".to_owned(),
+                state: RelayerState::Confirmed,
+                tx_hash: Some(hash),
+                error: None,
+            };
+            s.txs.insert("tx-1".to_owned(), tx);
+        });
+        resume_in(Arc::clone(&world)).await.unwrap().unwrap().await.unwrap();
+
+        assert_eq!(world.with(|s| s.relayer_reads.clone()), ["safe_transaction"]);
+        let job = job_on_disk(&dir).await;
+        assert_eq!(job.batches[0].state, BatchState::Confirmed);
+        assert_eq!(job.status, JobStatus::Done);
+        assert_eq!(world.with(|s| s.hash_reads), 0, "a restarted job signs nothing");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_a_signing_safe_batch_with_an_unused_nonce_is_unknown_after_the_window() {
+        let dir = TempDir::new();
+        let world = Arc::new(fake_safe(3, &dir));
+        let mut job = stored_job(&[(3, BatchState::Signing, 0)], JobStatus::Running);
+        job.wallet = world.wallet();
+        write_job(&dir.0, &job, None).await.unwrap();
+        resume_in(Arc::clone(&world)).await.unwrap().unwrap().await.unwrap();
+        let job = job_on_disk(&dir).await;
+        assert_eq!(job.batches[0].state, BatchState::Unknown);
+        assert_eq!(job.status, JobStatus::Unknown);
+        assert!(world.submits().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_safe_signature_never_reaches_the_job_file() {
+        let dir = TempDir::new();
+        let world = Arc::new(fake_safe(3, &dir));
+        world.script(&[Submit::FailEchoingSignature]);
+        let (_, run) = confirm(&world, select(&ids(3))).await;
+        run.await.unwrap();
+        let signature = world.with(|s| s.last_signature.clone()).unwrap();
+        let file = std::fs::read_to_string(dir.0.join(JOB_FILE)).unwrap();
+        let digits = signature.trim_start_matches("0x");
+        assert!(!file.contains(digits) && !file.contains(&digits[..64]) && !file.contains(&digits[64..128]), "{file}");
+        let job = job_on_disk(&dir).await;
+        assert_eq!(job.batches[0].state, BatchState::Failed);
+        assert!(job.batches[0].error.as_deref().unwrap().contains("[redacted]"), "{:?}", job.batches[0].error);
     }
 
     // ── Restart ────────────────────────────────────────────────────────────────
