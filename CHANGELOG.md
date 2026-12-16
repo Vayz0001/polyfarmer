@@ -34,6 +34,13 @@ anything may change between releases.
 
 ### Changed
 
+- **Rewards charts: 7D, 30D and All, on the Rewards page and the Overview card.** Both open on 7D, and each keeps
+  the range you last picked in this browser. 7D is a line of the last seven paid days with the week before as a
+  dashed line (untick it to hide it, or show up to 4 prior weeks); on the Rewards page a green "Now" dot shows today
+  so far in its own lane, marked provisional, and never counts in a paid total. 30D replaces the old 30-day bar
+  chart with quieter bars, the latest 7 days wider and lighter. All plots every payout since the first: by day up to
+  90 days, then weekly totals, with the all-time total, best day and best week. Hover, drag or tap a chart, or use
+  the arrow keys, Home and End, to read each amount. Days stay UTC earned days; "Show as table" stays.
 - **Positions: resolved positions are grouped and marked Won or Lost; a position with no known cost shows — instead
   of 0¢.** The table now has Open, Resolved · won and Resolved · lost sections instead of an orange "redeemable" tag.
   Won rows say how much there is to collect, and the header adds "To collect" when there is any. Lost rows of one
