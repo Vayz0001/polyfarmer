@@ -18,6 +18,7 @@ use serde::Deserialize;
 use tower_sessions::Session;
 use uuid::Uuid;
 
+use crate::redeem::builder_key::KeyStatus;
 use crate::redeem::job::{self, BatchState, DryRun, JobRecord, JobStatus, RedeemCtx, Started};
 use crate::redeem::plan::{PlannedCall, Selection};
 use crate::redeem::{RedeemError, Refusal, ROUTER};
@@ -44,8 +45,6 @@ const BATCH_VALID_MINUTES: u64 = 10;
 const BASE_UNIT_DECIMALS: u32 = 6;
 /// Base units in 0.01 share: an amount that isn't a multiple of it would round away a remainder at 2 places.
 const CENT_OF_A_SHARE: u64 = 10_000;
-/// The start of `job`'s "Builder key" check detail when no key is stored yet.
-const NO_BUILDER_KEY: &str = "none stored";
 /// The toast body the poller carries is the browser's; keep it short.
 const MAX_EVENT_TEXT: usize = 200;
 /// A finished job that confirmed nothing and failed nothing: its batches' fate isn't known.
@@ -301,7 +300,7 @@ fn plan_dialog(csrf: String, dry: &DryRun) -> DialogTemplate {
     let events = event_titles(calls.iter());
     let digest = dry.digest.to_string();
     let batches = dry.plan.batches().count();
-    let creates_key = dry.checks.iter().any(|c| c.name == "Builder key" && c.detail.starts_with(NO_BUILDER_KEY));
+    let creates_key = dry.builder_key == KeyStatus::WillCreate;
     let first_failed = dry.checks.iter().find(|c| !c.ok);
     let action = match (&dry.blocking, n) {
         (Some(blocking), _) => Action::Blocked(blocking.to_string()),
@@ -639,6 +638,7 @@ pub(super) mod fixtures {
     use rust_decimal::Decimal;
     use uuid::Uuid;
 
+    use crate::redeem::builder_key::KeyStatus;
     use crate::redeem::job::{BatchRecord, BatchState, CallRecord, Check, DryRun, JobRecord, JobStatus};
     use crate::redeem::plan::{self, Plan, PlannedCall, PositionId};
     use crate::redeem::ROUTER;
@@ -726,6 +726,7 @@ pub(super) mod fixtures {
             digest: plan.digest(),
             plan,
             pusd_balance: Decimal::new(1007, 2),
+            builder_key: KeyStatus::WillCreate,
             blocking: None,
         }
     }
@@ -744,8 +745,12 @@ pub(super) mod fixtures {
         }
     }
 
-    /// A job over rows `0..rows` in batches of 15, each batch in the given state; `error` on failed ones.
+    /// A job over rows `0..rows` in batches of 15, each batch in the given state; `error` on failed ones. Shaped as
+    /// the bot writes it, or `job::status` refuses it: begun in the past, each signed batch valid for 10 minutes from
+    /// its signing, a submitted one with its relayer id.
     pub fn job(status: JobStatus, states: &[BatchState], rows: u8, payout: U256) -> JobRecord {
+        let created_at = Utc.with_ymd_and_hms(2026, 12, 1, 10, 0, 0).unwrap();
+        let signed_at = |index: usize| u64::try_from(created_at.timestamp()).unwrap() + 60 * index as u64;
         let ids: Vec<u8> = (0..rows).collect();
         let batches = ids
             .chunks(15)
@@ -754,10 +759,10 @@ pub(super) mod fixtures {
             .map(|(index, (ns, &state))| BatchRecord {
                 index,
                 nonce: (state != BatchState::Planned).then(|| U256::from(7 + index)),
-                deadline: (state != BatchState::Planned).then_some(1_797_400_000),
+                deadline: (state != BatchState::Planned).then(|| signed_at(index) + 600),
                 calls: ns.iter().map(|&n| call(n, payout)).collect(),
                 state,
-                relayer_transaction_id: None,
+                relayer_transaction_id: (state == BatchState::Submitted).then(|| format!("019b-test-{index}")),
                 tx_hash: None,
                 error: (state == BatchState::Failed)
                     .then(|| format!("Batch {} failed (STATE_FAILED): reverted", index + 1)),
@@ -771,7 +776,7 @@ pub(super) mod fixtures {
             wallet: WALLET,
             signer: SIGNER,
             plan_digest: B256::repeat_byte(0x5e),
-            created_at: Utc.with_ymd_and_hms(2026, 12, 16, 10, 0, 0).unwrap(),
+            created_at,
             status,
             batches,
         }
@@ -1001,6 +1006,29 @@ mod tests {
         // Buckets in their natural order, not as text.
         let at = |b: &str| html.find(&format!("<td>{b}</td>")).unwrap_or_else(|| panic!("{b}: {html}"));
         assert!(at("&#60;20") < at("20-39") && at("20-39") < at("100-119") && at("100-119") < at("560+"), "{html}");
+    }
+
+    /// The note follows the dry run's key status, whatever the check row's wording.
+    #[test]
+    fn the_builder_key_note_follows_the_key_status() {
+        const NOTE: &str = "The first time, the bot creates a Polymarket builder key for this account.";
+        let mut dry = fixtures::dry_run(3);
+        dry.checks[5].detail = "stored, created 2026-12-16 09:58 UTC, key 0198…c6c5".into();
+        dry.builder_key = crate::redeem::builder_key::KeyStatus::WillCreate;
+        let html = plan_dialog("tok".into(), &dry).render().unwrap();
+        assert!(html.contains(NOTE), "none stored: {html}");
+
+        dry.checks[5].detail = "none stored, one is created when you confirm".into();
+        dry.builder_key = crate::redeem::builder_key::KeyStatus::Stored {
+            key: Uuid::from_u128(0x0198_0000_0000_7000_8000_0000_0000_c6c5),
+            created_at: chrono::Utc::now(),
+        };
+        let html = plan_dialog("tok".into(), &dry).render().unwrap();
+        assert!(!html.contains(NOTE), "stored: {html}");
+        assert!(
+            html.contains("relayer in 1 batch. Losing positions pay $0 and are removed from your list.</p>"),
+            "{html}"
+        );
     }
 
     #[test]
@@ -1293,5 +1321,17 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("Close-out paused: start the bot to finish it."), "{body}");
         assert!(!body.contains("every 2s") && !body.contains("data-running"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_job_begun_in_the_future_is_shown_as_unreadable() {
+        let a = app().await;
+        let mut job = fixtures::job(JobStatus::Done, &[BatchState::Confirmed], 3, U256::ZERO);
+        job.created_at = chrono::Utc::now() + chrono::Duration::days(1);
+        a.write_job(&job);
+        let (status, headers, body) = a.get(&format!("/positions/closeout/status?job={JOB_ID}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains(r#"class="alert err""#) && body.contains("begun in the future"), "{body}");
+        assert!(pf_result(&headers).is_none() && !body.contains("every 2s"), "{body}");
     }
 }
