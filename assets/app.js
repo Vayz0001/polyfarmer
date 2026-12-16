@@ -1391,6 +1391,109 @@
     });
   }
 
+  // ── Positions: close out resolved positions ───────────────────────────
+  // The bar posts the picked ids to the dry run, whose answer fills the dialog
+  // (#pf-closeout-body). The dialog's own form, not the live selection, starts
+  // the run; its answer is the poller, put into #closeout-status. While the
+  // poller says a job runs (data-running), the bar shows "Closing N…" and is
+  // disabled. The poller that sees the job finish sends pf-result (the toast).
+  function initPositionsCloseout() {
+    var bar = $("#positions-bulk"); if (!bar) return;
+    var panel = $("#positions-panel"), status = $("#closeout-status");
+    var dlg = $("#pf-closeout"), body = $("#pf-closeout-body");
+    var controls = $(".bulk-controls", bar), count = $(".bulk-count", bar), go = $("#positions-closeout");
+    function running() { return $("#closeout-poll[data-running]", status); }
+    var bulk = initBulk({
+      bar: bar,
+      panel: $("#pos-body"),
+      clear: $("#positions-bulk-clear"),
+      keysOf: function (pick) { return pick.dataset.pos.split(" "); },
+      countText: function (ids) { return ids.length + " selected"; },
+      param: "pos",
+      isBusy: function () { return !!running(); },
+    });
+
+    function syncBusy() {
+      var poll = running(), all = $("#positions-select-resolved");
+      if (all) all.hidden = !!poll;
+      if (poll) {
+        bar.hidden = false;
+        controls.disabled = true;
+        count.textContent = "Closing " + poll.dataset.count + "…";
+      } else if (controls.disabled) {
+        controls.disabled = false;
+        bulk.sync();
+      }
+    }
+    // The poller replaces itself every 2 s, and a run or a page load fills it.
+    new MutationObserver(syncBusy).observe(status, { childList: true, subtree: true });
+    $("#pos-body").addEventListener("click", function (e) {
+      if (e.target.closest("#positions-select-resolved")) bulk.selectAll();
+    });
+    // A re-rendered table brings "Select all resolved" back; hide it again while a job runs.
+    $("#pos-body").addEventListener("htmx:afterSwap", syncBusy);
+    document.body.addEventListener("pf-result", function (e) {
+      var d = e.detail;
+      toast(d.title, d.body, d.tone, d.tone === "caution" ? -1 : undefined);
+      bulk.clear();
+    });
+
+    function isOpen() { return !dlg.hidden; }
+    function focusCancel() { var c = $("#pf-closeout-cancel", body); if (c) c.focus(); }
+    function open(n) {
+      closeBell(false);   // one Esc must not close both
+      body.replaceChildren($("#pf-closeout-loading").content.cloneNode(true));
+      $("#pf-closeout-title", body).textContent = "Checking " + n + (n === 1 ? " position…" : " positions…");
+      dlg.hidden = false;
+      focusCancel();
+    }
+    function close() {
+      if (!isOpen()) return;
+      // A dry run still on its way is no longer wanted. A run is left alone:
+      // its answer still has to start the poller.
+      // Its body stays: emptying it would drop the run's button from the page
+      // before the run's answer comes back.
+      htmx.trigger(go, "htmx:abort");
+      dlg.hidden = true;
+      syncBusy();
+      if (!bar.hidden && !controls.disabled) go.focus();
+      else panel.focus({ preventScroll: true });
+    }
+    // On beforeSend, not beforeRequest: a request another listener cancels
+    // (nothing picked) must not open the dialog.
+    bar.addEventListener("htmx:beforeSend", function (e) {
+      if (e.detail.elt === go) open(bulk.keys().length);
+    });
+    // The run re-plans first, and "Check again" is a new dry run: both can take a while.
+    body.addEventListener("htmx:beforeSend", function (e) {
+      var btn = e.detail.elt;
+      if (btn.id === "pf-closeout-ok" || btn.id === "pf-closeout-recheck") { btn.textContent = "Checking…"; btn.disabled = true; }
+    });
+    document.body.addEventListener("htmx:beforeSwap", function (e) {
+      var d = e.detail;
+      if (d.target !== body) return;
+      // A refused request (an expired session, too many ids) says why in the dialog.
+      if (d.xhr.status === 400 || d.xhr.status === 403) { d.shouldSwap = true; d.isError = false; }
+      // An answer that comes after the dialog was closed has nowhere to go.
+      if (!isOpen()) d.shouldSwap = false;
+    });
+    document.body.addEventListener("htmx:afterSwap", function (e) {
+      var d = e.detail;
+      if (d.target === body) focusCancel();
+      // The run started: its poller went into #closeout-status.
+      else if (d.target === status && d.requestConfig && d.requestConfig.elt && d.requestConfig.elt.id === "pf-closeout-ok") close();
+    });
+    dlg.addEventListener("click", function (e) {
+      if (e.target === dlg || e.target.closest("#pf-closeout-cancel")) close();
+    });
+    document.addEventListener("keydown", function (e) {
+      if (!isOpen()) return;
+      if (e.key === "Escape") close();
+      else if (e.key === "Tab") trapTab(e, dlg);
+    });
+    syncBusy();
+  }
+
   // ── "Added to your farms" after Start farming ─────────────────────────
   // The start request answers with a redirect to Markets; note the market in
   // sessionStorage and say so on the next page.
@@ -2848,6 +2951,7 @@
     initModal();
     initDrawer();
     initMarketsBulk();
+    initPositionsCloseout();
     initShare();
     initBell();
     mvInit();

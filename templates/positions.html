@@ -11,7 +11,19 @@
 {% if !has_wallet %}
 <div class="alert info"><svg class="i"><use href="#i-info"/></svg><span>Configure your wallet in <a href="/setup">Settings</a> to see positions and fills.</span></div>
 {% else %}
-<section class="panel">
+{# Hidden until a row is picked. It posts only the CSRF token and the picked ids
+   (app.js adds them); the server re-plans everything else. #}
+<form class="panel bulk-bar" id="positions-bulk" hidden>
+  <input type="hidden" name="csrf" value="{{ shell.csrf }}">
+  <fieldset id="positions-bulk-controls" class="bulk-controls" aria-label="Bulk position actions">
+    <span class="bulk-count" role="status"></span>
+    <button class="btn primary" type="button" id="positions-closeout" hx-post="/positions/closeout/preview" hx-target="#pf-closeout-body" hx-swap="innerHTML">Close out</button>
+    <button class="btn ghost" type="button" id="positions-bulk-clear">Clear</button>
+    <span class="bulk-note">Gasless · Polymarket pays the fee</span>
+  </fieldset>
+</form>
+<div id="closeout-status" hx-get="/positions/closeout/status" hx-trigger="load"></div>
+<section class="panel" id="positions-panel" tabindex="-1">
   <div class="panel-head">
     <div class="seg sm" id="pos-tabs">
       <button type="button" class="selected" aria-pressed="true" data-action="position-tab" data-tab="open">Open positions</button>
@@ -21,9 +33,25 @@
   </div>
   <input type="hidden" name="tab" id="pos-tab" value="open" autocomplete="off" />
   <div id="pos-body" hx-get="/positions/table" hx-include="#pos-tab" hx-sync="this:drop"
-       hx-trigger="load, every 15s, pf:state from:body, pf:position-tab" hx-swap="innerHTML">
+       hx-trigger="load, every 15s, pf:state from:body, pf:position-tab, pf:positions-refresh from:body" hx-swap="innerHTML">
     <div class="skel-rows"><span class="skel"></span><span class="skel"></span><span class="skel"></span></div>
   </div>
 </section>
+{#- The close-out dialog (app.js "positions close-out"): the dry run from
+    /positions/closeout/preview goes into #pf-closeout-body. -#}
+<div id="pf-closeout" class="modal" hidden>
+  <div class="modal-card wide" role="alertdialog" aria-modal="true" aria-labelledby="pf-closeout-title" aria-describedby="pf-closeout-note">
+    <div id="pf-closeout-body"></div>
+  </div>
+</div>
+<template id="pf-closeout-loading">
+  <h2 class="modal-title" id="pf-closeout-title">Checking positions…</h2>
+  <div class="skel-rows" aria-hidden="true"><span class="skel"></span><span class="skel"></span><span class="skel"></span></div>
+  <p class="modal-note" id="pf-closeout-note">Reading them on-chain. This can take up to 45 seconds.</p>
+  <div class="modal-actions">
+    <button type="button" class="btn" id="pf-closeout-cancel">Cancel</button>
+    <button type="button" class="btn primary" disabled>Close out</button>
+  </div>
+</template>
 {% endif %}
 {% endblock %}

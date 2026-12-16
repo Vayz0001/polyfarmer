@@ -290,11 +290,16 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
 .bulk-bar { margin-bottom: 12px; }
 .bulk-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; margin: 0; padding: 8px 14px; border: 0; }
 .bulk-count { margin-right: 4px; color: var(--fg-2); font-weight: 550; }
+.bulk-note { margin-left: auto; color: var(--faint); font-size: 11.5px; }
 /* The app shell scrolls horizontally on phones; the bulk controls fit in one viewport. */
 @media (max-width: 640px) {
   .bulk-bar { max-width: calc(100vw - 32px); }
   .bulk-count { flex-basis: 100%; }
+  .bulk-note { flex-basis: 100%; margin-left: 0; }
 }
+.bulk-pick:disabled { cursor: not-allowed; opacity: .35; }
+/* The close-out poller's note (paused, another wallet, an unreadable record) sits between the bar and the panel. */
+#closeout-status .alert { margin-bottom: 12px; }
 .bulk-heading { display: flex; align-items: center; gap: 6px; }
 :is(.bulk-all, .bulk-pick) { flex: none; width: 14px; height: 14px; margin: 0; accent-color: var(--accent-solid); cursor: pointer; }
 :is(.bulk-all, .bulk-pick):focus-visible { outline: 2px solid var(--accent-line); outline-offset: 1px; }
@@ -534,6 +539,18 @@ body:has(#pf-drawer.open) .toasts { right: 436px; }
 .modal-card { width: 420px; max-width: 92vw; background: var(--panel); border-radius: 10px; box-shadow: var(--pop); padding: 18px; }
 .modal-card p { color: var(--fg-2); line-height: 1.5; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+/* The close-out dialog (positions.html): a title, a scrolling list, the total and its notes. */
+.modal-card.wide { width: 480px; }
+.modal-title { font-size: 14px; font-weight: 600; }
+.modal-sub { color: var(--faint); font-size: 11.5px; margin-top: 2px; }
+.modal-list td { height: 28px; padding-block: 3px; }
+.modal-card .tbl-scroll { max-height: 50vh; }
+.modal-total { padding: 10px 12px 0; margin-top: 6px; border-top: 1px solid var(--line-2); font-weight: 550; }
+.modal-card .modal-note { margin-top: 10px; color: var(--muted); font-size: 12px; }
+.modal-refused { margin-top: 8px; font-size: 12px; }
+.modal-details { margin-top: 10px; font-size: 12px; }
+.modal-details > summary { color: var(--muted); cursor: pointer; }
+.modal-details > .kv-row { padding: 3px 0 3px 14px; }
 
 /* Share card: the preview scales down with the viewport (16:9 kept). */
 .share-dlg { width: min(960px, calc(100vw - 24px)); max-width: none; max-height: calc(100vh - 24px); margin: auto; padding: 0; border: 0; border-radius: 10px; background: var(--panel); color: var(--fg); box-shadow: var(--pop); }
@@ -697,6 +714,7 @@ tr:hover .row-actions, .row-actions:focus-within { opacity: 1; }
 .book-spread .v.bid { color: var(--bid); } .book-spread .v.ask { color: var(--ask); }
 .book-info { display: flex; align-items: center; gap: 14px; padding: 7px 14px; border-bottom: 1px solid var(--line); font-size: 11.5px; color: var(--muted); }
 .book-info .num { color: var(--fg-2); }
+.book-info .book-act { margin-left: auto; }
 .key-zone { display: inline-block; width: 8px; height: 8px; border-radius: 2px; background: var(--accent-bg); box-shadow: inset 2px 0 0 var(--accent); }
 .live-badge { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; color: var(--muted); }
 .live-badge .dot { width: 6px; height: 6px; }
