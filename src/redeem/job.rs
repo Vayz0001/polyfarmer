@@ -45,6 +45,10 @@ const LOCK_FILE: &str = "closeout.lock";
 const JOB_FILE_VERSION: u32 = 1;
 /// The whole dry run: every read it makes.
 const DRY_RUN_LIMIT: Duration = Duration::from_secs(45);
+/// At a start, the receipt (and for a Proxy, transaction) reads that try to prove what used an earlier batch's nonce,
+/// all together. The settlement has [`DRY_RUN_LIMIT`]: this leaves room for one balance read and the save, so a
+/// proof that can't be read ends in an unknown batch, not in a start that times out every time.
+const EARLIER_PROOF_LIMIT: Duration = Duration::from_secs(20);
 /// A batch's deadline is this long after it is signed (the ts-sdk's `DEPOSIT_WALLET_DEFAULT_DEADLINE_SECONDS`).
 const BATCH_LIFETIME_SECS: u64 = 600;
 /// How often a submitted batch's relayer status is read.
@@ -1229,7 +1233,7 @@ async fn settle_earlier<W: World>(
         _ => "the Safe",
     };
     info!("Close-out {}: {used_by} has used batch {}'s nonce; settling it", job.job_id, index + 1);
-    nonce_used(world, job, index, &BatchCtx::new(held)).await?;
+    nonce_used(world, job, index, &BatchCtx::new(held), Some(EARLIER_PROOF_LIMIT)).await?;
     job.status = final_status(&job.batches);
     write_job(world.data_dir(), job, Some(held)).await
 }
@@ -1833,7 +1837,7 @@ async fn settle_on_chain<W: World>(
             Ok(chain) if chain > nonce => {
                 return match kind {
                     CloseoutWallet::DepositWallet => burned(world, job, index, ctx).await,
-                    CloseoutWallet::Safe | CloseoutWallet::Proxy => nonce_used(world, job, index, ctx).await,
+                    CloseoutWallet::Safe | CloseoutWallet::Proxy => nonce_used(world, job, index, ctx, None).await,
                 };
             }
             Ok(_) if past && kind == CloseoutWallet::Safe => {
@@ -1857,36 +1861,65 @@ async fn settle_on_chain<W: World>(
 /// A Safe or Proxy batch whose nonce the Safe (or the hub, for the signer) has used: some transaction used it, which
 /// proves nothing about this batch. So it is confirmed only from the receipt of the transaction the relayer named,
 /// once that shows the Safe running this batch's transaction, or the hub relaying this batch (then its balances must
-/// read 0 too), and failed when it shows the batch's calls failing. Anything else is unknown. A node that hasn't
-/// caught up yet is read again, a few times.
+/// read 0 too), and failed when it shows the batch's calls failing. Anything else is unknown, and so is a proof whose
+/// reads don't end within `proof_limit`, when one is given. A node that hasn't caught up yet is read again, a few
+/// times.
 async fn nonce_used<W: World>(
     world: &W,
     job: &mut JobRecord,
     index: usize,
     ctx: &BatchCtx<'_>,
+    proof_limit: Option<Duration>,
 ) -> Result<(), RedeemError> {
-    if let Some(tx) = job.batches.get(index).and_then(|b| b.tx_hash) {
-        for read in 0..=LAG_REREADS {
-            if read > 0 {
-                tokio::time::sleep(LAG_REREAD_GAP).await;
-            }
-            match step(CHAIN_STEP_LIMIT, "the transaction receipt", mined(world, job, index, tx)).await {
-                Ok(Some(Mined::Ran)) => return burned(world, job, index, ctx).await,
-                Ok(Some(Mined::CallsFailed(failed))) => {
-                    return finish(world, job, index, BatchState::Failed, Some(failed), ctx).await;
-                }
-                // It didn't run the batch: whatever used the nonce is another transaction.
-                Ok(Some(Mined::Reverted | Mined::Refused(_) | Mined::NotThisBatch(_))) => break,
-                Ok(None) => {}
-                Err(e) => warn!("Close-out {} batch {}: {}", job.job_id, index + 1, ctx.scrub.text(&e.to_string())),
-            }
+    let reads = used_by(world, job, index, &ctx.scrub);
+    let proof = match proof_limit {
+        Some(limit) => tokio::time::timeout(limit, reads).await.unwrap_or_else(|_| {
+            warn!("Close-out {} batch {}: no proof of what used its nonce within {limit:?}", job.job_id, index + 1);
+            UsedBy::Unproven
+        }),
+        None => reads.await,
+    };
+    match proof {
+        UsedBy::Batch => burned(world, job, index, ctx).await,
+        UsedBy::BatchFailed(failed) => finish(world, job, index, BatchState::Failed, Some(failed), ctx).await,
+        UsedBy::Unproven => {
+            let unproven = match CloseoutWallet::of(job.wallet, job.signer) {
+                CloseoutWallet::Proxy => PROXY_UNPROVEN_TEXT,
+                _ => SAFE_UNPROVEN_TEXT,
+            };
+            finish_text(world, job, index, BatchState::Unknown, Some(unproven.to_owned()), ctx).await
         }
     }
-    let unproven = match CloseoutWallet::of(job.wallet, job.signer) {
-        CloseoutWallet::Proxy => PROXY_UNPROVEN_TEXT,
-        _ => SAFE_UNPROVEN_TEXT,
-    };
-    finish_text(world, job, index, BatchState::Unknown, Some(unproven.to_owned()), ctx).await
+}
+
+/// What the receipt of the transaction the relayer named for batch `index` proves of the batch, once its nonce was
+/// used.
+enum UsedBy {
+    /// It ran the batch ([`Mined::Ran`]).
+    Batch,
+    /// It ran the batch and the batch's calls failed. Why, owner-facing.
+    BatchFailed(RedeemError),
+    /// Nothing: no transaction was named, it did something else, or it couldn't be read.
+    Unproven,
+}
+
+/// [`nonce_used`]'s reads of the transaction the relayer named for batch `index`. Reads only.
+async fn used_by<W: World>(world: &W, job: &JobRecord, index: usize, scrub: &Scrub) -> UsedBy {
+    let Some(tx) = job.batches.get(index).and_then(|b| b.tx_hash) else { return UsedBy::Unproven };
+    for read in 0..=LAG_REREADS {
+        if read > 0 {
+            tokio::time::sleep(LAG_REREAD_GAP).await;
+        }
+        match step(CHAIN_STEP_LIMIT, "the transaction receipt", mined(world, job, index, tx)).await {
+            Ok(Some(Mined::Ran)) => return UsedBy::Batch,
+            Ok(Some(Mined::CallsFailed(failed))) => return UsedBy::BatchFailed(failed),
+            // It didn't run the batch: whatever used the nonce is another transaction.
+            Ok(Some(Mined::Reverted | Mined::Refused(_) | Mined::NotThisBatch(_))) => return UsedBy::Unproven,
+            Ok(None) => {}
+            Err(e) => warn!("Close-out {} batch {}: {}", job.job_id, index + 1, scrub.text(&e.to_string())),
+        }
+    }
+    UsedBy::Unproven
 }
 
 /// The batch ran: confirmed when every one of its balances reads 0, else unknown. A node that hasn't caught up yet is
@@ -2389,6 +2422,8 @@ mod tests {
         Unknown,
         /// No usable answer.
         Unreadable,
+        /// No answer, ever.
+        Hang,
     }
 
     /// What the fake relay hub answers to the next `canRelay`.
@@ -2988,11 +3023,13 @@ mod tests {
             Ok(status.map(|status| Receipt { status, logs }))
         }
         async fn transaction(&self, tx: B256) -> Result<Option<SentTx>, RedeemError> {
-            self.with(|s| match s.sent_answer {
-                SentAnswer::Stored => Ok(s.chain.sent.get(&tx).cloned()),
+            let (answer, stored) = self.with(|s| (s.sent_answer, s.chain.sent.get(&tx).cloned()));
+            match answer {
+                SentAnswer::Stored => Ok(stored),
                 SentAnswer::Unknown => Ok(None),
                 SentAnswer::Unreadable => Err(RedeemError::Transport(format!("transaction {tx}: unreadable reply"))),
-            })
+                SentAnswer::Hang => std::future::pending().await,
+            }
         }
         async fn pusd_balance(&self) -> Result<Decimal, RedeemError> {
             Ok(self.with(|s| s.chain.pusd))
@@ -5472,6 +5509,55 @@ mod tests {
             assert_ne!(next.job_id, job.job_id, "{what}");
             assert_eq!((started.calls, next.status), (3, JobStatus::Done), "{what}");
             assert_eq!(world.submits(), [(U256::from(START_NONCE + 1), 3)], "{what}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_earlier_proxy_batch_the_hub_passed_is_settled_within_the_start_s_limit_even_unproven() {
+        let hash = B256::repeat_byte(0xcd);
+        for answer in [SentAnswer::Hang, SentAnswer::Unreadable] {
+            let dir = TempDir::new();
+            let world = Arc::new(fake_proxy(6, &dir));
+            let error = Some(PROXY_UNSETTLED_TEXT.to_owned());
+            let mut job = earlier_safe_job(&world, false, BatchState::Unknown, Some(hash), error);
+            job.batches[0].calls.iter_mut().for_each(|call| call.payout = U256::from(TEN));
+            write_job(&dir.0, &job, None).await.unwrap();
+            world.with(|s| {
+                // The hub used the held nonce, in a run of the batch the bot can't read the transaction of.
+                s.chain.nonce = U256::from(START_NONCE + 1);
+                for k in 0..3 {
+                    s.chain.balances.insert(elon(k), U256::ZERO);
+                }
+                s.chain.receipts.insert(hash, ReceiptStatus { success: true, block: 1 });
+                s.chain.receipt_logs.insert(hash, stored_proxy_run(&job, 0, 0));
+                s.chain.sent.insert(hash, stored_proxy_sent(&job, 0));
+                s.sent_answer = answer;
+            });
+            let selection = select(&[elon(3), elon(4), elon(5)]);
+            let dry = dry_run_in(&*world, &selection).await.unwrap();
+            assert!(dry.blocking.is_none(), "{answer:?}: {:?}", dry.blocking);
+
+            // A start that stops at its own dry run still leaves the earlier batch settled, within the limit.
+            let began = tokio::time::Instant::now();
+            let changed = start_in(Arc::clone(&world), selection.clone(), B256::ZERO).await.map(|_| ()).unwrap_err();
+            assert!(matches!(changed, RedeemError::PlanChanged), "{answer:?}: {changed:?}");
+            assert!(began.elapsed() < DRY_RUN_LIMIT, "{answer:?}: {:?}", began.elapsed());
+            let earlier = job_on_disk(&dir).await;
+            assert_eq!(earlier.job_id, job.job_id, "{answer:?}");
+            let batch = &earlier.batches[0];
+            assert_eq!((batch.state, batch.error.as_deref()), (BatchState::Unknown, Some(PROXY_UNPROVEN_TEXT)));
+            assert_eq!((earlier.status, summary(&earlier).received), (JobStatus::Unknown, U256::ZERO), "{answer:?}");
+
+            // The hub has passed its nonce, so it holds nothing: the new close-out runs.
+            let began = tokio::time::Instant::now();
+            let (started, run) = start_in(Arc::clone(&world), selection, dry.digest).await.unwrap();
+            assert!(began.elapsed() < DRY_RUN_LIMIT, "{answer:?}: {:?}", began.elapsed());
+            world.with(|s| s.sent_answer = SentAnswer::Stored);
+            run.await.unwrap();
+            let next = job_on_disk(&dir).await;
+            assert_ne!(next.job_id, job.job_id, "{answer:?}");
+            assert_eq!((started.calls, next.status), (3, JobStatus::Done), "{answer:?}");
+            assert_eq!(world.submits(), [(U256::from(START_NONCE + 1), 3)], "{answer:?}");
         }
     }
 
