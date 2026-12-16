@@ -41,6 +41,17 @@
   {% if p.recheck %}<button type="button" class="btn" id="pf-closeout-recheck" hx-post="/positions/closeout/preview" hx-target="#pf-closeout-body">Check again</button>{% endif %}
   {% endmatch %}
 </form>
+{% when DialogView::WrongWallet(w) %}
+<h2 class="modal-title" id="pf-closeout-title">Can't close out with this wallet</h2>
+<div class="alert err" role="alert" id="pf-closeout-note"><svg class="i"><use href="#i-warn"/></svg><span>{{ w.message }}</span></div>
+<details class="modal-details" open>
+  <summary>Wallet check failed</summary>
+  {% for c in w.checks %}<div class="kv-row {{ c.tone }}"><span class="k">{{ c.name }}</span><span class="v">{{ c.detail }}{{ c.mark }}</span></div>
+  {% endfor %}
+</details>
+<form class="modal-actions" id="pf-closeout-form">
+  <button type="button" class="btn" id="pf-closeout-cancel">Cancel</button>
+</form>
 {% when DialogView::Failed(f) %}
 <h2 class="modal-title" id="pf-closeout-title">Can't close these out</h2>
 <div class="alert err" role="alert" id="pf-closeout-note"><svg class="i"><use href="#i-warn"/></svg><span>{{ f.message }}</span></div>

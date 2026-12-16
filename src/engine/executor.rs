@@ -66,6 +66,8 @@ pub struct Executor {
     /// The Polymarket wallet orders are made by (and the CLOB's balance is
     /// read for): the funder, or the signer's own address for an EOA wallet.
     wallet: Address,
+    /// How orders are signed for `wallet`, which says what kind of wallet it is (see [`Executor::new`]).
+    signature_type: SignatureType,
     /// For the one CLOB read the SDK doesn't offer: a market's version.
     http: reqwest::Client,
     /// Each token's market (its condition id), once learned.
@@ -315,6 +317,7 @@ impl Executor {
             client,
             signer,
             wallet: proxy_wallet,
+            signature_type: sig_type,
             http,
             markets: order_asset::Learned::default(),
             assets: order_asset::Learned::default(),
@@ -793,6 +796,11 @@ impl Executor {
     /// The Polymarket wallet this executor trades from.
     pub fn wallet(&self) -> Address {
         self.wallet
+    }
+
+    /// How orders are signed for [`Executor::wallet`], chosen at sign-in: what kind of wallet it is.
+    pub fn signature_type(&self) -> SignatureType {
+        self.signature_type
     }
 
     /// Collateral (pUSD) balance available to the exchange, in USD. Read-only;

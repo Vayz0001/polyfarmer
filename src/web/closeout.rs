@@ -13,15 +13,16 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Form;
+use polymarket_client_sdk_v2::clob::types::SignatureType;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use tower_sessions::Session;
 use uuid::Uuid;
 
 use crate::redeem::builder_key::KeyStatus;
-use crate::redeem::job::{self, BatchState, DryRun, JobRecord, JobStatus, RedeemCtx, Started};
+use crate::redeem::job::{self, BatchState, Check, DryRun, JobRecord, JobStatus, RedeemCtx, Started};
 use crate::redeem::plan::{PlannedCall, Selection};
-use crate::redeem::{RedeemError, Refusal, ROUTER};
+use crate::redeem::{self, RedeemError, Refusal, ROUTER};
 use crate::rewards::market_data;
 use crate::types::EnginePhase;
 
@@ -172,6 +173,18 @@ async fn redeem_ctx(state: &WebState) -> Result<RedeemCtx, RedeemError> {
     Ok(RedeemCtx { executor, store: Arc::clone(&state.store), rpc: state.polygon_rpc_url.clone(), tracked_conditions })
 }
 
+/// What kind of wallet the configured one is, from how the running engine signs its orders, when that proves it
+/// ([`redeem::verified_kind`]). `None` until the engine has signed in for this wallet, or when its kind isn't proven.
+/// No network read.
+pub(super) async fn signed_in_kind(state: &WebState) -> Option<SignatureType> {
+    let configured = state.wallet_address().and_then(|w| Address::from_str(&w).ok())?;
+    let (executor, _) = state.engine_handle.get().await?;
+    if executor.wallet() != configured {
+        return None;
+    }
+    redeem::verified_kind(executor.signature_type(), configured, executor.signer.address())
+}
+
 /// The posted fields. Everything but `pos` must come once.
 struct Fields {
     csrf: Vec<String>,
@@ -222,7 +235,15 @@ pub(super) struct DialogTemplate {
 
 enum DialogView {
     Plan(Box<PlanView>),
+    /// The dry run refused the wallet itself (`RedeemError::UnsupportedWallet`): there is no plan to show.
+    WrongWallet(WrongWallet),
     Failed(Failure),
+}
+
+/// Why this wallet can't close out, and the wallet check that says so.
+struct WrongWallet {
+    message: String,
+    checks: Vec<CheckRow>,
 }
 
 /// No dry run to show: why, and (when it may help) the ids to check again.
@@ -295,6 +316,10 @@ fn failed(status: StatusCode, message: String, retry: Option<Retry>) -> Response
 
 /// The dialog for a dry run (B-design.md "Confirm dialog").
 fn plan_dialog(csrf: String, dry: &DryRun) -> DialogTemplate {
+    if let Some(refused @ RedeemError::UnsupportedWallet(_)) = &dry.blocking {
+        let view = WrongWallet { message: refused.to_string(), checks: dry.checks.iter().map(check_row).collect() };
+        return DialogTemplate { view: DialogView::WrongWallet(view) };
+    }
     let calls = &dry.plan.calls;
     let n = calls.len();
     let events = event_titles(calls.iter());
@@ -386,16 +411,7 @@ fn list_row(call: &PlannedCall) -> ListRow {
 
 /// The dry run's checks, then what the plan will do.
 fn check_rows(dry: &DryRun) -> Vec<CheckRow> {
-    let mut rows: Vec<CheckRow> = dry
-        .checks
-        .iter()
-        .map(|c| CheckRow {
-            name: c.name.into(),
-            detail: c.detail.clone(),
-            mark: if c.ok { " ✓" } else { " ✗" },
-            tone: if c.ok { "ok" } else { "bad" },
-        })
-        .collect();
+    let mut rows: Vec<CheckRow> = dry.checks.iter().map(check_row).collect();
     let info = |name: &str, detail: String| CheckRow { name: name.into(), detail, mark: "", tone: "" };
     let calls = dry.plan.calls.len();
     let unsimulated = dry.plan.refused.iter().filter(|r| matches!(r.reason, Refusal::SimulationFailed(_))).count();
@@ -434,6 +450,15 @@ fn check_rows(dry: &DryRun) -> Vec<CheckRow> {
         rows.push(info("Payouts", "go to this wallet only; there is no recipient field".into()));
     }
     rows
+}
+
+fn check_row(check: &Check) -> CheckRow {
+    CheckRow {
+        name: check.name.into(),
+        detail: check.detail.clone(),
+        mark: if check.ok { " ✓" } else { " ✗" },
+        tone: if check.ok { "ok" } else { "bad" },
+    }
 }
 
 /// The first and last `bytes` bytes of a 0x-prefixed hex string: "0x1212…2600" for 2.
@@ -1056,6 +1081,45 @@ mod tests {
         assert!(html.contains(r#"<details class="modal-details" open>"#), "{html}");
         assert!(html.contains("Approval check failed · plan"), "{html}");
         assert!(html.contains(">Check again</button>"), "{html}");
+    }
+
+    /// A wallet the close-out can't act for: the dry run as `job::check` gives it (no plan, one failed check).
+    fn wrong_wallet() -> DryRun {
+        let mut dry = fixtures::dry_run(0);
+        dry.checks = vec![crate::redeem::job::Check {
+            name: "Wallet",
+            ok: false,
+            detail: format!("{} is a Gnosis Safe (browser wallet)", fixtures::WALLET),
+        }];
+        dry.blocking = Some(RedeemError::UnsupportedWallet("a Gnosis Safe (browser wallet)"));
+        dry
+    }
+
+    #[test]
+    fn a_wallet_of_another_kind_says_so_instead_of_an_empty_plan() {
+        let html = plan_dialog("tok".into(), &wrong_wallet()).render().unwrap();
+        assert!(
+            html.contains(r#"<h2 class="modal-title" id="pf-closeout-title">Can't close out with this wallet</h2>"#),
+            "{html}"
+        );
+        assert!(
+            html.contains(
+                "Closing out from here works with a Polymarket Deposit Wallet. This wallet is a Gnosis Safe (browser \
+                 wallet)."
+            ),
+            "{html}"
+        );
+        assert!(html.contains(r#"id="pf-closeout-note""#), "{html}");
+        assert!(!html.contains("Nothing to close out"), "{html}");
+        assert!(!html.contains("batch"), "no relayer batches: {html}");
+        assert!(!html.contains("builder key"), "{html}");
+        assert!(!html.contains("You receive"), "no empty list or total: {html}");
+        assert!(!html.contains("modal-list"), "{html}");
+        assert!(html.contains(&format!("{} is a Gnosis Safe (browser wallet) ✗", fixtures::WALLET)), "{html}");
+        assert!(html.contains(r#"id="pf-closeout-cancel""#), "{html}");
+        assert!(!html.contains("btn primary"), "{html}");
+        assert!(!html.contains("pf-closeout-recheck"), "Cancel only: {html}");
+        assert!(!html.contains("hx-post"), "{html}");
     }
 
     #[test]

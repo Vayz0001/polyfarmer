@@ -9,6 +9,8 @@
 //! Nothing here touches orders or the engine.
 
 use alloy::primitives::{address, Address, B256, U256};
+use polymarket_client_sdk_v2::clob::types::SignatureType;
+use polymarket_client_sdk_v2::{derive_proxy_wallet, derive_safe_wallet, POLYGON};
 
 pub mod builder_auth;
 pub mod builder_key;
@@ -30,6 +32,41 @@ pub const MAX_CALLS_PER_BATCH: usize = 15;
 /// Position ids per request (10 batches). The Positions tab lists at most 200 rows, and an unverified builder gets
 /// 100 relayer transactions a day.
 pub const MAX_SELECTED: usize = 150;
+
+/// Whether closing out works for the wallet the bot signs orders for as `kind`, the engine's choice at sign-in:
+/// only a Deposit Wallet so far.
+pub fn closeout_supported(kind: SignatureType) -> bool {
+    kind == SignatureType::Poly1271
+}
+
+/// The kind the bot signed in as, `kind` for orders made by `wallet` and signed by `signer`, if it proves what the
+/// wallet is; `None` if not. A Deposit Wallet was checked on-chain at sign-in. Every other kind counts only at the
+/// address it implies: the signer itself, or the Proxy wallet or Safe derived from it. Sign-in also signs as a Gnosis
+/// Safe for any address it can't place (a wrong address, a Deposit Wallet not yet deployed), so a Safe anywhere else
+/// proves nothing. Pure: no network.
+pub fn verified_kind(kind: SignatureType, wallet: Address, signer: Address) -> Option<SignatureType> {
+    let at = match kind {
+        SignatureType::Poly1271 => return Some(kind),
+        SignatureType::Eoa => Some(signer),
+        SignatureType::Proxy => derive_proxy_wallet(signer, POLYGON),
+        SignatureType::GnosisSafe => derive_safe_wallet(signer, POLYGON),
+        _ => None,
+    };
+    (at == Some(wallet)).then_some(kind)
+}
+
+/// What the wallet the bot signs orders for as `kind` is, completing "This wallet is …". The kinds read as
+/// [`WalletKind::label`](crate::wallet_detect::WalletKind::label) does.
+pub fn wallet_is(kind: SignatureType) -> &'static str {
+    match kind {
+        SignatureType::Poly1271 => "a Deposit Wallet",
+        SignatureType::GnosisSafe => "a Gnosis Safe (browser wallet)",
+        SignatureType::Proxy => "a Proxy wallet (email/Magic)",
+        SignatureType::Eoa => "a plain wallet (EOA)",
+        // A kind added to the order library after this was written.
+        _ => "not a Deposit Wallet",
+    }
+}
 
 /// Why a row is not in the plan. Shown to the owner next to the row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,7 +119,7 @@ impl std::fmt::Display for Refusal {
 #[derive(Debug)]
 pub enum RedeemError {
     EngineNotRunning,
-    /// "Safe", "Proxy", "EOA" or "not a Deposit Wallet".
+    /// What the wallet is, completing "This wallet is …": [`wallet_is`], or "not a Deposit Wallet".
     UnsupportedWallet(&'static str),
     /// `wallet.owner()` is not this bot's signer.
     OwnerMismatch,
@@ -158,8 +195,8 @@ impl std::fmt::Display for RedeemError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             RedeemError::EngineNotRunning => f.write_str("Start the bot first."),
-            RedeemError::UnsupportedWallet(kind) => {
-                write!(f, "Closing out works only with a Polymarket Deposit Wallet (this wallet: {kind}).")
+            RedeemError::UnsupportedWallet(what) => {
+                write!(f, "Closing out from here works with a Polymarket Deposit Wallet. This wallet is {what}.")
             }
             RedeemError::OwnerMismatch => {
                 f.write_str("This Deposit Wallet's owner isn't this bot's signer, so the bot can't act for it.")
@@ -269,6 +306,66 @@ mod tests {
         assert_eq!(
             RedeemError::BatchFailed { batch: 1, state: "STATE_FAILED".into(), message: "reverted".into() }.to_string(),
             "Batch 2 failed (STATE_FAILED): reverted"
+        );
+    }
+
+    #[test]
+    fn closeout_is_supported_for_a_deposit_wallet_only() {
+        assert!(closeout_supported(SignatureType::Poly1271));
+        assert!(!closeout_supported(SignatureType::GnosisSafe));
+        assert!(!closeout_supported(SignatureType::Proxy));
+        assert!(!closeout_supported(SignatureType::Eoa));
+    }
+
+    const SIGNER: Address = Address::repeat_byte(0x44);
+    const ELSEWHERE: Address = Address::repeat_byte(0x33);
+
+    #[test]
+    fn a_safe_is_known_only_at_the_signers_derived_address() {
+        let safe = derive_safe_wallet(SIGNER, POLYGON).unwrap();
+        assert_eq!(verified_kind(SignatureType::GnosisSafe, safe, SIGNER), Some(SignatureType::GnosisSafe));
+        // Sign-in's fallback for an address it can't place: a wrong address, or a Deposit Wallet not yet deployed.
+        assert_eq!(verified_kind(SignatureType::GnosisSafe, ELSEWHERE, SIGNER), None);
+    }
+
+    #[test]
+    fn a_proxy_wallet_and_an_eoa_are_known_at_their_own_addresses_only() {
+        let proxy = derive_proxy_wallet(SIGNER, POLYGON).unwrap();
+        assert_eq!(verified_kind(SignatureType::Proxy, proxy, SIGNER), Some(SignatureType::Proxy));
+        assert_eq!(verified_kind(SignatureType::Proxy, ELSEWHERE, SIGNER), None);
+        assert_eq!(verified_kind(SignatureType::Eoa, SIGNER, SIGNER), Some(SignatureType::Eoa));
+        assert_eq!(verified_kind(SignatureType::Eoa, ELSEWHERE, SIGNER), None);
+    }
+
+    #[test]
+    fn a_deposit_wallet_is_known_from_its_on_chain_check_at_sign_in() {
+        assert_eq!(verified_kind(SignatureType::Poly1271, ELSEWHERE, SIGNER), Some(SignatureType::Poly1271));
+    }
+
+    #[test]
+    fn wallet_kinds_read_as_the_wallet_finder_names_them() {
+        use crate::wallet_detect::WalletKind;
+        let named = [
+            (SignatureType::Poly1271, WalletKind::DepositWallet),
+            (SignatureType::GnosisSafe, WalletKind::GnosisSafe),
+            (SignatureType::Proxy, WalletKind::ProxyWallet),
+        ];
+        for (kind, label) in named {
+            assert_eq!(wallet_is(kind), format!("a {}", label.label()));
+        }
+        assert_eq!(wallet_is(SignatureType::Eoa), "a plain wallet (EOA)");
+    }
+
+    #[test]
+    fn an_unsupported_wallet_says_what_it_is() {
+        assert_eq!(
+            RedeemError::UnsupportedWallet(wallet_is(SignatureType::GnosisSafe)).to_string(),
+            "Closing out from here works with a Polymarket Deposit Wallet. This wallet is a Gnosis Safe (browser \
+             wallet)."
+        );
+        assert_eq!(
+            RedeemError::UnsupportedWallet("not a Deposit Wallet").to_string(),
+            "Closing out from here works with a Polymarket Deposit Wallet. This wallet is not a Deposit Wallet."
         );
     }
 
