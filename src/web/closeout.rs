@@ -439,6 +439,7 @@ fn check_rows(dry: &DryRun) -> Vec<CheckRow> {
         let each = match dry.kind() {
             CloseoutWallet::DepositWallet => format!("each valid for {BATCH_VALID_MINUTES} minutes"),
             CloseoutWallet::Safe => "each one Safe transaction".to_owned(),
+            CloseoutWallet::Proxy => "each one relayed Proxy wallet transaction".to_owned(),
         };
         rows.push(info("Batches", format!("{batches} ({}), one at a time, {each}", sizes.join(" + "))));
         rows.push(info(
@@ -1090,9 +1091,9 @@ mod tests {
         dry.checks = vec![crate::redeem::job::Check {
             name: "Wallet",
             ok: false,
-            detail: format!("{} is a Proxy wallet (email/Magic)", fixtures::WALLET),
+            detail: format!("{} is a plain wallet (EOA)", fixtures::WALLET),
         }];
-        dry.blocking = Some(RedeemError::UnsupportedWallet("a Proxy wallet (email/Magic)"));
+        dry.blocking = Some(RedeemError::UnsupportedWallet("a plain wallet (EOA)"));
         dry
     }
 
@@ -1105,8 +1106,8 @@ mod tests {
         );
         assert!(
             html.contains(
-                "Closing out from here works with a Polymarket Deposit Wallet or Gnosis Safe. This wallet is a Proxy \
-                 wallet (email/Magic)."
+                "Closing out from here works with a Polymarket Deposit Wallet, Gnosis Safe or Proxy wallet. This \
+                 wallet is a plain wallet (EOA)."
             ),
             "{html}"
         );
@@ -1116,7 +1117,7 @@ mod tests {
         assert!(!html.contains("builder key"), "{html}");
         assert!(!html.contains("You receive"), "no empty list or total: {html}");
         assert!(!html.contains("modal-list"), "{html}");
-        assert!(html.contains(&format!("{} is a Proxy wallet (email/Magic) ✗", fixtures::WALLET)), "{html}");
+        assert!(html.contains(&format!("{} is a plain wallet (EOA) ✗", fixtures::WALLET)), "{html}");
         assert!(html.contains(r#"id="pf-closeout-cancel""#), "{html}");
         assert!(!html.contains("btn primary"), "{html}");
         assert!(!html.contains("pf-closeout-recheck"), "Cancel only: {html}");

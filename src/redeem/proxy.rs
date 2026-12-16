@@ -311,6 +311,49 @@ fn moved(logs: &[ReceiptLog], wallet: Address, positions: &[(U256, U256)]) -> bo
     !expected.is_empty() && seen == expected
 }
 
+/// The logs a relayed run of `signer`'s batch from `wallet` leaves when the hub's status for it is `status`: with
+/// status 0, the Router's transfer of each of `positions` (id, amount) out of the wallet; then the hub's
+/// `TransactionRelayed`. For tests.
+#[cfg(test)]
+pub(crate) fn relayed_run_logs(
+    signer: Address,
+    wallet: Address,
+    positions: &[(U256, U256)],
+    status: u8,
+) -> Vec<ReceiptLog> {
+    let transfer = |(id, amount): &(U256, U256)| ReceiptLog {
+        address: POSITION_MANAGER,
+        topics: vec![TRANSFER_SINGLE, ROUTER.into_word(), wallet.into_word(), Address::repeat_byte(0x10).into_word()],
+        data: [id.to_be_bytes::<32>(), amount.to_be_bytes::<32>()].concat().into(),
+    };
+    let mut logs: Vec<ReceiptLog> = if status == 0 { positions.iter().map(transfer).collect() } else { Vec::new() };
+    let mut data = proxyCall::SELECTOR.to_vec();
+    data.extend_from_slice(&[0u8; 28]);
+    data.extend_from_slice(&U256::from(status).to_be_bytes::<32>());
+    data.extend_from_slice(&[0u8; 32]);
+    logs.push(test_hub_log(TRANSACTION_RELAYED, signer, data));
+    logs
+}
+
+/// The hub's `CanRelayFailed` for `signer`'s batch, reason 2 (wrong nonce). For tests.
+#[cfg(test)]
+pub(crate) fn relay_refused_log(signer: Address) -> ReceiptLog {
+    let mut data = proxyCall::SELECTOR.to_vec();
+    data.extend_from_slice(&[0u8; 28]);
+    data.extend_from_slice(&U256::from(2u8).to_be_bytes::<32>());
+    test_hub_log(CAN_RELAY_FAILED, signer, data)
+}
+
+#[cfg(test)]
+fn test_hub_log(topic: B256, signer: Address, data: Vec<u8>) -> ReceiptLog {
+    let relay = Address::repeat_byte(0x4d);
+    ReceiptLog {
+        address: RELAY_HUB,
+        topics: vec![topic, relay.into_word(), signer.into_word(), PROXY_FACTORY.into_word()],
+        data: data.into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use alloy::primitives::{b256, bytes, eip191_hash_message, Signature};
@@ -726,6 +769,15 @@ mod tests {
 
     fn outcome(logs: &[ReceiptLog]) -> Relayed {
         relayed(logs, VECTOR_SIGNER, WALLET, &positions())
+    }
+
+    #[test]
+    fn the_test_log_builders_read_as_the_hub_s_events() {
+        let logs = |status| relayed_run_logs(VECTOR_SIGNER, WALLET, &positions(), status);
+        assert_eq!(outcome(&logs(0)), Relayed::Ran);
+        assert_eq!(outcome(&logs(1)), Relayed::CallsFailed);
+        assert_eq!(outcome(&[relay_refused_log(VECTOR_SIGNER)]), Relayed::Refused);
+        assert_eq!(relayed(&logs(0), WALLET, WALLET, &positions()), Relayed::NotSeen, "another signer's");
     }
 
     #[test]
