@@ -540,6 +540,7 @@ mod load_tests {
             paused: false,
             benchmark_bid: None,
             max_volatility: None,
+            expiry_told: None,
         }
     }
 

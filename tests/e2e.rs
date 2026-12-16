@@ -295,6 +295,7 @@ async fn e2e_trading_engine_quoter_and_safety_rules() {
         paused: false,
         benchmark_bid: Some(dec!(0.50)),
         max_volatility: Some(dec!(0.05)),
+        expiry_told: None,
     };
 
     let mut book = TokenBook { best_bid: Some(dec!(0.50)), best_ask: Some(dec!(0.52)), ..Default::default() };

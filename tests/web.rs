@@ -430,6 +430,7 @@ fn test_app_with_market() -> (Router, String) {
             paused: true,
             benchmark_bid: None,
             max_volatility: None,
+            expiry_told: None,
         });
         s.order_status.insert("mar_test_leg".into(), OrderStatus::Idle);
     }
@@ -1500,6 +1501,7 @@ fn app_state_with_leg(
             paused: false,
             benchmark_bid: None,
             max_volatility: None,
+            expiry_told: None,
         });
         s.order_status.insert("mar_leg".into(), status);
     }
@@ -2105,6 +2107,7 @@ async fn custom_expiry_is_validated_and_saved() {
             paused: true,
             benchmark_bid: None,
             max_volatility: None,
+            expiry_told: None,
         });
         s.order_status.insert("mar_test_leg".into(), OrderStatus::Idle);
     }
@@ -4340,6 +4343,7 @@ async fn discord_notifications_save_mask_and_remove() {
             paused: true,
             benchmark_bid: None,
             max_volatility: None,
+            expiry_told: None,
         });
         s.order_status.insert(id.into(), OrderStatus::Idle);
     }
@@ -4471,6 +4475,7 @@ async fn notifications_for_two_hundred_markets_save() {
             paused: true,
             benchmark_bid: None,
             max_volatility: None,
+            expiry_told: None,
         });
         s.order_status.insert(id, OrderStatus::Idle);
     }
@@ -5194,6 +5199,7 @@ fn bulk_market(i: usize, both: bool) -> Vec<polyfarmer::types::MarketConfig> {
         paused: false,
         benchmark_bid: None,
         max_volatility: None,
+        expiry_told: None,
     };
     let no = polyfarmer::types::MarketConfig {
         id: format!("m{i}-no"),
@@ -6560,6 +6566,7 @@ fn leg_on(cid: &str, slug: &str) -> polyfarmer::types::MarketConfig {
         paused: true,
         benchmark_bid: None,
         max_volatility: None,
+        expiry_told: None,
     }
 }
 

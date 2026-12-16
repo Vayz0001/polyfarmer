@@ -1840,6 +1840,7 @@ fn start_configs(
         paused: false,
         benchmark_bid: Some(benchmark),
         max_volatility: settings.max_volatility,
+        expiry_told: None,
     };
     let best_bid = book.best_bid.ok_or(NO_LIVE_BIDS)?;
     let mut configs = vec![make(side, best_bid)];
