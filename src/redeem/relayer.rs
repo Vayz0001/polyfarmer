@@ -667,6 +667,54 @@ mod tests {
     }
 
     #[test]
+    fn a_full_batch_submit_body_is_byte_for_byte_the_documented_shape() {
+        // 15 calls, the most a batch holds: the whole body written out by hand, so any drift in field order, number
+        // or address form fails here.
+        let calls: Vec<Call> = (0..15u8)
+            .map(|k| {
+                let mut condition = CONDITION;
+                condition.0[30] = k;
+                Call {
+                    target: ROUTER,
+                    value: U256::ZERO,
+                    data: redeem_calldata(condition, k % 2, U256::from(1_000_000u64 * u64::from(k + 1))),
+                }
+            })
+            .collect();
+        let calls_json: Vec<String> = (0..15u64)
+            .map(|k| {
+                format!(
+                    r#"{{"target":"0x12121212006e4CD160D18e3f00711DA5c3372600","value":"0","data":"0xd217a3cc02fe78d67baa3ba0288f333ab8e0efaba6001e0000000000000000000000{:02x}00{:064x}{:064x}"}}"#,
+                    k,
+                    k % 2,
+                    1_000_000 * (k + 1)
+                )
+            })
+            .collect();
+        let expected = format!(
+            concat!(
+                r#"{{"type":"WALLET","#,
+                r#""from":"0x6e0c80c90ea6c15917308F820Eac91Ce2724B5b5","#,
+                r#""to":"0x00000000000Fb5C9ADea0298D729A0CB3823Cc07","#,
+                r#""nonce":"31","#,
+                r#""signature":"0x"#,
+                "0000000000000000000000000000000000000000000000000000000000000001",
+                "0000000000000000000000000000000000000000000000000000000000000002",
+                r#"1c","#,
+                r#""metadata":"Redeem resolved positions","#,
+                r#""depositWalletParams":{{"#,
+                r#""depositWallet":"0x6d8c4e9aDF5748Af82Dabe2C6225207770d6B4fa","#,
+                r#""deadline":"1797400000","#,
+                r#""calls":[{}]}}}}"#,
+            ),
+            calls_json.join(",")
+        );
+        let batch = Batch { calls, ..body_batch() };
+        let body = submit_body(SIGNER, &batch, &fixed_signature(), METADATA).unwrap();
+        assert_eq!(body, expected);
+    }
+
+    #[test]
     fn an_empty_batch_is_never_sent() {
         let batch = Batch { calls: Vec::new(), ..body_batch() };
         let err = submit_body(SIGNER, &batch, &fixed_signature(), METADATA).unwrap_err();
