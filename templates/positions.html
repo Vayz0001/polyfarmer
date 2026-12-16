@@ -11,6 +11,9 @@
 {% if !has_wallet %}
 <div class="alert info"><svg class="i"><use href="#i-info"/></svg><span>Configure your wallet in <a href="/setup">Settings</a> to see positions and fills.</span></div>
 {% else %}
+{% if let Some(note) = closeout_note %}
+<p class="help bulk-bar" id="positions-closeout-off">{{ note }}</p>
+{% else %}
 {# Hidden until a row is picked. It posts only the CSRF token and the picked ids
    (app.js adds them); the server re-plans everything else. #}
 <form class="panel bulk-bar" id="positions-bulk" hidden>
@@ -22,6 +25,7 @@
     <span class="bulk-note">Gasless · Polymarket pays the fee</span>
   </fieldset>
 </form>
+{% endif %}
 {# Looks again every 15 s while idle (app.js skips it while its poller runs),
    so a job begun elsewhere or during a reload shows up. #}
 <div id="closeout-status" hx-get="/positions/closeout/status" hx-trigger="load, every 15s"></div>

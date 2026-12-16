@@ -17,6 +17,7 @@ use std::time::Duration;
 use alloy::primitives::{Address, Bytes, Signature, B256, U256};
 use alloy::signers::local::PrivateKeySigner;
 use chrono::{DateTime, SubsecRound as _, Utc};
+use polymarket_client_sdk_v2::clob::types::SignatureType;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use tracing::{error, info, warn};
@@ -302,6 +303,8 @@ trait World: Send + Sync + 'static {
     /// Condition ids of the farming legs.
     fn tracked(&self) -> &[String];
     fn now(&self) -> DateTime<Utc>;
+    /// How the bot signs orders for the wallet, chosen at sign-in: what kind of wallet it is. No network read.
+    fn wallet_kind(&self) -> SignatureType;
     fn is_deposit_wallet(&self) -> impl Future<Output = Result<bool, RedeemError>> + Send;
     fn wallet_state(&self, wallet: Address) -> impl Future<Output = Result<WalletState, RedeemError>> + Send;
     /// Fresh, never the page's cache.
@@ -372,6 +375,10 @@ impl World for RedeemCtx {
 
     fn now(&self) -> DateTime<Utc> {
         Utc::now()
+    }
+
+    fn wallet_kind(&self) -> SignatureType {
+        self.executor.signature_type()
     }
 
     async fn is_deposit_wallet(&self) -> Result<bool, RedeemError> {
@@ -473,10 +480,15 @@ async fn check<W: World>(world: &W, selection: &Selection) -> Result<DryRun, Red
         blocking,
     };
     if !deposit? {
-        // Not a Deposit Wallet: its owner, nonce and pause state can't be read, so there is nothing to plan.
-        let checks = vec![check_row("Wallet", false, format!("{wallet} is not a Deposit Wallet"))];
+        // Not a Deposit Wallet: its owner, nonce and pause state can't be read, so there is nothing to plan. The kind
+        // the bot signed in as names it, unless that kind says Deposit Wallet too.
+        let what = match world.wallet_kind() {
+            SignatureType::Poly1271 => "not a Deposit Wallet",
+            kind => super::wallet_is(kind),
+        };
+        let checks = vec![check_row("Wallet", false, format!("{wallet} is {what}"))];
         let plan = Plan { wallet, calls: Vec::new(), refused: Vec::new() };
-        let blocking = Some(RedeemError::UnsupportedWallet("not a Deposit Wallet"));
+        let blocking = Some(RedeemError::UnsupportedWallet(what));
         return Ok(dry(checks, plan, pusd?, key?, blocking));
     }
     let (state, rows, approved, pusd, key) = (state?, rows?, approved?, pusd?, key?);
@@ -1425,6 +1437,8 @@ mod tests {
 
     struct Chain {
         deposit: bool,
+        /// What the bot signed in as.
+        kind: SignatureType,
         owner: Address,
         paused: bool,
         nonce: U256,
@@ -1530,6 +1544,7 @@ mod tests {
         let ids = ids(n);
         let chain = Chain {
             deposit: true,
+            kind: SignatureType::Poly1271,
             owner: signer.address(),
             paused: false,
             nonce: U256::from(START_NONCE),
@@ -1606,6 +1621,9 @@ mod tests {
         fn now(&self) -> DateTime<Utc> {
             let elapsed = tokio::time::Instant::now() - self.t0 + self.with(|s| s.clock_jump);
             self.base + chrono::Duration::from_std(elapsed).unwrap()
+        }
+        fn wallet_kind(&self) -> SignatureType {
+            self.with(|s| s.chain.kind)
         }
         async fn is_deposit_wallet(&self) -> Result<bool, RedeemError> {
             Ok(self.with(|s| s.chain.deposit))
@@ -1892,6 +1910,21 @@ mod tests {
         let check = dry.checks.iter().find(|c| c.name == name).unwrap();
         assert!(!check.ok, "{check:?}");
         assert!(dry.blocking.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_wallet_of_another_kind_is_named_by_the_kind_the_bot_signed_in_as() {
+        let dir = TempDir::new();
+        let world = fake(29, &dir);
+        world.with(|s| {
+            s.chain.deposit = false;
+            s.chain.kind = SignatureType::GnosisSafe;
+        });
+        let dry = dry_run_in(&world, &select(&ids(29))).await.unwrap();
+        failed_check(&dry, "Wallet");
+        assert_eq!(dry.checks[0].detail, format!("{WALLET} is a Gnosis Safe (browser wallet)"));
+        assert!(matches!(dry.blocking, Some(RedeemError::UnsupportedWallet("a Gnosis Safe (browser wallet)"))));
+        assert!(dry.plan.calls.is_empty());
     }
 
     #[tokio::test]

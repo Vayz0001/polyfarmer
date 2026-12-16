@@ -8,16 +8,17 @@ use std::time::Duration;
 use askama::Template;
 use axum::extract::{Query, State};
 use axum::response::Html;
+use polymarket_client_sdk_v2::clob::types::SignatureType;
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde::Deserialize;
 use tower_sessions::Session;
 
 use crate::redeem::job::{self, JobRecord, JobStatus, RowOutcome};
 use crate::redeem::plan::{self, PositionId};
-use crate::redeem::RedeemError;
+use crate::redeem::{self, RedeemError};
 use crate::rewards::{market_data, portfolio};
 
-use super::closeout::is_wallets;
+use super::closeout::{is_wallets, signed_in_kind};
 use super::dashboard::{cents, fill_rows, load_failed, recent_activity, usd, FillRow};
 use super::shell::{render, shell, Shell};
 use super::state::WebState;
@@ -30,11 +31,21 @@ struct PositionsPageTemplate {
     shell: Shell,
     has_wallet: bool,
     wallet: String,
+    /// Shown instead of the close-out bar when this wallet can't close out from here.
+    closeout_note: Option<String>,
 }
 
 pub async fn page(State(state): State<WebState>, session: Session) -> Html<String> {
     let wallet = state.wallet_address().unwrap_or_default();
-    render(&PositionsPageTemplate { shell: shell(&session, "positions").await, has_wallet: !wallet.is_empty(), wallet })
+    let (shell, kind) = tokio::join!(shell(&session, "positions"), signed_in_kind(&state));
+    render(&PositionsPageTemplate { shell, has_wallet: !wallet.is_empty(), wallet, closeout_note: closeout_note(kind) })
+}
+
+/// Why this page offers no close-out, for a wallet the bot signs orders for as `kind`; `None` when it does, or when
+/// the kind isn't known yet (the dry run decides then).
+fn closeout_note(kind: Option<SignatureType>) -> Option<String> {
+    let kind = kind.filter(|&k| !redeem::closeout_supported(k))?;
+    Some(RedeemError::UnsupportedWallet(redeem::wallet_is(kind)).to_string())
 }
 
 /// What a row is, for grouping and tags. Never from the title text.
@@ -158,6 +169,8 @@ struct PositionsTableTemplate {
     pnl_tone: &'static str,
     to_collect: Option<String>,
     tracked_count: usize,
+    /// Rows have picks at all: not for a wallet that can't close out from here.
+    picks: bool,
     /// Rows whose pick can be ticked: "Select all resolved (N)".
     selectable_count: usize,
     /// A close-out job is running: no "Select all resolved".
@@ -168,6 +181,12 @@ struct PositionsTableTemplate {
 }
 
 impl PositionsTableTemplate {
+    /// For a wallet the bot signs orders for as `kind` (`None`: not known yet).
+    fn for_wallet(mut self, kind: Option<SignatureType>) -> Self {
+        self.picks = kind.is_none_or(redeem::closeout_supported);
+        self
+    }
+
     fn failed(error: String) -> Self {
         Self {
             open: Vec::new(),
@@ -179,6 +198,7 @@ impl PositionsTableTemplate {
             pnl_tone: "flat",
             to_collect: None,
             tracked_count: 0,
+            picks: true,
             selectable_count: 0,
             job_running: false,
             job_error: None,
@@ -355,6 +375,7 @@ fn build_table(
         pnl_tone: tone(total_pnl),
         to_collect: (to_collect > Decimal::ZERO).then(|| usd(to_collect)),
         tracked_count: unique.iter().filter(|p| is_tracked(p, tracked)).count(),
+        picks: true,
         selectable_count,
         job_running: job.is_some_and(|j| j.status == JobStatus::Running),
         job_error: None,
@@ -398,9 +419,9 @@ pub async fn table(State(state): State<WebState>, Query(p): Query<TabParams>) ->
     let fetch = state.caches.positions.get_swr_or_fetch(&user, move || async move {
         tokio::time::timeout(TIMEOUT, portfolio::positions(&owner, 200)).await.map_err(|_| eyre::eyre!("timeout"))?
     });
-    let (res, job) = tokio::join!(fetch, job::status(state.store.dir()));
+    let (res, job, kind) = tokio::join!(fetch, job::status(state.store.dir()), signed_in_kind(&state));
     match res {
-        Ok(positions) => render(&table_for(&positions, &tracked, job, &user)),
+        Ok(positions) => render(&table_for(&positions, &tracked, job, &user).for_wallet(kind)),
         Err(e) => render(&PositionsTableTemplate::failed(load_failed("Could not load positions", &e))),
     }
 }
@@ -819,5 +840,70 @@ mod tests {
         assert!(!out.contains(r#"class="bulk-pick" data-pos"#), "no pick is enabled: {out}");
         assert!(!out.contains("positions-select-resolved"), "{out}");
         assert!(out.contains(r#"aria-label="Select all resolved positions" disabled"#), "{out}");
+    }
+
+    // ── a wallet that can't close out from here ────────────────────────────
+
+    fn wallet_rows() -> Vec<portfolio::Position> {
+        let mut rows = vec![open("o", dec!(5), dec!(0)), v2_row(0, EV, dec!(3))];
+        rows.extend((1..4).map(|n| v2_row(n, EV, dec!(0))));
+        rows
+    }
+
+    #[test]
+    fn a_safe_wallet_gets_no_picks_and_no_select_all() {
+        let t = positions_table(&wallet_rows(), &[], None).for_wallet(Some(SignatureType::GnosisSafe));
+        let out = t.render().unwrap();
+        assert!(!out.contains("<input"), "no row picks and no header select-all: {out}");
+        assert!(!out.contains("bulk-all"), "{out}");
+        assert!(!out.contains("positions-select-resolved"), "{out}");
+        assert!(out.contains(r#"<th>Market</th>"#), "{out}");
+        assert!(out.contains("3 lost positions"), "rows still show: {out}");
+        assert!(out.contains(r#"<span class="tag ok" title="This outcome won">Won</span>"#), "{out}");
+    }
+
+    #[test]
+    fn a_deposit_wallet_or_an_unknown_kind_keeps_the_picks() {
+        for kind in [Some(SignatureType::Poly1271), None] {
+            let out = positions_table(&wallet_rows(), &[], None).for_wallet(kind).render().unwrap();
+            assert!(out.contains("Select all resolved (4)"), "{kind:?}: {out}");
+            assert!(out.contains(&format!(r#"class="bulk-pick" data-pos="{}""#, v2_id(0, 0))), "{kind:?}: {out}");
+            assert!(out.contains(r#"id="positions-bulk-all""#), "{kind:?}: {out}");
+        }
+    }
+
+    const SAFE_NOTE: &str =
+        "Closing out from here works with a Polymarket Deposit Wallet. This wallet is a Gnosis Safe (browser wallet).";
+
+    #[test]
+    fn the_note_names_a_wallet_that_cant_close_out() {
+        assert_eq!(closeout_note(Some(SignatureType::GnosisSafe)).as_deref(), Some(SAFE_NOTE));
+        assert_eq!(
+            closeout_note(Some(SignatureType::Proxy)).as_deref(),
+            Some(
+                "Closing out from here works with a Polymarket Deposit Wallet. This wallet is a Proxy wallet \
+                 (email/Magic)."
+            )
+        );
+        assert!(closeout_note(Some(SignatureType::Eoa)).is_some());
+        assert_eq!(closeout_note(Some(SignatureType::Poly1271)), None);
+        assert_eq!(closeout_note(None), None, "not signed in yet: the dry run decides");
+    }
+
+    fn page_html(closeout_note: Option<String>) -> String {
+        let shell = Shell { active: "positions", csrf: "t".into() };
+        PositionsPageTemplate { shell, has_wallet: true, wallet: "0xabc".into(), closeout_note }.render().unwrap()
+    }
+
+    #[test]
+    fn a_safe_wallets_page_has_the_note_instead_of_the_close_out_bar() {
+        let out = page_html(super::closeout_note(Some(SignatureType::GnosisSafe)));
+        assert!(out.contains(SAFE_NOTE), "{out}");
+        assert!(!out.contains(r#"id="positions-bulk""#), "{out}");
+        assert!(!out.contains(r#"id="positions-closeout""#), "{out}");
+
+        let out = page_html(None);
+        assert!(!out.contains(SAFE_NOTE), "{out}");
+        assert!(out.contains(r#"id="positions-bulk""#), "{out}");
     }
 }
