@@ -356,6 +356,15 @@ pub struct Receipt {
     pub logs: Vec<ReceiptLog>,
 }
 
+/// A sent transaction, from `eth_getTransactionByHash`: who sent it, to what, and its input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SentTx {
+    pub from: Address,
+    /// `None` for a contract creation.
+    pub to: Option<Address>,
+    pub input: Bytes,
+}
+
 /// `eth_call` of `data` on `to` (from `from` when given) against `configured_rpc`, then [`DEFAULT_RPC_URLS`]. A
 /// revert is an answer and ends the search; a network or server error moves on to the next RPC. `Err` only when none
 /// could answer.
@@ -426,6 +435,12 @@ pub async fn eth_get_transaction_receipt(configured_rpc: Option<&str>, tx: B256)
 /// is not an answer.
 pub async fn eth_get_transaction_receipt_with_logs(configured_rpc: Option<&str>, tx: B256) -> Result<Option<Receipt>> {
     read_receipt_first(&rpc_urls(configured_rpc), tx, receipt_with_logs_of).await
+}
+
+/// The transaction `tx` from `configured_rpc`, then [`DEFAULT_RPC_URLS`], each field read exactly. `Ok(None)`: no RPC
+/// that answered knows it. The first one found wins. `Err` only when none could answer.
+pub async fn eth_get_transaction(configured_rpc: Option<&str>, tx: B256) -> Result<Option<SentTx>> {
+    read_by_hash_first(&rpc_urls(configured_rpc), "eth_getTransactionByHash", tx, transaction_of).await
 }
 
 /// [`eth_get_transaction_receipt`] over exactly `urls`, in order.
@@ -611,6 +626,26 @@ fn parse_log(tx: B256, log: &Value) -> Result<ReceiptLog> {
         }
     }
     Ok(ReceiptLog { address, topics, data })
+}
+
+/// The transaction in `result` (`null` when the node doesn't know it), if it is `tx`: a 20-byte sender, a 20-byte
+/// recipient or `null` for a creation, and hex input.
+fn transaction_of(tx: B256, result: &Value) -> Result<Option<SentTx>> {
+    if result.is_null() {
+        return Ok(None);
+    }
+    let field = |name: &str| result.get(name).and_then(Value::as_str).ok_or_else(|| eyre!("transaction has no {name}"));
+    if hex_exactly(field("hash")?, Some(32))? != tx.as_slice() {
+        return Err(eyre!("the transaction sent for {tx} is another one"));
+    }
+    let from = Address::from_slice(&hex_exactly(field("from")?, Some(20))?);
+    let to = match result.get("to") {
+        Some(Value::Null) => None,
+        Some(Value::String(to)) => Some(Address::from_slice(&hex_exactly(to, Some(20))?)),
+        _ => return Err(eyre!("transaction {tx} has no recipient, not even null")),
+    };
+    let input = Bytes::from(hex_exactly(field("input")?, None)?);
+    Ok(Some(SentTx { from, to, input }))
 }
 
 /// `0x`, then hex digits for exactly `len` bytes when given, else for any whole number of bytes.
@@ -934,6 +969,82 @@ mod tests {
         // The receipt itself is read as strictly as without logs.
         let other = receipt_with(B256::repeat_byte(0x68), json!([]));
         assert!(receipt_with_logs_of(tx, &other).is_err());
+    }
+
+    #[test]
+    fn a_sent_transaction_is_read_exactly() {
+        let tx = B256::repeat_byte(0x67);
+        let from = "0x4da9395388791c22684e03779c3de10934eb9cfb";
+        let to = "0xd216153c06e857cd7f72665e0af1d7d82172f494";
+        let sent = |fields: Value| {
+            let mut sent = json!({"hash": tx, "from": from, "to": to, "input": "0x405cec67", "nonce": "0x1"});
+            for (name, value) in fields.as_object().unwrap() {
+                if value == "absent" {
+                    sent.as_object_mut().unwrap().remove(name);
+                } else {
+                    sent[name] = value.clone();
+                }
+            }
+            sent
+        };
+        let found = transaction_of(tx, &sent(json!({}))).unwrap().unwrap();
+        assert_eq!(
+            found,
+            SentTx {
+                from: from.parse().unwrap(),
+                to: Some(to.parse().unwrap()),
+                input: Bytes::from(vec![0x40, 0x5c, 0xec, 0x67])
+            }
+        );
+        // The same hash in upper-case hex counts, a creation has no recipient, and empty input is input.
+        let upper = format!("0x{}", hex::encode_upper(tx));
+        let creation = transaction_of(tx, &sent(json!({"hash": upper, "to": null, "input": "0x"}))).unwrap().unwrap();
+        assert_eq!((creation.to, creation.input.len()), (None, 0));
+        assert_eq!(transaction_of(tx, &json!(null)).unwrap(), None);
+
+        for bad in [
+            json!({"hash": B256::repeat_byte(0x68)}),
+            json!({"hash": "absent"}),
+            json!({"hash": "0x67"}),
+            json!({"from": "absent"}),
+            json!({"from": "0x4da9395388791c22684e03779c3de10934eb9c"}),
+            json!({"from": "4da9395388791c22684e03779c3de10934eb9cfb"}),
+            json!({"from": 7}),
+            json!({"to": "absent"}),
+            json!({"to": "0xd216"}),
+            json!({"to": 7}),
+            json!({"input": "absent"}),
+            json!({"input": "0x405cec6"}),
+            json!({"input": ""}),
+            json!({"input": "0xzz"}),
+        ] {
+            assert!(transaction_of(tx, &sent(bad.clone())).is_err(), "{bad}");
+        }
+        for bad in [json!("0x"), json!([]), json!(7)] {
+            assert!(transaction_of(tx, &bad).is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_transaction_is_asked_by_its_hash_and_the_first_found_wins() {
+        let tx = B256::repeat_byte(0x67);
+        let refused = refused_url().await;
+        let lagging = Node::answering(json!({"result": null})).await;
+        let other = Node::answering(json!({"result": {"hash": B256::repeat_byte(0x68), "from": WALLET, "to": null,
+            "input": "0x"}}))
+        .await;
+        let sent = Node::answering(json!({"result": {"hash": tx, "from": WALLET, "to": null, "input": "0xab"}})).await;
+        let urls = [refused.as_str(), &lagging.url, &other.url, &sent.url];
+        let found = read_by_hash_first(&urls, "eth_getTransactionByHash", tx, transaction_of).await.unwrap();
+        assert_eq!(found, Some(SentTx { from: WALLET, to: None, input: Bytes::from(vec![0xab]) }));
+        let asked = sent.requests();
+        assert_eq!(asked[0]["method"], "eth_getTransactionByHash");
+        assert_eq!(asked[0]["params"], json!([tx.to_string()]));
+
+        let unknown = [refused.as_str(), &lagging.url, &other.url];
+        assert_eq!(read_by_hash_first(&unknown, "eth_getTransactionByHash", tx, transaction_of).await.unwrap(), None);
+        let unanswered = [refused.as_str(), &other.url];
+        assert!(read_by_hash_first(&unanswered, "eth_getTransactionByHash", tx, transaction_of).await.is_err());
     }
 
     #[tokio::test]

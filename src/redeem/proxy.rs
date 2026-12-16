@@ -12,9 +12,10 @@
 //!   Message:\n32" prefix, v 27/28. Fee and gas price are 0 (Polymarket pays), the nonce is the hub's for the signer,
 //!   and the relay is the one Polymarket's relayer names for this request. Nothing in it expires;
 //! - a relayed call can fail inside a mined transaction that succeeded, so only the hub's own `TransactionRelayed`
-//!   with status OK, together with the position transfers of exactly the batch's calls, proves the batch ran.
+//!   with status OK, together with the position transfers of exactly the batch's calls, proves the batch ran; and
+//!   only in a transaction that is a relay sending the hub exactly the bot's signed request ([`relays`]).
 
-use alloy::primitives::{address, keccak256, Address, Bytes, B256, U256};
+use alloy::primitives::{address, keccak256, Address, Bytes, Signature, B256, U256};
 use alloy::signers::local::PrivateKeySigner;
 use alloy::signers::SignerSync as _;
 use alloy::sol_types::{SolCall as _, SolEvent};
@@ -22,7 +23,7 @@ use serde::Serialize;
 
 use super::relayer::Call;
 use super::{RedeemError, POSITION_MANAGER, ROUTER};
-use crate::wallet_detect::ReceiptLog;
+use crate::wallet_detect::{ReceiptLog, SentTx};
 
 /// Polymarket's ProxyWalletFactory on Polygon: the `to` of every Proxy relayer request.
 pub const PROXY_FACTORY: Address = address!("0xaB45c5A4B0c941a2F231C04C3f49182e1A254052");
@@ -77,6 +78,21 @@ alloy::sol! {
 
     /// ERC-1155, as the PositionManager emits it: `Router.redeem` moves the redeemed position out of the wallet.
     event TransferSingle(address indexed operator, address indexed from, address indexed to, uint256 id, uint256 value);
+
+    /// GSN v1 RelayHub.sol: what a relay (the transaction's sender) calls to have the hub relay `from`'s signed call
+    /// of `encodedFunction` on `recipient`.
+    #[derive(Debug, PartialEq, Eq)]
+    function relayCall(
+        address from,
+        address recipient,
+        bytes encodedFunction,
+        uint256 transactionFee,
+        uint256 gasPrice,
+        uint256 gasLimit,
+        uint256 nonce,
+        bytes signature,
+        bytes approvalData
+    );
 }
 
 /// Topic 0 of [`TransactionRelayed`].
@@ -217,6 +233,42 @@ struct SignatureParams {
     relay: String,
 }
 
+/// Whether `tx` is a relay sending the hub `signer`'s request to run `data` at hub nonce `nonce`, as the bot signs
+/// it: a call of the hub's `relayCall`, its input exactly that call's encoding, from `signer` to the factory with
+/// `data`, no fee, no gas price and `nonce`, and a signature that recovers to `signer` over that request with the
+/// call's gas limit and the transaction's sender as the relay. The job file keeps neither the gas limit nor the relay;
+/// the signature binds both, as only the bot's key makes it. The approval data is the relay's, not signed, and the
+/// factory doesn't read it.
+pub fn relays(tx: &SentTx, signer: Address, data: &Bytes, nonce: U256) -> bool {
+    if tx.to != Some(RELAY_HUB) {
+        return false;
+    }
+    let Ok(call) = relayCallCall::abi_decode_validate(&tx.input) else { return false };
+    if call.abi_encode() != tx.input.as_ref() {
+        return false;
+    }
+    let request = RelayRequest { from: signer, data: data.clone(), gas_limit: call.gasLimit, nonce, relay: tx.from };
+    call.from == signer
+        && call.recipient == PROXY_FACTORY
+        && call.encodedFunction == *data
+        && call.transactionFee == TRANSACTION_FEE
+        && call.gasPrice == GAS_PRICE
+        && call.nonce == nonce
+        && signed_by(&call.signature, &request, signer)
+}
+
+/// `signature` is `signer`'s of `request`, packed r ‖ s ‖ v with v 27 or 28 as [`sign`] makes it.
+fn signed_by(signature: &[u8], request: &RelayRequest, signer: Address) -> bool {
+    let Ok(packed) = <[u8; 65]>::try_from(signature) else { return false };
+    if !matches!(packed, [.., 27 | 28]) {
+        return false;
+    }
+    let recovered = Signature::try_from(packed.as_slice())
+        .ok()
+        .and_then(|signature| signature.recover_address_from_msg(request.hash().as_slice()).ok());
+    recovered == Some(signer)
+}
+
 /// What the relay hub did with a relayed batch, as the logs of a mined transaction tell it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Relayed {
@@ -333,6 +385,28 @@ pub(crate) fn relayed_run_logs(
     data.extend_from_slice(&[0u8; 32]);
     logs.push(test_hub_log(TRANSACTION_RELAYED, signer, data));
     logs
+}
+
+/// The hub's `relayCall` of `request` signed with `signature`, as Polymarket's relay sends it. For tests.
+#[cfg(test)]
+pub(crate) fn relay_call(request: &RelayRequest, signature: &[u8; 65]) -> relayCallCall {
+    relayCallCall {
+        from: request.from,
+        recipient: PROXY_FACTORY,
+        encodedFunction: request.data.clone(),
+        transactionFee: TRANSACTION_FEE,
+        gasPrice: GAS_PRICE,
+        gasLimit: request.gas_limit,
+        nonce: request.nonce,
+        signature: Bytes::copy_from_slice(signature),
+        approvalData: Bytes::new(),
+    }
+}
+
+/// `call` sent to the hub by `relay`. For tests.
+#[cfg(test)]
+pub(crate) fn sent_to_hub(relay: Address, call: &relayCallCall) -> SentTx {
+    SentTx { from: relay, to: Some(RELAY_HUB), input: call.abi_encode().into() }
 }
 
 /// The hub's `CanRelayFailed` for `signer`'s batch, reason 2 (wrong nonce). For tests.
@@ -903,5 +977,131 @@ mod tests {
         let mut logs = transfers();
         logs.push(relayed_log(0));
         assert_eq!(relayed(&logs, VECTOR_SIGNER, WALLET, &[]), Relayed::NotSeen);
+    }
+
+    // ---- The transaction that relays a batch ---------------------------------------------------------------------
+
+    /// Hardhat's account #1: another publicly known key.
+    const OTHER_KEY: B256 = b256!("0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d");
+
+    /// A three-redeem batch at nonce 42 for `VECTOR_RELAY`, signed by `VECTOR_KEY`, as the relay sends it.
+    fn relayed_batch() -> (RelayRequest, relayCallCall) {
+        let request = request_for(&redeems(3));
+        let signature = sign(&vector_signer(), &request).unwrap();
+        let call = relay_call(&request, &signature);
+        (request, call)
+    }
+
+    #[test]
+    fn relay_call_is_the_hub_s_function_as_relays_send_it() {
+        let selector = keccak256("relayCall(address,address,bytes,uint256,uint256,uint256,uint256,bytes,bytes)");
+        assert_eq!(relayCallCall::SELECTOR, selector[..4]);
+        // Every Proxy transaction relayed through this hub that the bot was checked against starts so.
+        assert_eq!(hex::encode(relayCallCall::SELECTOR), "405cec67");
+    }
+
+    #[test]
+    fn the_relay_sending_the_bot_s_own_request_relays_it() {
+        let (request, call) = relayed_batch();
+        let sent = sent_to_hub(VECTOR_RELAY, &call);
+        assert!(relays(&sent, VECTOR_SIGNER, &request.data, request.nonce));
+        // The approval data is the relay's own: the hub hands it to the factory, which doesn't read it.
+        let approved = relayCallCall { approvalData: Bytes::from(vec![1, 2]), ..call };
+        assert!(relays(&sent_to_hub(VECTOR_RELAY, &approved), VECTOR_SIGNER, &request.data, request.nonce));
+    }
+
+    #[test]
+    fn any_other_transaction_does_not_relay_the_batch() {
+        let (request, call) = relayed_batch();
+        let ours = |sent: &SentTx| relays(sent, VECTOR_SIGNER, &request.data, request.nonce);
+        // A field changed and the request signed again by the bot's key: only the field itself tells it apart.
+        let signed_again = |change: fn(&mut RelayRequest)| {
+            let mut other = request.clone();
+            change(&mut other);
+            sent_to_hub(other.relay, &relay_call(&other, &sign(&vector_signer(), &other).unwrap()))
+        };
+        // A field of the call changed, the signature kept.
+        let changed = |change: fn(&mut relayCallCall)| {
+            let mut other = call.clone();
+            change(&mut other);
+            sent_to_hub(VECTOR_RELAY, &other)
+        };
+        let input = |input: Vec<u8>| SentTx { input: input.into(), ..sent_to_hub(VECTOR_RELAY, &call) };
+        let encoded = call.abi_encode();
+        let other_signer = PrivateKeySigner::from_bytes(&OTHER_KEY).unwrap();
+
+        let cases: Vec<(&str, SentTx)> = vec![
+            ("sent to the factory", SentTx { to: Some(PROXY_FACTORY), ..sent_to_hub(VECTOR_RELAY, &call) }),
+            ("a creation", SentTx { to: None, ..sent_to_hub(VECTOR_RELAY, &call) }),
+            ("another function", input(request.data.to_vec())),
+            ("no input", input(Vec::new())),
+            ("a byte more", input([encoded.as_slice(), &[0]].concat())),
+            ("a byte less", input(encoded[..encoded.len() - 1].to_vec())),
+            ("another batch", signed_again(|r| r.data = proxy_data(&redeems(4)).unwrap())),
+            ("the nonce before", signed_again(|r| r.nonce -= U256::from(1u8))),
+            ("another relay", SentTx { from: USDC, ..sent_to_hub(VECTOR_RELAY, &call) }),
+            ("another gas limit", changed(|c| c.gasLimit += U256::from(1u8))),
+            ("another sender", changed(|c| c.from = USDC)),
+            ("another recipient", changed(|c| c.recipient = USDC)),
+            ("a fee", changed(|c| c.transactionFee = U256::from(1u8))),
+            ("a gas price", changed(|c| c.gasPrice = U256::from(1u8))),
+            ("no signature", changed(|c| c.signature = Bytes::new())),
+            ("a short signature", changed(|c| c.signature = Bytes::copy_from_slice(&c.signature[..64]))),
+            ("a long signature", changed(|c| c.signature = [c.signature.as_ref(), &[0]].concat().into())),
+            ("v 0 or 1", changed(|c| c.signature = [&c.signature[..64], &[c.signature[64] - 27]].concat().into())),
+            ("another key", sent_to_hub(VECTOR_RELAY, &relay_call(&request, &sign(&other_signer, &request).unwrap()))),
+        ];
+        for (what, sent) in cases {
+            assert!(!ours(&sent), "{what}");
+        }
+        // The same transaction for another signer, batch or nonce isn't theirs either.
+        let sent = sent_to_hub(VECTOR_RELAY, &call);
+        assert!(!relays(&sent, other_signer.address(), &request.data, request.nonce));
+        assert!(!relays(&sent, VECTOR_SIGNER, &proxy_data(&redeems(4)).unwrap(), request.nonce));
+        assert!(!relays(&sent, VECTOR_SIGNER, &request.data, request.nonce + U256::from(1u8)));
+    }
+
+    /// Live, read-only: Proxy transactions Polymarket's relays sent through the hub in Polygon's latest blocks,
+    /// read through the bot's own transaction read, each relay the bot's binding of its signer's request: the input is
+    /// exactly one `relayCall`, and its signature recovers to its `from` with the relay that sent it and the gas limit
+    /// in it. Run by hand: `cargo test -- --ignored live_`.
+    #[tokio::test]
+    #[ignore = "reads Polygon"]
+    async fn live_relayed_proxy_transactions_relay_their_signer_s_request() {
+        use crate::redeem::chain;
+        let url = crate::wallet_detect::DEFAULT_RPC_URLS[0];
+        let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(20)).build().unwrap();
+        let ask = |method: &'static str, params: serde_json::Value| {
+            let request = client.post(url).json(&serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": method,
+                "params": params}));
+            async move { request.send().await.unwrap().json::<serde_json::Value>().await.unwrap()["result"].clone() }
+        };
+        let latest = ask("eth_blockNumber", serde_json::json!([])).await;
+        let latest = u64::from_str_radix(latest.as_str().unwrap().trim_start_matches("0x"), 16).unwrap();
+        let logs = ask(
+            "eth_getLogs",
+            serde_json::json!([{
+                "address": RELAY_HUB,
+                "fromBlock": format!("0x{:x}", latest - 500),
+                "toBlock": format!("0x{latest:x}"),
+                "topics": [TRANSACTION_RELAYED, null, null, PROXY_FACTORY.into_word()],
+            }]),
+        )
+        .await;
+        let mut hashes: Vec<B256> = logs
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|log| log["transactionHash"].as_str().unwrap().parse().unwrap())
+            .collect();
+        hashes.dedup();
+        hashes.truncate(10);
+        assert!(!hashes.is_empty(), "no relayed Proxy transaction in the last 500 blocks");
+        for hash in hashes {
+            let sent = chain::transaction(None, hash).await.unwrap().unwrap();
+            let call = relayCallCall::abi_decode_validate(&sent.input).unwrap();
+            assert!(relays(&sent, call.from, &call.encodedFunction, call.nonce), "{hash}");
+            assert_eq!(call.signature.len(), 65, "{hash}");
+        }
     }
 }

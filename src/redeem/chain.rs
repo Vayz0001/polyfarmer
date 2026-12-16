@@ -1,9 +1,9 @@
 //! Read-only Polygon calls for a close-out: the wallet's state (a Deposit Wallet's or a Safe's), position balances,
 //! payout previews, the Router approval, a simulation of each planned `Router.redeem`, the hash a Safe gives a
 //! transaction, a Proxy wallet's code, the relay hub's nonce and check of a signed request, a Proxy batch's test run
-//! and gas estimate, and transaction receipts.
+//! and gas estimate, and sent transactions and their receipts.
 //!
-//! Every read is a public `eth_call` (or a receipt lookup) through [`wallet_detect`]: the configured RPC first, then
+//! Every read is a public `eth_call` (or a transaction or receipt lookup) through [`wallet_detect`]: the configured RPC first, then
 //! the public fallbacks, each request limited to 4 s. Nothing here signs or sends a transaction. The caller bounds the
 //! whole set of reads.
 
@@ -19,7 +19,7 @@ use super::proxy::{self, RelayRequest, PROXY_FACTORY, RELAY_HUB};
 use super::safe::{SafeTx, GUARD_STORAGE_SLOT};
 use super::{RedeemError, POSITION_MANAGER, ROUTER};
 use crate::wallet_detect::{self, CallOutcome, GasOutcome};
-pub use crate::wallet_detect::{Receipt, ReceiptLog, ReceiptStatus};
+pub use crate::wallet_detect::{Receipt, ReceiptLog, ReceiptStatus, SentTx};
 
 alloy::sol! {
     interface IDepositWallet {
@@ -244,6 +244,11 @@ pub async fn receipt_with_logs(rpc: Option<&str>, tx: B256) -> Result<Option<Rec
     wallet_detect::eth_get_transaction_receipt_with_logs(rpc, tx)
         .await
         .map_err(|e| read_error("the transaction receipt", &e))
+}
+
+/// Transaction `tx` as it was sent: its sender, recipient and input, each read exactly; `None` while no RPC knows it.
+pub async fn transaction(rpc: Option<&str>, tx: B256) -> Result<Option<SentTx>, RedeemError> {
+    wallet_detect::eth_get_transaction(rpc, tx).await.map_err(|e| read_error("the transaction", &e))
 }
 
 async fn wallet_state_via(t: &impl EthCall, wallet: Address) -> Result<WalletState, RedeemError> {
