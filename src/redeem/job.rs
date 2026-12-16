@@ -802,19 +802,26 @@ async fn check_proxy<W: World>(world: &W, selection: &Selection) -> Result<DryRu
         return Ok(dry(checks, plan, pusd?, key?, blocking));
     }
     let (hub, rows, approved, pusd, key, earlier) = (hub?, rows?, approved?, pusd?, key?, earlier?);
-    // Only this wallet's own earlier job: the hub's nonce is the signer's, and another wallet is another signer's.
-    let held = earlier
-        .filter(|job| job.wallet == wallet)
+    // Only this wallet's own job: the hub's nonce is the signer's, and another wallet is another signer's.
+    let ours = earlier.filter(|job| job.wallet == wallet);
+    // Its runner (or the resume of a job a stopped bot left) may sign at the hub's nonce before it saves that it did.
+    let running = ours.as_ref().is_some_and(|job| job.status == JobStatus::Running);
+    let held = ours
+        .filter(|job| job.status != JobStatus::Running)
         .and_then(|job| signed_unsettled(&job))
         .map(|(_, nonce)| nonce)
         .filter(|nonce| hub <= *nonce);
-    // Batch 1 is signed only for a relay the relayer names at the hub's own nonce, and never at a nonce an earlier
+    // Batch 1 is signed only for a relay the relayer names at the hub's own nonce, and never at a nonce another
     // signed request may still use: a second signature there is a second request the relay could send.
-    let relay = payload.as_ref().ok().copied().filter(|payload| payload.nonce == hub && held.is_none());
+    let signing = match payload.as_ref().ok().copied() {
+        _ if running => DrySigning::Running,
+        Some(relay) if relay.nonce == hub && held.is_none() => DrySigning::For(relay),
+        _ => DrySigning::Skipped,
+    };
 
     let plan = plan_for(world, selection, &rows).await?;
     let batch_rows = match plan.batches().next() {
-        Some(first) => proxy_batch_rows(world, &relayer_calls(first), relay).await,
+        Some(first) => proxy_batch_rows(world, &relayer_calls(first), signing).await,
         None => Vec::new(),
     };
 
@@ -846,14 +853,25 @@ async fn check_proxy<W: World>(world: &W, selection: &Selection) -> Result<DryRu
     Ok(dry(checks, plan, pusd, key, blocking))
 }
 
+/// What the Proxy dry run signs batch 1 for, to have the relay hub check it.
+enum DrySigning {
+    /// The relay the relayer names at the hub's own nonce.
+    For(RelayPayload),
+    /// Nothing while a close-out of the wallet runs.
+    Running,
+    /// Nothing: no relay at the hub's nonce (the nonce row shows why), or an earlier signed request may still use
+    /// that nonce (the earlier close-out row shows it).
+    Skipped,
+}
+
 /// Batch 1 of a Proxy plan as the relay hub would take it, a row per step, each step only once the one before it
 /// passed: its test run from the signer through the factory, the gas limit the bot would sign from Polygon's estimate
-/// of it, and, signed for `relay`, the hub's own `canRelay` of exactly that request. No `relay` (the relayer named
-/// none at the hub's nonce, which the nonce row shows): no signing row.
+/// of it, and the signing row: for [`DrySigning::For`] the hub's own `canRelay` of exactly that request, signed for
+/// the relay; while a close-out runs, a row saying it wasn't checked; otherwise none.
 async fn proxy_batch_rows<W: World>(
     world: &W,
     calls: &[relayer::Call],
-    relay: Option<RelayPayload>,
+    signing: DrySigning,
 ) -> Vec<(Check, Option<RedeemError>)> {
     let data = match proxy::proxy_data(calls) {
         Ok(data) => data,
@@ -901,7 +919,15 @@ async fn proxy_batch_rows<W: World>(
             return rows;
         }
     };
-    let Some(relay) = relay else { return rows };
+    let relay = match signing {
+        DrySigning::For(relay) => relay,
+        DrySigning::Running => {
+            let row = check_row("Signing", false, "not checked: a close-out is running".to_owned());
+            rows.push((row, Some(RedeemError::JobInProgress { other_wallet: None })));
+            return rows;
+        }
+        DrySigning::Skipped => return rows,
+    };
     let signer = world.signer();
     let request = RelayRequest { from: signer.address(), data, gas_limit, nonce: relay.nonce, relay: relay.relay };
     let signature = match proxy::sign(signer, &request) {
@@ -4985,6 +5011,43 @@ mod tests {
         assert!(world.submits().is_empty());
         let dry = dry_run_in(&*world, &select(&ids(3))).await.unwrap();
         assert!(dry.blocking.is_none() && dry.checks.iter().all(|c| c.name != HELD_ROW), "{:?}", dry.checks);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_proxy_dry_run_signs_while_a_close_out_of_the_wallet_runs() {
+        let refuses_unsigned = |world: &Fake, dry: &DryRun, checks: usize| {
+            let row = check_named(dry, "Signing");
+            assert_eq!((row.ok, row.detail.as_str()), (false, "not checked: a close-out is running"));
+            assert!(matches!(dry.blocking, Some(RedeemError::JobInProgress { other_wallet: None })), "{dry:?}");
+            assert!(dry.checks.iter().all(|c| c.name != HELD_ROW), "{:?}", dry.checks);
+            assert_eq!(world.with(|s| s.relay_checks), checks, "nothing signed for the hub to check");
+        };
+
+        // The runner is between the hub's check of batch 1 and saving it as signing: nothing on disk holds the nonce.
+        let dir = TempDir::new();
+        let world = Arc::new(fake_proxy(3, &dir));
+        world.with(|s| s.relay_script = [RelayAnswer::Honest, RelayAnswer::Honest, RelayAnswer::Hang].into());
+        let (_, run) = confirm(&world, select(&ids(3))).await;
+        while world.with(|s| s.relay_checks) < 3 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let runner_s = world.with(|s| s.checked_signature.clone());
+        let dry = dry_run_in(&*world, &select(&ids(3))).await.unwrap();
+        refuses_unsigned(&world, &dry, 3);
+        assert_eq!(world.with(|s| s.checked_signature.clone()), runner_s);
+        run.abort();
+        assert!(run.await.unwrap_err().is_cancelled());
+
+        // A running job a stopped bot left, and a job running at a nonce it already saved: the same.
+        for batches in [[(3, BatchState::Planned, 0)], [(3, BatchState::Submitted, 0)]] {
+            let dir = TempDir::new();
+            let world = Arc::new(fake_proxy(3, &dir));
+            let mut job = stored_job(&batches, JobStatus::Running);
+            job.wallet = world.wallet();
+            write_job(&dir.0, &job, None).await.unwrap();
+            let dry = dry_run_in(&*world, &select(&ids(3))).await.unwrap();
+            refuses_unsigned(&world, &dry, 0);
+        }
     }
 
     #[tokio::test(start_paused = true)]
