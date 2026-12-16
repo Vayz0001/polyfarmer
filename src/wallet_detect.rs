@@ -450,17 +450,22 @@ fn parse_call_reply(reply: &Value) -> Result<CallOutcome> {
         if !is_revert_error(error) {
             return Err(eyre!("RPC error: {error}"));
         }
-        let message = error.get("message").and_then(Value::as_str).map_or_else(|| error.to_string(), str::to_string);
-        return Ok(CallOutcome::Reverted(match error.get("data").and_then(Value::as_str) {
-            Some(data) if !data.is_empty() && data != "0x" => format!("{message} ({data})"),
-            _ => message,
-        }));
+        return Ok(CallOutcome::Reverted(revert_reason(error)));
     }
     let result = reply.get("result").and_then(Value::as_str).ok_or_else(|| eyre!("RPC reply has no result"))?;
     // Exactly one "0x", then even-length hex: "" or "0x0x" is a broken reply, not empty return data.
     let digits = result.strip_prefix("0x").ok_or_else(|| eyre!("eth_call result {result:?} doesn't start with 0x"))?;
     let bytes = hex::decode(digits).map_err(|e| eyre!("bad hex in eth_call result: {e}"))?;
     Ok(CallOutcome::Returned(bytes))
+}
+
+/// A revert error's text: its message, then its revert data when it carries any.
+fn revert_reason(error: &Value) -> String {
+    let message = error.get("message").and_then(Value::as_str).map_or_else(|| error.to_string(), str::to_string);
+    match error.get("data").and_then(Value::as_str) {
+        Some(data) if !data.is_empty() && data != "0x" => format!("{message} ({data})"),
+        _ => message,
+    }
 }
 
 /// The receipt in `result`, if it is the one for `tx`.
