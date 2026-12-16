@@ -851,8 +851,8 @@ mod tests {
     }
 
     #[test]
-    fn a_safe_wallet_gets_no_picks_and_no_select_all() {
-        let t = positions_table(&wallet_rows(), &[], None).for_wallet(Some(SignatureType::GnosisSafe));
+    fn a_proxy_wallet_gets_no_picks_and_no_select_all() {
+        let t = positions_table(&wallet_rows(), &[], None).for_wallet(Some(SignatureType::Proxy));
         let out = t.render().unwrap();
         assert!(!out.contains("<input"), "no row picks and no header select-all: {out}");
         assert!(!out.contains("bulk-all"), "{out}");
@@ -872,19 +872,14 @@ mod tests {
         }
     }
 
-    const SAFE_NOTE: &str =
-        "Closing out from here works with a Polymarket Deposit Wallet. This wallet is a Gnosis Safe (browser wallet).";
+    const PROXY_NOTE: &str =
+        "Closing out from here works with a Polymarket Deposit Wallet or Gnosis Safe. This wallet \
+                              is a Proxy wallet (email/Magic).";
 
     #[test]
     fn the_note_names_a_wallet_that_cant_close_out() {
-        assert_eq!(closeout_note(Some(SignatureType::GnosisSafe)).as_deref(), Some(SAFE_NOTE));
-        assert_eq!(
-            closeout_note(Some(SignatureType::Proxy)).as_deref(),
-            Some(
-                "Closing out from here works with a Polymarket Deposit Wallet. This wallet is a Proxy wallet \
-                 (email/Magic)."
-            )
-        );
+        assert_eq!(closeout_note(Some(SignatureType::Proxy)).as_deref(), Some(PROXY_NOTE));
+        assert_eq!(closeout_note(Some(SignatureType::GnosisSafe)), None);
         assert!(closeout_note(Some(SignatureType::Eoa)).is_some());
         assert_eq!(closeout_note(Some(SignatureType::Poly1271)), None);
         assert_eq!(closeout_note(None), None, "not signed in yet: the dry run decides");
@@ -896,14 +891,14 @@ mod tests {
     }
 
     #[test]
-    fn a_safe_wallets_page_has_the_note_instead_of_the_close_out_bar() {
-        let out = page_html(super::closeout_note(Some(SignatureType::GnosisSafe)));
-        assert!(out.contains(SAFE_NOTE), "{out}");
+    fn a_proxy_wallets_page_has_the_note_instead_of_the_close_out_bar() {
+        let out = page_html(super::closeout_note(Some(SignatureType::Proxy)));
+        assert!(out.contains(PROXY_NOTE), "{out}");
         assert!(!out.contains(r#"id="positions-bulk""#), "{out}");
         assert!(!out.contains(r#"id="positions-closeout""#), "{out}");
 
         let out = page_html(None);
-        assert!(!out.contains(SAFE_NOTE), "{out}");
+        assert!(!out.contains(PROXY_NOTE), "{out}");
         assert!(out.contains(r#"id="positions-bulk""#), "{out}");
     }
     // ── what the sign-in proves, and keeping the page in step ──────────────
@@ -911,13 +906,19 @@ mod tests {
     const SIGNER: alloy::primitives::Address = alloy::primitives::Address::repeat_byte(0x44);
 
     #[test]
-    fn a_proven_safe_gets_the_note_and_no_picks() {
+    fn a_proven_safe_gets_the_picks_and_the_close_out_bar() {
         let safe = polymarket_client_sdk_v2::derive_safe_wallet(SIGNER, polymarket_client_sdk_v2::POLYGON).unwrap();
         let kind = redeem::verified_kind(SignatureType::GnosisSafe, safe, SIGNER);
-        assert_eq!(closeout_note(kind).as_deref(), Some(SAFE_NOTE));
+        assert_eq!(kind, Some(SignatureType::GnosisSafe));
+        assert_eq!(closeout_note(kind), None);
         let out = positions_table(&wallet_rows(), &[], None).for_wallet(kind).render().unwrap();
-        assert!(!out.contains("<input"), "{out}");
-        assert!(!out.contains("positions-select-resolved"), "{out}");
+        assert!(out.contains("Select all resolved (4)"), "{out}");
+        assert!(out.contains(&format!(r#"class="bulk-pick" data-pos="{}""#, v2_id(0, 0))), "{out}");
+        assert!(out.contains(r#"id="positions-bulk-all""#), "{out}");
+        assert!(out.contains(r#"data-closeout="on""#), "{out}");
+        let page = page_html(closeout_note(kind));
+        assert!(page.contains(r#"id="positions-bulk""#) && page.contains(r#"id="positions-closeout""#), "{page}");
+        assert!(page.contains(r#"data-closeout="on""#), "{page}");
     }
 
     #[test]
@@ -935,19 +936,17 @@ mod tests {
         let table =
             |rows: &[portfolio::Position], kind| positions_table(rows, &[], None).for_wallet(kind).render().unwrap();
         let rows = wallet_rows();
-        assert!(
-            table(&rows, Some(SignatureType::GnosisSafe)).contains(r#"<div class="book-info" data-closeout="off">"#)
-        );
+        assert!(table(&rows, Some(SignatureType::Proxy)).contains(r#"<div class="book-info" data-closeout="off">"#));
         assert!(table(&rows, Some(SignatureType::Poly1271)).contains(r#"<div class="book-info" data-closeout="on">"#));
         assert!(table(&rows, None).contains(r#"<div class="book-info" data-closeout="on">"#));
-        assert!(table(&[], Some(SignatureType::GnosisSafe)).contains(r#"data-closeout="off""#), "with no rows too");
+        assert!(table(&[], Some(SignatureType::Proxy)).contains(r#"data-closeout="off""#), "with no rows too");
         let failed = PositionsTableTemplate::failed("Could not load positions".into()).render().unwrap();
         assert!(!failed.contains("data-closeout"), "a failed load doesn't know: {failed}");
     }
 
     #[test]
     fn the_page_says_what_it_was_rendered_with() {
-        let off = page_html(super::closeout_note(Some(SignatureType::GnosisSafe)));
+        let off = page_html(super::closeout_note(Some(SignatureType::Proxy)));
         assert!(
             off.contains(r#"<section class="panel" id="positions-panel" tabindex="-1" data-closeout="off">"#),
             "{off}"

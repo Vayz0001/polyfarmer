@@ -22,7 +22,7 @@ use uuid::Uuid;
 use crate::redeem::builder_key::KeyStatus;
 use crate::redeem::job::{self, BatchState, Check, DryRun, JobRecord, JobStatus, RedeemCtx, Started};
 use crate::redeem::plan::{PlannedCall, Selection};
-use crate::redeem::{self, RedeemError, Refusal, ROUTER};
+use crate::redeem::{self, CloseoutWallet, RedeemError, Refusal, ROUTER};
 use crate::rewards::market_data;
 use crate::types::EnginePhase;
 
@@ -436,10 +436,11 @@ fn check_rows(dry: &DryRun) -> Vec<CheckRow> {
             "Gas",
             format!("paid by Polymarket. Uses {batches} of {DAILY_RELAYER_TRANSACTIONS} daily relayer transactions."),
         ));
-        rows.push(info(
-            "Batches",
-            format!("{batches} ({}), one at a time, each valid for {BATCH_VALID_MINUTES} minutes", sizes.join(" + ")),
-        ));
+        let each = match dry.kind() {
+            CloseoutWallet::DepositWallet => format!("each valid for {BATCH_VALID_MINUTES} minutes"),
+            CloseoutWallet::Safe => "each one Safe transaction".to_owned(),
+        };
+        rows.push(info("Batches", format!("{batches} ({}), one at a time, {each}", sizes.join(" + "))));
         rows.push(info(
             "Each call",
             format!(
@@ -1089,9 +1090,9 @@ mod tests {
         dry.checks = vec![crate::redeem::job::Check {
             name: "Wallet",
             ok: false,
-            detail: format!("{} is a Gnosis Safe (browser wallet)", fixtures::WALLET),
+            detail: format!("{} is a Proxy wallet (email/Magic)", fixtures::WALLET),
         }];
-        dry.blocking = Some(RedeemError::UnsupportedWallet("a Gnosis Safe (browser wallet)"));
+        dry.blocking = Some(RedeemError::UnsupportedWallet("a Proxy wallet (email/Magic)"));
         dry
     }
 
@@ -1104,8 +1105,8 @@ mod tests {
         );
         assert!(
             html.contains(
-                "Closing out from here works with a Polymarket Deposit Wallet. This wallet is a Gnosis Safe (browser \
-                 wallet)."
+                "Closing out from here works with a Polymarket Deposit Wallet or Gnosis Safe. This wallet is a Proxy \
+                 wallet (email/Magic)."
             ),
             "{html}"
         );
@@ -1115,11 +1116,48 @@ mod tests {
         assert!(!html.contains("builder key"), "{html}");
         assert!(!html.contains("You receive"), "no empty list or total: {html}");
         assert!(!html.contains("modal-list"), "{html}");
-        assert!(html.contains(&format!("{} is a Gnosis Safe (browser wallet) ✗", fixtures::WALLET)), "{html}");
+        assert!(html.contains(&format!("{} is a Proxy wallet (email/Magic) ✗", fixtures::WALLET)), "{html}");
         assert!(html.contains(r#"id="pf-closeout-cancel""#), "{html}");
         assert!(!html.contains("btn primary"), "{html}");
         assert!(!html.contains("pf-closeout-recheck"), "Cancel only: {html}");
         assert!(!html.contains("hx-post"), "{html}");
+    }
+
+    /// The signer's Polymarket Safe's dry run, as `job::check` gives it for 29 rows.
+    fn safe_dry_run() -> DryRun {
+        let mut dry = fixtures::dry_run(29);
+        dry.wallet =
+            polymarket_client_sdk_v2::derive_safe_wallet(fixtures::SIGNER, polymarket_client_sdk_v2::POLYGON).unwrap();
+        let check = |name, detail: String| Check { name, ok: true, detail };
+        dry.checks = vec![
+            check("Wallet", format!("{} · Gnosis Safe 1.3.0", dry.wallet)),
+            check("Owner", format!("this bot's signer {}, 1 of 1", fixtures::SIGNER)),
+            check("Guard", "none".into()),
+            check("Wallet nonce", "on-chain 7".into()),
+            check("Approval", "Polymarket Router may move this wallet's V2 positions".into()),
+            check("Signing", "matches the Safe".into()),
+            check("Builder key", "none stored, one is created when you confirm".into()),
+        ];
+        dry.digest = CloseoutWallet::Safe.plan_digest(&dry.plan);
+        dry
+    }
+
+    #[test]
+    fn a_safe_s_dialog_reads_naturally_and_offers_the_close_out() {
+        let dry = safe_dry_run();
+        assert_eq!(dry.kind(), CloseoutWallet::Safe);
+        let html = plan_dialog("tok".into(), &dry).render().unwrap();
+        let row = |k: &str, v: String| format!(r#"<span class="k">{k}</span><span class="v">{v} ✓</span>"#);
+        assert!(html.contains(&row("Wallet", format!("{} · Gnosis Safe 1.3.0", dry.wallet))), "{html}");
+        assert!(html.contains(&row("Owner", format!("this bot&#39;s signer {}, 1 of 1", fixtures::SIGNER))), "{html}");
+        assert!(html.contains(&row("Guard", "none".into())), "{html}");
+        assert!(html.contains(&row("Signing", "matches the Safe".into())), "{html}");
+        assert!(!html.contains("Paused"), "no Paused row for a Safe: {html}");
+        assert!(html.contains("2 (15 + 14), one at a time, each one Safe transaction"), "{html}");
+        assert!(!html.contains("valid for"), "a Safe transaction carries no deadline: {html}");
+        assert!(html.contains(r#"class="btn primary""#) && html.contains(">Close out 29</button>"), "{html}");
+        assert!(html.contains(&format!(r#"name="digest" value="{}""#, dry.digest)), "{html}");
+        assert!(html.contains("Checks passed · plan"), "{html}");
     }
 
     #[test]
