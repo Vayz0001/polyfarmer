@@ -30,7 +30,7 @@ use std::time::Duration;
 
 use eyre::Result;
 use rust_decimal::Decimal;
-use tokio::sync::RwLock;
+use tokio::sync::{OwnedRwLockWriteGuard, RwLock};
 use tokio::time::Instant;
 use tracing::{error, info, warn};
 
@@ -870,10 +870,16 @@ pub async fn auto_pause(state: &Arc<RwLock<AppState>>, config_id: &str) -> Optio
     let s = Arc::clone(state).write_owned().await;
     let cfg = s.configs.iter().find(|c| c.id == config_id).filter(|c| c.paused)?;
     let label = cfg.label.clone();
-    let saved = tokio::task::spawn_blocking(move || (s.markets_writer)(&s.markets_file, &s.configs))
+    Some((label, save_held(s).await))
+}
+
+/// Write `markets.json` from `s` on a blocking thread, keeping the write lock
+/// until it is written: no change can land between taking the list and
+/// writing it, so an older list never lands over a newer one.
+pub async fn save_held(s: OwnedRwLockWriteGuard<AppState>) -> Result<()> {
+    tokio::task::spawn_blocking(move || (s.markets_writer)(&s.markets_file, &s.configs))
         .await
-        .unwrap_or_else(|e| Err(eyre::eyre!("the save did not finish: {e}")));
-    Some((label, saved))
+        .unwrap_or_else(|e| Err(eyre::eyre!("the save did not finish: {e}")))
 }
 
 /// Delay before the next attempt after `failures` consecutive failures.
