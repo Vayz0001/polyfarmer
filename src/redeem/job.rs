@@ -870,11 +870,8 @@ async fn proxy_batch_rows<W: World>(
         }
     }
     let gas_limit = match gas.map(|estimate| estimate.map(|gas| (gas, proxy::gas_limit(gas)))) {
-        Ok(Ok((estimate, Ok(limit)))) => {
-            let detail = format!(
-                "{limit} for batch 1 (Polygon estimates {estimate}), within the bot's {}",
-                proxy::GAS_LIMIT_CEILING
-            );
+        Ok(Ok((_, Ok(limit)))) => {
+            let detail = format!("{limit} for batch 1, within the bot's {}", proxy::GAS_LIMIT_CEILING);
             rows.push((check_row("Gas limit", true, detail), None));
             limit
         }
@@ -4654,10 +4651,7 @@ mod tests {
         assert_eq!(check_named(&dry, "Wallet").detail, format!("{wallet} · Polymarket Proxy wallet"));
         assert_eq!(check_named(&dry, "Wallet nonce").detail, "relay hub 7 · relayer 7");
         assert_eq!(check_named(&dry, "Test run").detail, "batch 1 runs from this wallet");
-        assert_eq!(
-            check_named(&dry, "Gas limit").detail,
-            "1200000 for batch 1 (Polygon estimates 1000000), within the bot's 3000000"
-        );
+        assert_eq!(check_named(&dry, "Gas limit").detail, "1200000 for batch 1, within the bot's 3000000");
         assert_eq!(check_named(&dry, "Signing").detail, "the relay hub accepts batch 1 as signed");
 
         // The digest commits to the kind of wallet, and is stable.

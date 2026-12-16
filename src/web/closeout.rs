@@ -1172,7 +1172,7 @@ mod tests {
             check("Wallet nonce", "relay hub 7 · relayer 7".into()),
             check("Approval", "Polymarket Router may move this wallet's V2 positions".into()),
             check("Test run", "batch 1 runs from this wallet".into()),
-            check("Gas limit", "1200000 for batch 1 (Polygon estimates 1000000), within the bot's 3000000".into()),
+            check("Gas limit", "1200000 for batch 1, within the bot's 3000000".into()),
             check("Signing", "the relay hub accepts batch 1 as signed".into()),
             check("Builder key", "none stored, one is created when you confirm".into()),
         ];
@@ -1189,13 +1189,7 @@ mod tests {
         assert!(html.contains(&row("Wallet", format!("{} · Polymarket Proxy wallet", dry.wallet))), "{html}");
         assert!(html.contains(&row("Wallet nonce", "relay hub 7 · relayer 7".into())), "{html}");
         assert!(html.contains(&row("Test run", "batch 1 runs from this wallet".into())), "{html}");
-        assert!(
-            html.contains(&row(
-                "Gas limit",
-                "1200000 for batch 1 (Polygon estimates 1000000), within the bot&#39;s 3000000".into()
-            )),
-            "{html}"
-        );
+        assert!(html.contains(&row("Gas limit", "1200000 for batch 1, within the bot&#39;s 3000000".into())), "{html}");
         assert!(html.contains(&row("Signing", "the relay hub accepts batch 1 as signed".into())), "{html}");
         assert!(!html.contains("Paused") && !html.contains("Owner"), "no Deposit Wallet or Safe rows: {html}");
         assert!(html.contains("2 (15 + 14), one at a time, each one relayed Proxy wallet transaction"), "{html}");
