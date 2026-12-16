@@ -9,6 +9,7 @@ mod assets;
 mod auth;
 pub mod book_hub;
 pub mod capital;
+mod closeout;
 mod dashboard;
 mod defaults;
 pub mod events;

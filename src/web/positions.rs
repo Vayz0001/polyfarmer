@@ -12,6 +12,8 @@ use rust_decimal::{Decimal, RoundingStrategy};
 use serde::Deserialize;
 use tower_sessions::Session;
 
+use crate::redeem::job::{self, JobRecord, JobStatus, RowOutcome};
+use crate::redeem::plan::{self, PositionId};
 use crate::rewards::{market_data, portfolio};
 
 use super::dashboard::{cents, fill_rows, load_failed, recent_activity, usd, FillRow};
@@ -70,6 +72,48 @@ pub struct PositionRow {
     /// False for shares Polymarket has no entry price for (from a split): avg
     /// and P&L show "—" instead of a made-up 0¢ and +$0.00.
     pub cost_known: bool,
+    /// `group_item_title`, else the title: what the pick's label names.
+    pub bucket: String,
+    /// Whether its checkbox can be ticked for a close-out; if not, why.
+    pub selectable: Result<(), String>,
+    /// Its part in the latest close-out job, if it was in it.
+    pub job: Option<RowOutcome>,
+}
+
+/// The pick of a row that isn't resolved.
+const NOT_RESOLVED: &str = "Market not resolved yet";
+/// The pick of a row whose close-out batch hasn't finished.
+const CLOSING: &str = "Closing…";
+
+impl PositionRow {
+    /// Why its pick is disabled, or `None` when it can be ticked.
+    pub fn refusal(&self) -> Option<&str> {
+        self.selectable.as_ref().err().map(String::as_str)
+    }
+
+    /// Its batch is still on its way: the pick stays ticked and disabled.
+    pub fn closing(&self) -> bool {
+        self.job == Some(RowOutcome::Closing)
+    }
+
+    /// The line under the title about the row's close-out, and its tone.
+    pub fn job_note(&self) -> Option<(String, &'static str)> {
+        match self.job.as_ref()? {
+            RowOutcome::Failed { reason } => Some((format!("Close-out failed: {reason}"), "neg")),
+            RowOutcome::NotSent => Some(("Not sent: an earlier batch failed".into(), "faint")),
+            RowOutcome::Unknown => Some(("Unknown: check polymarket.com before trying again".into(), "neg")),
+            RowOutcome::Closing | RowOutcome::Closed { .. } => None,
+        }
+    }
+
+    /// Its outcome in the latest job; a row still closing can't be picked again.
+    fn with_job(mut self, outcome: Option<&RowOutcome>) -> Self {
+        self.job = outcome.cloned();
+        if self.closing() {
+            self.selectable = Err(CLOSING.into());
+        }
+        self
+    }
 }
 
 /// One event's lost rows. More than one collapses into a single line.
@@ -81,6 +125,13 @@ pub struct LostEvent {
     /// The ids of the rows its "Show N" button reveals.
     pub row_ids: String,
     pub rows: Vec<PositionRow>,
+    /// The token ids its one pick stands for (the selectable rows), space-separated.
+    pub pick_ids: String,
+    pub pick_count: usize,
+    /// Why its pick is disabled (no row is selectable).
+    pub pick_refusal: String,
+    /// Every row is closing.
+    pub closing: bool,
 }
 
 #[derive(Template)]
@@ -95,6 +146,12 @@ struct PositionsTableTemplate {
     pnl_tone: &'static str,
     to_collect: Option<String>,
     tracked_count: usize,
+    /// Rows whose pick can be ticked: "Select all resolved (N)".
+    selectable_count: usize,
+    /// A close-out job is running: no "Select all resolved".
+    job_running: bool,
+    /// The close-out record can't be read.
+    job_error: Option<String>,
     error: Option<String>,
 }
 
@@ -110,6 +167,9 @@ impl PositionsTableTemplate {
             pnl_tone: "flat",
             to_collect: None,
             tracked_count: 0,
+            selectable_count: 0,
+            job_running: false,
+            job_error: None,
             error: Some(error),
         }
     }
@@ -154,8 +214,13 @@ fn signed_usd(v: Decimal) -> String {
     format!("{}{}", if v >= Decimal::ZERO { "+" } else { "−" }, usd(v.abs()))
 }
 
-/// One row of the positions table.
+/// One row of the positions table, outside any close-out job.
 fn position_row(p: &portfolio::Position, tracked: &[String]) -> PositionRow {
+    let kind = row_kind(p);
+    let selectable = match kind {
+        RowKind::Open => Err(NOT_RESOLVED.into()),
+        RowKind::Won | RowKind::Lost => plan::precheck(p, tracked).map(|_| ()).map_err(|refusal| refusal.to_string()),
+    };
     PositionRow {
         token_id: p.token_id.clone(),
         title: p.title.clone(),
@@ -169,14 +234,17 @@ fn position_row(p: &portfolio::Position, tracked: &[String]) -> PositionRow {
         pnl_pct: pnl_percent(p.percent_pnl),
         pnl_tone: tone(p.unrealized_pnl),
         tracked: is_tracked(p, tracked),
-        kind: row_kind(p),
+        kind,
         cost_known: !(p.total_cost_usdc.is_zero() && p.avg_price.is_zero()),
+        bucket: if p.group_item_title.is_empty() { p.title.clone() } else { p.group_item_title.clone() },
+        selectable,
+        job: None,
     }
 }
 
 /// Lost rows by event, events in the order they first appear, rows in the
 /// order given (Polymarket's).
-fn lost_events(lost: &[&portfolio::Position], tracked: &[String]) -> Vec<LostEvent> {
+fn lost_events(lost: &[&portfolio::Position], row: impl Fn(&portfolio::Position) -> PositionRow) -> Vec<LostEvent> {
     let mut groups: Vec<Vec<&portfolio::Position>> = Vec::new();
     for &p in lost {
         match groups.iter_mut().find(|g| g.first().is_some_and(|f| f.event_slug == p.event_slug)) {
@@ -188,26 +256,53 @@ fn lost_events(lost: &[&portfolio::Position], tracked: &[String]) -> Vec<LostEve
         .into_iter()
         .filter_map(|g| {
             let first = *g.first()?;
+            let rows: Vec<PositionRow> = g.iter().map(|p| row(p)).collect();
+            let picks: Vec<&str> = rows.iter().filter(|r| r.selectable.is_ok()).map(|r| r.token_id.as_str()).collect();
             Some(LostEvent {
                 event_slug: first.event_slug.clone(),
                 event_title: first.event_title.clone(),
                 shares: market_data::fmt_shares(g.iter().map(|p| p.current_size).sum()),
                 value: usd(g.iter().map(|p| p.current_value).sum()),
                 row_ids: g.iter().map(|p| format!("pos-{}", p.token_id)).collect::<Vec<_>>().join(" "),
-                rows: g.iter().map(|p| position_row(p, tracked)).collect(),
+                pick_ids: picks.join(" "),
+                pick_count: picks.len(),
+                pick_refusal: group_refusal(&rows),
+                closing: rows.iter().all(PositionRow::closing),
+                rows,
             })
         })
         .collect()
 }
 
+/// Why none of a lost line's rows can be picked: their one reason, or a pointer to the rows.
+fn group_refusal(rows: &[PositionRow]) -> String {
+    let mut reasons = rows.iter().filter_map(PositionRow::refusal);
+    match reasons.next() {
+        Some(first) if reasons.all(|r| r == first) => first.to_owned(),
+        _ => "None of these can be closed out now. Show them to see why".to_owned(),
+    }
+}
+
 /// The table for `positions` (largest value first, as fetched): open, won,
-/// then lost rows, with the same header totals as one flat list.
-fn positions_table(positions: &[portfolio::Position], tracked: &[String]) -> PositionsTableTemplate {
+/// then lost rows, with the same header totals as one flat list. Rows of the
+/// latest close-out `job` show their part in it; those it closed are left
+/// out, as the Data API still lists them for a few minutes.
+fn positions_table(
+    positions: &[portfolio::Position],
+    tracked: &[String],
+    job: Option<&JobRecord>,
+) -> PositionsTableTemplate {
+    let outcomes = job.map(job::row_outcomes).unwrap_or_default();
+    let outcome = |p: &portfolio::Position| PositionId::parse(&p.token_id).ok().and_then(|id| outcomes.get(&id));
     // The Data API has been seen to repeat a row across pages: keep the first.
     // A row without a token id can't be matched, so it is never dropped.
     let mut seen = HashSet::new();
-    let unique: Vec<&portfolio::Position> =
-        positions.iter().filter(|p| p.token_id.is_empty() || seen.insert(p.token_id.as_str())).collect();
+    let unique: Vec<&portfolio::Position> = positions
+        .iter()
+        .filter(|p| p.token_id.is_empty() || seen.insert(p.token_id.as_str()))
+        .filter(|p| !matches!(outcome(p), Some(RowOutcome::Closed { .. })))
+        .collect();
+    let row = |p: &portfolio::Position| position_row(p, tracked).with_job(outcome(p));
 
     let total_value: Decimal = unique.iter().map(|p| p.current_value).sum();
     let total_pnl: Decimal = unique.iter().map(|p| p.unrealized_pnl).sum();
@@ -222,16 +317,25 @@ fn positions_table(positions: &[portfolio::Position], tracked: &[String]) -> Pos
     won.sort_by_key(|p| std::cmp::Reverse(p.current_value));
     let to_collect: Decimal = won.iter().map(|p| p.current_value).sum();
 
+    let open: Vec<PositionRow> = open.iter().map(|p| row(p)).collect();
+    let won: Vec<PositionRow> = won.iter().map(|p| row(p)).collect();
+    let lost_rows = lost_events(&lost, row);
+    let all_rows = open.iter().chain(&won).chain(lost_rows.iter().flat_map(|e| &e.rows));
+    let selectable_count = all_rows.filter(|r| r.selectable.is_ok()).count();
+
     PositionsTableTemplate {
-        open: open.iter().map(|p| position_row(p, tracked)).collect(),
-        won: won.iter().map(|p| position_row(p, tracked)).collect(),
-        lost: lost_events(&lost, tracked),
+        open,
+        won,
+        lost: lost_rows,
         lost_count: lost.len(),
         total_value: usd(total_value),
         total_pnl: signed_usd(total_pnl),
         pnl_tone: tone(total_pnl),
         to_collect: (to_collect > Decimal::ZERO).then(|| usd(to_collect)),
         tracked_count: unique.iter().filter(|p| is_tracked(p, tracked)).count(),
+        selectable_count,
+        job_running: job.is_some_and(|j| j.status == JobStatus::Running),
+        job_error: None,
         error: None,
     }
 }
@@ -251,18 +355,22 @@ pub async fn table(State(state): State<WebState>, Query(p): Query<TabParams>) ->
         return render(&PositionsTableTemplate::failed("No wallet configured yet.".into()));
     };
     let owner = user.clone();
-    let res = state
-        .caches
-        .positions
-        .get_swr_or_fetch(&user, move || async move {
-            tokio::time::timeout(TIMEOUT, portfolio::positions(&owner, 200))
-                .await
-                .map_err(|_| eyre::eyre!("timeout"))?
-        })
-        .await;
-    match res {
-        Ok(positions) => render(&positions_table(&positions, &tracked)),
-        Err(e) => render(&PositionsTableTemplate::failed(load_failed("Could not load positions", &e))),
+    let fetch = state.caches.positions.get_swr_or_fetch(&user, move || async move {
+        tokio::time::timeout(TIMEOUT, portfolio::positions(&owner, 200)).await.map_err(|_| eyre::eyre!("timeout"))?
+    });
+    let (res, job) = tokio::join!(fetch, job::status(state.store.dir()));
+    let positions = match res {
+        Ok(positions) => positions,
+        Err(e) => return render(&PositionsTableTemplate::failed(load_failed("Could not load positions", &e))),
+    };
+    match job {
+        Ok(job) => render(&positions_table(&positions, &tracked, job.as_ref())),
+        // Shown, never taken for "no job": the rows can't say what a close-out did to them.
+        Err(e) => {
+            let mut table = positions_table(&positions, &tracked, None);
+            table.job_error = Some(e.to_string());
+            render(&table)
+        }
     }
 }
 
@@ -357,7 +465,7 @@ mod tests {
     }
 
     fn html(positions: &[portfolio::Position]) -> String {
-        positions_table(positions, &[]).render().unwrap()
+        positions_table(positions, &[], None).render().unwrap()
     }
 
     #[test]
@@ -419,7 +527,7 @@ mod tests {
             resolved("3", "ev-a", dec!(0)),
             resolved("4", "ev-a", dec!(0)),
         ];
-        let t = positions_table(&rows, &[]);
+        let t = positions_table(&rows, &[], None);
         let shape: Vec<(&str, Vec<&str>)> = t
             .lost
             .iter()
@@ -446,7 +554,7 @@ mod tests {
 
     #[test]
     fn all_open_has_no_resolved_sections() {
-        let t = positions_table(&[open("1", dec!(5), dec!(1)), open("2", dec!(3), dec!(0))], &[]);
+        let t = positions_table(&[open("1", dec!(5), dec!(1)), open("2", dec!(3), dec!(0))], &[], None);
         assert!(t.won.is_empty() && t.lost.is_empty());
         let out = t.render().unwrap();
         assert!(out.contains(r#"Open <span class="num">2</span>"#));
@@ -456,7 +564,7 @@ mod tests {
 
     #[test]
     fn a_duplicated_token_shows_once_keeping_the_first() {
-        let t = positions_table(&[open("1", dec!(5), dec!(1)), open("1", dec!(9), dec!(2))], &[]);
+        let t = positions_table(&[open("1", dec!(5), dec!(1)), open("1", dec!(9), dec!(2))], &[], None);
         assert_eq!(t.open.len(), 1);
         assert_eq!(t.open[0].value, "$5.00");
     }
@@ -469,7 +577,7 @@ mod tests {
             open("3", dec!(357.9), dec!(-0.46)),
             resolved("4", "ev", dec!(0)),
         ];
-        let t = positions_table(&rows, &[]);
+        let t = positions_table(&rows, &[], None);
         let value: Decimal = rows.iter().map(|p| p.current_value).sum();
         let pnl: Decimal = rows.iter().map(|p| p.unrealized_pnl).sum();
         assert_eq!(t.total_value, usd(value));
@@ -485,11 +593,11 @@ mod tests {
             resolved("3", "ev", dec!(0)),
             resolved("4", "ev", dec!(7.5)),
         ];
-        let t = positions_table(&rows, &[]);
+        let t = positions_table(&rows, &[], None);
         assert_eq!(t.to_collect.as_deref(), Some("$12.50"));
         let won: Vec<&str> = t.won.iter().map(|r| r.token_id.as_str()).collect();
         assert_eq!(won, ["4", "2"], "value, descending");
-        assert_eq!(positions_table(&[open("1", dec!(100), dec!(0))], &[]).to_collect, None);
+        assert_eq!(positions_table(&[open("1", dec!(100), dec!(0))], &[], None).to_collect, None);
     }
 
     #[test]
@@ -509,6 +617,148 @@ mod tests {
         assert!(out.contains(r#"data-action="lost-expand""#) && out.contains(r#"aria-expanded="false""#), "{out}");
         assert_eq!(out.matches("data-pos=\"").count(), 13, "every position row carries its token: {out}");
         assert!(!out.to_lowercase().contains("redeemable"), "{out}");
-        assert!(!out.contains(r#"<input type="checkbox""#), "{out}");
+        assert!(!out.contains(r#"class="bulk-pick" data-pos"#), "no V2 module, so nothing can be picked: {out}");
+    }
+
+    // ── close-out selection and job state ──────────────────────────────────
+
+    use alloy::primitives::U256;
+
+    use super::super::closeout::fixtures::{self, v2_id, v2_row};
+    use crate::redeem::job::{BatchState, JobStatus};
+
+    const EV: &str = "Tweets event";
+
+    /// The `<input>` tag of the pick whose attributes contain `marker`.
+    fn pick<'a>(html: &'a str, marker: &str) -> &'a str {
+        html.split("<input ")
+            .skip(1)
+            .map(|t| t.split('>').next().unwrap())
+            .find(|t| t.contains(marker))
+            .unwrap_or_else(|| panic!("no pick with {marker}: {html}"))
+    }
+
+    #[test]
+    fn open_rows_have_a_disabled_pick() {
+        let out = html(&[open("1", dec!(5), dec!(0))]);
+        let tag = pick(&out, "Market not resolved yet");
+        assert!(tag.contains(r#"class="bulk-pick""#) && tag.contains(" disabled"), "{tag}");
+        assert!(tag.contains(r#"title="Market not resolved yet""#), "{tag}");
+        assert!(tag.contains(r#"aria-label="Market 1: Market not resolved yet""#), "{tag}");
+        assert!(!tag.contains("data-pos"), "{tag}");
+        assert!(out.contains(r#"<div class="bulk-heading"><input type="checkbox" class="bulk-all" id="positions-bulk-all" aria-label="Select all resolved positions""#), "{out}");
+        assert!(!out.contains("positions-select-resolved"), "nothing to select: {out}");
+    }
+
+    #[test]
+    fn a_resolved_v2_row_is_selectable_by_its_token() {
+        let row = v2_row(3, EV, dec!(0));
+        let out = html(&[row.clone(), v2_row(4, "Other", dec!(2))]);
+        let tag = pick(&out, &format!(r#"data-pos="{}""#, row.token_id));
+        assert!(!tag.contains("disabled"), "{tag}");
+        assert!(tag.contains(r#"aria-label="Select 60-79 · Yes""#), "{tag}");
+        assert!(out.contains(r#"<button type="button" class="btn sm book-act" id="positions-select-resolved">Select all resolved (2)</button>"#), "{out}");
+    }
+
+    #[test]
+    fn a_legacy_ctf_row_has_a_disabled_pick_with_the_reason() {
+        let mut row = v2_row(3, EV, dec!(0));
+        row.metadata.module_id = Some(0);
+        let out = html(&[row]);
+        let tag = pick(&out, "legacy");
+        assert!(tag.contains(" disabled"), "{tag}");
+        assert!(tag.contains(r#"title="Not supported yet: a legacy (pre-V2) position""#), "{tag}");
+        assert!(!out.contains("positions-select-resolved"), "{out}");
+    }
+
+    #[test]
+    fn a_farmed_resolved_row_cannot_be_picked() {
+        let row = v2_row(3, EV, dec!(0));
+        let tracked = [row.condition_id.clone()];
+        let out = positions_table(&[row], &tracked, None).render().unwrap();
+        let tag = pick(&out, "A farm still targets this market");
+        assert!(tag.contains(" disabled"), "{tag}");
+    }
+
+    #[test]
+    fn rows_of_a_running_job_show_closing() {
+        let job = fixtures::job(JobStatus::Running, &[BatchState::Submitted], 2, U256::ZERO);
+        let rows = [v2_row(0, EV, dec!(0)), v2_row(1, EV, dec!(3)), v2_row(5, EV, dec!(1))];
+        let out = positions_table(&rows, &[], Some(&job)).render().unwrap();
+        assert_eq!(out.matches(r#"<span class="pill busy">Closing…</span>"#).count(), 2, "{out}");
+        let tag = pick(&out, r#"aria-label="Will Elon post 20-39 tweets?: Closing…""#);
+        assert!(tag.contains(" checked disabled"), "{tag}");
+        assert!(!out.contains("positions-select-resolved"), "hidden while a job runs: {out}");
+        assert!(out.contains(&format!(r#"data-pos="{}""#, v2_id(5, 0))), "other rows stay selectable: {out}");
+    }
+
+    #[test]
+    fn rows_a_finished_job_closed_are_gone_from_rows_and_totals() {
+        let job = fixtures::job(JobStatus::Done, &[BatchState::Confirmed], 1, U256::from(3_000_000u64));
+        let rows = [open("o", dec!(5), dec!(0)), v2_row(0, EV, dec!(3)), v2_row(7, EV, dec!(7))];
+        let before = positions_table(&rows, &[], None);
+        assert_eq!(before.total_value, "$15.00");
+        let t = positions_table(&rows, &[], Some(&job));
+        assert_eq!((t.total_value.as_str(), t.to_collect.as_deref()), ("$12.00", Some("$7.00")));
+        let out = t.render().unwrap();
+        assert!(!out.contains(&v2_id(0, 0).to_string()), "{out}");
+        assert!(out.contains(&v2_id(7, 0).to_string()), "{out}");
+        assert!(out.contains("Select all resolved (1)"), "{out}");
+    }
+
+    #[test]
+    fn rows_of_a_failed_batch_say_why() {
+        let job = fixtures::job(
+            JobStatus::Failed,
+            &[BatchState::Confirmed, BatchState::Failed, BatchState::Planned],
+            31,
+            U256::ZERO,
+        );
+        let rows = [v2_row(1, EV, dec!(0)), v2_row(20, "Ev 2", dec!(0)), v2_row(30, "Ev 3", dec!(0))];
+        let out = positions_table(&rows, &[], Some(&job)).render().unwrap();
+        assert!(!out.contains(&format!(r#"data-pos="{}""#, v2_id(1, 0))), "confirmed: gone: {out}");
+        assert!(
+            out.contains(r#"<span class="neg">Close-out failed: Batch 2 failed (STATE_FAILED): reverted</span>"#),
+            "{out}"
+        );
+        assert!(out.contains("Not sent: an earlier batch failed"), "{out}");
+        assert!(!out.contains("Closing…"), "{out}");
+        let failed = pick(&out, &format!(r#"data-pos="{}""#, v2_id(20, 0)));
+        assert!(!failed.contains("disabled"), "a failed row can be tried again: {failed}");
+    }
+
+    #[test]
+    fn an_unknown_batch_says_check_polymarket() {
+        let job = fixtures::job(JobStatus::Unknown, &[BatchState::Unknown], 1, U256::ZERO);
+        let out = positions_table(&[v2_row(0, EV, dec!(0))], &[], Some(&job)).render().unwrap();
+        assert!(out.contains("Unknown: check polymarket.com before trying again"), "{out}");
+    }
+
+    #[test]
+    fn ten_lost_rows_of_one_event_get_one_group_pick() {
+        let rows: Vec<_> = (0..10).map(|n| v2_row(n, EV, dec!(0))).collect();
+        let out = html(&rows);
+        let ids: Vec<String> = (0..10).map(|n| v2_id(n, 0).to_string()).collect();
+        let tag = pick(&out, &format!(r#"data-pos="{}""#, ids.join(" ")));
+        assert!(tag.contains(&format!(r#"aria-label="Select all 10 lost positions in {EV}""#)), "{tag}");
+        assert!(!tag.contains("disabled"), "{tag}");
+        assert_eq!(out.matches(r#"class="bulk-pick" data-pos"#).count(), 11, "the line and its 10 rows: {out}");
+        assert!(out.contains("Select all resolved (10)"), "{out}");
+    }
+
+    #[test]
+    fn a_group_pick_leaves_out_disabled_rows_and_is_disabled_when_all_are() {
+        let mut rows: Vec<_> = (0..3).map(|n| v2_row(n, EV, dec!(0))).collect();
+        rows[1].metadata.module_id = Some(3);
+        let out = html(&rows);
+        let ids = format!("{} {}", v2_id(0, 0), v2_id(2, 0));
+        let tag = pick(&out, &format!(r#"data-pos="{ids}""#));
+        assert!(tag.contains("Select all 2 lost positions in"), "{tag}");
+
+        let job = fixtures::job(JobStatus::Running, &[BatchState::Submitted], 3, U256::ZERO);
+        let rows: Vec<_> = (0..3).map(|n| v2_row(n, EV, dec!(0))).collect();
+        let out = positions_table(&rows, &[], Some(&job)).render().unwrap();
+        let tag = pick(&out, &format!(r#"aria-label="{EV}: Closing…""#));
+        assert!(tag.contains(" checked disabled") && !tag.contains("data-pos"), "{tag}");
     }
 }

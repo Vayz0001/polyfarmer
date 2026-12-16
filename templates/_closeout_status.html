@@ -1,0 +1,10 @@
+{#- The close-out poller, inside #closeout-status (positions.html). Each poll replaces it whole. -#}
+{% match view %}
+{% when StatusView::Empty %}
+{% when StatusView::Running(poll) %}
+<div id="closeout-poll" data-running data-count="{{ poll.count }}" hx-get="/positions/closeout/status" hx-trigger="every 2s" hx-swap="outerHTML" hx-vals="{{ poll.vals }}"></div>
+{% when StatusView::Finished %}
+<div id="closeout-poll"></div>
+{% when StatusView::Failed(message) %}
+<div id="closeout-poll" class="alert err" role="alert"><svg class="i"><use href="#i-warn"/></svg><span>{{ message }}</span></div>
+{% endmatch %}

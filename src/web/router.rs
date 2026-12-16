@@ -14,7 +14,8 @@ use super::security::harden;
 use super::session_store::SWEEP_INTERVAL;
 use super::state::WebState;
 use super::{
-    activity, assets, auth, dashboard, defaults, events, markets, notify, positions, rewards, setup, share_card, shell,
+    activity, assets, auth, closeout, dashboard, defaults, events, markets, notify, positions, rewards, setup,
+    share_card, shell,
 };
 
 /// A GET of an address whose page is a form's POST result (a reload, Back or
@@ -79,6 +80,9 @@ pub fn router(state: WebState) -> Router {
         .route("/markets/group/{cid}/alerts", get(notify::market_alerts).post(notify::save_market_alerts))
         .route("/positions", get(positions::page))
         .route("/positions/table", get(positions::table))
+        .route("/positions/closeout/preview", post(closeout::preview))
+        .route("/positions/closeout/run", post(closeout::run))
+        .route("/positions/closeout/status", get(closeout::status))
         .route("/activity", get(activity::page))
         .route("/activity/recent", get(activity::recent))
         .route("/activity/older", get(activity::older))
