@@ -20,11 +20,12 @@ anything may change between releases.
   them again before every batch. A Safe batch counts as closed only when its own transaction shows the Safe running
   it. A Proxy wallet must be the one Polymarket made for the bot's key, with Polymarket's own wallet code. Its batches
   go through Polymarket's relay hub. Before every batch the bot checks that the relay hub would accept it exactly as
-  signed. A Proxy batch counts as closed only when its transaction shows the relay hub running it and the batch's
-  positions leaving the wallet. A signed Safe or Proxy batch that never settled can still run. Until the Safe (or the
-  relay hub) has moved past it, the dialog says "Earlier close-out" and won't start another. Other rows show why they
-  can't be picked. With a plain key (no Polymarket wallet), the page says so in place of the checkboxes, and the
-  dialog says "Can't close out with this wallet" with the reason.
+  signed. A Proxy batch counts as closed, or failed, only from the transaction that sent the relay hub that very
+  signed batch; closed when it shows the relay hub running it and the batch's positions leaving the wallet. A signed
+  Safe or Proxy batch that never settled can still run. Until the Safe (or the relay hub) has moved past it, the
+  dialog says "Earlier close-out" and won't start another. Other rows show why they can't be picked. With a plain key
+  (no Polymarket wallet), the page says so in place of the checkboxes, and the dialog says "Can't close out with this
+  wallet" with the reason.
 - **New files in the data folder.** `data/builder.enc` holds the Polymarket builder key the bot creates the first time
   you close out, encrypted like `wallet.enc`. Polymarket's relayer needs that key. Revoke it at
   polymarket.com/settings?tab=builder. `data/closeout.json` records the latest close-out, so a restart can finish it.

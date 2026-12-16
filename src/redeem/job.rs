@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 use super::builder_auth::{self, BuilderCreds};
 use super::builder_key::{self, KeyStatus};
-use super::chain::{self, Receipt, ReceiptStatus, SafeState, WalletState};
+use super::chain::{self, Receipt, ReceiptStatus, SafeState, SentTx, WalletState};
 use super::plan::{self, ChainFacts, Plan, PlannedCall, PositionId, Selection, Simulation};
 use super::proxy::{self, RelayRequest, Relayed};
 use super::relayer::{self, PublicRelayer, RelayPayload, Relayer, RelayerState, RelayerTx, SubmitReply};
@@ -384,6 +384,8 @@ trait World: Send + Sync + 'static {
     fn receipt(&self, tx: B256) -> impl Future<Output = Result<Option<ReceiptStatus>, RedeemError>> + Send;
     /// A Safe or Proxy transaction's receipt, with its logs.
     fn safe_receipt(&self, tx: B256) -> impl Future<Output = Result<Option<Receipt>, RedeemError>> + Send;
+    /// A sent transaction: its sender, its recipient and its input.
+    fn transaction(&self, tx: B256) -> impl Future<Output = Result<Option<SentTx>, RedeemError>> + Send;
     fn pusd_balance(&self) -> impl Future<Output = Result<Decimal, RedeemError>> + Send;
     /// Read-only.
     fn key_status(&self) -> impl Future<Output = Result<KeyStatus, RedeemError>> + Send;
@@ -529,6 +531,10 @@ impl World for RedeemCtx {
 
     async fn safe_receipt(&self, tx: B256) -> Result<Option<Receipt>, RedeemError> {
         chain::receipt_with_logs(self.rpc.as_deref(), tx).await
+    }
+
+    async fn transaction(&self, tx: B256) -> Result<Option<SentTx>, RedeemError> {
+        chain::transaction(self.rpc.as_deref(), tx).await
     }
 
     async fn pusd_balance(&self) -> Result<Decimal, RedeemError> {
@@ -1511,7 +1517,8 @@ fn record_calls(calls: &[CallRecord]) -> Vec<relayer::Call> {
     calls.iter().map(|call| relayer::Call { target: call.target, value: U256::ZERO, data: call.data.clone() }).collect()
 }
 
-/// What a mined transaction did with a batch.
+/// What a mined transaction did with a batch. For a Proxy, anything but `NotThisBatch` is said only of the
+/// transaction that sent the hub the batch's own request ([`proxy::relays`]).
 enum Mined {
     /// It ran the batch. For a Safe: the Safe's `ExecutionSuccess` of the batch's transaction is in it. For a Proxy:
     /// the hub's `TransactionRelayed` with status OK, and the batch's position transfers.
@@ -1523,7 +1530,8 @@ enum Mined {
     CallsFailed(RedeemError),
     /// The hub refused the batch's request (`CanRelayFailed`): nothing ran and its nonce is unused. Why.
     Refused(RedeemError),
-    /// It succeeded without the Safe running the batch's transaction, or without the hub relaying it. Why.
+    /// It succeeded without the Safe running the batch's transaction, or without the hub relaying it; or, for a
+    /// Proxy, it sent the hub another request. Why.
     NotThisBatch(RedeemError),
 }
 
@@ -1546,8 +1554,17 @@ async fn mined<W: World>(world: &W, job: &JobRecord, index: usize, tx: B256) -> 
         }
         CloseoutWallet::Proxy => {
             let positions = batch_positions(job, index)?;
-            let receipt = world.safe_receipt(tx).await?;
-            Ok(receipt.map(|receipt| match proxy::relayed(&receipt.logs, job.signer, job.wallet, &positions) {
+            let (data, nonce) = proxy_batch_request(job, index)?;
+            let (receipt, sent) = tokio::join!(world.safe_receipt(tx), world.transaction(tx));
+            let Some(receipt) = receipt? else { return Ok(None) };
+            let sent = sent?.ok_or_else(|| RedeemError::Transport(format!("transaction {tx} isn't known yet")))?;
+            // The hub's events about the signer say nothing of this batch unless the transaction sent the hub this
+            // very request: another request of the signer's, or an earlier one for the same positions, would read
+            // the same.
+            if !proxy::relays(&sent, job.signer, &data, nonce) {
+                return Ok(Some(Mined::NotThisBatch(RedeemError::ProxyTxNotRelayed { tx })));
+            }
+            Ok(Some(match proxy::relayed(&receipt.logs, job.signer, job.wallet, &positions) {
                 _ if !receipt.status.success => Mined::Reverted,
                 Relayed::Ran => Mined::Ran,
                 Relayed::CallsFailed => Mined::CallsFailed(RedeemError::ProxyCallsFailed { tx }),
@@ -1562,6 +1579,14 @@ async fn mined<W: World>(world: &W, job: &JobRecord, index: usize, tx: B256) -> 
 fn batch_positions(job: &JobRecord, index: usize) -> Result<Vec<(U256, U256)>, RedeemError> {
     let batch = job.batches.get(index).ok_or_else(|| RedeemError::JobFile(format!("no batch {}", index + 1)))?;
     Ok(batch.calls.iter().map(|call| (call.position_id.as_u256(), call.amount)).collect())
+}
+
+/// The factory calldata and hub nonce batch `index` of a Proxy job was signed with, made again from its calls and
+/// nonce as [`checked_proxy_batch`] made them: the job file needn't hold them.
+fn proxy_batch_request(job: &JobRecord, index: usize) -> Result<(Bytes, U256), RedeemError> {
+    let batch = job.batches.get(index).ok_or_else(|| RedeemError::JobFile(format!("no batch {}", index + 1)))?;
+    let nonce = batch.nonce.ok_or_else(|| RedeemError::JobFile(format!("batch {} has no nonce", index + 1)))?;
+    Ok((proxy::proxy_data(&record_calls(&batch.calls))?, nonce))
 }
 
 /// The relayed request of a Proxy batch at `nonce`, once the wallet still has Polymarket's Proxy wallet code, the
@@ -2324,6 +2349,20 @@ mod tests {
         /// Takes a Proxy batch; the relayer says confirmed, in a transaction where the hub refused it
         /// (`CanRelayFailed`): nothing ran and the hub's nonce didn't move.
         RefusedOnChain,
+        /// Runs a Proxy batch like `ExecuteProxyLogging`, but the transaction the relayer names sent the hub the
+        /// batch's `relayCall` changed by the function: another request.
+        ExecuteProxyAs(ProxyLogs, fn(&mut proxy::relayCallCall)),
+    }
+
+    /// What the fake RPC answers to every transaction read.
+    #[derive(Debug, Clone, Copy)]
+    enum SentAnswer {
+        /// The transaction in `Chain::sent`, if any.
+        Stored,
+        /// `null`: no RPC knows it.
+        Unknown,
+        /// No usable answer.
+        Unreadable,
     }
 
     /// What the fake relay hub answers to the next `canRelay`.
@@ -2374,6 +2413,8 @@ mod tests {
         receipts: HashMap<B256, ReceiptStatus>,
         /// The logs of a receipt in `receipts`; none when missing.
         receipt_logs: HashMap<B256, Vec<ReceiptLog>>,
+        /// The transaction behind a receipt in `receipts`, as the relay sent it.
+        sent: HashMap<B256, SentTx>,
         pusd: Decimal,
         /// The wallet's `VERSION()` as a Safe.
         safe_version: Option<String>,
@@ -2454,6 +2495,7 @@ mod tests {
         payload_skews: VecDeque<u64>,
         /// Every relay payload read answers this error.
         payload_error: Option<fn() -> RedeemError>,
+        sent_answer: SentAnswer,
     }
 
     impl State {
@@ -2567,14 +2609,20 @@ mod tests {
         assert_eq!((params["gasPrice"].as_str(), params["relayerFee"].as_str()), (Some("0"), Some("0")));
         assert_eq!(params["relayHub"], proxy::RELAY_HUB.to_checksum(None));
         assert_eq!(params["relay"], alloy::hex::encode_prefixed(relay));
+        let (request, signature) = body_request(body, signer, relay);
+        assert!(request.gas_limit <= U256::from(proxy::GAS_LIMIT_CEILING), "{}", request.gas_limit);
+        assert_eq!(hub_status(&request, &signature, relay, request.nonce), 0, "the hub's signature check");
+    }
+
+    /// The request a submitted Proxy body asks `relay` to send for `signer`, and its signature.
+    fn body_request(body: &serde_json::Value, signer: Address, relay: Address) -> (RelayRequest, [u8; 65]) {
         let number = |text: &serde_json::Value| U256::from_str_radix(text.as_str().unwrap(), 10).unwrap();
-        let gas_limit = number(&params["gasLimit"]);
-        assert!(gas_limit <= U256::from(proxy::GAS_LIMIT_CEILING), "{gas_limit}");
+        let gas_limit = number(&body["signatureParams"]["gasLimit"]);
         let data = body["data"].as_str().unwrap().parse().unwrap();
         let request = RelayRequest { from: signer, data, gas_limit, nonce: number(&body["nonce"]), relay };
         let signature: [u8; 65] =
             alloy::hex::decode(body["signature"].as_str().unwrap()).unwrap().as_slice().try_into().unwrap();
-        assert_eq!(hub_status(&request, &signature, relay, request.nonce), 0, "the hub's signature check");
+        (request, signature)
     }
 
     /// The Safe and the Safe transaction of a submitted Safe body, read field by field.
@@ -2638,6 +2686,7 @@ mod tests {
             payouts: ids.iter().map(|id| (*id, U256::ZERO)).collect(),
             receipts: HashMap::new(),
             receipt_logs: HashMap::new(),
+            sent: HashMap::new(),
             pusd: Decimal::new(1007, 2),
             safe_version: None,
             safe_owners: Vec::new(),
@@ -2683,6 +2732,7 @@ mod tests {
             checked_signature: None,
             payload_skews: VecDeque::new(),
             payload_error: None,
+            sent_answer: SentAnswer::Stored,
         };
         Fake {
             state: Arc::new(Mutex::new(state)),
@@ -2911,6 +2961,13 @@ mod tests {
             let logs = self.with(|s| s.chain.receipt_logs.get(&tx).cloned().unwrap_or_default());
             Ok(status.map(|status| Receipt { status, logs }))
         }
+        async fn transaction(&self, tx: B256) -> Result<Option<SentTx>, RedeemError> {
+            self.with(|s| match s.sent_answer {
+                SentAnswer::Stored => Ok(s.chain.sent.get(&tx).cloned()),
+                SentAnswer::Unknown => Ok(None),
+                SentAnswer::Unreadable => Err(RedeemError::Transport(format!("transaction {tx}: unreadable reply"))),
+            })
+        }
         async fn pusd_balance(&self) -> Result<Decimal, RedeemError> {
             Ok(self.with(|s| s.chain.pusd))
         }
@@ -3009,6 +3066,15 @@ mod tests {
             let signature = json["signature"].as_str().unwrap().to_owned();
             s.last_signature = Some(signature.clone());
             let hash = keccak256(body.as_bytes());
+            if json["type"] == "PROXY" {
+                // What the relay sends the hub for the request, or for another one.
+                let (request, signature) = body_request(&json, test_signer().address(), s.chain.relay);
+                let mut call = proxy::relay_call(&request, &signature);
+                if let Submit::ExecuteProxyAs(_, resend) = step {
+                    resend(&mut call);
+                }
+                s.chain.sent.insert(hash, proxy::sent_to_hub(request.relay, &call));
+            }
             let tx = |state, error: Option<&str>| RelayerTx {
                 transaction_id: id.clone(),
                 state,
@@ -3052,7 +3118,7 @@ mod tests {
                     s.chain.receipts.insert(hash, ReceiptStatus { success: false, block: 1 });
                     s.txs.insert(id.clone(), tx(RelayerState::Confirmed, None));
                 }
-                Submit::ExecuteProxyLogging(logs) => {
+                Submit::ExecuteProxyLogging(logs) | Submit::ExecuteProxyAs(logs, _) => {
                     let ran = s.execute(&json);
                     s.chain.receipts.insert(hash, ReceiptStatus { success: true, block: 1 });
                     let wallet = s.wallet;
@@ -5042,6 +5108,78 @@ mod tests {
         assert_eq!(job.status, JobStatus::Failed);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_proxy_batch_is_settled_only_from_the_transaction_that_relays_its_own_request() {
+        type Resend = fn(&mut proxy::relayCallCall);
+        /// The batch's state and error, from the named transaction's hash.
+        type Settled = fn(B256) -> (BatchState, Option<String>);
+        let ok: ProxyLogs = |signer, wallet, ran| proxy::relayed_run_logs(signer, wallet, &ran, 0);
+        let failed: ProxyLogs = |signer, wallet, _| proxy::relayed_run_logs(signer, wallet, &[], 1);
+        let not_ours = |tx| (BatchState::Unknown, Some(RedeemError::ProxyTxNotRelayed { tx }.to_string()));
+        let cases: [(&str, ProxyLogs, Resend, Settled); 6] = [
+            ("its own run", ok, |_| {}, |_| (BatchState::Confirmed, None)),
+            (
+                "its own failed run",
+                failed,
+                |_| {},
+                |tx| (BatchState::Failed, Some(RedeemError::ProxyCallsFailed { tx }.to_string())),
+            ),
+            (
+                "another request of the signer whose calls failed",
+                failed,
+                |call| {
+                    let other = relayer::Call { target: ROUTER, value: U256::ZERO, data: Bytes::from_static(&[1]) };
+                    call.encodedFunction = proxy::proxy_data(&[other]).unwrap();
+                },
+                not_ours,
+            ),
+            ("an earlier request of the same positions", ok, |call| call.nonce -= U256::from(1u8), not_ours),
+            ("a run whose signature isn't the signer's", ok, |call| call.signature = vec![0x1b; 65].into(), not_ours),
+            ("a relayed call of another recipient", ok, |call| call.recipient = Address::repeat_byte(0x77), not_ours),
+        ];
+        for (what, logs, resend, settled) in cases {
+            let dir = TempDir::new();
+            let world = Arc::new(fake_proxy(3, &dir));
+            world.with(|s| s.chain.payouts.values_mut().for_each(|payout| *payout = U256::from(TEN)));
+            world.script(&[Submit::ExecuteProxyAs(logs, resend)]);
+            let (_, run) = confirm(&world, select(&ids(3))).await;
+            run.await.unwrap();
+
+            let job = job_on_disk(&dir).await;
+            let batch = &job.batches[0];
+            let tx = batch.tx_hash.unwrap();
+            let (state, error) = settled(tx);
+            assert_eq!((batch.state, batch.error.clone()), (state, error), "{what}");
+            let closed = summary(&job);
+            if state == BatchState::Confirmed {
+                assert_eq!((closed.closed, closed.received), (3, U256::from(3 * TEN)), "{what}");
+            } else {
+                assert_eq!((closed.closed, closed.received), (0, U256::ZERO), "{what}: no payout counted");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_proxy_run_whose_transaction_can_t_be_read_proves_nothing() {
+        for answer in [SentAnswer::Unknown, SentAnswer::Unreadable] {
+            let dir = TempDir::new();
+            let world = Arc::new(fake_proxy(3, &dir));
+            world.with(|s| {
+                s.chain.payouts.values_mut().for_each(|payout| *payout = U256::from(TEN));
+                s.sent_answer = answer;
+            });
+            let (_, run) = confirm(&world, select(&ids(3))).await;
+            run.await.unwrap();
+
+            let job = job_on_disk(&dir).await;
+            let batch = &job.batches[0];
+            assert_eq!(batch.state, BatchState::Unknown, "{answer:?}");
+            assert_eq!(batch.error.as_deref(), Some(PROXY_UNPROVEN_TEXT), "{answer:?}");
+            assert_eq!(summary(&job).received, U256::ZERO, "{answer:?}");
+            assert_eq!(job.status, JobStatus::Unknown, "{answer:?}");
+        }
+    }
+
     /// What a Proxy batch's error ends with when it failed after it was sent.
     fn proxy_may_still_run(nonce: u64) -> String {
         format!(
@@ -5165,6 +5303,20 @@ mod tests {
         proxy::relayed_run_logs(job.signer, job.wallet, &ran, status)
     }
 
+    /// The transaction in which `RELAY` sent the hub batch `index` of a stored Proxy job, signed by the test signer.
+    fn stored_proxy_sent(job: &JobRecord, index: usize) -> SentTx {
+        let batch = &job.batches[index];
+        let request = RelayRequest {
+            from: job.signer,
+            data: proxy::proxy_data(&record_calls(&batch.calls)).unwrap(),
+            gas_limit: proxy::gas_limit(PROXY_GAS).unwrap(),
+            nonce: batch.nonce.unwrap(),
+            relay: RELAY,
+        };
+        let signature = proxy::sign(&test_signer(), &request).unwrap();
+        proxy::sent_to_hub(RELAY, &proxy::relay_call(&request, &signature))
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_signed_proxy_batch_that_hasn_t_settled_holds_its_hub_nonce_against_any_new_close_out() {
         let dir = TempDir::new();
@@ -5236,6 +5388,7 @@ mod tests {
                 };
                 s.chain.receipts.insert(hash, ReceiptStatus { success: true, block: 1 });
                 s.chain.receipt_logs.insert(hash, logs);
+                s.chain.sent.insert(hash, stored_proxy_sent(&job, 0));
             });
             let selection = select(&[elon(3), elon(4), elon(5)]);
             let dry = dry_run_in(&*world, &selection).await.unwrap();
@@ -5303,6 +5456,7 @@ mod tests {
             }
             s.chain.receipts.insert(hash, ReceiptStatus { success: true, block: 1 });
             s.chain.receipt_logs.insert(hash, stored_proxy_run(&job, 0, 0));
+            s.chain.sent.insert(hash, stored_proxy_sent(&job, 0));
             let tx = RelayerTx {
                 transaction_id: "tx-1".to_owned(),
                 state: RelayerState::Confirmed,
