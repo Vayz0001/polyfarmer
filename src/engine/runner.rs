@@ -311,6 +311,9 @@ async fn deactivate<A: OrderApi>(
             (true, target, newly_told)
         }
     };
+    // Whether an order was taken down: not when a placement was called off
+    // before its answer, nor when the order was already gone.
+    let detail = if target.is_some() { ORDER_CANCELLED } else { NO_ORDER };
     if let Some(oid) = target {
         let (api, state, alerter) = (Arc::clone(api), Arc::clone(state), Arc::clone(alerter));
         let config_id = config_id.clone();
@@ -363,7 +366,7 @@ async fn deactivate<A: OrderApi>(
             );
         }
         DeactivateReason::Expired if !newly_told => info!("Expiry of '{label}' already told, or the leg removed"),
-        DeactivateReason::Expired => tell_expired(leg, alerter, ORDER_CANCELLED),
+        DeactivateReason::Expired => tell_expired(leg, alerter, detail),
     }
 }
 
@@ -396,6 +399,19 @@ pub async fn tell_waiting_expiries(state: &Arc<RwLock<AppState>>, alerter: &Aler
     }
     if let Err(e) = placer::save_held(guard).await {
         error!("Failed to save markets after telling expiries: {e}");
+    }
+}
+
+/// Save the expiry marks not on disk yet (`AppState::expiry_marks_unsaved`):
+/// at shutdown, as the quote loop's next pass won't come. One write at most,
+/// under the caller's lock; a failure is only logged (the next start then
+/// tells those expiries again).
+pub fn save_expiry_marks(s: &mut AppState) {
+    if !std::mem::take(&mut s.expiry_marks_unsaved) {
+        return;
+    }
+    if let Err(e) = (s.markets_writer)(&s.markets_file, &s.configs) {
+        error!("Failed to save markets with the expiries told at shutdown: {e}");
     }
 }
 

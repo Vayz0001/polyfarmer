@@ -439,9 +439,9 @@ fn log_filter<S: tracing::Subscriber + for<'a> LookupSpan<'a>>(env: EnvFilter) -
 /// The shutdown sequence once the signal is in: refuse new placements, stop
 /// the engine's tasks, cancel every order tracked while placements in flight
 /// land, cancel the ones that landed, sweep every market farmed at the stop or
-/// since for any order left, then report. Alerts are written to a file,
-/// synchronously, so they come last: a stalled write can hold up the report,
-/// never a cancel.
+/// since for any order left, save expiry marks not saved yet, then report.
+/// Alerts are written to a file, synchronously, so they come last: a stalled
+/// write can hold up the report, never a cancel.
 async fn shut_down<A: OrderApi>(state: &RwLock<AppState>, api: &A, alerter: &Alerter, stop_tx: &watch::Sender<bool>) {
     // 1. Refuse new placements, then stop the engine's tasks. The markets
     //    farmed are read in the same step: a leg removed from the dashboard
@@ -536,7 +536,11 @@ async fn shut_down<A: OrderApi>(state: &RwLock<AppState>, api: &A, alerter: &Ale
         }
     }
 
-    // 5. Report, once every cancel is out. A leg whose order a cancel above
+    // 5. Expiries told since the quote loop's last save (on the feed): saved
+    //    now, after every cancel, as its next pass won't come.
+    runner::save_expiry_marks(&mut *state.write().await);
+
+    // 6. Report, once every cancel is out. A leg whose order a cancel above
     //    found filled is paused and saved, even if the sweep ran out of
     //    time: the next start must not quote it.
     alerter.info(AlertKind::Engine, None, "Engine stopping\nCancelling open orders.");
@@ -2137,6 +2141,58 @@ mod expiry_tests {
             pass(&started, &api).await;
         }
         assert_eq!(told(&started, "a"), 1, "{}", alerts(&started));
+    }
+
+    /// The market feed takes leg a's expiry in (its order cancelled, the
+    /// expiry told and marked) and the bot is stopped before the quote
+    /// loop's next pass would save the mark: shutdown saves it, so the next
+    /// start (the one-time upgrade long done) tells nothing again.
+    #[tokio::test]
+    async fn shutdown_saves_an_expiry_told_on_the_feed() {
+        let (e, api) = farming(ago(1)).await;
+        let path = e.dir.join("markets.json");
+        std::fs::write(crate::storage::expiry_marker(&path), "").unwrap(); // upgraded on an earlier start
+        book_message(&e, &api).await;
+        assert_eq!(told(&e, "a"), 1, "{}", alerts(&e));
+        let (stop_tx, _stop_rx) = watch::channel(false);
+        tokio::time::timeout(Duration::from_secs(30), super::shut_down(&e.state, &*api, &e.alerter, &stop_tx))
+            .await
+            .unwrap();
+        let a = saved(&e, "a");
+        assert_eq!(a.expiry_told, Some(a.expires_at), "the mark is on disk");
+
+        let mut configs = crate::storage::load_markets(&path).unwrap();
+        assert_eq!(crate::storage::adopt_legacy_expiries(&path, &mut configs, Utc::now()).unwrap(), 0);
+        let restarted = env(configs);
+        for _ in 0..2 {
+            pass(&restarted, &api).await;
+        }
+        assert_eq!(told(&restarted, "a"), 0, "{}", alerts(&restarted));
+    }
+
+    /// An expiry with no order taken down says so: a placement called off
+    /// before its BUY was answered (a), or an order already gone by the time
+    /// the expiry is carried out (b).
+    #[tokio::test]
+    async fn an_expiry_with_no_order_claimed_says_no_order_was_resting() {
+        let (mut a, mut b) = (quoting("a"), quoting("b"));
+        (a.expires_at, b.expires_at, b.token_id) = (ago(1), ago(1), BOOKLESS.into());
+        let e = env(vec![a, b]);
+        e.state.write().await.order_status.insert("a".into(), OrderStatus::Placing { price: dec!(0.28) });
+        let expiry = |id: &str, order_id: Option<&str>| pairing::Decision {
+            config_id: id.into(),
+            action: QuoteAction::Deactivate { order_id: order_id.map(Into::into), reason: DeactivateReason::Expired },
+            token_id: TOKEN.into(),
+            tick_size: dec!(0.01),
+        };
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        let decisions = vec![expiry("a", None), expiry("b", Some("o2"))];
+        runner::execute(decisions, &api, &e.state, &e.alerter, &Arc::new(Notify::new())).await;
+        assert!(api.cancelled.lock().unwrap().is_empty());
+        for id in ["a", "b"] {
+            let message = message_of(&e, &format!("Expired · leg {id}"));
+            assert!(message.ends_with("No order was resting — edit the leg to extend it"), "{message}");
+        }
     }
 }
 
