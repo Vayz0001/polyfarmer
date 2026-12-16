@@ -1,0 +1,55 @@
+{#- The rewards chart's views (7D, 30D, All), inside a `.rc` root that also holds the switch. Needs `chart` in scope. #}
+{%- if chart.empty %}
+<div class="rc-empty">No payouts yet. Each UTC day is paid shortly after the following midnight UTC.</div>
+{%- else %}
+{%- for v in chart.views %}
+<div class="rc-view" data-rc-view="{{ v.key }}" data-rc-title="{{ v.title }}"{% if !loop.first %} hidden{% endif %}>
+  <div class="rc-hero">
+    <div>
+      <div class="rc-kicker">{{ v.kicker }}</div>
+      <div class="rc-statline"><strong class="rc-total">{{ v.total }}</strong>{% if let Some(c) = v.chip %}<span class="rc-chip{% if !c.up %} down{% endif %}"><svg width="13" height="13" viewBox="0 0 24 24" aria-hidden="true">{% if c.up %}<path d="M5 19 19 5M6 5h13v13"/>{% else %}<path d="M5 5l14 14M19 6v13H6"/>{% endif %}</svg>{{ c.text }}</span>{% endif %}<span class="rc-note">{{ v.total_note }}</span></div>
+    </div>
+    {%- if !chart.mini %}
+    <div class="rc-stats">{% for s in v.stats %}<div><span class="k">{{ s.label }}</span><span class="v">{{ s.value }}</span></div>{% endfor %}</div>
+    {%- endif %}
+  </div>
+  <div class="rc-plot{% if v.plot.bars %} bars{% endif %}{% if v.plot.lane.is_some() %} has-lane{% endif %}" tabindex="0" role="slider" aria-label="{{ v.plot.aria_label }}" aria-valuemin="1" aria-valuemax="{{ v.plot.points }}" aria-valuenow="{{ v.plot.points }}" aria-valuetext="{{ v.plot.valuetext }}">
+    {{ v.plot.svg|safe }}{% if let Some(lane) = v.plot.lane %}{{ lane|safe }}{% endif %}
+    <span class="rc-guide" hidden></span><span class="rc-cursor" hidden></span><div class="rc-tip" aria-hidden="true" hidden></div>
+  </div>
+  {%- if chart.mini %}
+  <div class="rc-stats">{% for s in v.stats %}<div><span class="k">{{ s.label }}</span><span class="v">{{ s.value }}</span></div>{% endfor %}</div>
+  <details class="adv rc-table">
+    <summary><svg class="i sm"><use href="#i-chev"/></svg>Show as table</summary>
+    <div class="tbl-scroll">
+      <table class="tbl">
+        <thead><tr><th>{{ v.table.first }}</th><th class="num">Paid</th>{% if let Some(e) = v.table.extra %}<th class="num">{{ e }}</th>{% endif %}</tr></thead>
+        <tbody>{% for r in v.table.rows %}<tr><td>{{ r.name }}</td><td class="num pos">{{ r.value }}</td>{% if v.table.extra.is_some() %}<td class="num muted">{{ r.extra }}</td>{% endif %}</tr>{% endfor %}</tbody>
+      </table>
+    </div>
+  </details>
+  {%- else %}
+  <div class="rc-keys">
+    {%- if v.legend.bars %}
+    <span class="rc-key"><i class="rc-sw-bar"></i>{{ v.legend.main }}</span><span class="rc-key"><i class="rc-sw-bar recent"></i>Last 7 days</span>
+    {%- else %}
+    <span class="rc-key"><i class="rc-sw"></i>{{ v.legend.main }}</span>
+    {%- for p in v.legend.prior %}
+    {%- if loop.first %}
+    <label class="rc-key rc-compare"><input type="checkbox" data-rc-compare checked aria-label="Compare with the prior week, {{ p }}"><i class="rc-sw dash p1"></i>{{ p }}</label>
+    {%- else %}
+    <span class="rc-key rc-off" data-week="{{ loop.index }}"><i class="rc-sw dash p{{ loop.index }}"></i>{{ p }}</span>
+    {%- endif %}
+    {%- endfor %}
+    {%- if v.legend.prior.len() > 1 %}
+    <span class="rc-key rc-weeks"><span id="rc-weeks-label">Weeks back</span><span class="seg sm" role="group" aria-labelledby="rc-weeks-label">{% for n in 1..v.legend.prior.len() + 1 %}<button type="button" data-action="rc-weeks" data-weeks="{{ n }}" aria-pressed="{% if n == 1 %}true{% else %}false{% endif %}" aria-label="Compare with {{ n }} prior week{% if n > 1 %}s{% endif %}">{{ n }}</button>{% endfor %}</span></span>
+    {%- endif %}
+    {%- if v.legend.now %}
+    <span class="rc-key"><i class="rc-pin"></i>Now <span class="rc-prov">· provisional</span></span>
+    {%- endif %}
+    {%- endif %}
+  </div>
+  {%- endif %}
+</div>
+{%- endfor %}
+{%- endif %}

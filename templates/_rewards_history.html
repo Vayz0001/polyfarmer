@@ -1,25 +1,10 @@
-<div class="panel-head"><h2>Daily payouts · 30 days</h2>{% if error.is_none() %}<span class="meta">{{ total_30d }} in 30 days · hover a bar for the day</span>{% endif %}</div>
+<div class="rc" data-rc="{{ chart.surface }}">
+<div class="panel-head"><h2 data-rc-heading>Daily payouts</h2>{% if error.is_none() && !chart.empty %}{% include "_rewards_switch.html" %}{% endif %}</div>
 <div class="panel-body">
   {% if let Some(e) = error %}
   <div class="feed-empty">{{ e }}</div>
   {% else %}
-  {% if chart.is_empty() %}
-  <div class="payout-empty" role="img" aria-label="Daily reward payouts, last 30 days: none yet">No payouts in the last 30 days — each day is paid after midnight UTC</div>
-  {% else %}
-  <div class="payout-chart" role="img" aria-label="Daily reward payouts, last 30 days">
-    {% for day in chart %}
-    <div class="payout-day" title="{{ day.date }} · {{ day.amount }}">
-      <div class="payout-plot">
-        {% if day.scale > 0.0 %}
-        <span class="payout-amount pos">{{ day.amount }}</span>
-        <span class="payout-bar" style="--payout-scale:{{ day.scale }}"></span>
-        {% endif %}
-      </div>
-      <span class="payout-date muted">{{ day.date }}</span>
-    </div>
-    {% endfor %}
-  </div>
-  {% endif %}
+  {% include "_rewards_chart.html" %}
   <details class="adv" style="margin-top:12px">
     <summary><svg class="i sm"><use href="#i-chev"/></svg>Show as table ({{ rows.len() }} day{% if rows.len() != 1 %}s{% endif %})</summary>
     <div class="tbl-scroll">
@@ -33,4 +18,5 @@
     </div>
   </details>
   {% endif %}
+</div>
 </div>

@@ -19,6 +19,7 @@ mod markets;
 mod notify;
 mod positions;
 mod rewards;
+mod rewards_chart;
 mod router;
 pub mod security;
 pub mod session_store;
