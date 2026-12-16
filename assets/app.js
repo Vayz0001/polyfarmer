@@ -1410,6 +1410,15 @@
     // Each opening of the dialog is a generation; an answer to a request of an
     // older one is dropped. Dry runs still on their way are aborted on close.
     var gen = 0, genOf = new WeakMap(), dryRuns = new Set(), openedAt = 0;
+    // Requests whose answer was swapped in.
+    var answered = new WeakSet();
+    // Time limits (ms). The run re-plans (up to 45 s) and may create the
+    // builder key (two calls of up to 20 s each) before it answers.
+    var RUN_TIMEOUT_MS = 120000, DRY_RUN_TIMEOUT_MS = 60000, STATUS_TIMEOUT_MS = 20000;
+    // Windows' default double-click time; the drawer's 400 ms is too short here.
+    var DOUBLE_CLICK_MS = 500;
+    var NO_ANSWER = "No answer from the bot. The close-out may have started; the status below updates " +
+      "within 15 s. Close this and check before trying again.";
     function running() { return $("#closeout-poll[data-running]", status); }
     var bulk = initBulk({
       bar: bar,
@@ -1440,6 +1449,16 @@
     status.addEventListener("htmx:beforeRequest", function (e) {
       if (e.detail.elt === status && (running() || starting)) e.preventDefault();
     });
+    function lookAtStatus() {
+      htmx.ajax("GET", status.getAttribute("hx-get"), { source: status, target: status, swap: "innerHTML" }).catch(function () {});
+    }
+    // A timed-out look or poll swaps nothing; the next tick asks again.
+    document.body.addEventListener("htmx:configRequest", function (e) {
+      var elt = e.detail.elt;
+      if (elt === go || elt.id === "pf-closeout-recheck") e.detail.timeout = DRY_RUN_TIMEOUT_MS;
+      else if (elt.id === "pf-closeout-ok") e.detail.timeout = RUN_TIMEOUT_MS;
+      else if (elt === status || status.contains(elt)) e.detail.timeout = STATUS_TIMEOUT_MS;
+    });
     $("#pos-body").addEventListener("click", function (e) {
       if (e.target.closest("#positions-select-resolved")) bulk.selectAll();
     });
@@ -1462,6 +1481,21 @@
       $("#pf-closeout-title", body).textContent = "Checking " + n + (n === 1 ? " position…" : " positions…");
       dlg.hidden = false;
       focusCancel();
+    }
+    // The run ended without an answer the dialog could show (a failed
+    // connection, a time-out, a server error): the job may have started. Its
+    // confirm is never offered again; the status shows what happened.
+    function noAnswer() {
+      var ok = $("#pf-closeout-ok", body); if (ok) ok.remove();
+      var cancel = $("#pf-closeout-cancel", body); if (cancel) cancel.disabled = false;
+      var note = document.createElement("div");
+      note.className = "alert warn"; note.setAttribute("role", "alert");
+      note.innerHTML = '<svg class="i"><use href="#i-warn"/></svg><span></span>';
+      $("span", note).textContent = NO_ANSWER;
+      var form = $("#pf-closeout-form", body);
+      if (form) form.before(note); else body.append(note);
+      focusCancel();
+      lookAtStatus();
     }
     function close() {
       if (!isOpen() || starting) return;
@@ -1492,11 +1526,15 @@
       // After htmx's own load handler, so after the answer is swapped in.
       xhr.addEventListener("loadend", function () {
         dryRuns.delete(xhr);
+        // "Check again" with no answer (a failed connection, a time-out): it can be pressed again.
+        if (elt.id === "pf-closeout-recheck" && !answered.has(xhr) && elt.isConnected) {
+          elt.textContent = elt.dataset.label; elt.disabled = false;
+        }
         if (starting !== xhr) return;
         starting = null;
-        // An answer the dialog didn't take (a failed connection): its buttons come back.
-        var c = $("#pf-closeout-cancel", body); if (c) c.disabled = false;
-        if (elt.isConnected && elt.dataset.label) { elt.textContent = elt.dataset.label; elt.disabled = false; }
+        if (answered.has(xhr)) {
+          var c = $("#pf-closeout-cancel", body); if (c) c.disabled = false;
+        } else noAnswer();
         syncBusy();
       });
     });
@@ -1512,13 +1550,14 @@
     });
     document.body.addEventListener("htmx:afterSwap", function (e) {
       var d = e.detail;
+      if (d.xhr) answered.add(d.xhr);
       if (d.target === body) focusCancel();
       // The run started: its poller went into #closeout-status.
       else if (d.target === status && d.xhr && d.xhr === starting) { starting = null; close(); }
     });
     // The second click of a double-click on "Close out" lands in the dialog
     // its first click opened: it must not close it or press a button there.
-    function doubleClickRest(e) { return e.detail > 1 && performance.now() - openedAt < DRAWER_DOUBLE_CLICK_MS; }
+    function doubleClickRest(e) { return e.detail > 1 && performance.now() - openedAt < DOUBLE_CLICK_MS; }
     function dropDoubleClickRest(e) { if (doubleClickRest(e)) { e.preventDefault(); e.stopPropagation(); } }
     dlg.addEventListener("mousedown", dropDoubleClickRest, true);
     dlg.addEventListener("click", dropDoubleClickRest, true);
