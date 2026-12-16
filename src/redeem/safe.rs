@@ -8,8 +8,8 @@
 //!   `multiSend(packed calls)`, so they run in order from the Safe and revert together;
 //! - the owner signs the `SafeTx` EIP-712 digest (a domain of chainId and the Safe only) with eth_sign: the 32 digest
 //!   bytes under the "\x19Ethereum Signed Message:\n32" prefix, then v raised by 4 (27/28 to 31/32), which tells the
-//!   Safe's `checkSignatures` to apply that prefix itself. A plain signature of the digest would not recover to the
-//!   owner (GS026);
+//!   Safe's `checkSignatures` to apply that prefix itself. Safe 1.3.0 would also take a plain signature of the digest
+//!   (v 27/28); eth_sign is used because Polymarket's clients sign that way, so the relayer sees what it always sees;
 //! - no refund: safeTxGas, baseGas and gasPrice 0, gasToken and refundReceiver the zero address. With safeTxGas and
 //!   gasPrice both 0 a failing inner call reverts the whole transaction (GS013): a batch runs whole or not at all.
 
@@ -291,6 +291,34 @@ mod tests {
         let plain = signer.sign_message_sync(TWO_APPROVES_DIGEST.as_slice()).unwrap();
         assert_eq!(plain.as_bytes().as_slice(), TWO_APPROVES_SIGNATURE.as_ref());
         assert_eq!(sign(&signer, TWO_APPROVES_DIGEST).unwrap().as_slice(), TWO_APPROVES_PACKED.as_ref());
+    }
+
+    /// Read-only, on Polygon: Polymarket's vector Safe hashes test_safe.py's transaction as the vector and the bot do,
+    /// and the singleton Polymarket's Safe factory clones is Safe 1.3.0 and hashes batches as the bot does. (The
+    /// vector Safe itself now runs Safe 1.4.1, whose `SafeTx` hash is the same: its owner key is public, and someone
+    /// moved it to another singleton.) Run by hand: `cargo test -- --ignored live_`.
+    #[tokio::test]
+    #[ignore = "reads Polygon"]
+    async fn live_the_vector_safe_and_polymarket_s_safe_singleton_hash_as_we_do() {
+        use crate::redeem::chain;
+        use crate::wallet_detect::{eth_call_any, CallOutcome};
+        const SAFE_FACTORY: Address = address!("0xaacFeEa03eb1561C4e67d661e40682Bd20E3541b");
+        const FACTORY_SINGLETON: Address = address!("0xE51abdf814f8854941b9Fe8e3A4F65CAB4e7A4a8");
+
+        let tx = safe_tx(&[approve(), approve()], U256::from(8u64)).unwrap();
+        let theirs = chain::safe_transaction_hash(None, VECTOR_SAFE, &tx).await.unwrap();
+        assert_eq!(theirs, TWO_APPROVES_DIGEST);
+        assert_eq!(theirs, digest(VECTOR_SAFE, &tx));
+
+        let master_copy = eth_call_any(None, None, SAFE_FACTORY, &keccak256("masterCopy()")[..4]).await.unwrap();
+        let CallOutcome::Returned(word) = master_copy else { panic!("masterCopy() reverted: {master_copy:?}") };
+        assert_eq!(word, FACTORY_SINGLETON.into_word().to_vec());
+        assert_eq!(chain::safe_version(None, FACTORY_SINGLETON).await.unwrap().as_deref(), Some(SAFE_VERSION));
+        for calls in [vec![approve()], vec![approve(), approve()], vec![approve(); 15]] {
+            let tx = safe_tx(&calls, U256::from(calls.len())).unwrap();
+            let theirs = chain::safe_transaction_hash(None, FACTORY_SINGLETON, &tx).await.unwrap();
+            assert_eq!(theirs, digest(FACTORY_SINGLETON, &tx), "{} calls", calls.len());
+        }
     }
 
     #[test]
