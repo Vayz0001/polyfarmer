@@ -1334,6 +1334,30 @@ fn with_toast(mut resp: Response, event: &str, msg: &str) -> Response {
     resp
 }
 
+/// How a result toast looks: `Pos` closes on its own, `Caution` stays until dismissed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ResultTone {
+    Pos,
+    Caution,
+}
+
+/// A titled result toast (HX-Trigger: {"pf-result": {"title", "body", "tone"}}).
+pub(super) fn with_result_toast(mut resp: Response, title: &str, body: &str, tone: ResultTone) -> Response {
+    let tone = match tone {
+        ResultTone::Pos => "pos",
+        ResultTone::Caution => "caution",
+    };
+    let toast = format!(
+        r#"{{"pf-result":{{"title":{},"body":{},"tone":"{tone}"}}}}"#,
+        ascii_json_string(title),
+        ascii_json_string(body)
+    );
+    if let Ok(value) = HeaderValue::from_str(&toast) {
+        resp.headers_mut().insert("HX-Trigger", value);
+    }
+    resp
+}
+
 /// One market's row as the Markets table shows it (the market page's panel).
 pub(super) async fn market_row(state: &WebState, condition_id: &str) -> Option<MarketRow> {
     build_rows(state).await.into_iter().find(|r| r.condition_id == condition_id)

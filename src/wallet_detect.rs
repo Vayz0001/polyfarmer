@@ -23,18 +23,19 @@
 //! even if our local derivation constants go stale again: we only ever
 //! surface candidates that actually exist on-chain.
 
-use alloy::primitives::{address, keccak256, Address};
+use alloy::primitives::{address, keccak256, Address, B256};
 use eyre::{eyre, Result};
 use polymarket_client_sdk_v2::{derive_proxy_wallet, derive_safe_wallet, POLYGON};
 use serde_json::{json, Value};
 use std::time::Duration;
+
+use crate::redeem::DEPOSIT_WALLET_FACTORY;
 
 /// Default public Polygon RPC endpoints, tried in order until one responds.
 /// Overridable/extendable via `POLYGON_RPC_URL` (tried first if set).
 pub const DEFAULT_RPC_URLS: &[&str] =
     &["https://polygon-bor-rpc.publicnode.com", "https://polygon.drpc.org", "https://polygon.meowrpc.com"];
 
-const DEPOSIT_WALLET_FACTORY: Address = address!("0x00000000000Fb5C9ADea0298D729A0CB3823Cc07");
 const DEPOSIT_WALLET_BEACON: Address = address!("0x7A18EDfe055488A3128f01F563e5B479D92ffc3a");
 const DEPOSIT_WALLET_LEGACY_IMPL: Address = address!("0x58ca52ebe0dadfdf531cde7062e76746de4db1eb");
 
@@ -114,6 +115,20 @@ fn rpc_http() -> Result<reqwest::Client> {
     RPC_HTTP.as_ref().cloned().map_err(|e| eyre!("HTTP client unavailable: {e}"))
 }
 
+/// The client of the strict reads ([`eth_call_any`], [`eth_get_transaction_receipt`]): same time limit, but it never
+/// follows a redirect, so the answer comes from the RPC asked or not at all.
+static STRICT_RPC_HTTP: std::sync::LazyLock<Result<reqwest::Client, String>> = std::sync::LazyLock::new(|| {
+    reqwest::Client::builder()
+        .timeout(PER_REQUEST_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| e.to_string())
+});
+
+fn strict_rpc_http() -> Result<reqwest::Client> {
+    STRICT_RPC_HTTP.as_ref().cloned().map_err(|e| eyre!("HTTP client unavailable: {e}"))
+}
+
 // ── Minimal JSON-RPC client ───────────────────────────────────────────────────
 
 struct Rpc {
@@ -157,21 +172,44 @@ impl Rpc {
         Err(eyre!("no configured/public Polygon RPC responded — check your internet connection"))
     }
 
-    async fn call(&self, method: &str, params: Value) -> Result<String> {
+    /// The whole JSON-RPC reply, whatever it says.
+    async fn request(&self, method: &str, params: Value) -> Result<Value> {
         let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
-        let res: Value = self.client.post(&self.url).json(&body).send().await?.json().await?;
-        if let Some(err) = res.get("error") {
+        Ok(self.client.post(&self.url).json(&body).send().await?.json().await?)
+    }
+
+    /// The reply's `result`; its `error` is an error naming this RPC.
+    fn result(&self, mut reply: Value) -> Result<Value> {
+        if let Some(err) = reply.get("error") {
             return Err(eyre!("RPC error from {}: {}", self.url, err));
         }
-        res.get("result")
-            .and_then(|r| r.as_str())
-            .map(str::to_string)
-            .ok_or_else(|| eyre!("RPC response missing result field"))
+        reply.get_mut("result").map(Value::take).ok_or_else(|| eyre!("RPC response missing result field"))
+    }
+
+    async fn call(&self, method: &str, params: Value) -> Result<String> {
+        let result = self.result(self.request(method, params).await?)?;
+        result.as_str().map(str::to_string).ok_or_else(|| eyre!("RPC response missing result field"))
     }
 
     async fn eth_call(&self, to: Address, data: &[u8]) -> Result<String> {
-        self.call("eth_call", json!([{"to": to.to_string(), "data": format!("0x{}", hex::encode(data))}, "latest"]))
-            .await
+        self.call("eth_call", eth_call_params(None, to, data)).await
+    }
+
+    /// Like [`Rpc::request`], but a non-2xx status (a redirect included, with [`strict_rpc_http`]) is a server error,
+    /// whatever its body says.
+    async fn request_2xx(&self, method: &str, params: Value) -> Result<Value> {
+        let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
+        let res = self.client.post(&self.url).json(&body).send().await?;
+        let status = res.status();
+        if !status.is_success() {
+            return Err(eyre!("RPC {} answered HTTP {status}", self.url));
+        }
+        Ok(res.json().await?)
+    }
+
+    async fn eth_call_outcome(&self, from: Option<Address>, to: Address, data: &[u8]) -> Result<CallOutcome> {
+        let reply = self.request_2xx("eth_call", eth_call_params(from, to, data)).await?;
+        parse_call_reply(&reply).map_err(|e| eyre!("{e} (from {})", self.url))
     }
 
     async fn get_code(&self, addr: Address) -> Result<bool> {
@@ -251,19 +289,17 @@ pub async fn detect_wallets(eoa: Address, configured_rpc: Option<&str>) -> Resul
 /// The caller must not guess on `Err` — the wrong signature type gets every
 /// order rejected for the whole session.
 pub async fn deposit_wallet_check(addr: Address, configured_rpc: Option<&str>) -> Result<bool> {
+    deposit_wallet_check_on(&rpc_urls(configured_rpc), addr).await
+}
+
+/// [`deposit_wallet_check`] over exactly `urls`, in order.
+async fn deposit_wallet_check_on(urls: &[&str], addr: Address) -> Result<bool> {
     // selector for eip712Domain()  (ERC-5267)
     const EIP712_DOMAIN_SELECTOR: [u8; 4] = [0x84, 0xb0, 0x19, 0x6e];
-    let client = rpc_http()?;
-    let mut last_err = eyre!("no RPC configured");
-    for url in configured_rpc.into_iter().chain(DEFAULT_RPC_URLS.iter().copied()) {
-        let rpc = Rpc { client: client.clone(), url: url.to_string() };
-        match rpc.eth_call(addr, &EIP712_DOMAIN_SELECTOR).await {
-            Ok(hex) => return Ok(is_deposit_wallet_domain(&hex)),
-            Err(e) if is_revert(&e) => return Ok(false),
-            Err(e) => last_err = e,
-        }
+    match eth_call_first(urls, None, addr, &EIP712_DOMAIN_SELECTOR).await? {
+        CallOutcome::Returned(reply) => Ok(is_deposit_wallet_domain(&hex::encode(reply))),
+        CallOutcome::Reverted(_) => Ok(false),
     }
-    Err(last_err)
 }
 
 /// The ABI-encoded `eip712Domain()` reply names "DepositWallet" (searched as
@@ -275,8 +311,157 @@ fn is_deposit_wallet_domain(hex_result: &str) -> bool {
 
 /// The node ran the call and it reverted (the contract has no such function):
 /// a definite answer, unlike a network or server error.
-fn is_revert(e: &eyre::Report) -> bool {
+fn is_revert(e: &impl std::fmt::Display) -> bool {
     e.to_string().to_ascii_lowercase().contains("revert")
+}
+
+/// A JSON-RPC error object that reports a revert: code 3, or a `message` that says so ([`is_revert`]). Never its
+/// keys or its `data`: a rate limit carrying `{"reverted": false}` is not a revert.
+fn is_revert_error(error: &Value) -> bool {
+    error.get("code").and_then(Value::as_i64) == Some(3)
+        || error.get("message").and_then(Value::as_str).is_some_and(|message| is_revert(&message))
+}
+
+// ── Reads shared with the close-out (`crate::redeem::chain`) ──────────────────
+
+/// What a node said to one `eth_call`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CallOutcome {
+    /// The call ran: its ABI-encoded return data.
+    Returned(Vec<u8>),
+    /// The call reverted, a definite answer: the node's message, then the revert data when it sent any.
+    Reverted(String),
+}
+
+/// A mined transaction, from `eth_getTransactionReceipt`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReceiptStatus {
+    /// `status` 1; 0 means it reverted.
+    pub success: bool,
+    pub block: u64,
+}
+
+/// `eth_call` of `data` on `to` (from `from` when given) against `configured_rpc`, then [`DEFAULT_RPC_URLS`]. A
+/// revert is an answer and ends the search; a network or server error moves on to the next RPC. `Err` only when none
+/// could answer.
+pub(crate) async fn eth_call_any(
+    configured_rpc: Option<&str>,
+    from: Option<Address>,
+    to: Address,
+    data: &[u8],
+) -> Result<CallOutcome> {
+    eth_call_first(&rpc_urls(configured_rpc), from, to, data).await
+}
+
+/// `configured_rpc` (if set), then [`DEFAULT_RPC_URLS`].
+fn rpc_urls(configured_rpc: Option<&str>) -> Vec<&str> {
+    configured_rpc.into_iter().chain(DEFAULT_RPC_URLS.iter().copied()).collect()
+}
+
+/// [`eth_call_any`] over exactly `urls`, in order.
+async fn eth_call_first(urls: &[&str], from: Option<Address>, to: Address, data: &[u8]) -> Result<CallOutcome> {
+    let client = strict_rpc_http()?;
+    let mut last_err = eyre!("no RPC configured");
+    for url in urls {
+        let rpc = Rpc { client: client.clone(), url: (*url).to_string() };
+        match rpc.eth_call_outcome(from, to, data).await {
+            Ok(outcome) => return Ok(outcome),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+/// The receipt of `tx` from `configured_rpc`, then [`DEFAULT_RPC_URLS`]. `Ok(None)`: not mined yet as far as every
+/// RPC that answered knows. The first receipt found wins (a lagging node may not have it yet). `Err` only when none
+/// could answer.
+pub async fn eth_get_transaction_receipt(configured_rpc: Option<&str>, tx: B256) -> Result<Option<ReceiptStatus>> {
+    receipt_first(&rpc_urls(configured_rpc), tx).await
+}
+
+/// [`eth_get_transaction_receipt`] over exactly `urls`, in order.
+async fn receipt_first(urls: &[&str], tx: B256) -> Result<Option<ReceiptStatus>> {
+    let client = strict_rpc_http()?;
+    let mut unmined = false;
+    let mut last_err = eyre!("no RPC configured");
+    for url in urls {
+        let rpc = Rpc { client: client.clone(), url: (*url).to_string() };
+        let reply = rpc.request_2xx("eth_getTransactionReceipt", json!([tx.to_string()])).await;
+        match reply.and_then(|reply| rpc.result(reply)).and_then(|result| receipt_of(tx, &result)) {
+            Ok(Some(receipt)) => return Ok(Some(receipt)),
+            // An answer, but this node may lag: ask the rest before saying "not mined".
+            Ok(None) => unmined = true,
+            Err(e) => last_err = e,
+        }
+    }
+    if unmined {
+        Ok(None)
+    } else {
+        Err(last_err)
+    }
+}
+
+/// The `eth_call` params: the call object (with `from` only when given), at the latest block.
+fn eth_call_params(from: Option<Address>, to: Address, data: &[u8]) -> Value {
+    let (to, data) = (to.to_string(), format!("0x{}", hex::encode(data)));
+    let call = match from {
+        Some(from) => json!({"from": from.to_string(), "to": to, "data": data}),
+        None => json!({"to": to, "data": data}),
+    };
+    json!([call, "latest"])
+}
+
+/// A JSON-RPC reply to `eth_call`: return data, a revert ([`is_revert_error`]), or an error.
+fn parse_call_reply(reply: &Value) -> Result<CallOutcome> {
+    if reply.get("error").is_some() && reply.get("result").is_some() {
+        return Err(eyre!("RPC reply has both a result and an error"));
+    }
+    if let Some(error) = reply.get("error") {
+        if !is_revert_error(error) {
+            return Err(eyre!("RPC error: {error}"));
+        }
+        let message = error.get("message").and_then(Value::as_str).map_or_else(|| error.to_string(), str::to_string);
+        return Ok(CallOutcome::Reverted(match error.get("data").and_then(Value::as_str) {
+            Some(data) if !data.is_empty() && data != "0x" => format!("{message} ({data})"),
+            _ => message,
+        }));
+    }
+    let result = reply.get("result").and_then(Value::as_str).ok_or_else(|| eyre!("RPC reply has no result"))?;
+    // Exactly one "0x", then even-length hex: "" or "0x0x" is a broken reply, not empty return data.
+    let digits = result.strip_prefix("0x").ok_or_else(|| eyre!("eth_call result {result:?} doesn't start with 0x"))?;
+    let bytes = hex::decode(digits).map_err(|e| eyre!("bad hex in eth_call result: {e}"))?;
+    Ok(CallOutcome::Returned(bytes))
+}
+
+/// The receipt in `result`, if it is the one for `tx`.
+fn receipt_of(tx: B256, result: &Value) -> Result<Option<ReceiptStatus>> {
+    if !result.is_null() {
+        let named = result.get("transactionHash").and_then(Value::as_str).and_then(|hash| hash.parse::<B256>().ok());
+        if named != Some(tx) {
+            return Err(eyre!("the receipt sent for {tx} is for another transaction"));
+        }
+    }
+    parse_receipt(result)
+}
+
+/// The `result` of `eth_getTransactionReceipt`: `null` while not mined.
+fn parse_receipt(result: &Value) -> Result<Option<ReceiptStatus>> {
+    if result.is_null() {
+        return Ok(None);
+    }
+    let field = |name: &str| result.get(name).and_then(Value::as_str).ok_or_else(|| eyre!("receipt has no {name}"));
+    let success = match field("status")? {
+        "0x1" => true,
+        "0x0" => false,
+        other => return Err(eyre!("receipt status {other} is neither 0 nor 1")),
+    };
+    let block = field("blockNumber")?;
+    let block = block
+        .strip_prefix("0x")
+        .filter(|digits| !digits.is_empty())
+        .and_then(|digits| u64::from_str_radix(digits, 16).ok())
+        .ok_or_else(|| eyre!("receipt block number {block} isn't a hex quantity"))?;
+    Ok(Some(ReceiptStatus { success, block }))
 }
 
 async fn detect_wallets_inner(eoa: Address, configured_rpc: Option<&str>) -> Result<Vec<WalletCandidate>> {
@@ -415,5 +600,349 @@ mod tests {
     #[test]
     fn decode_address_result_rejects_short_input() {
         assert!(decode_address_result("0x1234").is_err());
+    }
+
+    const WALLET: Address = address!("0x3393b07edc7ba5180db56eb0c64f8eb3ed018537");
+
+    #[test]
+    fn eth_call_params_carry_from_only_when_given() {
+        let to = DEPOSIT_WALLET_FACTORY;
+        assert_eq!(
+            eth_call_params(None, to, &[0xab, 0x01]),
+            json!([{"to": "0x00000000000Fb5C9ADea0298D729A0CB3823Cc07", "data": "0xab01"}, "latest"])
+        );
+        assert_eq!(
+            eth_call_params(Some(WALLET), to, &[]),
+            json!([
+                {"from": "0x3393B07edC7Ba5180Db56eb0c64F8eB3ED018537",
+                 "to": "0x00000000000Fb5C9ADea0298D729A0CB3823Cc07", "data": "0x"},
+                "latest"
+            ])
+        );
+    }
+
+    #[test]
+    fn call_replies_are_return_data_a_revert_or_an_error() {
+        let reply = |v: Value| parse_call_reply(&v);
+        assert_eq!(
+            reply(json!({"jsonrpc":"2.0","id":1,"result":"0x00ff"})).unwrap(),
+            CallOutcome::Returned(vec![0x00, 0xff])
+        );
+        assert_eq!(reply(json!({"jsonrpc":"2.0","id":1,"result":"0x"})).unwrap(), CallOutcome::Returned(vec![]));
+        // geth: code 3 with the revert data.
+        assert_eq!(
+            reply(
+                json!({"jsonrpc":"2.0","id":1,"error":{"code":3,"message":"execution reverted","data":"0x5d0e2d7b"}})
+            )
+            .unwrap(),
+            CallOutcome::Reverted("execution reverted (0x5d0e2d7b)".into())
+        );
+        // Erigon-style: no data, the reason in the message.
+        assert_eq!(
+            reply(json!({"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"Execution Reverted: no balance"}}))
+                .unwrap(),
+            CallOutcome::Reverted("Execution Reverted: no balance".into())
+        );
+        for not_an_answer in [
+            json!({"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"rate limited"}}),
+            json!({"jsonrpc":"2.0","id":1}),
+            json!({"jsonrpc":"2.0","id":1,"result":"0xzz"}),
+            json!({"jsonrpc":"2.0","id":1,"result":7}),
+            json!("bad gateway"),
+        ] {
+            assert!(parse_call_reply(&not_an_answer).is_err(), "{not_an_answer}");
+        }
+    }
+
+    #[test]
+    fn receipts_parse_status_and_block() {
+        assert_eq!(parse_receipt(&Value::Null).unwrap(), None);
+        assert_eq!(
+            parse_receipt(&json!({"status":"0x1","blockNumber":"0x5e83549"})).unwrap(),
+            Some(ReceiptStatus { success: true, block: 0x5e8_3549 })
+        );
+        assert_eq!(
+            parse_receipt(&json!({"status":"0x0","blockNumber":"0x10"})).unwrap(),
+            Some(ReceiptStatus { success: false, block: 16 })
+        );
+        for bad in [
+            json!({"blockNumber":"0x10"}),
+            json!({"status":"0x2","blockNumber":"0x10"}),
+            json!({"status":"0x1"}),
+            json!({"status":"0x1","blockNumber":"16"}),
+            json!({"status":"0x1","blockNumber":"0x"}),
+            json!("0x1"),
+        ] {
+            assert!(parse_receipt(&bad).is_err(), "{bad}");
+        }
+    }
+
+    /// A JSON-RPC node on loopback: answers every POST with `status` and `body`, and keeps each request body.
+    struct Node {
+        url: String,
+        seen: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    }
+
+    impl Node {
+        async fn start(status: &'static str, body: String) -> Self {
+            Self::start_with(status, String::new(), body).await
+        }
+
+        /// `headers`: extra header lines, each ending in CRLF.
+        async fn start_with(status: &'static str, headers: String, body: String) -> Self {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let log = std::sync::Arc::clone(&seen);
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let (headers, body, log) = (headers.clone(), body.clone(), std::sync::Arc::clone(&log));
+                    tokio::spawn(async move {
+                        let mut req = Vec::new();
+                        let mut buf = [0u8; 4096];
+                        let complete = |req: &[u8]| {
+                            let head_end = req.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
+                            let head = String::from_utf8_lossy(&req[..head_end]).to_ascii_lowercase();
+                            let len: usize = head
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length:"))
+                                .map_or(0, |v| v.trim().parse().unwrap());
+                            (req.len() >= head_end + len).then(|| req[head_end..head_end + len].to_vec())
+                        };
+                        let request = loop {
+                            if let Some(request) = complete(&req) {
+                                break request;
+                            }
+                            match sock.read(&mut buf).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => req.extend_from_slice(&buf[..n]),
+                            }
+                        };
+                        log.lock().unwrap().push(serde_json::from_slice(&request).unwrap());
+                        let reply = format!(
+                            "HTTP/1.1 {status}\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(reply.as_bytes()).await;
+                    });
+                }
+            });
+            Self { url, seen }
+        }
+
+        /// A 200 JSON-RPC reply carrying `fields` (`result` or `error`).
+        async fn answering(fields: Value) -> Self {
+            let mut reply = json!({"jsonrpc":"2.0","id":1});
+            reply.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+            Self::start("200 OK", reply.to_string()).await
+        }
+
+        async fn with_body(status: &'static str, body: &str) -> Self {
+            Self::start(status, body.to_string()).await
+        }
+
+        fn requests(&self) -> Vec<Value> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    /// A loopback port nothing listens on: the connection is refused at once.
+    async fn refused_url() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        drop(listener);
+        url
+    }
+
+    #[tokio::test]
+    async fn eth_call_moves_past_failing_rpcs_and_stops_at_a_revert() {
+        let refused = refused_url().await;
+        let broken = Node::with_body("502 Bad Gateway", "bad gateway").await;
+        let limited = Node::answering(json!({"error":{"code":-32005,"message":"rate limited"}})).await;
+        let reverting = Node::answering(json!({"error":{"code":3,"message":"execution reverted","data":"0x01"}})).await;
+        let answering = Node::answering(json!({"result":"0x2a"})).await;
+
+        let urls = [refused.as_str(), &broken.url, &limited.url, &reverting.url, &answering.url];
+        let outcome = eth_call_first(&urls, Some(WALLET), DEPOSIT_WALLET_FACTORY, &[0x8d, 0xa5]).await.unwrap();
+        assert_eq!(outcome, CallOutcome::Reverted("execution reverted (0x01)".into()));
+        // The revert was an answer: the RPC after it was never asked.
+        assert!(answering.requests().is_empty());
+        let asked = reverting.requests();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0]["method"], "eth_call");
+        assert_eq!(asked[0]["params"], eth_call_params(Some(WALLET), DEPOSIT_WALLET_FACTORY, &[0x8d, 0xa5]));
+
+        let urls = [broken.url.as_str(), &answering.url];
+        assert_eq!(
+            eth_call_first(&urls, None, DEPOSIT_WALLET_FACTORY, &[]).await.unwrap(),
+            CallOutcome::Returned(vec![0x2a])
+        );
+
+        let urls = [refused.as_str(), &broken.url, &limited.url];
+        assert!(eth_call_first(&urls, None, DEPOSIT_WALLET_FACTORY, &[]).await.is_err());
+        assert!(eth_call_first(&[], None, DEPOSIT_WALLET_FACTORY, &[]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_first_receipt_found_wins_and_unmined_is_none() {
+        let tx = B256::repeat_byte(0x67);
+        let refused = refused_url().await;
+        let lagging = Node::answering(json!({"result": null})).await;
+        let mined =
+            Node::answering(json!({"result": {"transactionHash": tx, "status":"0x1","blockNumber":"0x10"}})).await;
+
+        let found = receipt_first(&[refused.as_str(), &lagging.url, &mined.url], tx).await.unwrap();
+        assert_eq!(found, Some(ReceiptStatus { success: true, block: 16 }));
+        let asked = mined.requests();
+        assert_eq!(asked[0]["method"], "eth_getTransactionReceipt");
+        assert_eq!(asked[0]["params"], json!([tx.to_string()]));
+
+        assert_eq!(receipt_first(&[refused.as_str(), &lagging.url], tx).await.unwrap(), None);
+        assert!(receipt_first(&[refused.as_str()], tx).await.is_err());
+    }
+
+    /// A non-2xx status is a server error even when its body looks like an answer.
+    #[tokio::test]
+    async fn a_server_error_status_moves_on_even_with_a_json_body() {
+        let tx = B256::repeat_byte(0x67);
+        let overloaded = Node::with_body("503 Service Unavailable", r#"{"jsonrpc":"2.0","id":1,"result":"0x"}"#).await;
+        let answering = Node::answering(json!({"result":"0x2a"})).await;
+        let urls = [overloaded.url.as_str(), &answering.url];
+        assert_eq!(
+            eth_call_first(&urls, None, DEPOSIT_WALLET_FACTORY, &[]).await.unwrap(),
+            CallOutcome::Returned(vec![0x2a])
+        );
+        assert_eq!(overloaded.requests().len(), 1);
+
+        let receipt = json!({"jsonrpc":"2.0","id":1,
+            "result": {"transactionHash": tx, "status":"0x1","blockNumber":"0x10"}});
+        let overloaded = Node::with_body("503 Service Unavailable", &receipt.to_string()).await;
+        assert!(receipt_first(&[overloaded.url.as_str()], tx).await.is_err());
+        let not_mined = Node::with_body("500 Internal Server Error", r#"{"jsonrpc":"2.0","id":1,"result":null}"#).await;
+        assert!(receipt_first(&[not_mined.url.as_str()], tx).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_receipt_for_another_transaction_is_not_an_answer() {
+        let tx = B256::repeat_byte(0x67);
+        let other = Node::answering(
+            json!({"result": {"transactionHash": B256::repeat_byte(0x68), "status":"0x1","blockNumber":"0x10"}}),
+        )
+        .await;
+        let unnamed = Node::answering(json!({"result": {"status":"0x1","blockNumber":"0x10"}})).await;
+        // The same hash in upper-case hex still counts.
+        let upper = format!("0x{}", hex::encode_upper(tx));
+        let mined =
+            Node::answering(json!({"result": {"transactionHash": upper, "status":"0x0","blockNumber":"0x11"}})).await;
+
+        assert!(receipt_first(&[other.url.as_str()], tx).await.is_err());
+        assert!(receipt_first(&[unnamed.url.as_str()], tx).await.is_err());
+        let found = receipt_first(&[other.url.as_str(), &unnamed.url, &mined.url], tx).await.unwrap();
+        assert_eq!(found, Some(ReceiptStatus { success: false, block: 17 }));
+    }
+
+    /// Only the error's code (3) or its message says "reverted": never a key or the data field.
+    #[tokio::test]
+    async fn only_a_revert_error_is_a_revert() {
+        let rate_limited =
+            json!({"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"rate limited","data":{"reverted":false}}});
+        assert!(parse_call_reply(&rate_limited).is_err());
+        let data_only = json!({"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"busy","data":"reverted"}});
+        assert!(parse_call_reply(&data_only).is_err());
+        let code_3 = json!({"jsonrpc":"2.0","id":1,"error":{"code":3,"message":"VM error","data":"0x01"}});
+        assert_eq!(parse_call_reply(&code_3).unwrap(), CallOutcome::Reverted("VM error (0x01)".into()));
+
+        let limited =
+            Node::answering(json!({"error":{"code":-32005,"message":"rate limited","data":{"reverted":false}}})).await;
+        let answering = Node::answering(json!({"result":"0x2a"})).await;
+        let urls = [limited.url.as_str(), &answering.url];
+        assert_eq!(
+            eth_call_first(&urls, None, DEPOSIT_WALLET_FACTORY, &[]).await.unwrap(),
+            CallOutcome::Returned(vec![0x2a])
+        );
+    }
+
+    #[tokio::test]
+    async fn deposit_wallet_check_on_mock_nodes() {
+        // An ABI-encoded eip712Domain() reply that names "DepositWallet".
+        let domain = format!("0x{}{}", "00".repeat(32), "4465706f73697457616c6c6574");
+        let deposit = Node::answering(json!({"result": domain})).await;
+        let plain = Node::answering(json!({"result":"0x"})).await;
+        let reverting = Node::answering(json!({"error":{"code":3,"message":"execution reverted"}})).await;
+        let limited =
+            Node::answering(json!({"error":{"code":-32005,"message":"rate limited","data":{"reverted":false}}})).await;
+        let overloaded = Node::with_body("503 Service Unavailable", r#"{"jsonrpc":"2.0","id":1,"result":"0x"}"#).await;
+        let refused = refused_url().await;
+
+        assert!(deposit_wallet_check_on(&[deposit.url.as_str()], WALLET).await.unwrap());
+        assert!(!deposit_wallet_check_on(&[plain.url.as_str()], WALLET).await.unwrap());
+        assert!(!deposit_wallet_check_on(&[reverting.url.as_str()], WALLET).await.unwrap());
+        // Neither a rate limit nor a 503 is a "no": the next RPC decides.
+        let urls = [limited.url.as_str(), &overloaded.url, &deposit.url];
+        assert!(deposit_wallet_check_on(&urls, WALLET).await.unwrap());
+        let urls = [refused.as_str(), &limited.url, &overloaded.url];
+        assert!(deposit_wallet_check_on(&urls, WALLET).await.is_err());
+        let asked = deposit.requests();
+        assert_eq!(asked[0]["params"], eth_call_params(None, WALLET, &[0x84, 0xb0, 0x19, 0x6e]));
+    }
+
+    #[test]
+    fn a_result_is_exactly_one_0x_then_even_hex() {
+        for bad in ["", "0x0x", "0x0x00", "00ff", "0x0", "0xzz", "0X00"] {
+            let reply = json!({"jsonrpc":"2.0","id":1,"result": bad});
+            assert!(parse_call_reply(&reply).is_err(), "{bad:?}");
+        }
+        let reply = json!({"jsonrpc":"2.0","id":1,"result":"0x00FF"});
+        assert_eq!(parse_call_reply(&reply).unwrap(), CallOutcome::Returned(vec![0x00, 0xff]));
+    }
+
+    #[test]
+    fn a_reply_with_both_result_and_error_is_malformed() {
+        let both = json!({"jsonrpc":"2.0","id":1,"result":"0x",
+            "error":{"code":3,"message":"execution reverted"}});
+        assert!(parse_call_reply(&both).is_err());
+        let null_error = json!({"jsonrpc":"2.0","id":1,"result":"0x","error":null});
+        assert!(parse_call_reply(&null_error).is_err());
+    }
+
+    #[tokio::test]
+    async fn malformed_replies_move_on_to_the_next_rpc() {
+        let empty = Node::answering(json!({"result": ""})).await;
+        let doubled = Node::answering(json!({"result": "0x0x"})).await;
+        let both = Node::answering(json!({"result":"0x","error":{"code":3,"message":"execution reverted"}})).await;
+        let answering = Node::answering(json!({"result":"0x2a"})).await;
+        let urls = [empty.url.as_str(), &doubled.url, &both.url, &answering.url];
+        assert_eq!(
+            eth_call_first(&urls, None, DEPOSIT_WALLET_FACTORY, &[]).await.unwrap(),
+            CallOutcome::Returned(vec![0x2a])
+        );
+        for node in [&empty, &doubled, &both, &answering] {
+            assert_eq!(node.requests().len(), 1);
+        }
+        let urls = [empty.url.as_str(), &doubled.url, &both.url];
+        assert!(deposit_wallet_check_on(&urls, WALLET).await.is_err());
+    }
+
+    /// A redirect is not an answer: the strict path never follows one to another endpoint.
+    #[tokio::test]
+    async fn a_redirect_moves_on_instead_of_following() {
+        let elsewhere = Node::answering(json!({"result":"0x"})).await;
+        let receipt_elsewhere = Node::answering(json!({"result": null})).await;
+        let redirecting =
+            Node::start_with("307 Temporary Redirect", format!("Location: {}\r\n", elsewhere.url), "{}".into()).await;
+        let redirecting_receipt =
+            Node::start_with("307 Temporary Redirect", format!("Location: {}\r\n", receipt_elsewhere.url), "{}".into())
+                .await;
+        let answering = Node::answering(json!({"result":"0x2a"})).await;
+
+        let urls = [redirecting.url.as_str(), &answering.url];
+        assert_eq!(
+            eth_call_first(&urls, None, DEPOSIT_WALLET_FACTORY, &[]).await.unwrap(),
+            CallOutcome::Returned(vec![0x2a])
+        );
+        assert!(receipt_first(&[redirecting_receipt.url.as_str()], B256::repeat_byte(0x67)).await.is_err());
+        assert!(elsewhere.requests().is_empty());
+        assert!(receipt_elsewhere.requests().is_empty());
     }
 }

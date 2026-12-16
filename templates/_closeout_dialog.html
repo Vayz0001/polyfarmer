@@ -1,0 +1,53 @@
+{#- The close-out dialog's body (#pf-closeout-body in positions.html): the dry run, or why there is none. -#}
+{% match view %}
+{% when DialogView::Plan(p) %}
+<h2 class="modal-title" id="pf-closeout-title">{{ p.title }}</h2>
+{% if !p.subtitle.is_empty() %}<div class="modal-sub">{{ p.subtitle }}</div>{% endif %}
+<div class="tbl-scroll">
+  <table class="tbl modal-list">
+    <thead><tr><th>Bucket</th><th>Outcome</th><th class="num">Shares</th><th class="num">You receive</th></tr></thead>
+    <tbody>
+    {% for g in p.groups %}
+      {% if p.grouped %}<tr class="tbl-group"><td colspan="4">{{ g.title }}</td></tr>{% endif %}
+      {% for r in g.rows %}<tr class="modal-row"><td>{{ r.bucket }}</td><td>{{ r.outcome }}</td><td class="num">{{ r.shares }}</td><td class="num {{ r.tone }}">{{ r.receive }}</td></tr>
+      {% endfor %}
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+<div class="kv-row ok modal-total"><span class="k">You receive</span><span class="v">{{ p.total }}</span></div>
+<p class="modal-note" id="pf-closeout-note">{{ p.note }}</p>
+{% if !p.refused.is_empty() %}
+<div class="modal-refused">
+  <div class="faint">Not included ({{ p.refused.len() }})</div>
+  {% for line in p.refused %}<div class="faint">{{ line }}</div>{% endfor %}
+</div>
+{% endif %}
+<details class="modal-details"{% if !p.checks_ok %} open{% endif %}>
+  <summary>{{ p.summary }}</summary>
+  {% for c in p.checks %}<div class="kv-row {{ c.tone }}"><span class="k">{{ c.name }}</span><span class="v">{{ c.detail }}{{ c.mark }}</span></div>
+  {% endfor %}
+</details>
+<form class="modal-actions" id="pf-closeout-form">
+  <input type="hidden" name="csrf" value="{{ p.csrf }}">
+  {% for id in p.ids %}<input type="hidden" name="pos" value="{{ id }}">{% endfor %}
+  <input type="hidden" name="digest" value="{{ p.digest }}">
+  <button type="button" class="btn" id="pf-closeout-cancel">Cancel</button>
+  {% match p.action %}
+  {% when Action::Confirm(label) %}
+  <button type="button" class="btn primary" id="pf-closeout-ok" hx-post="/positions/closeout/run" hx-target="#pf-closeout-body" hx-disabled-elt="this">{{ label }}</button>
+  {% when Action::Blocked(message) %}
+  <div class="alert err" role="alert"><svg class="i"><use href="#i-warn"/></svg><span>{{ message }}</span></div>
+  {% if p.recheck %}<button type="button" class="btn" id="pf-closeout-recheck" hx-post="/positions/closeout/preview" hx-target="#pf-closeout-body">Check again</button>{% endif %}
+  {% endmatch %}
+</form>
+{% when DialogView::Failed(f) %}
+<h2 class="modal-title" id="pf-closeout-title">Can't close these out</h2>
+<div class="alert err" role="alert" id="pf-closeout-note"><svg class="i"><use href="#i-warn"/></svg><span>{{ f.message }}</span></div>
+<form class="modal-actions" id="pf-closeout-form">
+  {% if let Some(r) = f.retry %}<input type="hidden" name="csrf" value="{{ r.csrf }}">
+  {% for id in r.ids %}<input type="hidden" name="pos" value="{{ id }}">{% endfor %}{% endif %}
+  <button type="button" class="btn" id="pf-closeout-cancel">Cancel</button>
+  {% if f.retry.is_some() %}<button type="button" class="btn" id="pf-closeout-recheck" hx-post="/positions/closeout/preview" hx-target="#pf-closeout-body">Check again</button>{% endif %}
+</form>
+{% endmatch %}
