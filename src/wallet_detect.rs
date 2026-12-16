@@ -356,6 +356,15 @@ pub struct Receipt {
     pub logs: Vec<ReceiptLog>,
 }
 
+/// A sent transaction, from `eth_getTransactionByHash`: who sent it, to what, and its input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SentTx {
+    pub from: Address,
+    /// `None` for a contract creation.
+    pub to: Option<Address>,
+    pub input: Bytes,
+}
+
 /// `eth_call` of `data` on `to` (from `from` when given) against `configured_rpc`, then [`DEFAULT_RPC_URLS`]. A
 /// revert is an answer and ends the search; a network or server error moves on to the next RPC. `Err` only when none
 /// could answer.
@@ -366,6 +375,34 @@ pub(crate) async fn eth_call_any(
     data: &[u8],
 ) -> Result<CallOutcome> {
     eth_call_first(&rpc_urls(configured_rpc), from, to, data).await
+}
+
+/// What a node said to one `eth_estimateGas`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GasOutcome {
+    /// The call runs with this much gas.
+    Estimated(u64),
+    /// The call reverts, a definite answer: the node's message, then the revert data when it sent any.
+    Reverted(String),
+}
+
+/// The code at `address`, exactly (empty when there is no contract), from `configured_rpc`, then
+/// [`DEFAULT_RPC_URLS`]. The first answer wins; a network or server error, or a reply that isn't exactly hex bytes,
+/// moves on to the next RPC. `Err` only when none could answer.
+pub(crate) async fn eth_get_code_any(configured_rpc: Option<&str>, address: Address) -> Result<Vec<u8>> {
+    get_code_first(&rpc_urls(configured_rpc), address).await
+}
+
+/// `eth_estimateGas` of `data` from `from` to `to`, from `configured_rpc`, then [`DEFAULT_RPC_URLS`]. A revert is
+/// an answer and ends the search; a network or server error, or a reply that isn't a gas quantity, moves on to the
+/// next RPC. `Err` only when none could answer.
+pub(crate) async fn eth_estimate_gas_any(
+    configured_rpc: Option<&str>,
+    from: Address,
+    to: Address,
+    data: &[u8],
+) -> Result<GasOutcome> {
+    estimate_gas_first(&rpc_urls(configured_rpc), from, to, data).await
 }
 
 /// `configured_rpc` (if set), then [`DEFAULT_RPC_URLS`].
@@ -400,6 +437,12 @@ pub async fn eth_get_transaction_receipt_with_logs(configured_rpc: Option<&str>,
     read_receipt_first(&rpc_urls(configured_rpc), tx, receipt_with_logs_of).await
 }
 
+/// The transaction `tx` from `configured_rpc`, then [`DEFAULT_RPC_URLS`], each field read exactly. `Ok(None)`: no RPC
+/// that answered knows it. The first one found wins. `Err` only when none could answer.
+pub async fn eth_get_transaction(configured_rpc: Option<&str>, tx: B256) -> Result<Option<SentTx>> {
+    read_by_hash_first(&rpc_urls(configured_rpc), "eth_getTransactionByHash", tx, transaction_of).await
+}
+
 /// [`eth_get_transaction_receipt`] over exactly `urls`, in order.
 async fn receipt_first(urls: &[&str], tx: B256) -> Result<Option<ReceiptStatus>> {
     read_receipt_first(urls, tx, receipt_of).await
@@ -411,24 +454,91 @@ async fn read_receipt_first<T>(
     tx: B256,
     read: fn(B256, &Value) -> Result<Option<T>>,
 ) -> Result<Option<T>> {
+    read_by_hash_first(urls, "eth_getTransactionReceipt", tx, read).await
+}
+
+/// `method` of transaction `tx` over exactly `urls`, in order, as `read` takes it from a node's `result`.
+/// `Ok(None)`: every node that answered doesn't know it (`null`). The first one found wins.
+async fn read_by_hash_first<T>(
+    urls: &[&str],
+    method: &'static str,
+    tx: B256,
+    read: fn(B256, &Value) -> Result<Option<T>>,
+) -> Result<Option<T>> {
     let client = strict_rpc_http()?;
-    let mut unmined = false;
+    let mut unknown = false;
     let mut last_err = eyre!("no RPC configured");
     for url in urls {
         let rpc = Rpc { client: client.clone(), url: (*url).to_string() };
-        let reply = rpc.request_2xx("eth_getTransactionReceipt", json!([tx.to_string()])).await;
+        let reply = rpc.request_2xx(method, json!([tx.to_string()])).await;
         match reply.and_then(|reply| rpc.result(reply)).and_then(|result| read(tx, &result)) {
-            Ok(Some(receipt)) => return Ok(Some(receipt)),
-            // An answer, but this node may lag: ask the rest before saying "not mined".
-            Ok(None) => unmined = true,
+            Ok(Some(found)) => return Ok(Some(found)),
+            // An answer, but this node may lag: ask the rest before saying it isn't known.
+            Ok(None) => unknown = true,
             Err(e) => last_err = e,
         }
     }
-    if unmined {
+    if unknown {
         Ok(None)
     } else {
         Err(last_err)
     }
+}
+
+/// [`eth_get_code_any`] over exactly `urls`, in order.
+async fn get_code_first(urls: &[&str], address: Address) -> Result<Vec<u8>> {
+    let client = strict_rpc_http()?;
+    let mut last_err = eyre!("no RPC configured");
+    for url in urls {
+        let rpc = Rpc { client: client.clone(), url: (*url).to_string() };
+        let reply = rpc.request_2xx("eth_getCode", json!([address.to_string(), "latest"])).await;
+        let code = reply.and_then(|reply| rpc.result(reply)).and_then(|result| {
+            let text = result.as_str().ok_or_else(|| eyre!("eth_getCode result isn't text"))?;
+            hex_exactly(text, None)
+        });
+        match code {
+            Ok(code) => return Ok(code),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+/// [`eth_estimate_gas_any`] over exactly `urls`, in order.
+async fn estimate_gas_first(urls: &[&str], from: Address, to: Address, data: &[u8]) -> Result<GasOutcome> {
+    let client = strict_rpc_http()?;
+    let mut last_err = eyre!("no RPC configured");
+    // The call object alone: the node estimates against its latest state.
+    let params = json!([{"from": from.to_string(), "to": to.to_string(), "data": format!("0x{}", hex::encode(data))}]);
+    for url in urls {
+        let rpc = Rpc { client: client.clone(), url: (*url).to_string() };
+        let reply = rpc.request_2xx("eth_estimateGas", params.clone()).await;
+        match reply.and_then(|reply| parse_estimate_reply(&reply).map_err(|e| eyre!("{e} (from {})", rpc.url))) {
+            Ok(outcome) => return Ok(outcome),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+/// A JSON-RPC reply to `eth_estimateGas`: a gas quantity, a revert ([`is_revert_error`]), or an error.
+fn parse_estimate_reply(reply: &Value) -> Result<GasOutcome> {
+    if reply.get("error").is_some() && reply.get("result").is_some() {
+        return Err(eyre!("RPC reply has both a result and an error"));
+    }
+    if let Some(error) = reply.get("error") {
+        if !is_revert_error(error) {
+            return Err(eyre!("RPC error: {error}"));
+        }
+        return Ok(GasOutcome::Reverted(revert_reason(error)));
+    }
+    let result = reply.get("result").and_then(Value::as_str).ok_or_else(|| eyre!("RPC reply has no gas estimate"))?;
+    // A quantity: "0x" and 1 to 16 hex digits, so it fits a u64.
+    let digits = result
+        .strip_prefix("0x")
+        .filter(|digits| (1..=16).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| eyre!("gas estimate {result:?} isn't a hex quantity"))?;
+    u64::from_str_radix(digits, 16).map(GasOutcome::Estimated).map_err(|e| eyre!("gas estimate {result:?}: {e}"))
 }
 
 /// The `eth_call` params: the call object (with `from` only when given), at the latest block.
@@ -450,17 +560,22 @@ fn parse_call_reply(reply: &Value) -> Result<CallOutcome> {
         if !is_revert_error(error) {
             return Err(eyre!("RPC error: {error}"));
         }
-        let message = error.get("message").and_then(Value::as_str).map_or_else(|| error.to_string(), str::to_string);
-        return Ok(CallOutcome::Reverted(match error.get("data").and_then(Value::as_str) {
-            Some(data) if !data.is_empty() && data != "0x" => format!("{message} ({data})"),
-            _ => message,
-        }));
+        return Ok(CallOutcome::Reverted(revert_reason(error)));
     }
     let result = reply.get("result").and_then(Value::as_str).ok_or_else(|| eyre!("RPC reply has no result"))?;
     // Exactly one "0x", then even-length hex: "" or "0x0x" is a broken reply, not empty return data.
     let digits = result.strip_prefix("0x").ok_or_else(|| eyre!("eth_call result {result:?} doesn't start with 0x"))?;
     let bytes = hex::decode(digits).map_err(|e| eyre!("bad hex in eth_call result: {e}"))?;
     Ok(CallOutcome::Returned(bytes))
+}
+
+/// A revert error's text: its message, then its revert data when it carries any.
+fn revert_reason(error: &Value) -> String {
+    let message = error.get("message").and_then(Value::as_str).map_or_else(|| error.to_string(), str::to_string);
+    match error.get("data").and_then(Value::as_str) {
+        Some(data) if !data.is_empty() && data != "0x" => format!("{message} ({data})"),
+        _ => message,
+    }
 }
 
 /// The receipt in `result`, if it is the one for `tx`.
@@ -511,6 +626,26 @@ fn parse_log(tx: B256, log: &Value) -> Result<ReceiptLog> {
         }
     }
     Ok(ReceiptLog { address, topics, data })
+}
+
+/// The transaction in `result` (`null` when the node doesn't know it), if it is `tx`: a 20-byte sender, a 20-byte
+/// recipient or `null` for a creation, and hex input.
+fn transaction_of(tx: B256, result: &Value) -> Result<Option<SentTx>> {
+    if result.is_null() {
+        return Ok(None);
+    }
+    let field = |name: &str| result.get(name).and_then(Value::as_str).ok_or_else(|| eyre!("transaction has no {name}"));
+    if hex_exactly(field("hash")?, Some(32))? != tx.as_slice() {
+        return Err(eyre!("the transaction sent for {tx} is another one"));
+    }
+    let from = Address::from_slice(&hex_exactly(field("from")?, Some(20))?);
+    let to = match result.get("to") {
+        Some(Value::Null) => None,
+        Some(Value::String(to)) => Some(Address::from_slice(&hex_exactly(to, Some(20))?)),
+        _ => return Err(eyre!("transaction {tx} has no recipient, not even null")),
+    };
+    let input = Bytes::from(hex_exactly(field("input")?, None)?);
+    Ok(Some(SentTx { from, to, input }))
 }
 
 /// `0x`, then hex digits for exactly `len` bytes when given, else for any whole number of bytes.
@@ -836,6 +971,82 @@ mod tests {
         assert!(receipt_with_logs_of(tx, &other).is_err());
     }
 
+    #[test]
+    fn a_sent_transaction_is_read_exactly() {
+        let tx = B256::repeat_byte(0x67);
+        let from = "0x4da9395388791c22684e03779c3de10934eb9cfb";
+        let to = "0xd216153c06e857cd7f72665e0af1d7d82172f494";
+        let sent = |fields: Value| {
+            let mut sent = json!({"hash": tx, "from": from, "to": to, "input": "0x405cec67", "nonce": "0x1"});
+            for (name, value) in fields.as_object().unwrap() {
+                if value == "absent" {
+                    sent.as_object_mut().unwrap().remove(name);
+                } else {
+                    sent[name] = value.clone();
+                }
+            }
+            sent
+        };
+        let found = transaction_of(tx, &sent(json!({}))).unwrap().unwrap();
+        assert_eq!(
+            found,
+            SentTx {
+                from: from.parse().unwrap(),
+                to: Some(to.parse().unwrap()),
+                input: Bytes::from(vec![0x40, 0x5c, 0xec, 0x67])
+            }
+        );
+        // The same hash in upper-case hex counts, a creation has no recipient, and empty input is input.
+        let upper = format!("0x{}", hex::encode_upper(tx));
+        let creation = transaction_of(tx, &sent(json!({"hash": upper, "to": null, "input": "0x"}))).unwrap().unwrap();
+        assert_eq!((creation.to, creation.input.len()), (None, 0));
+        assert_eq!(transaction_of(tx, &json!(null)).unwrap(), None);
+
+        for bad in [
+            json!({"hash": B256::repeat_byte(0x68)}),
+            json!({"hash": "absent"}),
+            json!({"hash": "0x67"}),
+            json!({"from": "absent"}),
+            json!({"from": "0x4da9395388791c22684e03779c3de10934eb9c"}),
+            json!({"from": "4da9395388791c22684e03779c3de10934eb9cfb"}),
+            json!({"from": 7}),
+            json!({"to": "absent"}),
+            json!({"to": "0xd216"}),
+            json!({"to": 7}),
+            json!({"input": "absent"}),
+            json!({"input": "0x405cec6"}),
+            json!({"input": ""}),
+            json!({"input": "0xzz"}),
+        ] {
+            assert!(transaction_of(tx, &sent(bad.clone())).is_err(), "{bad}");
+        }
+        for bad in [json!("0x"), json!([]), json!(7)] {
+            assert!(transaction_of(tx, &bad).is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_transaction_is_asked_by_its_hash_and_the_first_found_wins() {
+        let tx = B256::repeat_byte(0x67);
+        let refused = refused_url().await;
+        let lagging = Node::answering(json!({"result": null})).await;
+        let other = Node::answering(json!({"result": {"hash": B256::repeat_byte(0x68), "from": WALLET, "to": null,
+            "input": "0x"}}))
+        .await;
+        let sent = Node::answering(json!({"result": {"hash": tx, "from": WALLET, "to": null, "input": "0xab"}})).await;
+        let urls = [refused.as_str(), &lagging.url, &other.url, &sent.url];
+        let found = read_by_hash_first(&urls, "eth_getTransactionByHash", tx, transaction_of).await.unwrap();
+        assert_eq!(found, Some(SentTx { from: WALLET, to: None, input: Bytes::from(vec![0xab]) }));
+        let asked = sent.requests();
+        assert_eq!(asked[0]["method"], "eth_getTransactionByHash");
+        assert_eq!(asked[0]["params"], json!([tx.to_string()]));
+
+        let unknown = [refused.as_str(), &lagging.url, &other.url];
+        assert_eq!(read_by_hash_first(&unknown, "eth_getTransactionByHash", tx, transaction_of).await.unwrap(), None);
+        let unanswered = [refused.as_str(), &other.url];
+        assert!(read_by_hash_first(&unanswered, "eth_getTransactionByHash", tx, transaction_of).await.is_err());
+    }
+
     #[tokio::test]
     async fn the_receipt_with_logs_is_asked_like_the_receipt() {
         let tx = B256::repeat_byte(0x67);
@@ -852,6 +1063,94 @@ mod tests {
             read_receipt_first(&[refused.as_str(), &lagging.url], tx, receipt_with_logs_of).await.unwrap(),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn the_code_is_read_exactly_from_the_first_rpc_that_answers() {
+        let refused = refused_url().await;
+        let broken = Node::with_body("502 Bad Gateway", "bad gateway").await;
+        let limited = Node::answering(json!({"error":{"code":-32005,"message":"rate limited"}})).await;
+        let both = Node::answering(json!({"result":"0x60", "error":{"code":-32000,"message":"odd"}})).await;
+        let answering = Node::answering(json!({"result":"0x6001"})).await;
+        let urls = [refused.as_str(), &broken.url, &limited.url, &both.url, &answering.url];
+        assert_eq!(get_code_first(&urls, WALLET).await.unwrap(), vec![0x60, 0x01]);
+        let asked = answering.requests();
+        assert_eq!(asked[0]["method"], "eth_getCode");
+        assert_eq!(asked[0]["params"], json!(["0x3393B07edC7Ba5180Db56eb0c64F8eB3ED018537", "latest"]));
+
+        // No contract is an answer too.
+        let empty = Node::answering(json!({"result":"0x"})).await;
+        assert_eq!(get_code_first(&[empty.url.as_str(), &answering.url], WALLET).await.unwrap(), Vec::<u8>::new());
+        assert!(answering.requests().len() == 1, "the RPC after an answer isn't asked");
+
+        for bad in [json!("0x6"), json!("6001"), json!("0xzz"), json!(""), json!(42), json!(null), json!(["0x60"])] {
+            let node = Node::answering(json!({ "result": bad })).await;
+            let code = get_code_first(&[node.url.as_str(), &answering.url], WALLET).await.unwrap();
+            assert_eq!(code, vec![0x60, 0x01], "moved past {bad}");
+            assert!(get_code_first(&[node.url.as_str()], WALLET).await.is_err(), "{bad}");
+        }
+        let overloaded =
+            Node::with_body("503 Service Unavailable", r#"{"jsonrpc":"2.0","id":1,"result":"0x60"}"#).await;
+        assert!(get_code_first(&[overloaded.url.as_str()], WALLET).await.is_err());
+        assert!(get_code_first(&[refused.as_str(), &broken.url, &limited.url], WALLET).await.is_err());
+        assert!(get_code_first(&[], WALLET).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_gas_estimate_is_a_quantity_or_a_revert() {
+        let to = DEPOSIT_WALLET_FACTORY;
+        let refused = refused_url().await;
+        let limited = Node::answering(json!({"error":{"code":-32005,"message":"rate limited"}})).await;
+        let answering = Node::answering(json!({"result":"0x5208"})).await;
+        let urls = [refused.as_str(), &limited.url, &answering.url];
+        assert_eq!(estimate_gas_first(&urls, WALLET, to, &[0xab]).await.unwrap(), GasOutcome::Estimated(21_000));
+        let asked = answering.requests();
+        assert_eq!(asked[0]["method"], "eth_estimateGas");
+        assert_eq!(
+            asked[0]["params"],
+            json!([{"from": "0x3393B07edC7Ba5180Db56eb0c64F8eB3ED018537",
+                    "to": "0x00000000000Fb5C9ADea0298D729A0CB3823Cc07", "data": "0xab"}])
+        );
+
+        // A revert is an answer: the RPC after it isn't asked.
+        let reverting = Node::answering(json!({"error":{"code":3,"message":"execution reverted","data":"0x01"}})).await;
+        let urls = [reverting.url.as_str(), &answering.url];
+        assert_eq!(
+            estimate_gas_first(&urls, WALLET, to, &[]).await.unwrap(),
+            GasOutcome::Reverted("execution reverted (0x01)".into())
+        );
+        assert_eq!(answering.requests().len(), 1);
+        let geth = Node::answering(json!({"error":{"code":-32000,"message":"execution reverted"}})).await;
+        assert_eq!(
+            estimate_gas_first(&[geth.url.as_str()], WALLET, to, &[]).await.unwrap(),
+            GasOutcome::Reverted("execution reverted".into())
+        );
+
+        // Not a quantity, or not only one: that node can't answer.
+        let too_big = format!("0x1{}", "0".repeat(16));
+        for bad in [
+            json!({"result":"0x"}),
+            json!({"result":"5208"}),
+            json!({"result":"0xzz"}),
+            json!({"result": too_big}),
+            json!({"result": 21000}),
+            json!({"result": null}),
+            json!({"result":"0x5208", "error":{"code":3,"message":"execution reverted"}}),
+            json!({"error":{"code":-32000,"message":"gas required exceeds allowance (30000000)"}}),
+        ] {
+            let node = Node::answering(bad.clone()).await;
+            let urls = [node.url.as_str(), &answering.url];
+            assert_eq!(
+                estimate_gas_first(&urls, WALLET, to, &[]).await.unwrap(),
+                GasOutcome::Estimated(21_000),
+                "{bad}"
+            );
+            assert!(estimate_gas_first(&[node.url.as_str()], WALLET, to, &[]).await.is_err(), "{bad}");
+        }
+        let overloaded =
+            Node::with_body("503 Service Unavailable", r#"{"jsonrpc":"2.0","id":1,"result":"0x5208"}"#).await;
+        assert!(estimate_gas_first(&[overloaded.url.as_str()], WALLET, to, &[]).await.is_err());
+        assert!(estimate_gas_first(&[], WALLET, to, &[]).await.is_err());
     }
 
     /// A JSON-RPC node on loopback: answers every POST with `status` and `body`, and keeps each request body.

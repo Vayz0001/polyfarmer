@@ -1,13 +1,14 @@
-//! Closing out resolved Polymarket V2 positions from a Deposit Wallet or a Polymarket Gnosis Safe, gasless.
+//! Closing out resolved Polymarket V2 positions from a Deposit Wallet, a Polymarket Gnosis Safe or a Polymarket
+//! Proxy wallet, gasless.
 //!
 //! The owner ticks resolved rows on the Positions tab; only their position ids come from the browser. The server
 //! re-reads the rows (Data API) and the chain, plans one `Router.redeem` call per row ([`plan`]), shows that plan as
 //! a dry run, and on confirmation sends it in batches through Polymarket's relayer, signed by the wallet's owner.
 //! A redeem burns the tokens and mints their payout (0 for a losing outcome) as pUSD to the wallet itself.
 //!
-//! Deposit Wallets and Polymarket's Gnosis Safes (v1.3.0, the bot's signer the one owner) are handled, and V2
-//! binary / neg-risk positions only; everything else is refused with a reason. Nothing here touches orders or the
-//! engine.
+//! Deposit Wallets, Polymarket's Gnosis Safes (v1.3.0, the bot's signer the one owner) and Polymarket's Proxy
+//! wallets (the signer's own, relayed through the relay hub) are handled, and V2 binary / neg-risk positions only;
+//! everything else is refused with a reason. Nothing here touches orders or the engine.
 
 use alloy::primitives::{address, keccak256, Address, B256, U256};
 use polymarket_client_sdk_v2::clob::types::SignatureType;
@@ -20,6 +21,7 @@ pub mod builder_key;
 pub mod chain;
 pub mod job;
 pub mod plan;
+pub mod proxy;
 pub mod relayer;
 pub mod safe;
 
@@ -41,9 +43,10 @@ pub const MAX_CALLS_PER_BATCH: usize = 15;
 pub const MAX_SELECTED: usize = 150;
 
 /// Whether closing out works for the wallet the bot signs orders for as `kind`, the engine's choice at sign-in: a
-/// Deposit Wallet or a Gnosis Safe. Which Safe, and every other condition, the dry run checks.
+/// Deposit Wallet, a Gnosis Safe or a Proxy wallet. Which Safe or Proxy, and every other condition, the dry run
+/// checks.
 pub fn closeout_supported(kind: SignatureType) -> bool {
-    matches!(kind, SignatureType::Poly1271 | SignatureType::GnosisSafe)
+    matches!(kind, SignatureType::Poly1271 | SignatureType::GnosisSafe | SignatureType::Proxy)
 }
 
 /// The kind of wallet a close-out runs from: how its batches are signed and sent.
@@ -53,25 +56,33 @@ pub enum CloseoutWallet {
     DepositWallet,
     /// The Gnosis Safe Polymarket's factory deploys for the signer: the relayer's `SAFE` transactions ([`safe`]).
     Safe,
+    /// The Proxy wallet Polymarket's proxy factory deploys for the signer: the relayer's `PROXY` transactions, run
+    /// through the relay hub ([`proxy`]).
+    Proxy,
 }
 
 impl CloseoutWallet {
-    /// A Safe exactly when `wallet` is the one Polymarket's Safe factory makes for `signer` ([`verified_kind`]).
-    /// Anything else takes the Deposit Wallet path, whose on-chain check refuses what isn't one. Pure, so a job file
-    /// needs no field for it.
+    /// A Safe exactly when `wallet` is the one Polymarket's Safe factory makes for `signer`, a Proxy exactly when it
+    /// is the one Polymarket's proxy factory makes for it ([`verified_kind`]). Anything else takes the Deposit Wallet
+    /// path, whose on-chain check refuses what isn't one. Pure, so a job file needs no field for it.
     pub fn of(wallet: Address, signer: Address) -> Self {
-        match verified_kind(SignatureType::GnosisSafe, wallet, signer) {
-            Some(_) => Self::Safe,
-            None => Self::DepositWallet,
+        if verified_kind(SignatureType::GnosisSafe, wallet, signer).is_some() {
+            Self::Safe
+        } else if verified_kind(SignatureType::Proxy, wallet, signer).is_some() {
+            Self::Proxy
+        } else {
+            Self::DepositWallet
         }
     }
 
-    /// The digest the owner confirms. A Deposit Wallet's is the plan's own; a Safe's is keccak256("SAFE" ‖ that), so
-    /// a confirmation never starts a plan for the other kind of wallet.
+    /// The digest the owner confirms. A Deposit Wallet's is the plan's own; a Safe's is keccak256("SAFE" ‖ that) and a
+    /// Proxy's keccak256("PROXY" ‖ that), so a confirmation never starts a plan for another kind of wallet.
     pub fn plan_digest(self, plan: &Plan) -> B256 {
+        let tagged = |tag: &[u8]| keccak256([tag, plan.digest().as_slice()].concat());
         match self {
             Self::DepositWallet => plan.digest(),
-            Self::Safe => keccak256([b"SAFE".as_slice(), plan.digest().as_slice()].concat()),
+            Self::Safe => tagged(b"SAFE"),
+            Self::Proxy => tagged(b"PROXY"),
         }
     }
 }
@@ -107,6 +118,8 @@ pub fn wallet_is(kind: SignatureType) -> &'static str {
 
 /// "This wallet is …" for the signer's Safe address when no Gnosis Safe 1.3.0 answers there.
 pub const NOT_A_SAFE_1_3_0: &str = "not a deployed Gnosis Safe 1.3.0";
+/// "This wallet is …" for the signer's Proxy address when its code isn't Polymarket's Proxy wallet's.
+pub const NOT_A_POLYMARKET_PROXY: &str = "not a deployed Polymarket Proxy wallet";
 
 /// Why a row is not in the plan. Shown to the owner next to the row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,8 +172,8 @@ impl std::fmt::Display for Refusal {
 #[derive(Debug)]
 pub enum RedeemError {
     EngineNotRunning,
-    /// What the wallet is, completing "This wallet is …": [`wallet_is`], "not a Deposit Wallet" or
-    /// [`NOT_A_SAFE_1_3_0`].
+    /// What the wallet is, completing "This wallet is …": [`wallet_is`], "not a Deposit Wallet",
+    /// [`NOT_A_SAFE_1_3_0`] or [`NOT_A_POLYMARKET_PROXY`].
     UnsupportedWallet(&'static str),
     /// `wallet.owner()` is not this bot's signer.
     OwnerMismatch,
@@ -250,6 +263,34 @@ pub enum RedeemError {
     SafeNonceReserved {
         nonce: U256,
     },
+    /// A Proxy batch's gas limit (Polygon's estimate and the margin) is over what the bot signs for one relayed
+    /// transaction.
+    ProxyGasOverCeiling {
+        needed: u64,
+        ceiling: u64,
+    },
+    /// The relay hub's `canRelay` of the signed request answered `status`, not 0: the relay would be refused.
+    RelayHubRefused {
+        status: U256,
+    },
+    /// The Proxy batch's call, run from the signer at the latest block, reverted (the reason).
+    ProxyTestRunFailed(String),
+    /// The relay hub relayed the batch in `tx`, so its nonce is used, and the Proxy's calls failed (status not 0).
+    ProxyCallsFailed {
+        tx: B256,
+    },
+    /// The relay hub refused the batch's request in `tx` (`CanRelayFailed`): nothing ran, and its nonce is unused.
+    ProxyRelayRefused {
+        tx: B256,
+    },
+    /// `tx` succeeded without the relay hub's record of relaying the batch's request.
+    ProxyTxNotRelayed {
+        tx: B256,
+    },
+    /// An earlier close-out's signed relayed request at relay hub `nonce` may still run: the hub hasn't used it yet.
+    ProxyNonceReserved {
+        nonce: U256,
+    },
     /// Which call timed out.
     Timeout(&'static str),
     /// Network, RPC or decode error text.
@@ -264,7 +305,8 @@ impl std::fmt::Display for RedeemError {
             RedeemError::EngineNotRunning => f.write_str("Start the bot first."),
             RedeemError::UnsupportedWallet(what) => write!(
                 f,
-                "Closing out from here works with a Polymarket Deposit Wallet or Gnosis Safe. This wallet is {what}."
+                "Closing out from here works with a Polymarket Deposit Wallet, Gnosis Safe or Proxy wallet. This \
+                 wallet is {what}."
             ),
             RedeemError::OwnerMismatch => {
                 f.write_str("This Deposit Wallet's owner isn't this bot's signer, so the bot can't act for it.")
@@ -368,6 +410,41 @@ impl std::fmt::Display for RedeemError {
                 "Transaction {tx} didn't run this close-out's Safe transaction, which may still run. Check \
                  polymarket.com before trying again."
             ),
+            RedeemError::ProxyGasOverCeiling { needed, ceiling } => write!(
+                f,
+                "This batch needs a gas limit of {needed}, over the {ceiling} the bot signs for one relayed \
+                 transaction. Nothing was sent."
+            ),
+            RedeemError::RelayHubRefused { status } => {
+                let why = match u64::try_from(*status) {
+                    Ok(1) => "wrong signature".to_owned(),
+                    Ok(2) => "wrong relay hub nonce".to_owned(),
+                    Ok(3) => "the proxy factory refused it".to_owned(),
+                    Ok(4) => "the proxy factory's answer was invalid".to_owned(),
+                    _ => format!("code {status}"),
+                };
+                write!(f, "Polymarket's relay hub would refuse this batch as signed ({why}). Nothing was sent.")
+            }
+            RedeemError::ProxyTestRunFailed(why) => {
+                write!(f, "The test run of this batch through the Proxy wallet failed: {why}. Nothing was sent.")
+            }
+            RedeemError::ProxyCallsFailed { tx } => write!(
+                f,
+                "The relay hub ran the close-out in transaction {tx}, but its calls failed, so nothing was redeemed."
+            ),
+            RedeemError::ProxyRelayRefused { tx } => {
+                write!(f, "The relay hub refused the close-out in transaction {tx}, so nothing was redeemed.")
+            }
+            RedeemError::ProxyTxNotRelayed { tx } => write!(
+                f,
+                "Transaction {tx} didn't relay this close-out's request, which may still run. Check polymarket.com \
+                 before trying again."
+            ),
+            RedeemError::ProxyNonceReserved { nonce } => write!(
+                f,
+                "Earlier close-out: a signed relayed transaction at relay hub nonce {nonce} hasn't settled and may \
+                 still run. Check polymarket.com before trying again."
+            ),
             RedeemError::Timeout(what) => write!(f, "Timed out waiting for {what}."),
             RedeemError::Transport(message) => write!(f, "Couldn't reach Polymarket or Polygon: {message}"),
             RedeemError::JobFile(why) => write!(f, "The close-out record (data/closeout.json) can't be used: {why}"),
@@ -417,10 +494,10 @@ mod tests {
     }
 
     #[test]
-    fn closeout_is_supported_for_a_deposit_wallet_or_a_safe() {
+    fn closeout_is_supported_for_a_deposit_wallet_a_safe_or_a_proxy() {
         assert!(closeout_supported(SignatureType::Poly1271));
         assert!(closeout_supported(SignatureType::GnosisSafe));
-        assert!(!closeout_supported(SignatureType::Proxy));
+        assert!(closeout_supported(SignatureType::Proxy));
         assert!(!closeout_supported(SignatureType::Eoa));
     }
 
@@ -466,14 +543,14 @@ mod tests {
     #[test]
     fn an_unsupported_wallet_says_what_it_is() {
         assert_eq!(
-            RedeemError::UnsupportedWallet(wallet_is(SignatureType::Proxy)).to_string(),
-            "Closing out from here works with a Polymarket Deposit Wallet or Gnosis Safe. This wallet is a Proxy \
-             wallet (email/Magic)."
+            RedeemError::UnsupportedWallet(wallet_is(SignatureType::Eoa)).to_string(),
+            "Closing out from here works with a Polymarket Deposit Wallet, Gnosis Safe or Proxy wallet. This wallet \
+             is a plain wallet (EOA)."
         );
         assert_eq!(
             RedeemError::UnsupportedWallet("not a Deposit Wallet").to_string(),
-            "Closing out from here works with a Polymarket Deposit Wallet or Gnosis Safe. This wallet is not a \
-             Deposit Wallet."
+            "Closing out from here works with a Polymarket Deposit Wallet, Gnosis Safe or Proxy wallet. This wallet \
+             is not a Deposit Wallet."
         );
     }
 
@@ -481,8 +558,8 @@ mod tests {
     fn a_safe_that_cant_be_used_says_why() {
         assert_eq!(
             RedeemError::UnsupportedWallet(NOT_A_SAFE_1_3_0).to_string(),
-            "Closing out from here works with a Polymarket Deposit Wallet or Gnosis Safe. This wallet is not a \
-             deployed Gnosis Safe 1.3.0."
+            "Closing out from here works with a Polymarket Deposit Wallet, Gnosis Safe or Proxy wallet. This wallet \
+             is not a deployed Gnosis Safe 1.3.0."
         );
         assert_eq!(
             RedeemError::SafeOwners.to_string(),
@@ -520,6 +597,72 @@ mod tests {
         assert_eq!(deposit, plan.digest(), "a Deposit Wallet's confirmation is unchanged");
         assert_eq!(safe, keccak256([b"SAFE".as_slice(), plan.digest().as_slice()].concat()));
         assert_ne!(safe, deposit);
+    }
+
+    #[test]
+    fn the_wallet_is_a_proxy_only_when_it_is_the_signers_polymarket_proxy() {
+        let proxy = derive_proxy_wallet(VECTOR_SIGNER, POLYGON).unwrap();
+        assert_eq!(CloseoutWallet::of(proxy, VECTOR_SIGNER), CloseoutWallet::Proxy);
+        assert_eq!(CloseoutWallet::of(proxy, ROUTER), CloseoutWallet::DepositWallet, "another signer's Proxy");
+        assert_eq!(CloseoutWallet::of(VECTOR_SAFE, VECTOR_SIGNER), CloseoutWallet::Safe);
+    }
+
+    #[test]
+    fn a_proxy_s_confirmed_digest_is_its_own() {
+        let plan = Plan { wallet: VECTOR_SAFE, calls: Vec::new(), refused: Vec::new() };
+        let proxy = CloseoutWallet::Proxy.plan_digest(&plan);
+        assert_eq!(proxy, keccak256([b"PROXY".as_slice(), plan.digest().as_slice()].concat()));
+        assert_ne!(proxy, CloseoutWallet::DepositWallet.plan_digest(&plan));
+        assert_ne!(proxy, CloseoutWallet::Safe.plan_digest(&plan));
+    }
+
+    #[test]
+    fn a_proxy_that_cant_be_used_says_why() {
+        let tx = B256::repeat_byte(0xcd);
+        assert_eq!(
+            RedeemError::UnsupportedWallet(NOT_A_POLYMARKET_PROXY).to_string(),
+            "Closing out from here works with a Polymarket Deposit Wallet, Gnosis Safe or Proxy wallet. This wallet \
+             is not a deployed Polymarket Proxy wallet."
+        );
+        let refused = |status: u64| RedeemError::RelayHubRefused { status: U256::from(status) }.to_string();
+        assert_eq!(
+            refused(1),
+            "Polymarket's relay hub would refuse this batch as signed (wrong signature). Nothing was sent."
+        );
+        assert!(refused(2).contains("(wrong relay hub nonce)"), "{}", refused(2));
+        assert!(refused(3).contains("(the proxy factory refused it)"), "{}", refused(3));
+        assert!(refused(4).contains("(the proxy factory's answer was invalid)"), "{}", refused(4));
+        assert!(refused(11).contains("(code 11)"), "{}", refused(11));
+        assert_eq!(
+            RedeemError::ProxyTestRunFailed("BatchCallFailed".to_owned()).to_string(),
+            "The test run of this batch through the Proxy wallet failed: BatchCallFailed. Nothing was sent."
+        );
+        assert_eq!(
+            RedeemError::ProxyCallsFailed { tx }.to_string(),
+            format!(
+                "The relay hub ran the close-out in transaction {tx}, but its calls failed, so nothing was redeemed."
+            )
+        );
+        assert_eq!(
+            RedeemError::ProxyRelayRefused { tx }.to_string(),
+            format!("The relay hub refused the close-out in transaction {tx}, so nothing was redeemed.")
+        );
+        assert_eq!(
+            RedeemError::ProxyTxNotRelayed { tx }.to_string(),
+            format!(
+                "Transaction {tx} didn't relay this close-out's request, which may still run. Check polymarket.com \
+                 before trying again."
+            )
+        );
+        assert_eq!(
+            RedeemError::ProxyNonceReserved { nonce: U256::from(7u8) }.to_string(),
+            "Earlier close-out: a signed relayed transaction at relay hub nonce 7 hasn't settled and may still run. \
+             Check polymarket.com before trying again."
+        );
+        assert_eq!(
+            RedeemError::NonceMismatch { relayer: U256::from(8u8), chain: U256::from(7u8) }.to_string(),
+            "The relayer's wallet nonce (8) doesn't match the chain's (7). Nothing was sent; try again in a minute."
+        );
     }
 
     #[test]

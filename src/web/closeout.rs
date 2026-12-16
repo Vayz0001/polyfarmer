@@ -439,6 +439,7 @@ fn check_rows(dry: &DryRun) -> Vec<CheckRow> {
         let each = match dry.kind() {
             CloseoutWallet::DepositWallet => format!("each valid for {BATCH_VALID_MINUTES} minutes"),
             CloseoutWallet::Safe => "each one Safe transaction".to_owned(),
+            CloseoutWallet::Proxy => "each one relayed Proxy wallet transaction".to_owned(),
         };
         rows.push(info("Batches", format!("{batches} ({}), one at a time, {each}", sizes.join(" + "))));
         rows.push(info(
@@ -1090,9 +1091,9 @@ mod tests {
         dry.checks = vec![crate::redeem::job::Check {
             name: "Wallet",
             ok: false,
-            detail: format!("{} is a Proxy wallet (email/Magic)", fixtures::WALLET),
+            detail: format!("{} is a plain wallet (EOA)", fixtures::WALLET),
         }];
-        dry.blocking = Some(RedeemError::UnsupportedWallet("a Proxy wallet (email/Magic)"));
+        dry.blocking = Some(RedeemError::UnsupportedWallet("a plain wallet (EOA)"));
         dry
     }
 
@@ -1105,8 +1106,8 @@ mod tests {
         );
         assert!(
             html.contains(
-                "Closing out from here works with a Polymarket Deposit Wallet or Gnosis Safe. This wallet is a Proxy \
-                 wallet (email/Magic)."
+                "Closing out from here works with a Polymarket Deposit Wallet, Gnosis Safe or Proxy wallet. This \
+                 wallet is a plain wallet (EOA)."
             ),
             "{html}"
         );
@@ -1116,7 +1117,7 @@ mod tests {
         assert!(!html.contains("builder key"), "{html}");
         assert!(!html.contains("You receive"), "no empty list or total: {html}");
         assert!(!html.contains("modal-list"), "{html}");
-        assert!(html.contains(&format!("{} is a Proxy wallet (email/Magic) ✗", fixtures::WALLET)), "{html}");
+        assert!(html.contains(&format!("{} is a plain wallet (EOA) ✗", fixtures::WALLET)), "{html}");
         assert!(html.contains(r#"id="pf-closeout-cancel""#), "{html}");
         assert!(!html.contains("btn primary"), "{html}");
         assert!(!html.contains("pf-closeout-recheck"), "Cancel only: {html}");
@@ -1158,6 +1159,64 @@ mod tests {
         assert!(html.contains(r#"class="btn primary""#) && html.contains(">Close out 29</button>"), "{html}");
         assert!(html.contains(&format!(r#"name="digest" value="{}""#, dry.digest)), "{html}");
         assert!(html.contains("Checks passed · plan"), "{html}");
+    }
+
+    /// The signer's Polymarket Proxy wallet's dry run, as `job::check` gives it for 29 rows.
+    fn proxy_dry_run() -> DryRun {
+        let mut dry = fixtures::dry_run(29);
+        dry.wallet =
+            polymarket_client_sdk_v2::derive_proxy_wallet(fixtures::SIGNER, polymarket_client_sdk_v2::POLYGON).unwrap();
+        let check = |name, detail: String| Check { name, ok: true, detail };
+        dry.checks = vec![
+            check("Wallet", format!("{} · Polymarket Proxy wallet", dry.wallet)),
+            check("Wallet nonce", "relay hub 7 · relayer 7".into()),
+            check("Approval", "Polymarket Router may move this wallet's V2 positions".into()),
+            check("Test run", "batch 1 runs from this wallet".into()),
+            check("Gas limit", "1200000 for batch 1, within the bot's 3000000".into()),
+            check("Signing", "the relay hub accepts batch 1 as signed".into()),
+            check("Builder key", "none stored, one is created when you confirm".into()),
+        ];
+        dry.digest = CloseoutWallet::Proxy.plan_digest(&dry.plan);
+        dry
+    }
+
+    #[test]
+    fn a_proxy_s_dialog_reads_naturally_and_offers_the_close_out() {
+        let dry = proxy_dry_run();
+        assert_eq!(dry.kind(), CloseoutWallet::Proxy);
+        let html = plan_dialog("tok".into(), &dry).render().unwrap();
+        let row = |k: &str, v: String| format!(r#"<span class="k">{k}</span><span class="v">{v} ✓</span>"#);
+        assert!(html.contains(&row("Wallet", format!("{} · Polymarket Proxy wallet", dry.wallet))), "{html}");
+        assert!(html.contains(&row("Wallet nonce", "relay hub 7 · relayer 7".into())), "{html}");
+        assert!(html.contains(&row("Test run", "batch 1 runs from this wallet".into())), "{html}");
+        assert!(html.contains(&row("Gas limit", "1200000 for batch 1, within the bot&#39;s 3000000".into())), "{html}");
+        assert!(html.contains(&row("Signing", "the relay hub accepts batch 1 as signed".into())), "{html}");
+        assert!(!html.contains("Paused") && !html.contains("Owner"), "no Deposit Wallet or Safe rows: {html}");
+        assert!(html.contains("2 (15 + 14), one at a time, each one relayed Proxy wallet transaction"), "{html}");
+        assert!(!html.contains("valid for"), "a relayed request carries no deadline: {html}");
+        assert!(html.contains(r#"class="btn primary""#) && html.contains(">Close out 29</button>"), "{html}");
+        assert!(html.contains(&format!(r#"name="digest" value="{}""#, dry.digest)), "{html}");
+        assert!(html.contains("Checks passed · plan"), "{html}");
+    }
+
+    #[test]
+    fn a_proxy_batch_the_relay_hub_would_refuse_blocks_the_close_out() {
+        let mut dry = proxy_dry_run();
+        let signing = dry.checks.iter_mut().find(|c| c.name == "Signing").unwrap();
+        signing.ok = false;
+        signing.detail = "the relay hub would refuse batch 1 as signed (code 2)".into();
+        dry.blocking = Some(RedeemError::RelayHubRefused { status: U256::from(2u8) });
+        let html = plan_dialog("tok".into(), &dry).render().unwrap();
+        assert!(
+            html.contains(
+                "Polymarket&#39;s relay hub would refuse this batch as signed (wrong relay hub nonce). Nothing \
+                           was sent."
+            ),
+            "{html}"
+        );
+        assert!(html.contains("the relay hub would refuse batch 1 as signed (code 2) ✗"), "{html}");
+        assert!(!html.contains("btn primary"), "{html}");
+        assert!(html.contains("Signing check failed · plan"), "{html}");
     }
 
     #[test]
