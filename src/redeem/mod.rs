@@ -233,6 +233,14 @@ pub enum RedeemError {
     ReceiptReverted {
         tx: B256,
     },
+    /// The Safe ran the batch's transaction in `tx` (`ExecutionFailure`), so its nonce is used, and its calls failed.
+    SafeCallsFailed {
+        tx: B256,
+    },
+    /// `tx` succeeded without the Safe's `ExecutionSuccess` of the batch's transaction.
+    SafeTxNotRun {
+        tx: B256,
+    },
     /// Which call timed out.
     Timeout(&'static str),
     /// Network, RPC or decode error text.
@@ -330,6 +338,17 @@ impl std::fmt::Display for RedeemError {
                 write!(f, "Batch {} failed ({state}): {message}", batch.saturating_add(1))
             }
             RedeemError::ReceiptReverted { tx } => write!(f, "The close-out transaction {tx} reverted on-chain."),
+            RedeemError::SafeCallsFailed { tx } => {
+                write!(
+                    f,
+                    "The Safe ran the close-out in transaction {tx}, but its calls failed, so nothing was redeemed."
+                )
+            }
+            RedeemError::SafeTxNotRun { tx } => write!(
+                f,
+                "Transaction {tx} didn't run this close-out's Safe transaction, which may still run. Check \
+                 polymarket.com before trying again."
+            ),
             RedeemError::Timeout(what) => write!(f, "Timed out waiting for {what}."),
             RedeemError::Transport(message) => write!(f, "Couldn't reach Polymarket or Polygon: {message}"),
             RedeemError::JobFile(why) => write!(f, "The close-out record (data/closeout.json) can't be used: {why}"),

@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 use super::builder_auth::{self, BuilderCreds};
 use super::builder_key::{self, KeyStatus};
-use super::chain::{self, ReceiptStatus, SafeState, WalletState};
+use super::chain::{self, Receipt, ReceiptStatus, SafeState, WalletState};
 use super::plan::{self, ChainFacts, Plan, PlannedCall, PositionId, Selection, Simulation};
 use super::relayer::{self, Relayer, RelayerState, RelayerTx, SubmitReply};
 use super::safe::{self, SafeTx};
@@ -76,6 +76,9 @@ const NOT_SENT_TEXT: &str = "Not sent: the close-out stopped before these were s
 /// Error of a Safe batch whose fate the follow window didn't settle: a Safe transaction carries no deadline.
 const SAFE_UNSETTLED_TEXT: &str = "Polymarket's relayer never said whether this ran, and a Safe transaction has no \
                                    deadline, so it may still run. Check polymarket.com before trying again.";
+
+/// Error of a Safe batch whose nonce the Safe used without a receipt that shows the Safe running this batch.
+const SAFE_UNPROVEN_TEXT: &str = "The Safe's nonce moved but the bot couldn't prove it was this close-out.";
 
 /// What a close-out needs from the running bot. Built by the web layer; reads no lock itself.
 #[derive(Clone)]
@@ -345,6 +348,8 @@ trait World: Send + Sync + 'static {
         calls: &[PlannedCall],
     ) -> impl Future<Output = Result<HashMap<PositionId, Simulation>, RedeemError>> + Send;
     fn receipt(&self, tx: B256) -> impl Future<Output = Result<Option<ReceiptStatus>, RedeemError>> + Send;
+    /// A Safe transaction's receipt, with its logs.
+    fn safe_receipt(&self, tx: B256) -> impl Future<Output = Result<Option<Receipt>, RedeemError>> + Send;
     fn pusd_balance(&self) -> impl Future<Output = Result<Decimal, RedeemError>> + Send;
     /// Read-only.
     fn key_status(&self) -> impl Future<Output = Result<KeyStatus, RedeemError>> + Send;
@@ -462,6 +467,10 @@ impl World for RedeemCtx {
 
     async fn receipt(&self, tx: B256) -> Result<Option<ReceiptStatus>, RedeemError> {
         chain::receipt(self.rpc.as_deref(), tx).await
+    }
+
+    async fn safe_receipt(&self, tx: B256) -> Result<Option<Receipt>, RedeemError> {
+        chain::receipt_with_logs(self.rpc.as_deref(), tx).await
     }
 
     async fn pusd_balance(&self) -> Result<Decimal, RedeemError> {
@@ -1070,11 +1079,7 @@ async fn send_batch<W: World>(
         return finish_text(world, job, index, BatchState::Failed, Some(TOO_LATE_TEXT.to_owned()), &none).await;
     }
     let Some(batch) = job.batches.get(index) else { return Ok(()) };
-    let calls: Vec<relayer::Call> = batch
-        .calls
-        .iter()
-        .map(|call| relayer::Call { target: call.target, value: U256::ZERO, data: call.data.clone() })
-        .collect();
+    let calls = record_calls(&batch.calls);
     let to_sign = match kind {
         CloseoutWallet::DepositWallet => {
             Envelope::Batch(relayer::Batch { wallet, nonce, deadline: U256::from(deadline), calls })
@@ -1129,6 +1134,52 @@ async fn send_batch<W: World>(
             settle_on_chain(world, job, index, &ctx).await
         }
     }
+}
+
+/// A batch's calls as the wallet makes them.
+fn record_calls(calls: &[CallRecord]) -> Vec<relayer::Call> {
+    calls.iter().map(|call| relayer::Call { target: call.target, value: U256::ZERO, data: call.data.clone() }).collect()
+}
+
+/// What a mined transaction did with a batch.
+enum Mined {
+    /// It ran the batch. For a Safe: the Safe's `ExecutionSuccess` of the batch's transaction is in it.
+    Ran,
+    /// It reverted.
+    Reverted,
+    /// The Safe ran the batch's transaction and its calls failed (`ExecutionFailure`).
+    CallsFailed,
+    /// It succeeded without the Safe running the batch's transaction.
+    NotThisBatch,
+}
+
+/// The receipt of `tx`, as what it did with batch `index`; `None` while it isn't mined as far as the node knows.
+async fn mined<W: World>(world: &W, job: &JobRecord, index: usize, tx: B256) -> Result<Option<Mined>, RedeemError> {
+    match CloseoutWallet::of(job.wallet, job.signer) {
+        CloseoutWallet::DepositWallet => {
+            let receipt = world.receipt(tx).await?;
+            Ok(receipt.map(|receipt| if receipt.success { Mined::Ran } else { Mined::Reverted }))
+        }
+        CloseoutWallet::Safe => {
+            let digest = safe_batch_digest(job, index)?;
+            let receipt = world.safe_receipt(tx).await?;
+            Ok(receipt.map(|receipt| match safe::execution(&receipt.logs, job.wallet, digest) {
+                _ if !receipt.status.success => Mined::Reverted,
+                safe::Execution::Succeeded => Mined::Ran,
+                safe::Execution::Failed => Mined::CallsFailed,
+                safe::Execution::NotSeen => Mined::NotThisBatch,
+            }))
+        }
+    }
+}
+
+/// The digest batch `index` of a Safe job was signed over, made again from its calls and nonce as
+/// [`checked_safe_tx`] made it: the job file needn't hold it.
+fn safe_batch_digest(job: &JobRecord, index: usize) -> Result<B256, RedeemError> {
+    let batch = job.batches.get(index).ok_or_else(|| RedeemError::JobFile(format!("no batch {}", index + 1)))?;
+    let nonce = batch.nonce.ok_or_else(|| RedeemError::JobFile(format!("batch {} has no nonce", index + 1)))?;
+    let tx = safe::safe_tx(&record_calls(&batch.calls), nonce)?;
+    Ok(safe::digest(job.wallet, &tx))
 }
 
 /// The nonce the next batch must carry: the relayer's and the chain's must agree. A node that hasn't caught up with
@@ -1209,14 +1260,23 @@ async fn follow<W: World>(
     };
     let poll_until = deadline.saturating_add(DEADLINE_GRACE_SECS);
     let kind = CloseoutWallet::of(job.wallet, job.signer);
-    let mut mined: Option<B256> = None;
+    let mut mined_in: Option<B256> = None;
     loop {
-        if let Some(tx) = mined {
-            match step(CHAIN_STEP_LIMIT, "the transaction receipt", world.receipt(tx)).await {
-                Ok(Some(receipt)) if receipt.success => return burned(world, job, index, ctx).await,
-                Ok(Some(_)) => {
+        if let Some(tx) = mined_in {
+            match step(CHAIN_STEP_LIMIT, "the transaction receipt", mined(world, job, index, tx)).await {
+                Ok(Some(Mined::Ran)) => return burned(world, job, index, ctx).await,
+                Ok(Some(Mined::Reverted)) => {
                     let reverted = RedeemError::ReceiptReverted { tx };
                     return finish(world, job, index, BatchState::Failed, Some(reverted), ctx).await;
+                }
+                Ok(Some(Mined::CallsFailed)) => {
+                    let failed = RedeemError::SafeCallsFailed { tx };
+                    return finish(world, job, index, BatchState::Failed, Some(failed), ctx).await;
+                }
+                // The relayer named a transaction that didn't run the batch, which may still run.
+                Ok(Some(Mined::NotThisBatch)) => {
+                    let elsewhere = RedeemError::SafeTxNotRun { tx };
+                    return finish(world, job, index, BatchState::Unknown, Some(elsewhere), ctx).await;
                 }
                 // Not mined as far as this node knows yet, or no node answered: ask again.
                 Ok(None) => {}
@@ -1230,7 +1290,7 @@ async fn follow<W: World>(
                         return finish(world, job, index, BatchState::Failed, Some(failure), ctx).await;
                     }
                     if let (RelayerState::Confirmed, Some(hash)) = (tx.state, tx.tx_hash) {
-                        mined = Some(hash);
+                        mined_in = Some(hash);
                         if let Some(batch) = job.batches.get_mut(index) {
                             batch.tx_hash = Some(hash);
                         }
@@ -1264,7 +1324,8 @@ async fn follow<W: World>(
 /// Settles a batch that may or may not have run, from the chain alone: the wallet's nonce moved past the batch's, so
 /// it ran (then its balances say whether it was this batch); or its deadline (plus grace) passed with the nonce
 /// unmoved, so it never can. Waits for one or the other. A Safe transaction has no deadline: one still unmoved then
-/// is unknown, as it may still run.
+/// is unknown, as it may still run; and a Safe nonce that moved settles the batch only with its receipt
+/// ([`safe_nonce_used`]).
 async fn settle_on_chain<W: World>(
     world: &W,
     job: &mut JobRecord,
@@ -1283,7 +1344,12 @@ async fn settle_on_chain<W: World>(
         let read = step(CHAIN_STEP_LIMIT, "the wallet's nonce", wallet_nonce(world, kind, job.wallet)).await;
         let past = asked_at >= settle_at;
         match read {
-            Ok(chain) if chain > nonce => return burned(world, job, index, ctx).await,
+            Ok(chain) if chain > nonce => {
+                return match kind {
+                    CloseoutWallet::DepositWallet => burned(world, job, index, ctx).await,
+                    CloseoutWallet::Safe => safe_nonce_used(world, job, index, ctx).await,
+                };
+            }
             Ok(_) if past && kind == CloseoutWallet::Safe => {
                 let unsettled = Some(SAFE_UNSETTLED_TEXT.to_owned());
                 return finish_text(world, job, index, BatchState::Unknown, unsettled, ctx).await;
@@ -1296,6 +1362,37 @@ async fn settle_on_chain<W: World>(
         let left = settle_at.saturating_sub(unix_secs(world.now())).max(1);
         tokio::time::sleep(CHAIN_RECHECK.min(Duration::from_secs(left))).await;
     }
+}
+
+/// A Safe batch whose nonce the Safe has used: some transaction used it, which proves nothing about this batch. So it
+/// is confirmed only from the receipt of the transaction the relayer named, once that shows the Safe running this
+/// batch's transaction (then its balances must read 0 too), and failed when it shows the Safe's calls failing.
+/// Anything else is unknown. A node that hasn't caught up yet is read again, a few times.
+async fn safe_nonce_used<W: World>(
+    world: &W,
+    job: &mut JobRecord,
+    index: usize,
+    ctx: &BatchCtx<'_>,
+) -> Result<(), RedeemError> {
+    if let Some(tx) = job.batches.get(index).and_then(|b| b.tx_hash) {
+        for read in 0..=LAG_REREADS {
+            if read > 0 {
+                tokio::time::sleep(LAG_REREAD_GAP).await;
+            }
+            match step(CHAIN_STEP_LIMIT, "the transaction receipt", mined(world, job, index, tx)).await {
+                Ok(Some(Mined::Ran)) => return burned(world, job, index, ctx).await,
+                Ok(Some(Mined::CallsFailed)) => {
+                    let failed = RedeemError::SafeCallsFailed { tx };
+                    return finish(world, job, index, BatchState::Failed, Some(failed), ctx).await;
+                }
+                // It didn't run the batch: whatever used the nonce is another transaction.
+                Ok(Some(Mined::Reverted | Mined::NotThisBatch)) => break,
+                Ok(None) => {}
+                Err(e) => warn!("Close-out {} batch {}: {}", job.job_id, index + 1, ctx.scrub.text(&e.to_string())),
+            }
+        }
+    }
+    finish_text(world, job, index, BatchState::Unknown, Some(SAFE_UNPROVEN_TEXT.to_owned()), ctx).await
 }
 
 /// The batch ran: confirmed when every one of its balances reads 0, else unknown. A node that hasn't caught up yet is
@@ -1632,6 +1729,7 @@ mod tests {
     use alloy::primitives::{address, keccak256};
 
     use super::*;
+    use crate::redeem::chain::ReceiptLog;
     use crate::redeem::{Refusal, MAX_CALLS_PER_BATCH, ROUTER};
 
     const WALLET: Address = address!("0x3393b07edc7ba5180db56eb0c64f8eb3ed018537");
@@ -1725,6 +1823,8 @@ mod tests {
         FailEchoingSignature,
         /// Runs it, but the next balance read and the next nonce read come from a node that hasn't seen it yet.
         ExecuteLagging,
+        /// Runs it like `Execute`; the receipt carries the logs made from the Safe and the transaction's digest.
+        ExecuteLogging(fn(Address, B256) -> Vec<ReceiptLog>),
     }
 
     /// What the fake RPC does with the next receipt read.
@@ -1760,6 +1860,8 @@ mod tests {
         balances: HashMap<PositionId, U256>,
         payouts: HashMap<PositionId, U256>,
         receipts: HashMap<B256, ReceiptStatus>,
+        /// The logs of a receipt in `receipts`; none when missing.
+        receipt_logs: HashMap<B256, Vec<ReceiptLog>>,
         pusd: Decimal,
         /// The wallet's `VERSION()` as a Safe.
         safe_version: Option<String>,
@@ -1887,9 +1989,8 @@ mod tests {
         }
     }
 
-    /// GnosisSafe.sol `checkNSignatures` on a submitted Safe body: the packed signature (v > 30) must recover, over
-    /// the eth_sign-prefixed `getTransactionHash`, to the one owner.
-    fn assert_safe_accepts(body: &serde_json::Value, owner: Address) {
+    /// The Safe and the Safe transaction of a submitted Safe body, read field by field.
+    fn body_safe_tx(body: &serde_json::Value) -> (Address, SafeTx) {
         let field = |name: &str| body["signatureParams"][name].as_str().unwrap().to_owned();
         let number = |text: String| U256::from_str_radix(&text, 10).unwrap();
         let tx = SafeTx {
@@ -1904,7 +2005,13 @@ mod tests {
             refundReceiver: field("refundReceiver").parse().unwrap(),
             nonce: number(body["nonce"].as_str().unwrap().to_owned()),
         };
-        let safe_address: Address = body["proxyWallet"].as_str().unwrap().parse().unwrap();
+        (body["proxyWallet"].as_str().unwrap().parse().unwrap(), tx)
+    }
+
+    /// GnosisSafe.sol `checkNSignatures` on a submitted Safe body: the packed signature (v > 30) must recover, over
+    /// the eth_sign-prefixed `getTransactionHash`, to the one owner.
+    fn assert_safe_accepts(body: &serde_json::Value, owner: Address) {
+        let (safe_address, tx) = body_safe_tx(body);
         let mut signature: Vec<u8> = alloy::hex::decode(body["signature"].as_str().unwrap()).unwrap();
         assert_eq!(signature.len(), 65);
         assert!(signature[64] > 30, "an eth_sign signature: v = {}", signature[64]);
@@ -1942,6 +2049,7 @@ mod tests {
             balances: ids.iter().map(|id| (*id, U256::from(TEN))).collect(),
             payouts: ids.iter().map(|id| (*id, U256::ZERO)).collect(),
             receipts: HashMap::new(),
+            receipt_logs: HashMap::new(),
             pusd: Decimal::new(1007, 2),
             safe_version: None,
             safe_owners: Vec::new(),
@@ -1999,6 +2107,20 @@ mod tests {
 
         fn script(&self, steps: &[Submit]) {
             self.with(|s| s.script = steps.iter().copied().collect());
+        }
+
+        /// The next receipt read: a scripted fault, else the chain's receipt of `tx`.
+        async fn read_receipt(&self, tx: B256) -> Result<Option<ReceiptStatus>, RedeemError> {
+            let fault = self.with(|s| {
+                s.receipt_reads += 1;
+                s.receipt_faults.pop_front()
+            });
+            match fault {
+                Some(Fault::Miss) => Ok(None),
+                Some(Fault::Hang) => std::future::pending().await,
+                Some(Fault::Error) => Err(RedeemError::Transport("the transaction receipt: unreadable".to_owned())),
+                None => Ok(self.with(|s| s.chain.receipts.get(&tx).copied())),
+            }
         }
     }
 
@@ -2135,16 +2257,13 @@ mod tests {
                 .collect())
         }
         async fn receipt(&self, tx: B256) -> Result<Option<ReceiptStatus>, RedeemError> {
-            let fault = self.with(|s| {
-                s.receipt_reads += 1;
-                s.receipt_faults.pop_front()
-            });
-            match fault {
-                Some(Fault::Miss) => Ok(None),
-                Some(Fault::Hang) => std::future::pending().await,
-                Some(Fault::Error) => Err(RedeemError::Transport("the transaction receipt: unreadable".to_owned())),
-                None => Ok(self.with(|s| s.chain.receipts.get(&tx).copied())),
-            }
+            assert_eq!(self.wallet(), WALLET, "a Safe's receipts are read with their logs");
+            self.read_receipt(tx).await
+        }
+        async fn safe_receipt(&self, tx: B256) -> Result<Option<Receipt>, RedeemError> {
+            let status = self.read_receipt(tx).await?;
+            let logs = self.with(|s| s.chain.receipt_logs.get(&tx).cloned().unwrap_or_default());
+            Ok(status.map(|status| Receipt { status, logs }))
         }
         async fn pusd_balance(&self) -> Result<Decimal, RedeemError> {
             Ok(self.with(|s| s.chain.pusd))
@@ -2250,6 +2369,11 @@ mod tests {
                 Submit::Execute | Submit::TimeoutAfterExecute | Submit::HangAfterExecute | Submit::ExecuteLagging => {
                     s.execute(&json);
                     s.chain.receipts.insert(hash, ReceiptStatus { success: true, block: 1 });
+                    if json["type"] == "SAFE" {
+                        let (safe, safe_tx) = body_safe_tx(&json);
+                        let ran = safe::execution_log(safe, safe::EXECUTION_SUCCESS, safe::digest(safe, &safe_tx));
+                        s.chain.receipt_logs.insert(hash, vec![ran]);
+                    }
                     s.txs.insert(id.clone(), tx(RelayerState::Confirmed, None));
                     if matches!(step, Submit::ExecuteLagging) {
                         s.stale_balances = 1;
@@ -2262,6 +2386,13 @@ mod tests {
                 }
                 Submit::Fail => {
                     s.txs.insert(id.clone(), tx(RelayerState::Failed, Some(RELAYER_FAILURE)));
+                }
+                Submit::ExecuteLogging(logs) => {
+                    s.execute(&json);
+                    s.chain.receipts.insert(hash, ReceiptStatus { success: true, block: 1 });
+                    let (safe, safe_tx) = body_safe_tx(&json);
+                    s.chain.receipt_logs.insert(hash, logs(safe, safe::digest(safe, &safe_tx)));
+                    s.txs.insert(id.clone(), tx(RelayerState::Confirmed, None));
                 }
                 Submit::RevertReceipt => {
                     s.chain.receipts.insert(hash, ReceiptStatus { success: false, block: 1 });
@@ -3288,15 +3419,71 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_safe_batch_that_ran_without_an_answer_is_settled_from_the_safe_nonce() {
+    async fn a_safe_batch_seen_only_as_a_moved_nonce_is_unknown_never_confirmed() {
         let dir = TempDir::new();
         let world = Arc::new(fake_safe(3, &dir));
+        world.with(|s| s.chain.payouts.values_mut().for_each(|payout| *payout = U256::from(TEN)));
+        // It ran and its balances read 0, but no answer named its transaction.
         world.script(&[Submit::TimeoutAfterExecute]);
         let (_, run) = confirm(&world, select(&ids(3))).await;
         run.await.unwrap();
+
+        assert_eq!(
+            world.with(|s| (s.chain.nonce, s.chain.balances[&elon(0)])),
+            (U256::from(START_NONCE + 1), U256::ZERO)
+        );
         let job = job_on_disk(&dir).await;
-        assert_eq!(job.batches[0].state, BatchState::Confirmed);
-        assert_eq!(job.status, JobStatus::Done);
+        assert_eq!(job.batches[0].state, BatchState::Unknown);
+        assert_eq!(job.batches[0].error.as_deref(), Some(SAFE_UNPROVEN_TEXT));
+        assert_eq!(job.status, JobStatus::Unknown);
+        let summary = summary(&job);
+        assert_eq!((summary.closed, summary.received), (0, U256::ZERO), "no payout is counted");
+    }
+
+    /// The log `execTransaction` emits from `emitter` for `hash`.
+    fn safe_log(emitter: Address, topic: B256, hash: B256) -> ReceiptLog {
+        safe::execution_log(emitter, topic, hash)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_safe_receipt_without_the_safe_s_own_success_of_the_batch_confirms_nothing() {
+        const OTHER: Address = address!("0x00000000000000000000000000000000000000aa");
+        let shapes: [fn(Address, B256) -> Vec<ReceiptLog>; 4] = [
+            |_, _| Vec::new(),
+            |_, digest| vec![safe_log(OTHER, safe::EXECUTION_SUCCESS, digest)],
+            |safe, _| vec![safe_log(safe, safe::EXECUTION_SUCCESS, B256::repeat_byte(0x06))],
+            |safe, digest| vec![safe_log(safe, keccak256("ExecutionFromModuleSuccess(address)"), digest)],
+        ];
+        for (shape, logs) in shapes.into_iter().enumerate() {
+            let dir = TempDir::new();
+            let world = Arc::new(fake_safe(3, &dir));
+            world.with(|s| s.chain.payouts.values_mut().for_each(|payout| *payout = U256::from(TEN)));
+            world.script(&[Submit::ExecuteLogging(logs)]);
+            let (_, run) = confirm(&world, select(&ids(3))).await;
+            run.await.unwrap();
+
+            let job = job_on_disk(&dir).await;
+            let batch = &job.batches[0];
+            assert_eq!(batch.state, BatchState::Unknown, "{shape}");
+            let tx = batch.tx_hash.unwrap();
+            assert_eq!(batch.error, Some(RedeemError::SafeTxNotRun { tx }.to_string()), "{shape}");
+            assert_eq!(summary(&job).received, U256::ZERO, "{shape}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_safe_s_execution_failure_of_the_batch_fails_it() {
+        let dir = TempDir::new();
+        let world = Arc::new(fake_safe(3, &dir));
+        world.script(&[Submit::ExecuteLogging(|safe, digest| vec![safe_log(safe, safe::EXECUTION_FAILURE, digest)])]);
+        let (_, run) = confirm(&world, select(&ids(3))).await;
+        run.await.unwrap();
+
+        let job = job_on_disk(&dir).await;
+        let batch = &job.batches[0];
+        assert_eq!(batch.state, BatchState::Failed);
+        assert_eq!(batch.error, Some(RedeemError::SafeCallsFailed { tx: batch.tx_hash.unwrap() }.to_string()));
+        assert_eq!(job.status, JobStatus::Failed);
     }
 
     #[tokio::test(start_paused = true)]
@@ -3377,6 +3564,7 @@ mod tests {
                 s.chain.balances.insert(elon(k), U256::ZERO);
             }
             s.chain.receipts.insert(hash, ReceiptStatus { success: true, block: 1 });
+            s.chain.receipt_logs.insert(hash, vec![stored_safe_success(&job, 0)]);
             let tx = RelayerTx {
                 transaction_id: "tx-1".to_owned(),
                 state: RelayerState::Confirmed,
@@ -3422,6 +3610,18 @@ mod tests {
         let job = job_on_disk(&dir).await;
         assert_eq!(job.batches[0].state, BatchState::Failed);
         assert!(job.batches[0].error.as_deref().unwrap().contains("[redacted]"), "{:?}", job.batches[0].error);
+    }
+
+    /// The Safe's `ExecutionSuccess` of batch `index` of a stored Safe job, as signed at its nonce.
+    fn stored_safe_success(job: &JobRecord, index: usize) -> ReceiptLog {
+        let batch = &job.batches[index];
+        let calls: Vec<relayer::Call> = batch
+            .calls
+            .iter()
+            .map(|call| relayer::Call { target: call.target, value: U256::ZERO, data: call.data.clone() })
+            .collect();
+        let tx = safe::safe_tx(&calls, batch.nonce.unwrap()).unwrap();
+        safe_log(job.wallet, safe::EXECUTION_SUCCESS, safe::digest(job.wallet, &tx))
     }
 
     // ── Restart ────────────────────────────────────────────────────────────────
