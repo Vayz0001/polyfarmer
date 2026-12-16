@@ -643,7 +643,7 @@ async fn check_safe<W: World>(world: &W, selection: &Selection) -> Result<DryRun
         checks.push(row);
     };
     add(check_row("Wallet", true, format!("{safe} · Gnosis Safe {}", safe::SAFE_VERSION)), None);
-    let sole_owner = state.owners == [signer] && state.threshold == U256::from(1u8);
+    let sole_owner = is_sole_owner(&state, signer);
     let owner_detail = if sole_owner {
         format!("this bot's signer {signer}, 1 of 1")
     } else {
@@ -756,6 +756,41 @@ fn owner_list(owners: &[Address]) -> String {
 /// The calls of a planned batch as the relayer and the Safe take them.
 fn relayer_calls(calls: &[PlannedCall]) -> Vec<relayer::Call> {
     calls.iter().map(|call| relayer::Call { target: call.target, value: U256::ZERO, data: call.data.clone() }).collect()
+}
+
+/// `signer` is the Safe's one owner, and one signature runs it.
+fn is_sole_owner(state: &SafeState, signer: Address) -> bool {
+    state.owners == [signer] && state.threshold == U256::from(1u8)
+}
+
+/// The Safe transaction of a batch, once the Safe still is what the dry run checked (Safe 1.3.0, this bot's signer
+/// its one owner, no guard) and hashes the transaction as the bot would sign it. Signs nothing.
+async fn checked_safe_batch<W: World>(
+    world: &W,
+    safe: Address,
+    signer: Address,
+    calls: &[relayer::Call],
+    nonce: U256,
+) -> Result<SafeTx, RedeemError> {
+    let policy = async {
+        let (version, state) = tokio::join!(
+            step(CHAIN_STEP_LIMIT, "the Safe's version", world.safe_version()),
+            step(CHAIN_STEP_LIMIT, "the Safe's owners and guard", world.safe_state(safe)),
+        );
+        if version?.as_deref() != Some(safe::SAFE_VERSION) {
+            return Err(RedeemError::UnsupportedWallet(super::NOT_A_SAFE_1_3_0));
+        }
+        let state = state?;
+        if !is_sole_owner(&state, signer) {
+            return Err(RedeemError::SafeOwners);
+        }
+        if !state.guard.is_zero() {
+            return Err(RedeemError::SafeGuardSet);
+        }
+        Ok(())
+    };
+    let (policy, tx) = tokio::join!(policy, checked_safe_tx(world, safe, calls, nonce));
+    policy.and(tx)
 }
 
 /// The Safe transaction for `calls` at `nonce`, once the Safe itself hashes it as the bot would sign it. Signs
@@ -993,7 +1028,7 @@ impl<'a> BatchCtx<'a> {
 enum Envelope {
     /// A Deposit Wallet batch.
     Batch(relayer::Batch),
-    /// A Safe transaction, already hashed alike by the Safe ([`checked_safe_tx`]).
+    /// A Safe transaction, the Safe checked and its hash alike ([`checked_safe_batch`]).
     Safe(SafeTx),
 }
 
@@ -1013,8 +1048,8 @@ impl Envelope {
     }
 }
 
-/// One batch: nonce check, (for a Safe) the Safe's own hash checked, `signing` saved, sign, submit, then follow it to
-/// its end. `Err` only when the file can't be saved, which stops the job where it stands.
+/// One batch: nonce check, (for a Safe) the Safe checked again with its own hash of the batch, `signing` saved, sign,
+/// submit, then follow it to its end. `Err` only when the file can't be saved, which stops the job where it stands.
 async fn send_batch<W: World>(
     world: &W,
     relayer: &W::Relayer,
@@ -1044,7 +1079,7 @@ async fn send_batch<W: World>(
         CloseoutWallet::DepositWallet => {
             Envelope::Batch(relayer::Batch { wallet, nonce, deadline: U256::from(deadline), calls })
         }
-        CloseoutWallet::Safe => match checked_safe_tx(world, wallet, &calls, nonce).await {
+        CloseoutWallet::Safe => match checked_safe_batch(world, wallet, signer, &calls, nonce).await {
             Ok(tx) => Envelope::Safe(tx),
             // Nothing was signed.
             Err(e) => return finish(world, job, index, BatchState::Failed, Some(e), &none).await,
@@ -1733,6 +1768,9 @@ mod tests {
         safe_guard: Address,
     }
 
+    /// A change to the fake chain, made between two reads.
+    type ChainChange = fn(&mut Chain);
+
     struct State {
         chain: Chain,
         rows: Vec<portfolio::Position>,
@@ -1777,6 +1815,8 @@ mod tests {
         hash_reads: usize,
         /// Every relayer read, by endpoint.
         relayer_reads: Vec<&'static str>,
+        /// Applied to the chain once, right after the next `/submit` is handled.
+        change_after_submit: Option<ChainChange>,
     }
 
     impl State {
@@ -1936,6 +1976,7 @@ mod tests {
             hash_script: VecDeque::new(),
             hash_reads: 0,
             relayer_reads: Vec::new(),
+            change_after_submit: None,
         };
         Fake {
             state: Arc::new(Mutex::new(state)),
@@ -2227,6 +2268,9 @@ mod tests {
                     s.txs.insert(id.clone(), tx(RelayerState::Confirmed, None));
                 }
                 Submit::RateLimited | Submit::TimeoutUnseen | Submit::ReplyFailed | Submit::RejectEchoingSignature => {}
+            }
+            if let Some(change) = s.change_after_submit.take() {
+                change(&mut s.chain);
             }
             let answer = match step {
                 Submit::RateLimited => Err(RedeemError::RelayerRateLimited),
@@ -3001,6 +3045,8 @@ mod tests {
     // ── Safe ───────────────────────────────────────────────────────────────────
 
     /// The signer's Polymarket Safe: v1.3.0, the signer its one owner, no guard, holding `n` Elon rows.
+    const NOT_A_SAFE: &str = crate::redeem::NOT_A_SAFE_1_3_0;
+
     fn fake_safe(n: u64, dir: &TempDir) -> Fake {
         let world = fake(n, dir);
         let signer = world.signer.address();
@@ -3208,6 +3254,36 @@ mod tests {
                 _ => assert!(error.contains("the Safe's transaction hash: unreadable reply"), "{error}"),
             }
             assert_eq!(job.status, JobStatus::Failed);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_runner_refuses_a_batch_once_the_safe_changed_and_signs_nothing() {
+        const OTHER: Address = address!("0x00000000000000000000000000000000000000aa");
+        let changes: [(&str, ChainChange, RedeemError); 6] = [
+            ("version", |c| c.safe_version = Some("1.4.1".to_owned()), RedeemError::UnsupportedWallet(NOT_A_SAFE)),
+            ("gone", |c| c.safe_version = None, RedeemError::UnsupportedWallet(NOT_A_SAFE)),
+            ("owner added", |c| c.safe_owners.push(OTHER), RedeemError::SafeOwners),
+            ("owner swapped", |c| c.safe_owners = vec![OTHER], RedeemError::SafeOwners),
+            ("threshold", |c| c.safe_threshold = U256::from(2), RedeemError::SafeOwners),
+            ("guard", |c| c.safe_guard = OTHER, RedeemError::SafeGuardSet),
+        ];
+        for (what, change, refusal) in changes {
+            let dir = TempDir::new();
+            let world = Arc::new(fake_safe(29, &dir));
+            world.with(|s| s.change_after_submit = Some(change));
+            let (_, run) = confirm(&world, select(&ids(29))).await;
+            run.await.unwrap();
+
+            assert_eq!(world.submits(), [(U256::from(START_NONCE), 15)], "{what}");
+            assert_eq!(world.with(|s| s.file_seen.iter().filter(|f| f.starts_with("submit")).count()), 1, "{what}");
+            let job = job_on_disk(&dir).await;
+            assert_eq!(job.batches[0].state, BatchState::Confirmed, "{what}");
+            let refused = &job.batches[1];
+            assert_eq!(refused.state, BatchState::Failed, "{what}");
+            assert_eq!((refused.nonce, refused.deadline, refused.submitted_at), (None, None, None), "{what}");
+            assert_eq!(refused.error, Some(refusal.to_string()), "{what}");
+            assert_eq!(job.status, JobStatus::Failed, "{what}");
         }
     }
 
