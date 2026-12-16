@@ -20,6 +20,7 @@ pub mod builder_key;
 pub mod chain;
 pub mod job;
 pub mod plan;
+pub mod proxy;
 pub mod relayer;
 pub mod safe;
 
@@ -250,6 +251,12 @@ pub enum RedeemError {
     SafeNonceReserved {
         nonce: U256,
     },
+    /// A Proxy batch's gas limit (Polygon's estimate and the margin) is over what the bot signs for one relayed
+    /// transaction.
+    ProxyGasOverCeiling {
+        needed: u64,
+        ceiling: u64,
+    },
     /// Which call timed out.
     Timeout(&'static str),
     /// Network, RPC or decode error text.
@@ -367,6 +374,11 @@ impl std::fmt::Display for RedeemError {
                 f,
                 "Transaction {tx} didn't run this close-out's Safe transaction, which may still run. Check \
                  polymarket.com before trying again."
+            ),
+            RedeemError::ProxyGasOverCeiling { needed, ceiling } => write!(
+                f,
+                "This batch needs a gas limit of {needed}, over the {ceiling} the bot signs for one relayed \
+                 transaction. Nothing was sent."
             ),
             RedeemError::Timeout(what) => write!(f, "Timed out waiting for {what}."),
             RedeemError::Transport(message) => write!(f, "Couldn't reach Polymarket or Polygon: {message}"),
