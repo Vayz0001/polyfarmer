@@ -7,6 +7,20 @@ anything may change between releases.
 
 ## [Unreleased]
 
+### Added
+
+- **Close out resolved positions from the Positions tab, gasless.** Tick resolved rows (or "Select all resolved"),
+  then "Close out". A dialog shows what each one pays, checked on-chain, and the total. Nothing is sent until you
+  confirm. The bot then redeems them through Polymarket's relayer in batches of at most 15, so Polymarket pays the gas.
+  Winning positions pay pUSD into the wallet, and losing ones pay $0 and leave your list. While it runs, the rows say
+  "Closing…". When it ends, a toast says how many closed and how much came in, and any row that wasn't closed stays
+  with the reason. For now this works for Deposit Wallets and Polymarket's current (V2) positions only. Other rows
+  show why they can't be picked.
+- **New files in the data folder.** `data/builder.enc` holds the Polymarket builder key the bot creates the first time
+  you close out, encrypted like `wallet.enc`. Polymarket's relayer needs that key. Revoke it at
+  polymarket.com/settings?tab=builder. `data/closeout.json` records the latest close-out, so a restart can finish it.
+  `data/closeout.lock` is empty; it only keeps two runs from working at once.
+
 ### Changed
 
 - **Positions: resolved positions are grouped and marked Won or Lost; a position with no known cost shows — instead

@@ -122,6 +122,71 @@ async fn positions_reload_defaults_to_open_without_restoring_a_tab() {
     assert!(input.contains("value=\"open\"") && input.contains("autocomplete=\"off\""), "{input}");
 }
 
+/// The opening tag of the element with `id` in `page`.
+fn tag_with_id<'a>(page: &'a str, id: &str) -> &'a str {
+    let marker = format!("id=\"{id}\"");
+    page.split('<')
+        .find(|tag| tag.split('>').next().is_some_and(|t| t.contains(&marker)))
+        .unwrap_or_else(|| panic!("{id}"))
+}
+
+/// The Positions page carries the close-out bar (hidden until a row is picked, posting only the CSRF token and the
+/// picked ids), the status poller, a panel that can take focus, and the close-out dialog shell.
+#[tokio::test]
+async fn positions_page_has_the_close_out_bar_poller_and_dialog() {
+    let (app, pw, _, _, state) = app_state_with_leg(polyfarmer::types::OrderStatus::Idle);
+    state.set_wallet_address(Some("0x00000000000000000000000000000000000000de".into()));
+    let cookie = login(&app, &pw).await;
+    let (status, page, _) = get_authed(&app, &cookie, "/positions").await;
+    assert_eq!(status, StatusCode::OK);
+
+    let form = tag_with_id(&page, "positions-bulk");
+    assert!(
+        form.starts_with("form ") && form.contains(r#"class="panel bulk-bar""#) && form.contains(" hidden"),
+        "{form}"
+    );
+    let bar = page.split(r#"id="positions-bulk""#).nth(1).and_then(|b| b.split("</form>").next()).unwrap();
+    let csrf = extract_csrf(&page);
+    assert!(bar.contains(&format!(r#"<input type="hidden" name="csrf" value="{csrf}">"#)), "{bar}");
+    assert_eq!(bar.matches("<input").count(), 1, "the bar's only field is the CSRF token: {bar}");
+    let fieldset = tag_with_id(bar, "positions-bulk-controls");
+    assert!(fieldset.starts_with("fieldset ") && fieldset.contains(r#"class="bulk-controls""#), "{fieldset}");
+    assert!(bar.contains(r#"<span class="bulk-count" role="status"></span>"#), "{bar}");
+    let go = tag_with_id(bar, "positions-closeout");
+    assert!(go.contains(r#"class="btn primary""#) && go.contains(r#"type="button""#), "{go}");
+    assert!(go.contains(r#"hx-post="/positions/closeout/preview""#), "{go}");
+    assert!(go.contains(r##"hx-target="#pf-closeout-body""##), "{go}");
+    assert!(bar.contains(r#"id="positions-closeout""#) && bar.contains(">Close out</button>"), "{bar}");
+    let clear = tag_with_id(bar, "positions-bulk-clear");
+    assert!(clear.contains(r#"class="btn ghost""#) && bar.contains(">Clear</button>"), "{clear}");
+    assert!(bar.contains(r#"<span class="bulk-note">Gasless · Polymarket pays the fee</span>"#), "{bar}");
+
+    let poller = tag_with_id(&page, "closeout-status");
+    assert!(
+        poller.contains(r#"hx-get="/positions/closeout/status""#) && poller.contains(r#"hx-trigger="load, every 15s""#)
+    );
+    let panel = tag_with_id(&page, "positions-panel");
+    assert!(panel.starts_with("section ") && panel.contains(r#"tabindex="-1""#), "{panel}");
+    let at = |id: &str| page.find(&format!("id=\"{id}\"")).unwrap();
+    assert!(at("positions-bulk") < at("closeout-status") && at("closeout-status") < at("positions-panel"));
+    let body = tag_with_id(&page, "pos-body");
+    assert!(body.contains("pf:positions-refresh from:body"), "a run and its result refresh the table: {body}");
+
+    let dialog = tag_with_id(&page, "pf-closeout");
+    assert!(dialog.starts_with("div ") && dialog.contains(r#"class="modal""#) && dialog.contains(" hidden"));
+    let card = page.split(r#"id="pf-closeout""#).nth(1).and_then(|d| d.split('<').nth(1)).unwrap();
+    assert!(card.starts_with(r#"div class="modal-card wide" role="alertdialog" aria-modal="true""#), "{card}");
+    assert!(card.contains(r#"aria-labelledby="pf-closeout-title" aria-describedby="pf-closeout-note""#), "{card}");
+    assert!(tag_with_id(&page, "pf-closeout-body").starts_with("div "));
+    let loading = tag_with_id(&page, "pf-closeout-loading");
+    assert!(loading.starts_with("template"), "{loading}");
+
+    // No wallet: no rows to pick, so neither the bar nor the dialog.
+    state.set_wallet_address(None);
+    let (_, page, _) = get_authed(&app, &cookie, "/positions").await;
+    assert!(!page.contains("positions-bulk") && !page.contains("pf-closeout"), "{page}");
+}
+
 #[tokio::test]
 async fn login_page_renders_with_csrf() {
     let (app, _) = test_app();
