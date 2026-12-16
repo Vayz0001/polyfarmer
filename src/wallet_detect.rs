@@ -439,20 +439,31 @@ async fn read_receipt_first<T>(
     tx: B256,
     read: fn(B256, &Value) -> Result<Option<T>>,
 ) -> Result<Option<T>> {
+    read_by_hash_first(urls, "eth_getTransactionReceipt", tx, read).await
+}
+
+/// `method` of transaction `tx` over exactly `urls`, in order, as `read` takes it from a node's `result`.
+/// `Ok(None)`: every node that answered doesn't know it (`null`). The first one found wins.
+async fn read_by_hash_first<T>(
+    urls: &[&str],
+    method: &'static str,
+    tx: B256,
+    read: fn(B256, &Value) -> Result<Option<T>>,
+) -> Result<Option<T>> {
     let client = strict_rpc_http()?;
-    let mut unmined = false;
+    let mut unknown = false;
     let mut last_err = eyre!("no RPC configured");
     for url in urls {
         let rpc = Rpc { client: client.clone(), url: (*url).to_string() };
-        let reply = rpc.request_2xx("eth_getTransactionReceipt", json!([tx.to_string()])).await;
+        let reply = rpc.request_2xx(method, json!([tx.to_string()])).await;
         match reply.and_then(|reply| rpc.result(reply)).and_then(|result| read(tx, &result)) {
-            Ok(Some(receipt)) => return Ok(Some(receipt)),
-            // An answer, but this node may lag: ask the rest before saying "not mined".
-            Ok(None) => unmined = true,
+            Ok(Some(found)) => return Ok(Some(found)),
+            // An answer, but this node may lag: ask the rest before saying it isn't known.
+            Ok(None) => unknown = true,
             Err(e) => last_err = e,
         }
     }
-    if unmined {
+    if unknown {
         Ok(None)
     } else {
         Err(last_err)
