@@ -45,6 +45,9 @@ const TRANSACTION_PATH: &str = "/v1/account/transactions/";
 const SAFE_NONCE_PATH: &str = "/nonce";
 /// A transaction's status, documented for every type (relayer-openapi.yaml `GET /transaction`).
 const SAFE_TRANSACTION_PATH: &str = "/transaction";
+/// `GET /relay-payload?address=&type=PROXY`: the relay and hub nonce for a Proxy request (Polymarket's clients'
+/// `getRelayPayload`).
+const RELAY_PAYLOAD_PATH: &str = "/relay-payload";
 
 alloy::sol! {
     /// One call a Deposit Wallet makes (WalletLib.sol `Call`).
@@ -302,8 +305,8 @@ impl Relayer {
         Ok(RelayerTx { transaction_id: reply.transaction_id, state: reply.state, tx_hash, error })
     }
 
-    /// The state of a submitted Safe transaction (`GET /transaction?id=`): an array that must hold exactly that one
-    /// transaction. Sent without builder headers, as Polymarket's clients send it. A malformed `id` is refused before
+    /// The state of a submitted Safe or Proxy transaction (`GET /transaction?id=`, Polymarket's clients' one status
+    /// read for both): an array that must hold exactly that one transaction. Sent without builder headers, as Polymarket's clients send it. A malformed `id` is refused before
     /// any request.
     pub async fn safe_transaction(&self, id: &str) -> Result<RelayerTx, RedeemError> {
         if !is_transaction_id(id) {
@@ -370,6 +373,48 @@ async fn exchange<'a, T: DeserializeOwned>(
     let answer = answer.ok_or_else(|| RedeemError::Transport(format!("{what}: {TOO_LARGE}")))?;
     let value = serde_json::from_slice(&answer).map_err(|e| bad_reply(what, &remote.line(&e.to_string())))?;
     Ok((value, remote))
+}
+
+/// What Polymarket's relayer says a Proxy request from a signer must be signed for: the relay that will send it and
+/// the relay hub nonce it expects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelayPayload {
+    pub relay: Address,
+    pub nonce: U256,
+}
+
+/// Polymarket's relayer without a builder key: only the reads Polymarket's clients send unsigned. Every request is
+/// limited to [`REQUEST_TIMEOUT`], none is retried, and redirects are not followed.
+#[derive(Debug)]
+pub struct PublicRelayer {
+    http: reqwest::Client,
+    base: Url,
+}
+
+impl PublicRelayer {
+    /// A client for the relayer at `base`: [`RELAYER_URL`], or a loopback address in tests.
+    pub fn new(base: &str) -> Result<Self, RedeemError> {
+        Self::with_http(base, http_builder())
+    }
+
+    fn with_http(base: &str, http: reqwest::ClientBuilder) -> Result<Self, RedeemError> {
+        let base = Url::parse(base).map_err(|e| RedeemError::Transport(format!("bad relayer address: {e}")))?;
+        let http = http.build().map_err(|e| RedeemError::Transport(format!("HTTP client unavailable: {e}")))?;
+        Ok(Self { http, base })
+    }
+
+    /// The relay and hub nonce for a Proxy request from `signer` (`GET /relay-payload?address=&type=PROXY`), fresh
+    /// for each request signed.
+    pub async fn relay_payload(&self, signer: Address) -> Result<RelayPayload, RedeemError> {
+        let mut url = self
+            .base
+            .join(RELAY_PAYLOAD_PATH)
+            .map_err(|e| RedeemError::Transport(format!("bad relayer address: {e}")))?;
+        url.query_pairs_mut().append_pair("address", &signer.to_checksum(None)).append_pair("type", "PROXY");
+        let remote = RemoteText { creds: None, signature: String::new() };
+        let (reply, _) = exchange::<Value>(RELAY_PAYLOAD_WHAT, self.http.get(url), remote).await?;
+        parse_relay_payload(&reply)
+    }
 }
 
 /// The relayer client's HTTP settings.
@@ -477,6 +522,37 @@ fn reply_object<'a>(what: &str, reply: &'a Value) -> Result<&'a Map<String, Valu
         return Err(bad_reply(what, "it carries an error"));
     }
     Ok(object)
+}
+
+/// Names the relay payload read in its errors.
+const RELAY_PAYLOAD_WHAT: &str = "the relayer's relay for this request";
+
+/// `GET /relay-payload`'s reply: a JSON object with the relay's address and the hub nonce as a decimal string.
+fn parse_relay_payload(reply: &Value) -> Result<RelayPayload, RedeemError> {
+    const WHAT: &str = RELAY_PAYLOAD_WHAT;
+    let object = reply_object(WHAT, reply)?;
+    let relay = object
+        .get("address")
+        .and_then(Value::as_str)
+        .and_then(parse_address)
+        .ok_or_else(|| bad_reply(WHAT, "no usable relay address"))?;
+    let nonce = object
+        .get("nonce")
+        .and_then(Value::as_str)
+        .and_then(parse_decimal_u256)
+        .ok_or_else(|| bad_reply(WHAT, "the nonce is not a decimal number"))?;
+    Ok(RelayPayload { relay, nonce })
+}
+
+/// `0x` and 40 hex digits, all lower-case or in their EIP-55 case, not the zero address.
+fn parse_address(text: &str) -> Option<Address> {
+    let digits = text.strip_prefix("0x")?;
+    if digits.len() != 40 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let lower = !digits.bytes().any(|b| b.is_ascii_uppercase());
+    let address = if lower { digits.parse::<Address>().ok()? } else { Address::parse_checksummed(text, None).ok()? };
+    (!address.is_zero()).then_some(address)
 }
 
 /// `GET /transaction`'s reply for `id`: an array of exactly that one transaction. Its hash may be missing, null or
@@ -1278,6 +1354,101 @@ mod tests {
         let err = mock.relayer().submit("{}").await.unwrap_err();
         let shown = format!("{err} {err:?}");
         assert!(!shown.contains(SECRET) && !shown.contains(PASSPHRASE), "{shown}");
+    }
+
+    // ---- Proxy endpoints -----------------------------------------------------------------------------------------
+
+    fn public(base: &str) -> PublicRelayer {
+        PublicRelayer::with_http(base, http_builder().no_proxy()).unwrap()
+    }
+
+    /// relayer-openapi.yaml's `RelayPayloadResponse` example.
+    const RELAY_PAYLOAD: &str = r#"{"address":"0x4da9395388791c22684e03779c3de10934eb9cfb","nonce":"31"}"#;
+
+    #[tokio::test]
+    async fn the_relay_payload_is_asked_for_the_signer_without_builder_headers() {
+        let mock = Mock::json(200, RELAY_PAYLOAD).await;
+        let payload = public(&mock.base).relay_payload(SIGNER).await.unwrap();
+        assert_eq!(
+            payload,
+            RelayPayload { relay: address!("0x4da9395388791c22684e03779c3de10934eb9cfb"), nonce: U256::from(31u8) }
+        );
+        let seen = mock.only();
+        assert_eq!(seen.method, "GET");
+        assert_eq!(seen.target, "/relay-payload?address=0x6e0c80c90ea6c15917308F820Eac91Ce2724B5b5&type=PROXY");
+        assert_unsigned(&seen);
+        // An EIP-55 address reads too.
+        let checksummed = r#"{"address":"0x4Da9395388791C22684e03779C3DE10934Eb9CFB","nonce":"0"}"#;
+        assert_eq!(
+            address!("0x4da9395388791c22684e03779c3de10934eb9cfb").to_checksum(None),
+            "0x4Da9395388791C22684e03779C3DE10934Eb9CFB"
+        );
+        let mock = Mock::json(200, checksummed).await;
+        assert_eq!(public(&mock.base).relay_payload(SIGNER).await.unwrap().nonce, U256::ZERO);
+    }
+
+    #[tokio::test]
+    async fn the_relay_payload_must_be_one_relay_address_and_a_decimal_nonce() {
+        let relay = r#""0x4da9395388791c22684e03779c3de10934eb9cfb""#;
+        let mut replies: Vec<String> = Vec::new();
+        for nonce in [r#""0x1f""#, r#""""#, r#""-1""#, r#""1.5""#, "31", "null"] {
+            replies.push(format!(r#"{{"address":{relay},"nonce":{nonce}}}"#));
+        }
+        for address in [
+            r#""""#,
+            r#""0x""#,
+            r#""0x4da9395388791c22684e03779c3de10934eb9cf""#,
+            r#""0x4da9395388791c22684e03779c3de10934eb9cfb00""#,
+            r#""4da9395388791c22684e03779c3de10934eb9cfb""#,
+            r#""0x4da9395388791c22684e03779c3de10934eb9cfg""#,
+            r#""0x0000000000000000000000000000000000000000""#,
+            r#""0x4DA9395388791c22684e03779c3de10934eb9cfb""#,
+            "42",
+            "null",
+        ] {
+            replies.push(format!(r#"{{"address":{address},"nonce":"31"}}"#));
+        }
+        replies.extend(
+            [
+                r#"{"nonce":"31"}"#,
+                &format!(r#"{{"address":{relay}}}"#),
+                &format!(r#"[{{"address":{relay},"nonce":"31"}}]"#),
+                &format!(r#"[{relay},"31"]"#),
+                &format!(r#"{{"address":{relay},"nonce":"31","error":"try later"}}"#),
+                "null",
+            ]
+            .map(str::to_owned),
+        );
+        for reply in replies {
+            let mock = Mock::json(200, &reply).await;
+            let err = public(&mock.base).relay_payload(SIGNER).await.expect_err(&reply);
+            assert!(matches!(err, RedeemError::Transport(_)), "{reply}: {err:?}");
+        }
+        let mock = Mock::json(400, r#"{"error":"invalid address"}"#).await;
+        let err = public(&mock.base).relay_payload(SIGNER).await.unwrap_err();
+        assert!(
+            matches!(&err, RedeemError::RelayerRejected { status: 400, message } if message == "invalid address"),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_proxy_transaction_s_status_is_read_like_a_safe_s() {
+        let reply = safe_transaction_reply("STATE_CONFIRMED", TX_HASH).replace(r#""type":"SAFE""#, r#""type":"PROXY""#);
+        assert!(reply.contains(r#""type":"PROXY""#));
+        let mock = Mock::json(200, &reply).await;
+        let tx = mock.relayer().safe_transaction(TX_ID).await.unwrap();
+        assert_eq!((tx.state, tx.tx_hash), (RelayerState::Confirmed, Some(TX_HASH.parse().unwrap())));
+        assert_unsigned(&mock.only());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_relayer_times_out_the_relay_payload_within_the_limit() {
+        let relayer = public(&silent().await);
+        let start = tokio::time::Instant::now();
+        let r = tokio::time::timeout(HUNG, relayer.relay_payload(SIGNER)).await.expect("the read must end");
+        assert!(matches!(r, Err(RedeemError::Timeout(_))), "{r:?}");
+        assert!(start.elapsed() <= REQUEST_TIMEOUT + Duration::from_millis(10), "{:?}", start.elapsed());
     }
 
     // ---- Safe endpoints ------------------------------------------------------------------------------------------
