@@ -27,7 +27,7 @@ use super::builder_key::{self, KeyStatus};
 use super::chain::{self, ReceiptStatus, WalletState};
 use super::plan::{self, ChainFacts, Plan, PlannedCall, PositionId, Selection, Simulation};
 use super::relayer::{self, Relayer, RelayerState, RelayerTx, SubmitReply};
-use super::{RedeemError, MAX_CALLS_PER_BATCH};
+use super::{RedeemError, MAX_CALLS_PER_BATCH, MAX_SELECTED};
 use crate::creds::CredentialStore;
 use crate::engine::executor::Executor;
 use crate::rewards::portfolio;
@@ -51,6 +51,12 @@ const DEADLINE_GRACE_SECS: u64 = 60;
 /// A node that may not have caught up with the last batch is read this many more times, this far apart.
 const LAG_REREADS: usize = 3;
 const LAG_REREAD_GAP: Duration = Duration::from_secs(3);
+/// The time a job file allows each batch (see [`latest_deadline`]).
+const BATCH_HOUR_SECS: u64 = 3600;
+/// The most batches a job has: [`MAX_SELECTED`] calls in batches of [`MAX_CALLS_PER_BATCH`].
+const MAX_BATCHES: usize = MAX_SELECTED.div_ceil(MAX_CALLS_PER_BATCH);
+/// How far in the future a job's `created_at` may be (another clock, or this one stepped back).
+const CLOCK_SLACK_SECS: i64 = 300;
 /// How often the wallet's on-chain nonce is read while waiting to learn whether a batch ran.
 const CHAIN_RECHECK: Duration = Duration::from_secs(15);
 /// One chain read during a run: 4 s per RPC request, across the configured RPC and the public fallbacks.
@@ -60,6 +66,9 @@ const SUBMIT_METADATA: &str = "Redeem resolved positions";
 /// Row text of a batch whose fate isn't known.
 const UNKNOWN_TEXT: &str = "Unknown: check polymarket.com before trying again";
 /// Summary text when a job ended with batches never sent and no batch failed (the bot restarted mid-job).
+/// Error of a batch not signed because its deadline would fall past what a job file may hold.
+const TOO_LATE_TEXT: &str =
+    "The close-out took too long to start this batch. Nothing was sent for it; run a fresh dry run.";
 const NOT_SENT_TEXT: &str = "Not sent: the close-out stopped before these were sent";
 
 /// What a close-out needs from the running bot. Built by the web layer; reads no lock itself.
@@ -96,6 +105,8 @@ pub struct DryRun {
     pub plan: Plan,
     pub digest: B256,
     pub pusd_balance: Decimal,
+    /// Whether a builder key is stored, or one is created on confirm (U4's read-only status).
+    pub builder_key: KeyStatus,
     /// The first failed check; the dialog shows its message instead of the blue button.
     pub blocking: Option<RedeemError>,
 }
@@ -230,7 +241,7 @@ pub async fn start(ctx: RedeemCtx, selection: Selection, confirmed: B256) -> Res
 
 /// The job in `data_dir/closeout.json`, if there is one.
 pub async fn status(data_dir: &Path) -> Result<Option<JobRecord>, RedeemError> {
-    read_job(data_dir).await
+    read_job(data_dir, Utc::now()).await
 }
 
 /// Finishes a job a previous process left `running`: spawns a task that resolves its open batch and ends it. Never
@@ -450,7 +461,7 @@ async fn check<W: World>(world: &W, selection: &Selection) -> Result<DryRun, Red
         world.pusd_balance(),
         world.key_status(),
     );
-    let dry = |checks, plan: Plan, pusd_balance, blocking| DryRun {
+    let dry = |checks, plan: Plan, pusd_balance, builder_key, blocking| DryRun {
         wallet,
         signer,
         selected: selection.ids().len(),
@@ -458,13 +469,15 @@ async fn check<W: World>(world: &W, selection: &Selection) -> Result<DryRun, Red
         digest: plan.digest(),
         plan,
         pusd_balance,
+        builder_key,
         blocking,
     };
     if !deposit? {
         // Not a Deposit Wallet: its owner, nonce and pause state can't be read, so there is nothing to plan.
         let checks = vec![check_row("Wallet", false, format!("{wallet} is not a Deposit Wallet"))];
         let plan = Plan { wallet, calls: Vec::new(), refused: Vec::new() };
-        return Ok(dry(checks, plan, pusd?, Some(RedeemError::UnsupportedWallet("not a Deposit Wallet"))));
+        let blocking = Some(RedeemError::UnsupportedWallet("not a Deposit Wallet"));
+        return Ok(dry(checks, plan, pusd?, key?, blocking));
     }
     let (state, rows, approved, pusd, key) = (state?, rows?, approved?, pusd?, key?);
 
@@ -527,7 +540,7 @@ async fn check<W: World>(world: &W, selection: &Selection) -> Result<DryRun, Red
         ),
         Some(RedeemError::RouterNotApproved),
     );
-    let key_detail = match key {
+    let key_detail = match &key {
         KeyStatus::Stored { key, created_at } => {
             format!("stored, created {}, key {key}", created_at.format("%Y-%m-%d %H:%M UTC"))
         }
@@ -538,7 +551,7 @@ async fn check<W: World>(world: &W, selection: &Selection) -> Result<DryRun, Red
     if blocking.is_none() && plan.calls.is_empty() {
         blocking = Some(RedeemError::NothingToClose);
     }
-    Ok(dry(checks, plan, pusd, blocking))
+    Ok(dry(checks, plan, pusd, key, blocking))
 }
 
 fn check_row(name: &'static str, ok: bool, detail: String) -> Check {
@@ -583,10 +596,11 @@ async fn start_in<W: World>(
     confirmed: B256,
 ) -> Result<(Started, tokio::task::JoinHandle<()>), RedeemError> {
     // Claimed first, so a second click waits for nothing and plans nothing.
-    let slot = RunSlot::claim(world.data_dir()).await?.ok_or(RedeemError::JobInProgress)?;
-    if read_job(world.data_dir()).await?.is_some_and(|job| job.status == JobStatus::Running) {
-        // Left running by an earlier process: `resume_if_needed` finishes it first.
-        return Err(RedeemError::JobInProgress);
+    let slot = RunSlot::claim(world.data_dir()).await?.ok_or(RedeemError::JobInProgress { other_wallet: None })?;
+    if let Some(job) = read_job(world.data_dir(), world.now()).await?.filter(|job| job.status == JobStatus::Running) {
+        // Left running by an earlier process: `resume_if_needed` finishes it first, if it is this wallet's.
+        let other_wallet = (!is_ours(&*world, &job)).then_some(job.wallet);
+        return Err(RedeemError::JobInProgress { other_wallet });
     }
     let dry = dry_run_in(&*world, &selection).await?;
     if let Some(blocking) = dry.blocking {
@@ -598,7 +612,7 @@ async fn start_in<W: World>(
     let relayer = world.ensure_relayer().await?;
 
     let job = new_job(&dry, world.now());
-    write_job(world.data_dir(), &job).await?;
+    write_job(world.data_dir(), &job, Some(&slot)).await?;
     let mut event_titles: Vec<String> = Vec::new();
     for call in &dry.plan.calls {
         if !event_titles.contains(&call.event_title) {
@@ -607,10 +621,7 @@ async fn start_in<W: World>(
     }
     let started = Started { job_id: job.job_id, calls: dry.plan.calls.len(), event_titles };
     info!("Close-out {} started: {} positions in {} batches", job.job_id, started.calls, job.batches.len());
-    let run = tokio::spawn(async move {
-        let _slot = slot;
-        run_job(&*world, &relayer, job).await;
-    });
+    let run = tokio::spawn(async move { run_job(&*world, &relayer, job, &slot).await });
     Ok((started, run))
 }
 
@@ -658,9 +669,9 @@ fn new_job(dry: &DryRun, now: DateTime<Utc>) -> JobRecord {
 }
 
 /// Sends the batches one at a time until one doesn't end confirmed, then ends the job.
-async fn run_job<W: World>(world: &W, relayer: &W::Relayer, mut job: JobRecord) {
+async fn run_job<W: World>(world: &W, relayer: &W::Relayer, mut job: JobRecord, held: &RunSlot) {
     for index in 0..job.batches.len() {
-        if let Err(e) = send_batch(world, relayer, &mut job, index).await {
+        if let Err(e) = send_batch(world, relayer, &mut job, index, held).await {
             // The file says what may have been sent; the next status read resumes from it.
             error!("Close-out {} stopped: {e}", job.job_id);
             return;
@@ -669,13 +680,13 @@ async fn run_job<W: World>(world: &W, relayer: &W::Relayer, mut job: JobRecord) 
             break;
         }
     }
-    end_job(world, &mut job).await;
+    end_job(world, &mut job, held).await;
 }
 
 /// Sets the job's final status from its batches and saves it.
-async fn end_job<W: World>(world: &W, job: &mut JobRecord) {
+async fn end_job<W: World>(world: &W, job: &mut JobRecord, held: &RunSlot) {
     job.status = final_status(&job.batches);
-    match write_job(world.data_dir(), job).await {
+    match write_job(world.data_dir(), job, Some(held)).await {
         Ok(()) => info!("Close-out {} ended: {:?}", job.job_id, job.status),
         Err(e) => error!("Close-out {} ended ({:?}) but couldn't be saved: {e}", job.job_id, job.status),
     }
@@ -710,8 +721,52 @@ impl Scrub {
         Self(hide)
     }
 
+    /// `text` without this batch's signature, nor anything shaped like a signature.
     fn text(&self, text: &str) -> String {
-        self.0.iter().fold(text.to_owned(), |text, hide| text.replace(hide.as_str(), builder_auth::REDACTED))
+        let known =
+            self.0.iter().fold(text.to_owned(), |text, hide| text.replace(hide.as_str(), builder_auth::REDACTED));
+        hide_signature_shapes(&known)
+    }
+}
+
+/// `0x` and exactly 130 hex digits, not glued to a word before it: the shape of any 65-byte signature. Catches one
+/// this run doesn't know (a resumed batch's).
+fn hide_signature_shapes(text: &str) -> String {
+    const DIGITS: usize = 130;
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("0x") {
+        let (before, from) = rest.split_at(at);
+        out.push_str(before);
+        let glued = out.chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric());
+        let after = from.get(2..).unwrap_or_default();
+        let digits = after.bytes().take_while(u8::is_ascii_hexdigit).count();
+        match after.get(DIGITS..) {
+            Some(tail) if digits == DIGITS && !glued => {
+                out.push_str(builder_auth::REDACTED);
+                rest = tail;
+            }
+            _ => {
+                out.push_str("0x");
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// What handling one batch needs besides the job: its signature to take out of outside text, and the run lock,
+/// which every write of the job file holds until the write is done.
+struct BatchCtx<'a> {
+    scrub: Scrub,
+    held: &'a RunSlot,
+}
+
+impl<'a> BatchCtx<'a> {
+    /// Before signing, or for a batch whose signature this run doesn't know.
+    fn new(held: &'a RunSlot) -> Self {
+        Self { scrub: Scrub::default(), held }
     }
 }
 
@@ -722,14 +777,19 @@ async fn send_batch<W: World>(
     relayer: &W::Relayer,
     job: &mut JobRecord,
     index: usize,
+    held: &RunSlot,
 ) -> Result<(), RedeemError> {
-    let none = Scrub::default();
+    let none = BatchCtx::new(held);
     let nonce = match agreed_nonce(world, relayer, job.wallet, job.signer).await {
         Ok(nonce) => nonce,
         Err(e) => return finish(world, job, index, BatchState::Failed, Some(e), &none).await,
     };
     let (wallet, signer) = (job.wallet, job.signer);
     let deadline = unix_secs(world.now()).saturating_add(BATCH_LIFETIME_SECS);
+    if deadline > latest_deadline(job.created_at, index) {
+        // A suspended host or a clock step: this deadline would make the job file unreadable.
+        return finish_text(world, job, index, BatchState::Failed, Some(TOO_LATE_TEXT.to_owned()), &none).await;
+    }
     let Some(batch) = job.batches.get_mut(index) else { return Ok(()) };
     batch.nonce = Some(nonce);
     batch.deadline = Some(deadline);
@@ -745,13 +805,13 @@ async fn send_batch<W: World>(
             .collect(),
     };
     // Saved before signing: from here on a restart must assume it may have been sent.
-    write_job(world.data_dir(), job).await?;
+    write_job(world.data_dir(), job, Some(held)).await?;
 
     let signed = relayer::sign_batch(world.signer(), &to_sign).and_then(|signature| {
         relayer::submit_body(signer, &to_sign, &signature, SUBMIT_METADATA).map(|body| (body, Scrub::of(&signature)))
     });
-    let (body, scrub) = match signed {
-        Ok(signed) => signed,
+    let (body, ctx) = match signed {
+        Ok((body, scrub)) => (body, BatchCtx { scrub, held }),
         // Nothing left the bot.
         Err(e) => return finish(world, job, index, BatchState::Failed, Some(e), &none).await,
     };
@@ -764,13 +824,13 @@ async fn send_batch<W: World>(
             }
             if let Some(failure) = relayer_failure(index, reply.state, None) {
                 // Refused on arrival: it never ran, and there is nothing to wait for.
-                return finish(world, job, index, BatchState::Failed, Some(failure), &scrub).await;
+                return finish(world, job, index, BatchState::Failed, Some(failure), &ctx).await;
             }
             if let Some(batch) = job.batches.get_mut(index) {
                 batch.state = BatchState::Submitted;
             }
-            write_job(world.data_dir(), job).await?;
-            follow(world, relayer, job, index, &reply.transaction_id, &scrub).await
+            write_job(world.data_dir(), job, Some(held)).await?;
+            follow(world, relayer, job, index, &reply.transaction_id, &ctx).await
         }
         // A definite refusal: the batch was not taken. Never retried.
         Err(
@@ -778,12 +838,12 @@ async fn send_batch<W: World>(
             | RedeemError::RelayerUnauthorized
             | RedeemError::RelayerRateLimited
             | RedeemError::BuilderKeyUnreadable(_)),
-        ) => finish(world, job, index, BatchState::Failed, Some(e), &scrub).await,
+        ) => finish(world, job, index, BatchState::Failed, Some(e), &ctx).await,
         // No answer: it may have been taken. Never sent again; the chain tells.
         Err(e) => {
-            let e = scrub.text(&e.to_string());
+            let e = ctx.scrub.text(&e.to_string());
             warn!("Close-out {} batch {}: no answer from the relayer ({e}); checking on-chain", job.job_id, index + 1);
-            settle_on_chain(world, job, index, &scrub).await
+            settle_on_chain(world, job, index, &ctx).await
         }
     }
 }
@@ -834,31 +894,31 @@ async fn follow<W: World>(
     job: &mut JobRecord,
     index: usize,
     transaction_id: &str,
-    scrub: &Scrub,
+    ctx: &BatchCtx<'_>,
 ) -> Result<(), RedeemError> {
     let Some(deadline) = job.batches.get(index).and_then(|b| b.deadline) else {
-        return finish(world, job, index, BatchState::Unknown, None, scrub).await;
+        return finish(world, job, index, BatchState::Unknown, None, ctx).await;
     };
     let poll_until = deadline.saturating_add(DEADLINE_GRACE_SECS);
     let mut mined: Option<B256> = None;
     loop {
         if let Some(tx) = mined {
             match step(CHAIN_STEP_LIMIT, "the transaction receipt", world.receipt(tx)).await {
-                Ok(Some(receipt)) if receipt.success => return burned(world, job, index, scrub).await,
+                Ok(Some(receipt)) if receipt.success => return burned(world, job, index, ctx).await,
                 Ok(Some(_)) => {
                     let reverted = RedeemError::ReceiptReverted { tx };
-                    return finish(world, job, index, BatchState::Failed, Some(reverted), scrub).await;
+                    return finish(world, job, index, BatchState::Failed, Some(reverted), ctx).await;
                 }
                 // Not mined as far as this node knows yet, or no node answered: ask again.
                 Ok(None) => {}
-                Err(e) => warn!("Close-out {} batch {}: {}", job.job_id, index + 1, scrub.text(&e.to_string())),
+                Err(e) => warn!("Close-out {} batch {}: {}", job.job_id, index + 1, ctx.scrub.text(&e.to_string())),
             }
         } else {
             let status = relayer.transaction(transaction_id);
             match step(relayer::REQUEST_TIMEOUT, "the relayer's transaction status", status).await {
                 Ok(tx) => {
                     if let Some(failure) = relayer_failure(index, tx.state, tx.error) {
-                        return finish(world, job, index, BatchState::Failed, Some(failure), scrub).await;
+                        return finish(world, job, index, BatchState::Failed, Some(failure), ctx).await;
                     }
                     if let (RelayerState::Confirmed, Some(hash)) = (tx.state, tx.tx_hash) {
                         mined = Some(hash);
@@ -868,20 +928,25 @@ async fn follow<W: World>(
                         continue;
                     }
                 }
-                // An outage: keep asking until the window closes.
-                Err(e @ (RedeemError::Transport(_) | RedeemError::Timeout(_))) => {
-                    warn!("Close-out {} batch {}: {}", job.job_id, index + 1, scrub.text(&e.to_string()));
+                // An outage, or an id the relayer doesn't know yet just after the submit: keep asking until the
+                // window closes.
+                Err(
+                    e @ (RedeemError::Transport(_)
+                    | RedeemError::Timeout(_)
+                    | RedeemError::RelayerRejected { status: 404, .. }),
+                ) => {
+                    warn!("Close-out {} batch {}: {}", job.job_id, index + 1, ctx.scrub.text(&e.to_string()));
                 }
                 // A refusal: asking again every 2 s would only repeat it.
                 Err(e) => {
-                    let e = scrub.text(&e.to_string());
+                    let e = ctx.scrub.text(&e.to_string());
                     warn!("Close-out {} batch {}: the relayer refused ({e}); checking on-chain", job.job_id, index + 1);
-                    return settle_on_chain(world, job, index, scrub).await;
+                    return settle_on_chain(world, job, index, ctx).await;
                 }
             }
         }
         if unix_secs(world.now()) >= poll_until {
-            return settle_on_chain(world, job, index, scrub).await;
+            return settle_on_chain(world, job, index, ctx).await;
         }
         tokio::time::sleep(POLL_EVERY).await;
     }
@@ -894,10 +959,10 @@ async fn settle_on_chain<W: World>(
     world: &W,
     job: &mut JobRecord,
     index: usize,
-    scrub: &Scrub,
+    ctx: &BatchCtx<'_>,
 ) -> Result<(), RedeemError> {
     let Some((nonce, deadline)) = job.batches.get(index).and_then(|b| b.nonce.zip(b.deadline)) else {
-        return finish(world, job, index, BatchState::Unknown, None, scrub).await;
+        return finish(world, job, index, BatchState::Unknown, None, ctx).await;
     };
     let settle_at = deadline.saturating_add(DEADLINE_GRACE_SECS);
     loop {
@@ -907,9 +972,9 @@ async fn settle_on_chain<W: World>(
         let read = step(CHAIN_STEP_LIMIT, "the wallet's nonce", world.wallet_state(job.wallet)).await;
         let past = asked_at >= settle_at;
         match read {
-            Ok(state) if state.nonce > nonce => return burned(world, job, index, scrub).await,
-            Ok(_) if past => return finish(world, job, index, BatchState::Expired, None, scrub).await,
-            Err(e) if past => return finish(world, job, index, BatchState::Unknown, Some(e), scrub).await,
+            Ok(state) if state.nonce > nonce => return burned(world, job, index, ctx).await,
+            Ok(_) if past => return finish(world, job, index, BatchState::Expired, None, ctx).await,
+            Err(e) if past => return finish(world, job, index, BatchState::Unknown, Some(e), ctx).await,
             Ok(_) => {}
             Err(e) => warn!("Close-out {} batch {}: {e}", job.job_id, index + 1),
         }
@@ -920,7 +985,7 @@ async fn settle_on_chain<W: World>(
 
 /// The batch ran: confirmed when every one of its balances reads 0, else unknown. A node that hasn't caught up yet is
 /// read again, a few times, before that.
-async fn burned<W: World>(world: &W, job: &mut JobRecord, index: usize, scrub: &Scrub) -> Result<(), RedeemError> {
+async fn burned<W: World>(world: &W, job: &mut JobRecord, index: usize, ctx: &BatchCtx<'_>) -> Result<(), RedeemError> {
     let ids: Vec<PositionId> =
         job.batches.get(index).map(|b| b.calls.iter().map(|c| c.position_id).collect()).unwrap_or_default();
     let mut last = None;
@@ -930,7 +995,7 @@ async fn burned<W: World>(world: &W, job: &mut JobRecord, index: usize, scrub: &
         }
         match step(CHAIN_STEP_LIMIT, "position balances", world.balances(job.wallet, &ids)).await {
             Ok(balances) if ids.iter().all(|id| balances.get(id).is_some_and(U256::is_zero)) => {
-                return finish(world, job, index, BatchState::Confirmed, None, scrub).await;
+                return finish(world, job, index, BatchState::Confirmed, None, ctx).await;
             }
             Ok(_) => {
                 last = Some(RedeemError::Transport(
@@ -940,7 +1005,7 @@ async fn burned<W: World>(world: &W, job: &mut JobRecord, index: usize, scrub: &
             Err(e) => last = Some(e),
         }
     }
-    finish(world, job, index, BatchState::Unknown, last, scrub).await
+    finish(world, job, index, BatchState::Unknown, last, ctx).await
 }
 
 /// Ends batch `index` in `state`, with the owner-facing error if any (the batch's signature taken out), and saves the
@@ -951,9 +1016,21 @@ async fn finish<W: World>(
     index: usize,
     state: BatchState,
     error: Option<RedeemError>,
-    scrub: &Scrub,
+    ctx: &BatchCtx<'_>,
 ) -> Result<(), RedeemError> {
-    let error = error.map(|e| scrub.text(&e.to_string()));
+    finish_text(world, job, index, state, error.map(|e| e.to_string()), ctx).await
+}
+
+/// [`finish`] with the error as text.
+async fn finish_text<W: World>(
+    world: &W,
+    job: &mut JobRecord,
+    index: usize,
+    state: BatchState,
+    error: Option<String>,
+    ctx: &BatchCtx<'_>,
+) -> Result<(), RedeemError> {
+    let error = error.map(|e| ctx.scrub.text(&e));
     if let Some(batch) = job.batches.get_mut(index) {
         match (&error, state) {
             (Some(e), _) => warn!("Close-out {} batch {}: {state:?}: {e}", job.job_id, index + 1),
@@ -964,7 +1041,7 @@ async fn finish<W: World>(
         batch.error = error;
         batch.finished_at = Some(world.now().trunc_subsecs(0));
     }
-    write_job(world.data_dir(), job).await
+    write_job(world.data_dir(), job, Some(ctx.held)).await
 }
 
 /// One run step, bounded. The relayer and RPC clients bound themselves too; this also bounds whatever stands in
@@ -983,31 +1060,45 @@ fn unix_secs(at: DateTime<Utc>) -> u64 {
 }
 
 async fn resume_in<W: World>(world: Arc<W>) -> Result<Option<tokio::task::JoinHandle<()>>, RedeemError> {
-    let running = |job: &Option<JobRecord>| job.as_ref().is_some_and(|job| job.status == JobStatus::Running);
     // Most status polls find nothing to do; they never touch the lock, so they can't get in a start's way.
-    if !running(&read_job(world.data_dir()).await?) {
+    let Some(job) = read_job(world.data_dir(), world.now()).await?.filter(|job| job.status == JobStatus::Running)
+    else {
+        return Ok(None);
+    };
+    if !is_ours(&*world, &job) {
+        // Its batches were signed by another key for another wallet: this bot's reads and relayer key would settle
+        // it wrongly. Left as it is until that wallet is back.
+        warn!(
+            "Close-out {} of wallet {} (signer {}) is unfinished; this bot now uses another wallet, so it is left \
+             as it is",
+            job.job_id, job.wallet, job.signer
+        );
         return Ok(None);
     }
     // Held: a task (of this process or another) is running the job, so nothing was interrupted.
     let Some(slot) = RunSlot::claim(world.data_dir()).await? else { return Ok(None) };
     // Read again under the lock: it may have ended in between.
-    let job = read_job(world.data_dir()).await?;
+    let job = read_job(world.data_dir(), world.now()).await?;
     let Some(mut job) = job.filter(|job| job.status == JobStatus::Running) else { return Ok(None) };
     warn!("Close-out {} was interrupted; finding out what became of its open batch", job.job_id);
     Ok(Some(tokio::spawn(async move {
-        let _slot = slot;
-        if let Err(e) = settle_interrupted(&*world, &mut job).await {
+        if let Err(e) = settle_interrupted(&*world, &mut job, &slot).await {
             error!("Close-out {} couldn't be finished: {e}", job.job_id);
             return;
         }
-        end_job(&*world, &mut job).await;
+        end_job(&*world, &mut job, &slot).await;
     })))
 }
 
 /// The open batch of an interrupted job, settled. Signs nothing. Its signature was never stored, so nothing can be
 /// taken out of what the relayer says: the relayer never sees it again.
-async fn settle_interrupted<W: World>(world: &W, job: &mut JobRecord) -> Result<(), RedeemError> {
-    let none = Scrub::default();
+/// The job was made by the bot's current wallet and signer.
+fn is_ours<W: World>(world: &W, job: &JobRecord) -> bool {
+    job.wallet == world.wallet() && job.signer == world.signer().address()
+}
+
+async fn settle_interrupted<W: World>(world: &W, job: &mut JobRecord, held: &RunSlot) -> Result<(), RedeemError> {
+    let none = BatchCtx::new(held);
     let open = job.batches.iter().position(|b| matches!(b.state, BatchState::Signing | BatchState::Submitted));
     let Some(index) = open else { return Ok(()) };
     let submitted = job
@@ -1026,11 +1117,19 @@ async fn settle_interrupted<W: World>(world: &W, job: &mut JobRecord) -> Result<
     }
 }
 
+/// The latest deadline batch `index` of a job begun at `created_at` may carry. Batches are signed one after another,
+/// each with 10 minutes to run: an hour each is far more than any takes. Later batches get later hours. The writer
+/// never signs past it, so the reader can refuse anything beyond.
+fn latest_deadline(created_at: DateTime<Utc>, index: usize) -> u64 {
+    let hours = u64::try_from(index).unwrap_or(u64::MAX).saturating_add(1);
+    unix_secs(created_at).saturating_add(hours.saturating_mul(BATCH_HOUR_SECS))
+}
+
 fn job_path(data_dir: &Path) -> PathBuf {
     data_dir.join(JOB_FILE)
 }
 
-async fn read_job(data_dir: &Path) -> Result<Option<JobRecord>, RedeemError> {
+async fn read_job(data_dir: &Path, now: DateTime<Utc>) -> Result<Option<JobRecord>, RedeemError> {
     let path = job_path(data_dir);
     // Not `read` alone: a dangling closeout.json link would read as "no job".
     match tokio::fs::symlink_metadata(&path).await {
@@ -1040,17 +1139,22 @@ async fn read_job(data_dir: &Path) -> Result<Option<JobRecord>, RedeemError> {
     }
     let bytes = tokio::fs::read(&path).await.map_err(|e| RedeemError::JobFile(e.to_string()))?;
     let job: JobRecord = serde_json::from_slice(&bytes).map_err(|e| RedeemError::JobFile(e.to_string()))?;
-    check_job(&job).map_err(RedeemError::JobFile)?;
+    check_job(&job, now).map_err(RedeemError::JobFile)?;
     Ok(Some(job))
 }
 
 /// What every job this bot writes looks like. Anything else was not written by it, and the run and restart rules
 /// can't be applied to it safely.
-fn check_job(job: &JobRecord) -> Result<(), String> {
+fn check_job(job: &JobRecord, now: DateTime<Utc>) -> Result<(), String> {
     if job.version != JOB_FILE_VERSION {
         return Err(format!("version {} is not one this bot reads", job.version));
     }
-    let created = unix_secs(job.created_at);
+    if job.batches.is_empty() || job.batches.len() > MAX_BATCHES {
+        return Err(format!("it has {} batches", job.batches.len()));
+    }
+    if job.created_at > now + chrono::Duration::seconds(CLOCK_SLACK_SECS) {
+        return Err(format!("it was begun in the future ({})", job.created_at));
+    }
     let mut open = 0;
     for (position, batch) in job.batches.iter().enumerate() {
         let n = position + 1;
@@ -1060,10 +1164,7 @@ fn check_job(job: &JobRecord) -> Result<(), String> {
         if batch.calls.is_empty() || batch.calls.len() > MAX_CALLS_PER_BATCH {
             return Err(format!("batch {n} has {} calls", batch.calls.len()));
         }
-        // Batches are signed one after another, each with 10 minutes to run: an hour each is far more than any
-        // takes. Later batches get later hours.
-        let latest = created.saturating_add(u64::try_from(n).unwrap_or(u64::MAX).saturating_mul(3600));
-        if batch.deadline.is_some_and(|deadline| deadline > latest) {
+        if batch.deadline.is_some_and(|deadline| deadline > latest_deadline(job.created_at, position)) {
             return Err(format!("batch {n}'s deadline is too far after the job began"));
         }
         if matches!(batch.state, BatchState::Signing | BatchState::Submitted) {
@@ -1085,20 +1186,28 @@ fn check_job(job: &JobRecord) -> Result<(), String> {
     Ok(())
 }
 
-/// Atomic, 0600, fsynced.
-async fn write_job(data_dir: &Path, job: &JobRecord) -> Result<(), RedeemError> {
+/// Atomic, 0600, fsynced. `held`, the run lock of the task writing, stays held until the write is done, even if that
+/// task is dropped meanwhile: the blocking write can't be stopped, and another run must not start under it.
+async fn write_job(data_dir: &Path, job: &JobRecord, held: Option<&RunSlot>) -> Result<(), RedeemError> {
     let bytes = serde_json::to_vec_pretty(job).map_err(|e| RedeemError::JobFile(e.to_string()))?;
     let path = job_path(data_dir);
-    tokio::task::spawn_blocking(move || crate::fsutil::write_private_atomic(&path, &bytes))
-        .await
-        .map_err(|e| RedeemError::JobFile(e.to_string()))?
-        .map_err(|e| RedeemError::JobFile(format!("{e:#}")))
+    let held = held.cloned();
+    tokio::task::spawn_blocking(move || {
+        let written = crate::fsutil::write_private_atomic(&path, &bytes);
+        drop(held);
+        written
+    })
+    .await
+    .map_err(|e| RedeemError::JobFile(e.to_string()))?
+    .map_err(|e| RedeemError::JobFile(format!("{e:#}")))
 }
 
 /// The right to run the job of one data directory: an exclusive lock on `closeout.lock`, so a second task, in this
-/// process or another, can't run or resume the same job. Released when dropped (the file is closed).
+/// process or another, can't run or resume the same job. Released when the last copy is dropped (the file is
+/// closed); job file writes hold a copy until they finish.
+#[derive(Clone)]
 struct RunSlot {
-    _lock: std::fs::File,
+    _lock: Arc<std::fs::File>,
 }
 
 impl RunSlot {
@@ -1117,7 +1226,7 @@ impl RunSlot {
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let file = options.open(path).map_err(|e| RedeemError::JobFile(format!("{}: {e}", path.display())))?;
         match file.try_lock() {
-            Ok(()) => Ok(Some(Self { _lock: file })),
+            Ok(()) => Ok(Some(Self { _lock: Arc::new(file) })),
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
             Err(std::fs::TryLockError::Error(e)) => {
                 Err(RedeemError::JobFile(format!("can't lock {}: {e}", path.display())))
@@ -1218,6 +1327,13 @@ mod tests {
     const TEN: u64 = 10_000_000;
     const START_NONCE: u64 = 7;
     const RELAYER_FAILURE: &str = "execution reverted: BatchCallFailed";
+    /// The bot's signer in every test: a fixed throwaway key, so stored jobs can name it.
+    fn test_signer() -> PrivateKeySigner {
+        PrivateKeySigner::from_bytes(&B256::repeat_byte(0x11)).unwrap()
+    }
+
+    /// The fake clock's start: in the past, as every real job's `created_at` is.
+    const BASE: &str = "2026-12-01T10:00:00Z";
 
     // ── Fixture ────────────────────────────────────────────────────────────────
 
@@ -1354,6 +1470,8 @@ mod tests {
         state_reads_at: Vec<u64>,
         /// The wallet signature of the last submitted batch.
         last_signature: Option<String>,
+        /// Added to the fake clock: a host suspend or a clock step.
+        clock_jump: Duration,
     }
 
     impl State {
@@ -1408,7 +1526,7 @@ mod tests {
 
     /// The test wallet's shape: `n` V2 neg-risk Yes rows, 10 shares each, payout 0, healthy wallet, no key stored.
     fn fake(n: u64, dir: &TempDir) -> Fake {
-        let signer = PrivateKeySigner::random();
+        let signer = test_signer();
         let ids = ids(n);
         let chain = Chain {
             deposit: true,
@@ -1444,6 +1562,7 @@ mod tests {
             state_delay: Duration::ZERO,
             state_reads_at: Vec::new(),
             last_signature: None,
+            clock_jump: Duration::ZERO,
         };
         Fake {
             state: Arc::new(Mutex::new(state)),
@@ -1451,7 +1570,7 @@ mod tests {
             dir: dir.0.clone(),
             tracked: Vec::new(),
             t0: tokio::time::Instant::now(),
-            base: "2026-12-16T10:00:00Z".parse().unwrap(),
+            base: BASE.parse().unwrap(),
         }
     }
 
@@ -1485,7 +1604,7 @@ mod tests {
             &self.tracked
         }
         fn now(&self) -> DateTime<Utc> {
-            let elapsed = tokio::time::Instant::now() - self.t0;
+            let elapsed = tokio::time::Instant::now() - self.t0 + self.with(|s| s.clock_jump);
             self.base + chrono::Duration::from_std(elapsed).unwrap()
         }
         async fn is_deposit_wallet(&self) -> Result<bool, RedeemError> {
@@ -1708,6 +1827,7 @@ mod tests {
         assert_eq!(nonce.detail, "on-chain 7");
         let key = dry.checks.iter().find(|c| c.name == "Builder key").unwrap();
         assert_eq!(key.detail, "none stored, one is created when you confirm");
+        assert_eq!(dry.builder_key, KeyStatus::WillCreate);
 
         // Stable: the same reads give the same digest, and it is the plan's.
         assert_eq!(dry.digest, dry.plan.digest());
@@ -1828,7 +1948,8 @@ mod tests {
         let nonce = dry.checks.iter().find(|c| c.name == "Wallet nonce").unwrap();
         assert_eq!(nonce.detail, "on-chain 7 · relayer 7");
         let key = dry.checks.iter().find(|c| c.name == "Builder key").unwrap();
-        assert_eq!(key.detail, "stored, created 2026-12-16 10:00 UTC, key 00000000-0000-0000-0000-000000000000");
+        assert_eq!(key.detail, "stored, created 2026-12-01 10:00 UTC, key 00000000-0000-0000-0000-000000000000");
+        assert!(matches!(dry.builder_key, KeyStatus::Stored { key, .. } if key.is_nil()));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1994,7 +2115,7 @@ mod tests {
         let shown = dry_run_in(&*world, &selection).await.unwrap();
         let (_, run) = start_in(Arc::clone(&world), selection.clone(), shown.digest).await.unwrap();
         let err = start_in(Arc::clone(&world), selection.clone(), shown.digest).await.unwrap_err();
-        assert!(matches!(err, RedeemError::JobInProgress), "{err:?}");
+        assert!(matches!(err, RedeemError::JobInProgress { other_wallet: None }), "{err:?}");
         run.await.unwrap();
         assert_eq!(world.submits().len(), 1);
 
@@ -2009,9 +2130,9 @@ mod tests {
         let world = Arc::new(fake(3, &dir));
         let selection = select(&ids(3));
         let shown = dry_run_in(&*world, &selection).await.unwrap();
-        write_job(&dir.0, &stored_job(&[(3, BatchState::Signing, 0)], JobStatus::Running)).await.unwrap();
+        write_job(&dir.0, &stored_job(&[(3, BatchState::Signing, 0)], JobStatus::Running), None).await.unwrap();
         let err = start_in(Arc::clone(&world), selection, shown.digest).await.unwrap_err();
-        assert!(matches!(err, RedeemError::JobInProgress), "{err:?}");
+        assert!(matches!(err, RedeemError::JobInProgress { other_wallet: None }), "{err:?}");
         assert!(world.submits().is_empty());
     }
 
@@ -2236,6 +2357,45 @@ mod tests {
         assert!(last >= settle_at, "decided by a read begun at {last}, grace ends at {settle_at}");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_404_while_polling_is_asked_again_like_an_outage() {
+        let dir = TempDir::new();
+        let world = Arc::new(fake(3, &dir));
+        world.with(|s| {
+            s.poll_error = Some(|| RedeemError::RelayerRejected { status: 404, message: "not found".to_owned() })
+        });
+        let (_, run) = confirm(&world, select(&ids(3))).await;
+        run.await.unwrap();
+        assert!(world.with(|s| s.polls) > 100, "kept polling every 2 s");
+
+        let dir = TempDir::new();
+        let world = Arc::new(fake(3, &dir));
+        world.with(|s| {
+            s.poll_error = Some(|| RedeemError::RelayerRejected { status: 400, message: "bad request".to_owned() })
+        });
+        let (_, run) = confirm(&world, select(&ids(3))).await;
+        run.await.unwrap();
+        assert_eq!(world.with(|s| s.polls), 1, "any other refusal switches to the chain");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_the_job_file_couldnt_hold_is_not_signed() {
+        let dir = TempDir::new();
+        let world = Arc::new(fake(29, &dir));
+        let (_, run) = confirm(&world, select(&ids(29))).await;
+        // The host slept for an hour between the click and the first batch.
+        world.with(|s| s.clock_jump = Duration::from_secs(3600));
+        run.await.unwrap();
+
+        assert!(world.submits().is_empty());
+        let job = job_on_disk(&dir).await;
+        assert_eq!(job.status, JobStatus::Failed);
+        assert_eq!(job.batches[0].state, BatchState::Failed);
+        assert_eq!(job.batches[0].nonce, None, "never signed");
+        assert_eq!(job.batches[0].error.as_deref(), Some(TOO_LATE_TEXT));
+        assert_eq!(row_outcomes(&job)[&elon(20)], RowOutcome::NotSent);
+    }
+
     // ── The wallet signature ───────────────────────────────────────────────────
 
     #[tokio::test(start_paused = true)]
@@ -2262,6 +2422,47 @@ mod tests {
         assert!(logs.text().contains(builder_auth::REDACTED), "the failures were logged: {}", logs.text());
     }
 
+    #[test]
+    fn any_signature_shaped_hex_is_taken_out_of_relayer_text() {
+        let signature = format!("0x{}", "ab".repeat(65));
+        let tx_hash = format!("0x{}", "cd".repeat(32));
+        let text = format!("bad signature {signature} for {tx_hash}; also 0x{}", "e".repeat(131));
+        let scrubbed = Scrub::default().text(&text);
+        assert_eq!(
+            scrubbed,
+            format!("bad signature {} for {tx_hash}; also 0x{}", builder_auth::REDACTED, "e".repeat(131))
+        );
+        // Glued to other text, or cut short, it isn't a signature.
+        let cut = format!("sig={signature}… and 0x{}", "1".repeat(129));
+        assert_eq!(Scrub::default().text(&cut), format!("sig={}… and 0x{}", builder_auth::REDACTED, "1".repeat(129)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_resumed_batch_s_signature_is_taken_out_too() {
+        let dir = TempDir::new();
+        let world = Arc::new(fake(3, &dir));
+        write_job(&dir.0, &stored_job(&[(3, BatchState::Submitted, 0)], JobStatus::Running), None).await.unwrap();
+        let signature = format!("0x{}", "9f".repeat(65));
+        world.with(|s| {
+            s.key_stored = true;
+            let error = format!("signature {signature} rejected");
+            s.txs.insert(
+                "tx-1".to_owned(),
+                RelayerTx {
+                    transaction_id: "tx-1".to_owned(),
+                    state: RelayerState::Failed,
+                    tx_hash: None,
+                    error: Some(error),
+                },
+            );
+        });
+        resume_in(Arc::clone(&world)).await.unwrap().unwrap().await.unwrap();
+
+        let file = std::fs::read_to_string(dir.0.join(JOB_FILE)).unwrap();
+        assert!(!file.contains(&signature[2..]), "{file}");
+        assert!(job_on_disk(&dir).await.batches[0].error.as_deref().unwrap().contains(builder_auth::REDACTED));
+    }
+
     // ── One job at a time, across processes ─────────────────────────────────────
 
     /// The run lock, taken as another process would: its own open file.
@@ -2281,8 +2482,8 @@ mod tests {
         let other = lock_as_another_process(&dir);
 
         let err = start_in(Arc::clone(&world), selection.clone(), shown.digest).await.unwrap_err();
-        assert!(matches!(err, RedeemError::JobInProgress), "{err:?}");
-        write_job(&dir.0, &stored_job(&[(3, BatchState::Signing, 0)], JobStatus::Running)).await.unwrap();
+        assert!(matches!(err, RedeemError::JobInProgress { other_wallet: None }), "{err:?}");
+        write_job(&dir.0, &stored_job(&[(3, BatchState::Signing, 0)], JobStatus::Running), None).await.unwrap();
         assert!(resume_in(Arc::clone(&world)).await.unwrap().is_none(), "the other process is running it");
         assert!(world.submits().is_empty());
 
@@ -2298,7 +2499,11 @@ mod tests {
         let dir = TempDir::new();
         let first = RunSlot::claim(&dir.0).await.unwrap().unwrap();
         assert!(RunSlot::claim(&dir.0).await.unwrap().is_none());
+        // A copy handed to a pending write keeps it held after the slot itself is gone.
+        let writing = first.clone();
         drop(first);
+        assert!(RunSlot::claim(&dir.0).await.unwrap().is_none());
+        drop(writing);
         let again = RunSlot::claim(&dir.0).await.unwrap();
         assert!(again.is_some());
         #[cfg(unix)]
@@ -2316,7 +2521,7 @@ mod tests {
         // Never even opened, so a start running at the same moment can't find it taken.
         assert!(resume_in(Arc::clone(&world)).await.unwrap().is_none(), "no job");
         assert!(!dir.0.join(LOCK_FILE).exists());
-        write_job(&dir.0, &stored_job(&[(3, BatchState::Confirmed, 0)], JobStatus::Done)).await.unwrap();
+        write_job(&dir.0, &stored_job(&[(3, BatchState::Confirmed, 0)], JobStatus::Done), None).await.unwrap();
         assert!(resume_in(Arc::clone(&world)).await.unwrap().is_none(), "a finished job");
         assert!(!dir.0.join(LOCK_FILE).exists());
     }
@@ -2326,7 +2531,7 @@ mod tests {
     /// A job of `batches` (calls, state, payout per call) of Elon rows, in order, for the fake's wallet.
     fn stored_job(batches: &[(u64, BatchState, u64)], status: JobStatus) -> JobRecord {
         let mut next = 0;
-        let base: DateTime<Utc> = "2026-12-16T10:00:00Z".parse().unwrap();
+        let base: DateTime<Utc> = BASE.parse().unwrap();
         let batches = batches
             .iter()
             .enumerate()
@@ -2370,7 +2575,7 @@ mod tests {
             version: 1,
             job_id: Uuid::nil(),
             wallet: WALLET,
-            signer: Address::repeat_byte(1),
+            signer: test_signer().address(),
             plan_digest: B256::repeat_byte(0x5e),
             created_at: base,
             status,
@@ -2382,7 +2587,7 @@ mod tests {
     async fn restart_a_signing_batch_whose_nonce_was_used_is_confirmed() {
         let dir = TempDir::new();
         let world = Arc::new(fake(3, &dir));
-        write_job(&dir.0, &stored_job(&[(3, BatchState::Signing, 0)], JobStatus::Running)).await.unwrap();
+        write_job(&dir.0, &stored_job(&[(3, BatchState::Signing, 0)], JobStatus::Running), None).await.unwrap();
         world.with(|s| {
             s.chain.nonce = U256::from(START_NONCE + 1);
             for k in 0..3 {
@@ -2401,7 +2606,7 @@ mod tests {
     async fn restart_a_used_nonce_with_balances_left_is_unknown() {
         let dir = TempDir::new();
         let world = Arc::new(fake(3, &dir));
-        write_job(&dir.0, &stored_job(&[(3, BatchState::Signing, 0)], JobStatus::Running)).await.unwrap();
+        write_job(&dir.0, &stored_job(&[(3, BatchState::Signing, 0)], JobStatus::Running), None).await.unwrap();
         world.with(|s| s.chain.nonce = U256::from(START_NONCE + 1));
         resume_in(Arc::clone(&world)).await.unwrap().unwrap().await.unwrap();
 
@@ -2415,14 +2620,14 @@ mod tests {
         let dir = TempDir::new();
         let world = Arc::new(fake(20, &dir));
         let job = stored_job(&[(15, BatchState::Signing, 0), (5, BatchState::Planned, 0)], JobStatus::Running);
-        write_job(&dir.0, &job).await.unwrap();
+        write_job(&dir.0, &job, None).await.unwrap();
         let began = tokio::time::Instant::now();
         let resumed = resume_in(Arc::clone(&world)).await.unwrap().unwrap();
 
         // While it waits, nothing new may start.
         let selection = select(&ids(20));
         let err = start_in(Arc::clone(&world), selection, B256::ZERO).await.unwrap_err();
-        assert!(matches!(err, RedeemError::JobInProgress), "{err:?}");
+        assert!(matches!(err, RedeemError::JobInProgress { other_wallet: None }), "{err:?}");
         resumed.await.unwrap();
 
         let waited = began.elapsed().as_secs();
@@ -2438,7 +2643,7 @@ mod tests {
     async fn restart_a_submitted_batch_resumes_polling_its_id() {
         let dir = TempDir::new();
         let world = Arc::new(fake(3, &dir));
-        write_job(&dir.0, &stored_job(&[(3, BatchState::Submitted, 0)], JobStatus::Running)).await.unwrap();
+        write_job(&dir.0, &stored_job(&[(3, BatchState::Submitted, 0)], JobStatus::Running), None).await.unwrap();
         let hash = B256::repeat_byte(0xcd);
         world.with(|s| {
             s.key_stored = true;
@@ -2468,13 +2673,41 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_job_of_another_wallet_is_left_alone_and_blocks_a_start() {
+        for (other_wallet, other_signer) in [(true, false), (false, true)] {
+            let dir = TempDir::new();
+            let world = Arc::new(fake(3, &dir));
+            let selection = select(&ids(3));
+            let shown = dry_run_in(&*world, &selection).await.unwrap();
+            let mut job = stored_job(&[(3, BatchState::Signing, 0)], JobStatus::Running);
+            if other_wallet {
+                job.wallet = Address::repeat_byte(7);
+            }
+            if other_signer {
+                job.signer = Address::repeat_byte(8);
+            }
+            write_job(&dir.0, &job, None).await.unwrap();
+            let before = std::fs::read(dir.0.join(JOB_FILE)).unwrap();
+
+            assert!(resume_in(Arc::clone(&world)).await.unwrap().is_none());
+            assert_eq!(std::fs::read(dir.0.join(JOB_FILE)).unwrap(), before, "left untouched");
+            assert!(!dir.0.join(LOCK_FILE).exists(), "never claimed");
+
+            let err = start_in(Arc::clone(&world), selection, shown.digest).await.unwrap_err();
+            assert!(matches!(err, RedeemError::JobInProgress { other_wallet: Some(w) } if w == job.wallet), "{err:?}");
+            assert!(err.to_string().contains("another wallet"), "{err}");
+            assert!(world.submits().is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn resume_leaves_finished_jobs_and_this_process_s_own_job_alone() {
         let dir = TempDir::new();
         let world = Arc::new(fake(3, &dir));
         assert!(resume_in(Arc::clone(&world)).await.unwrap().is_none(), "no file");
 
         let done = stored_job(&[(3, BatchState::Confirmed, 0)], JobStatus::Done);
-        write_job(&dir.0, &done).await.unwrap();
+        write_job(&dir.0, &done, None).await.unwrap();
         assert!(resume_in(Arc::clone(&world)).await.unwrap().is_none());
         assert_eq!(job_on_disk(&dir).await, done);
 
@@ -2668,7 +2901,7 @@ mod tests {
         let dir = TempDir::new();
         assert!(status(&dir.0).await.unwrap().is_none());
         let job = stored_job(&[(2, BatchState::Submitted, 0), (1, BatchState::Planned, 0)], JobStatus::Running);
-        write_job(&dir.0, &job).await.unwrap();
+        write_job(&dir.0, &job, None).await.unwrap();
         assert_eq!(status(&dir.0).await.unwrap(), Some(job.clone()));
 
         let path = dir.0.join(JOB_FILE);
@@ -2710,15 +2943,33 @@ mod tests {
         cases.push(("batch index out of order", renumbered));
 
         for (what, job) in cases {
-            write_job(&dir.0, &job).await.unwrap();
+            write_job(&dir.0, &job, None).await.unwrap();
             let err = status(&dir.0).await.unwrap_err();
             assert!(matches!(err, RedeemError::JobFile(_)), "{what}: {err:?}");
         }
         // A later batch may carry a deadline past the first hour: each batch gets its own hour.
         let mut later = running(&[(15, BatchState::Confirmed, 0), (2, BatchState::Signing, 0)]);
         later.batches[1].deadline = Some(u64::try_from(later.created_at.timestamp()).unwrap() + 7000);
-        write_job(&dir.0, &later).await.unwrap();
+        write_job(&dir.0, &later, None).await.unwrap();
         assert_eq!(status(&dir.0).await.unwrap(), Some(later));
+    }
+
+    #[tokio::test]
+    async fn job_files_with_too_many_or_no_batches_or_a_future_start_are_refused() {
+        let dir = TempDir::new();
+        let running = |batches: &[(u64, BatchState, u64)]| stored_job(batches, JobStatus::Running);
+        let mut future = running(&[(2, BatchState::Planned, 0)]);
+        future.created_at = Utc::now() + chrono::Duration::minutes(6);
+        let eleven = running(&[(1, BatchState::Planned, 0); 11]);
+        let none = running(&[]);
+        for (what, job) in [("no batches", none), ("11 batches", eleven), ("begun in the future", future)] {
+            write_job(&dir.0, &job, None).await.unwrap();
+            let err = status(&dir.0).await.unwrap_err();
+            assert!(matches!(err, RedeemError::JobFile(_)), "{what}: {err:?}");
+        }
+        let ten = running(&[(1, BatchState::Planned, 0); 10]);
+        write_job(&dir.0, &ten, None).await.unwrap();
+        assert_eq!(status(&dir.0).await.unwrap(), Some(ten));
     }
 
     #[cfg(unix)]
@@ -2741,7 +2992,7 @@ mod tests {
     #[tokio::test]
     async fn the_job_file_is_owner_only() {
         let dir = TempDir::new();
-        write_job(&dir.0, &stored_job(&[(1, BatchState::Planned, 0)], JobStatus::Running)).await.unwrap();
+        write_job(&dir.0, &stored_job(&[(1, BatchState::Planned, 0)], JobStatus::Running), None).await.unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;

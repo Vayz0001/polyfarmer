@@ -105,7 +105,11 @@ pub enum RedeemError {
     },
     /// The confirmed plan digest differs from a fresh plan's.
     PlanChanged,
-    JobInProgress,
+    /// A close-out is unfinished: running here, or left by an earlier run. `other_wallet` when it belongs to
+    /// another wallet or signer than the bot's current one, which can't finish it.
+    JobInProgress {
+        other_wallet: Option<Address>,
+    },
     NonceMismatch {
         relayer: U256,
         chain: U256,
@@ -174,7 +178,14 @@ impl std::fmt::Display for RedeemError {
                 "The on-chain checks were read for wallet {read}, not {planned}. Nothing was sent; check again."
             ),
             RedeemError::PlanChanged => f.write_str("Your positions changed since the check. Check again."),
-            RedeemError::JobInProgress => f.write_str("A close-out is already running. Wait for it to finish."),
+            RedeemError::JobInProgress { other_wallet: None } => {
+                f.write_str("A close-out is already running. Wait for it to finish.")
+            }
+            RedeemError::JobInProgress { other_wallet: Some(wallet) } => write!(
+                f,
+                "An unfinished close-out belongs to another wallet ({wallet}). Switch back to that wallet so the \
+                 bot can finish it, or remove data/closeout.json, then try again."
+            ),
             RedeemError::NonceMismatch { relayer, chain } => write!(
                 f,
                 "The relayer's wallet nonce ({relayer}) doesn't match the chain's ({chain}). Nothing was sent; try \
