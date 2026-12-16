@@ -19,6 +19,7 @@ use reqwest::header::CONTENT_TYPE;
 use reqwest::{Method, StatusCode, Url};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use super::builder_auth::{builder_headers, BuilderCreds, POLY_BUILDER_SIGNATURE};
 use super::{RedeemError, DEPOSIT_WALLET_FACTORY, POLYGON_CHAIN_ID};
@@ -207,18 +208,6 @@ struct NonceReply {
     nonce: String,
 }
 
-/// One element of `GET /transaction`'s array.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SafeTransactionWire {
-    #[serde(rename = "transactionID")]
-    transaction_id: String,
-    /// Missing, null or `""` until the transaction is on-chain.
-    #[serde(default)]
-    transaction_hash: Option<String>,
-    state: RelayerState,
-}
-
 #[derive(Deserialize)]
 struct SubmitWire {
     #[serde(rename = "transactionID")]
@@ -274,8 +263,9 @@ impl Relayer {
         const WHAT: &str = "the relayer's Safe nonce";
         let mut url = self.url(SAFE_NONCE_PATH)?;
         url.query_pairs_mut().append_pair("address", &signer.to_checksum(None)).append_pair("type", "SAFE");
-        let (reply, _) = self.get_unsigned::<NonceReply>(WHAT, url).await?;
-        parse_decimal_u256(&reply.nonce).ok_or_else(|| bad_reply(WHAT, "not a decimal number"))
+        let (reply, _) = self.get_unsigned::<Value>(WHAT, url).await?;
+        let nonce = reply_object(WHAT, &reply)?.get("nonce").and_then(Value::as_str);
+        nonce.and_then(parse_decimal_u256).ok_or_else(|| bad_reply(WHAT, "not a decimal number"))
     }
 
     /// Sends a body made by [`submit_body`], exactly as given (`POST /submit`). Never retried. Any error other than
@@ -314,24 +304,13 @@ impl Relayer {
     /// transaction. Sent without builder headers, as Polymarket's clients send it. A malformed `id` is refused before
     /// any request.
     pub async fn safe_transaction(&self, id: &str) -> Result<RelayerTx, RedeemError> {
-        const WHAT: &str = "the relayer's transaction status";
         if !is_transaction_id(id) {
             return Err(RedeemError::Transport("that relayer transaction id is malformed".to_owned()));
         }
         let mut url = self.url(SAFE_TRANSACTION_PATH)?;
         url.query_pairs_mut().append_pair("id", id);
-        let (reply, _) = self.get_unsigned::<Vec<SafeTransactionWire>>(WHAT, url).await?;
-        let [tx] = <[SafeTransactionWire; 1]>::try_from(reply)
-            .map_err(|all| bad_reply(WHAT, &format!("{} transactions instead of one", all.len())))?;
-        if tx.transaction_id != id {
-            return Err(bad_reply(WHAT, "another transaction"));
-        }
-        let tx_hash = match tx.transaction_hash.as_deref() {
-            None | Some("") => None,
-            Some(hash) => Some(hash.parse::<B256>().map_err(|_| bad_reply(WHAT, "a malformed transaction hash"))?),
-        };
-        // This endpoint documents no failure reason.
-        Ok(RelayerTx { transaction_id: tx.transaction_id, state: tx.state, tx_hash, error: None })
+        let (reply, _) = self.get_unsigned::<Value>(SAFE_TRANSACTION_WHAT, url).await?;
+        parse_safe_transaction(id, &reply)
     }
 
     fn url(&self, path: &str) -> Result<Url, RedeemError> {
@@ -482,6 +461,57 @@ fn transport_error(what: &'static str, error: &reqwest::Error, remote: &RemoteTe
     let top: &dyn std::error::Error = error;
     let chain: Vec<String> = std::iter::successors(Some(top), |e| e.source()).map(ToString::to_string).collect();
     RedeemError::Transport(format!("{what}: {}", remote.line(&chain.join(": "))))
+}
+
+/// Names the Safe status read in its errors.
+const SAFE_TRANSACTION_WHAT: &str = "the relayer's transaction status";
+
+/// A reply that must be a JSON object without an `error`. Read as a [`Value`]: a derived decoder would also take a
+/// positional array, and an error beside an answer leaves the answer in doubt.
+fn reply_object<'a>(what: &str, reply: &'a Value) -> Result<&'a Map<String, Value>, RedeemError> {
+    let object = reply.as_object().ok_or_else(|| bad_reply(what, "not a JSON object"))?;
+    if object.contains_key("error") {
+        return Err(bad_reply(what, "it carries an error"));
+    }
+    Ok(object)
+}
+
+/// `GET /transaction`'s reply for `id`: an array of exactly that one transaction. Its hash may be missing, null or
+/// `""` until it is on-chain, never once it is mined or confirmed. This endpoint documents no failure reason.
+fn parse_safe_transaction(id: &str, reply: &Value) -> Result<RelayerTx, RedeemError> {
+    const WHAT: &str = SAFE_TRANSACTION_WHAT;
+    let all = reply.as_array().ok_or_else(|| bad_reply(WHAT, "not a JSON array"))?;
+    let [tx] = all.as_slice() else {
+        return Err(bad_reply(WHAT, &format!("{} transactions instead of one", all.len())));
+    };
+    let tx = reply_object(WHAT, tx)?;
+    if tx.get("transactionID").and_then(Value::as_str) != Some(id) {
+        return Err(bad_reply(WHAT, "another transaction"));
+    }
+    let state = tx
+        .get("state")
+        .and_then(|state| RelayerState::deserialize(state).ok())
+        .ok_or_else(|| bad_reply(WHAT, "no known state"))?;
+    let tx_hash = match tx.get("transactionHash") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(hash)) if hash.is_empty() => None,
+        Some(hash) => {
+            Some(hash.as_str().and_then(parse_tx_hash).ok_or_else(|| bad_reply(WHAT, "a malformed transaction hash"))?)
+        }
+    };
+    if matches!(state, RelayerState::Mined | RelayerState::Confirmed) && tx_hash.is_none() {
+        return Err(bad_reply(WHAT, &format!("{state} without its transaction hash")));
+    }
+    Ok(RelayerTx { transaction_id: id.to_owned(), state, tx_hash, error: None })
+}
+
+/// `0x` and 64 hex digits, not all zero.
+fn parse_tx_hash(text: &str) -> Option<B256> {
+    let digits = text.strip_prefix("0x")?;
+    if digits.len() != 64 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    digits.parse::<B256>().ok().filter(|hash| !hash.is_zero())
 }
 
 /// Plain decimal digits that fit a uint256.
@@ -1329,6 +1359,58 @@ mod tests {
         let mock = Mock::json(404, r#"{"error":"transaction not found"}"#).await;
         let err = mock.relayer().safe_transaction(TX_ID).await.unwrap_err();
         assert!(matches!(err, RedeemError::RelayerRejected { status: 404, .. }), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_safe_nonce_reply_is_read_only_from_a_json_object_without_an_error() {
+        for reply in [r#"["31"]"#, r#"[{"nonce":"31"}]"#, r#""31""#, r#"{"nonce":"31","error":"try later"}"#] {
+            let mock = Mock::json(200, reply).await;
+            let err = mock.relayer().safe_nonce(SIGNER).await.expect_err(reply);
+            assert!(matches!(err, RedeemError::Transport(_)), "{reply}: {err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_safe_transaction_reply_is_read_only_from_json_objects_without_an_error() {
+        for reply in [
+            format!(r#"[["{TX_ID}","{TX_HASH}","STATE_CONFIRMED"]]"#),
+            format!(r#"[["{TX_ID}",null,"STATE_NEW"]]"#),
+            format!(r#"{{"error":"busy","results":[{{"transactionID":"{TX_ID}","state":"STATE_NEW"}}]}}"#),
+            format!(r#"[{{"transactionID":"{TX_ID}","state":"STATE_NEW","error":"busy"}}]"#),
+            format!(
+                r#"[{{"transactionID":"{TX_ID}","transactionHash":"{TX_HASH}","state":"STATE_MINED","error":null}}]"#
+            ),
+        ] {
+            let mock = Mock::json(200, &reply).await;
+            let err = mock.relayer().safe_transaction(TX_ID).await.expect_err(&reply);
+            assert!(matches!(err, RedeemError::Transport(_)), "{reply}: {err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mined_or_confirmed_safe_transaction_must_name_its_transaction() {
+        let zero = format!("0x{}", "0".repeat(64));
+        let unprefixed = TX_HASH.trim_start_matches("0x");
+        for state in ["STATE_MINED", "STATE_CONFIRMED"] {
+            let bare = format!(r#"[{{"transactionID":"{TX_ID}","state":"{state}"}}]"#);
+            let null = format!(r#"[{{"transactionID":"{TX_ID}","transactionHash":null,"state":"{state}"}}]"#);
+            for reply in [
+                safe_transaction_reply(state, ""),
+                safe_transaction_reply(state, &zero),
+                safe_transaction_reply(state, unprefixed),
+                safe_transaction_reply(state, &format!("{TX_HASH}00")),
+                bare,
+                null,
+            ] {
+                let mock = Mock::json(200, &reply).await;
+                let err = mock.relayer().safe_transaction(TX_ID).await.expect_err(&reply);
+                assert!(matches!(err, RedeemError::Transport(_)), "{reply}: {err:?}");
+            }
+        }
+        for state in ["STATE_NEW", "STATE_EXECUTED", "STATE_INVALID", "STATE_FAILED"] {
+            let mock = Mock::json(200, &safe_transaction_reply(state, "")).await;
+            assert_eq!(mock.relayer().safe_transaction(TX_ID).await.unwrap().tx_hash, None, "{state}");
+        }
     }
 
     #[tokio::test]
