@@ -14,9 +14,11 @@ anything may change between releases.
   confirm. The bot then redeems them through Polymarket's relayer in batches of at most 15, so Polymarket pays the gas.
   Winning positions pay pUSD into the wallet, and losing ones pay $0 and leave your list. While it runs, the rows say
   "Closing…". When it ends, a toast says how many closed and how much came in, and any row that wasn't closed stays
-  with the reason. For now this works for Deposit Wallets and Polymarket's current (V2) positions only. Other rows
-  show why they can't be picked. On a wallet of another kind (a Gnosis Safe, a Proxy wallet or a plain key), the page
-  says so in place of the checkboxes, and the dialog says "Can't close out with this wallet" with the reason.
+  with the reason. For now this works for Deposit Wallets and Polymarket's Gnosis Safes, and for Polymarket's current
+  (V2) positions only. A Safe must be the one Polymarket made for the bot's key: Safe 1.3.0, that key its only owner,
+  no guard; the dialog checks each of these and shows any that fails. Other rows show why they can't be picked. On a
+  wallet of another kind (a Proxy wallet or a plain key), the page says so in place of the checkboxes, and the dialog
+  says "Can't close out with this wallet" with the reason.
 - **New files in the data folder.** `data/builder.enc` holds the Polymarket builder key the bot creates the first time
   you close out, encrypted like `wallet.enc`. Polymarket's relayer needs that key. Revoke it at
   polymarket.com/settings?tab=builder. `data/closeout.json` records the latest close-out, so a restart can finish it.
