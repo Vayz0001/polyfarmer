@@ -22,7 +22,9 @@
     <span class="bulk-note">Gasless · Polymarket pays the fee</span>
   </fieldset>
 </form>
-<div id="closeout-status" hx-get="/positions/closeout/status" hx-trigger="load"></div>
+{# Looks again every 15 s while idle (app.js skips it while its poller runs),
+   so a job begun elsewhere or during a reload shows up. #}
+<div id="closeout-status" hx-get="/positions/closeout/status" hx-trigger="load, every 15s"></div>
 <section class="panel" id="positions-panel" tabindex="-1">
   <div class="panel-head">
     <div class="seg sm" id="pos-tabs">

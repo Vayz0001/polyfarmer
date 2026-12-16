@@ -162,7 +162,9 @@ async fn positions_page_has_the_close_out_bar_poller_and_dialog() {
     assert!(bar.contains(r#"<span class="bulk-note">Gasless · Polymarket pays the fee</span>"#), "{bar}");
 
     let poller = tag_with_id(&page, "closeout-status");
-    assert!(poller.contains(r#"hx-get="/positions/closeout/status""#) && poller.contains(r#"hx-trigger="load""#));
+    assert!(
+        poller.contains(r#"hx-get="/positions/closeout/status""#) && poller.contains(r#"hx-trigger="load, every 15s""#)
+    );
     let panel = tag_with_id(&page, "positions-panel");
     assert!(panel.starts_with("section ") && panel.contains(r#"tabindex="-1""#), "{panel}");
     let at = |id: &str| page.find(&format!("id=\"{id}\"")).unwrap();
