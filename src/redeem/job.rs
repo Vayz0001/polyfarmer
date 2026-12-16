@@ -1393,9 +1393,9 @@ impl Envelope {
 }
 
 /// One batch: nonce check, (for a Safe) the Safe checked again with its own hash of the batch, (for a Proxy) the
-/// wallet, a fresh relay and the gas checked, `signing` saved, sign, (for a Proxy) the relay hub's own check of the
-/// signed request, submit, then follow it to its end. `Err` only when the file can't be saved, which stops the job
-/// where it stands.
+/// wallet, a fresh relay and the gas checked, then the request signed and the relay hub's own check of it, `signing`
+/// saved, sign (for a Deposit Wallet or a Safe), submit, then follow it to its end. `Err` only when the file can't be
+/// saved, which stops the job where it stands.
 async fn send_batch<W: World>(
     world: &W,
     relayer: &W::Relayer,
@@ -1432,27 +1432,35 @@ async fn send_batch<W: World>(
             Err(e) => return finish(world, job, index, BatchState::Failed, Some(e), &none).await,
         },
     };
+    // A Proxy request is signed in memory and checked by the hub before anything is saved: one the hub would refuse
+    // never goes out, and a stop before `signing` is saved leaves nothing holding the nonce. The check is a read, and
+    // only the relay the request names can send it, which it does only once the relayer hands it over.
+    let presigned = match &to_sign {
+        Envelope::Proxy(request) => {
+            let signed = match to_sign.sign(world.signer(), signer, wallet) {
+                Ok(signed) => signed,
+                Err(e) => return finish(world, job, index, BatchState::Failed, Some(e), &none).await,
+            };
+            if let Err(e) = hub_accepts(world, request, &signed.signature).await {
+                let ctx = BatchCtx { scrub: signed.scrub, held };
+                return finish(world, job, index, BatchState::Failed, Some(e), &ctx).await;
+            }
+            Some(signed)
+        }
+        Envelope::Batch(_) | Envelope::Safe(_) => None,
+    };
     let Some(batch) = job.batches.get_mut(index) else { return Ok(()) };
     batch.nonce = Some(nonce);
     batch.deadline = Some(deadline);
     batch.state = BatchState::Signing;
-    // Saved before signing: from here on a restart must assume it may have been sent.
+    // Saved before it goes to the relayer: from here on a restart must assume it may have been sent.
     write_job(world.data_dir(), job, Some(held)).await?;
 
-    let signed = match to_sign.sign(world.signer(), signer, wallet) {
+    let signed = match presigned.map_or_else(|| to_sign.sign(world.signer(), signer, wallet), Ok) {
         Ok(signed) => signed,
         Err(e) => return not_sent(world, job, index, e, &none).await,
     };
     let ctx = BatchCtx { scrub: signed.scrub, held };
-    if let Envelope::Proxy(request) = &to_sign {
-        // Exactly what was signed, as the hub checks it when the relay sends it: one it would refuse never goes out.
-        let check = world.can_relay(request, &signed.signature);
-        match step(CHAIN_STEP_LIMIT, "the relay hub's check of the batch", check).await {
-            Ok(status) if status.is_zero() => {}
-            Ok(status) => return not_sent(world, job, index, RedeemError::RelayHubRefused { status }, &ctx).await,
-            Err(e) => return not_sent(world, job, index, e, &ctx).await,
-        }
-    }
     let body = signed.body;
     match step(relayer::REQUEST_TIMEOUT, "the relayer's answer to the batch", relayer.submit(&body)).await {
         Ok(reply) => {
@@ -1485,6 +1493,16 @@ async fn send_batch<W: World>(
             warn!("Close-out {} batch {}: no answer from the relayer ({e}); checking on-chain", job.job_id, index + 1);
             settle_on_chain(world, job, index, &ctx).await
         }
+    }
+}
+
+/// The relay hub's own check of a signed Proxy request, exactly as signed, as the hub checks it when the relay sends
+/// it.
+async fn hub_accepts<W: World>(world: &W, request: &RelayRequest, signature: &[u8; 65]) -> Result<(), RedeemError> {
+    let check = world.can_relay(request, signature);
+    match step(CHAIN_STEP_LIMIT, "the relay hub's check of the batch", check).await? {
+        status if status.is_zero() => Ok(()),
+        status => Err(RedeemError::RelayHubRefused { status }),
     }
 }
 
@@ -2317,6 +2335,8 @@ mod tests {
         Status(u64),
         /// An unreadable answer, quoting the signature it was asked about.
         Unreadable,
+        /// No answer, ever.
+        Hang,
     }
 
     /// What the fake RPC does with the next receipt read.
@@ -2855,6 +2875,7 @@ mod tests {
                     "the relay hub's check: unreadable reply to 0x{}",
                     alloy::hex::encode(signature)
                 ))),
+                RelayAnswer::Hang => std::future::pending().await,
             }
         }
         async fn safe_tx_hash(&self, safe: Address, tx: &SafeTx) -> Result<B256, RedeemError> {
@@ -4851,6 +4872,53 @@ mod tests {
             let dry = dry_run_in(&*world, &select(&ids(29))).await.unwrap();
             assert!(dry.blocking.is_none() && dry.checks.iter().all(|c| c.name != HELD_ROW), "{:?}", dry.checks);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_proxy_batch_is_saved_as_signing_only_once_the_relay_hub_accepts_it() {
+        // The dialog's and the start's dry runs pass; the hub never answers about batch 1 as signed.
+        let hang_at_batch_1 = || [RelayAnswer::Honest, RelayAnswer::Honest, RelayAnswer::Hang].into();
+
+        // Stopped while the hub checks it: nothing on disk holds the nonce, so the restart releases the job.
+        let dir = TempDir::new();
+        let world = Arc::new(fake_proxy(3, &dir));
+        world.with(|s| s.relay_script = hang_at_batch_1());
+        let (_, run) = confirm(&world, select(&ids(3))).await;
+        while world.with(|s| s.relay_checks) < 3 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let job = job_on_disk(&dir).await;
+        assert_eq!(job.status, JobStatus::Running);
+        let batch = &job.batches[0];
+        assert_eq!((batch.state, batch.nonce, batch.deadline), (BatchState::Planned, None, None));
+        run.abort();
+        assert!(run.await.unwrap_err().is_cancelled());
+
+        resume_in(Arc::clone(&world)).await.unwrap().unwrap().await.unwrap();
+        let job = job_on_disk(&dir).await;
+        assert_eq!(job.status, JobStatus::Failed);
+        assert!(job.batches.iter().all(|b| b.nonce.is_none() && b.deadline.is_none()), "{:?}", job.batches);
+        assert!(world.submits().is_empty());
+        let dry = dry_run_in(&*world, &select(&ids(3))).await.unwrap();
+        assert!(dry.blocking.is_none() && dry.checks.iter().all(|c| c.name != HELD_ROW), "{:?}", dry.checks);
+        let (_, run) = confirm(&world, select(&ids(3))).await;
+        run.await.unwrap();
+        assert_eq!(world.submits(), [(U256::from(START_NONCE), 3)], "the next start runs at the same nonce");
+
+        // Timed out: the batch fails with no nonce and nothing sent.
+        let dir = TempDir::new();
+        let world = Arc::new(fake_proxy(3, &dir));
+        world.with(|s| s.relay_script = hang_at_batch_1());
+        let (_, run) = confirm(&world, select(&ids(3))).await;
+        run.await.unwrap();
+        let job = job_on_disk(&dir).await;
+        let batch = &job.batches[0];
+        assert_eq!((batch.state, batch.nonce, batch.deadline), (BatchState::Failed, None, None));
+        let timeout = RedeemError::Timeout("the relay hub's check of the batch").to_string();
+        assert_eq!(batch.error.as_deref(), Some(timeout.as_str()));
+        assert!(world.submits().is_empty());
+        let dry = dry_run_in(&*world, &select(&ids(3))).await.unwrap();
+        assert!(dry.blocking.is_none() && dry.checks.iter().all(|c| c.name != HELD_ROW), "{:?}", dry.checks);
     }
 
     #[tokio::test(start_paused = true)]
