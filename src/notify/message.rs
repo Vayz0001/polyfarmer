@@ -225,7 +225,6 @@ fn description(item: &Outgoing, limit: usize) -> (String, usize) {
     let Some(market) = item.market.as_ref().filter(|market| !market.label.is_empty()) else {
         return clip(&detail, limit);
     };
-    let label = escape_markdown(&market.label);
     // "[" + label + "](" + url + ")", when at least one unit of label fits.
     let link = market
         .url
@@ -238,10 +237,10 @@ fn description(item: &Outgoing, limit: usize) -> (String, usize) {
         .filter(|(_, extra)| *extra < limit);
     let (mut text, mut units) = match link {
         Some((url, extra)) => {
-            let (label, units) = clip(&label, limit - extra);
+            let (label, units) = clip(&link_label(&market.label), limit - extra);
             (format!("[{label}]({url})"), units + extra)
         }
-        None => clip(&label, limit),
+        None => clip(&escape_markdown(&market.label), limit),
     };
     // The newline takes one unit; the detail needs at least one more.
     if !detail.is_empty() && limit - units >= 2 {
@@ -264,6 +263,38 @@ fn link_safe(url: &str) -> String {
             }
         } else {
             out.push(c);
+        }
+    }
+    out
+}
+
+/// Shows as nothing and joins its neighbours: Discord's mention and URL rules
+/// no longer match across it, and no line break falls there.
+const WORD_JOINER: char = '\u{2060}';
+
+/// A market title made safe for a masked link's label without backslashes,
+/// which Discord shows there as they are. Brackets, which could end the label
+/// or start a link, and the marks that format or hide text become lookalikes.
+/// A word joiner after "<", "@" and the colon of "://" stops mentions,
+/// autolinks and the plain-text fallback Discord uses for a label holding a
+/// URL, and leaves the text looking the same. Everything else, "( )" included,
+/// can't leave the label and shows as written.
+fn link_label(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (at, c) in text.char_indices() {
+        out.push(match c {
+            '[' => '［',
+            ']' => '］',
+            '\\' => '⧵',
+            '*' => '∗',
+            '_' => '＿',
+            '~' => '∼',
+            '`' => 'ˋ',
+            '|' => 'ǀ',
+            c => c,
+        });
+        if matches!(c, '<' | '@') || (c == ':' && text[at + 1..].starts_with("//")) {
+            out.push(WORD_JOINER);
         }
     }
     out
@@ -649,7 +680,7 @@ mod tests {
         assert_eq!(embed["title"], "\\*t\\*");
         assert_eq!(
             embed["description"],
-            "[\\[x\\]\\(https\\://evil\\) @everyone](http://localhost:8080/markets/view?slug=a%29%20b%28c%C2%A0)\n\
+            "[［x］(https:\u{2060}//evil) @\u{2060}everyone](http://localhost:8080/markets/view?slug=a%29%20b%28c%C2%A0)\n\
              \\`d\\` <@123>"
         );
         // Discord shows footers as plain text: an escape there would show.
@@ -675,7 +706,7 @@ mod tests {
         assert_eq!(
             embed["description"],
             format!(
-                "[Visit http\\://evil?]({LINK})\n\
+                "[Visit http:\u{2060}//evil?]({LINK})\n\
                  <https\\://evil.example/a> HTTP\\://x steam\\://run a: b // c \\:// d\\://"
             )
         );
@@ -690,6 +721,82 @@ mod tests {
         assert!(description.starts_with(&format!("[Will it rain?]({LINK})\nxxx")), "{description}");
         assert!(description.ends_with("x…"));
         assert_eq!(units(&description), MAX_DESCRIPTION);
+    }
+
+    /// The description of an alert about `label`, linked to [`LINK`], with `detail`.
+    fn linked_description(label: &str, detail: &str) -> String {
+        let market = MarketRef { label: label.into(), side: None, url: Some(LINK.into()) };
+        let item = Outgoing { market: Some(market), ..with_detail("Expired", detail) };
+        embeds(&batch(&[item], 0)[0])[0]["description"].as_str().unwrap().to_owned()
+    }
+
+    /// The label of a description that is only a link to [`LINK`], checked
+    /// to be one: nothing in it can end the label or start a link, autolink,
+    /// mention or formatting.
+    fn checked_label(description: &str) -> &str {
+        let label = description.strip_prefix('[').and_then(|rest| rest.strip_suffix(&format!("]({LINK})")));
+        let label = label.unwrap_or_else(|| panic!("not one link: {description}"));
+        for structure in ["[", "]", "\\", "://", "@everyone", "@here", "<@", "<#", "<:", "<t:", "*", "_", "~", "`", "|"]
+        {
+            assert!(!label.contains(structure), "{structure:?} in {label:?}");
+        }
+        label
+    }
+
+    /// Discord shows a masked link's label without unescaping it: a
+    /// backslash there shows. The owner's market title reads as written.
+    #[test]
+    fn a_linked_market_title_reads_as_written() {
+        let title = "Will Anthropic (ANT) 2027 revenue be above $100B?";
+        let description = linked_description(title, "Order cancelled — edit the leg to extend it");
+        assert_eq!(description, format!("[{title}]({LINK})\nOrder cancelled — edit the leg to extend it"));
+        let punctuation = "Fed: cut by 0.25%? #1 - 'a' \"b\" > c! {d} & e; f, g. h/i + j = k ^ l";
+        assert_eq!(checked_label(&linked_description(punctuation, "")), punctuation);
+    }
+
+    /// A title isn't ours: in the label it can't end the link, add a link,
+    /// autolink, mention or formatting. Brackets and formatting marks become
+    /// lookalikes; a word joiner, which shows as nothing, breaks the rest.
+    #[test]
+    fn a_hostile_linked_title_cannot_break_or_inject_into_the_link() {
+        let cases = [
+            ("x](https://evil) [y", "x］(https:\u{2060}//evil) ［y"),
+            ("[a](https://evil)", "［a］(https:\u{2060}//evil)"),
+            ("@everyone @here", "@\u{2060}everyone @\u{2060}here"),
+            (
+                "<@123> <@&4> <#5> <:e:6> <t:7>",
+                "<\u{2060}@\u{2060}123> <\u{2060}@\u{2060}&4> <\u{2060}#5> <\u{2060}:e:6> <\u{2060}t:7>",
+            ),
+            ("https://evil <http://e> steam://x", "https:\u{2060}//evil <\u{2060}http:\u{2060}//e> steam:\u{2060}//x"),
+            ("**b** __u__ ~~s~~", "∗∗b∗∗ ＿＿u＿＿ ∼∼s∼∼"),
+            ("`c` ``d``", "ˋcˋ ˋˋdˋˋ"),
+            ("||s||", "ǀǀsǀǀ"),
+            ("a \\ b\\", "a ⧵ b⧵"),
+        ];
+        for (title, shown) in cases {
+            assert_eq!(checked_label(&linked_description(title, "")), shown, "{title}");
+        }
+        // The detail is plain text, escaped as before.
+        let description = linked_description("[x]", "[y](https://evil)");
+        assert_eq!(description, format!("[［x］]({LINK})\n\\[y\\]\\(https\\://evil\\)"));
+    }
+
+    /// A label too long for the description is cut, still inside one link,
+    /// whole characters only, within Discord's limit.
+    #[test]
+    fn a_long_linked_title_is_cut_inside_one_valid_link() {
+        let extra = units(LINK) + 4;
+        let hostile = "x](https://evil) [y @everyone **".repeat(200);
+        let description = linked_description(&hostile, "");
+        assert_eq!(units(&description), MAX_DESCRIPTION);
+        assert!(checked_label(&description).ends_with('…'), "{description}");
+
+        // An odd budget for two-unit characters: the last one is dropped whole.
+        let astral = "𐐀".repeat(MAX_DESCRIPTION);
+        let description = linked_description(&astral, "");
+        let label = checked_label(&description);
+        assert_eq!(label, format!("{}…", "𐐀".repeat((MAX_DESCRIPTION - extra - 1) / 2)));
+        assert!(units(&description) <= MAX_DESCRIPTION);
     }
 
     /// The stripe of an alert of `kind` at `level` that resolves nothing.
