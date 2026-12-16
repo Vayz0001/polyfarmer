@@ -333,12 +333,12 @@ impl Relayer {
         let headers = builder_headers(&self.creds, timestamp, method.as_str(), url.path(), body)?;
         // Always set by builder_headers.
         let signature = headers.get(POLY_BUILDER_SIGNATURE).and_then(|v| v.to_str().ok()).unwrap_or_default();
-        let remote = RemoteText { creds: &self.creds, signature: signature.to_owned() };
+        let remote = RemoteText { creds: Some(&self.creds), signature: signature.to_owned() };
         let mut request = self.http.request(method, url).headers(headers);
         if let Some(body) = body {
             request = request.header(CONTENT_TYPE, "application/json").body(body.to_owned());
         }
-        self.exchange(what, request, remote).await
+        exchange(what, request, remote).await
     }
 
     /// A GET without builder headers, for the endpoints Polymarket's clients call that way.
@@ -347,32 +347,29 @@ impl Relayer {
         what: &'static str,
         url: Url,
     ) -> Result<(T, RemoteText<'_>), RedeemError> {
-        let remote = RemoteText { creds: &self.creds, signature: String::new() };
-        self.exchange(what, self.http.get(url), remote).await
+        let remote = RemoteText { creds: Some(&self.creds), signature: String::new() };
+        exchange(what, self.http.get(url), remote).await
     }
+}
 
-    /// Sends `request`, time-limited from connect to the last byte, and decodes its 2xx answer; `remote` quotes it.
-    async fn exchange<'a, T: DeserializeOwned>(
-        &'a self,
-        what: &'static str,
-        request: reqwest::RequestBuilder,
-        remote: RemoteText<'a>,
-    ) -> Result<(T, RemoteText<'a>), RedeemError> {
-        let exchange = async {
-            let response = request.send().await.map_err(|e| transport_error(what, &e, &remote))?;
-            let status = response.status();
-            let answer = read_capped(response).await.map_err(|e| transport_error(what, &e, &remote))?;
-            Ok::<_, RedeemError>((status, answer))
-        };
-        let (status, answer) =
-            tokio::time::timeout(REQUEST_TIMEOUT, exchange).await.map_err(|_| RedeemError::Timeout(what))??;
-        check_status(status, || {
-            answer.as_deref().map_or_else(|| TOO_LARGE.to_owned(), |answer| remote.reason(answer))
-        })?;
-        let answer = answer.ok_or_else(|| RedeemError::Transport(format!("{what}: {TOO_LARGE}")))?;
-        let value = serde_json::from_slice(&answer).map_err(|e| bad_reply(what, &remote.line(&e.to_string())))?;
-        Ok((value, remote))
-    }
+/// Sends `request`, time-limited from connect to the last byte, and decodes its 2xx answer; `remote` quotes it.
+async fn exchange<'a, T: DeserializeOwned>(
+    what: &'static str,
+    request: reqwest::RequestBuilder,
+    remote: RemoteText<'a>,
+) -> Result<(T, RemoteText<'a>), RedeemError> {
+    let exchange = async {
+        let response = request.send().await.map_err(|e| transport_error(what, &e, &remote))?;
+        let status = response.status();
+        let answer = read_capped(response).await.map_err(|e| transport_error(what, &e, &remote))?;
+        Ok::<_, RedeemError>((status, answer))
+    };
+    let (status, answer) =
+        tokio::time::timeout(REQUEST_TIMEOUT, exchange).await.map_err(|_| RedeemError::Timeout(what))??;
+    check_status(status, || answer.as_deref().map_or_else(|| TOO_LARGE.to_owned(), |answer| remote.reason(answer)))?;
+    let answer = answer.ok_or_else(|| RedeemError::Transport(format!("{what}: {TOO_LARGE}")))?;
+    let value = serde_json::from_slice(&answer).map_err(|e| bad_reply(what, &remote.line(&e.to_string())))?;
+    Ok((value, remote))
 }
 
 /// The relayer client's HTTP settings.
@@ -410,15 +407,19 @@ fn check_status(status: StatusCode, reason: impl FnOnce() -> String) -> Result<(
 
 /// Quotes text that came back from the relayer so it is safe to keep in an error or a log. The builder secret, the
 /// passphrase and this request's signature become "[redacted]" (a server or gateway could echo what it was sent),
-/// and only then is the text cut to one bounded line, so a cut can't leave part of a credential behind.
+/// and only then is the text cut to one bounded line, so a cut can't leave part of a credential behind. A client
+/// without a builder key has no credentials to take out.
 struct RemoteText<'a> {
-    creds: &'a BuilderCreds,
+    creds: Option<&'a BuilderCreds>,
     signature: String,
 }
 
 impl RemoteText<'_> {
     fn line(&self, text: &str) -> String {
-        one_line(&self.creds.redact(text, &[&self.signature]))
+        match self.creds {
+            Some(creds) => one_line(&creds.redact(text, &[&self.signature])),
+            None => one_line(text),
+        }
     }
 
     /// The relayer's `{"error": …}` text, else the whole answer.
