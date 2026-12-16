@@ -1,4 +1,5 @@
 use crate::types::{Alert, MarketConfig};
+use chrono::{DateTime, Utc};
 use eyre::{eyre, Result};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -75,6 +76,39 @@ fn separate_duplicate_ids(configs: &mut [MarketConfig]) {
 pub fn save_markets(path: &Path, configs: &[MarketConfig]) -> Result<()> {
     let data = serde_json::to_string_pretty(configs)? + "\n";
     crate::fsutil::write_private_atomic(path, data.as_bytes())
+}
+
+/// The one-time marker of the expiry upgrade, `expiry_told.v1` beside
+/// markets.json: there once [`adopt_legacy_expiries`] has run.
+pub fn expiry_marker(markets_file: &Path) -> PathBuf {
+    markets_file.with_file_name("expiry_told.v1")
+}
+
+/// On the first start of a version that tells each expiry once
+/// (`MarketConfig::expiry_told`), with no [`expiry_marker`] yet: mark every
+/// leg already expired at `now` and untold as told, with no alert (older
+/// versions told those, or chose not to), save markets.json, then write the
+/// marker. With the marker there it does nothing, so from then on a leg
+/// that expires while the bot is off is told once. Returns how many legs
+/// were marked. On an error the marks stay in `configs` (this run is
+/// silent about them) and the marker is not written: the next start marks
+/// again.
+pub fn adopt_legacy_expiries(markets_file: &Path, configs: &mut [MarketConfig], now: DateTime<Utc>) -> Result<usize> {
+    let marker = expiry_marker(markets_file);
+    if marker.try_exists().map_err(|e| eyre!("can't check {}: {e}", marker.display()))? {
+        return Ok(0);
+    }
+    let mut marked = 0;
+    for c in configs.iter_mut().filter(|c| c.expires_at <= now && c.expiry_told.is_none()) {
+        c.expiry_told = Some(c.expires_at);
+        marked += 1;
+    }
+    if marked > 0 {
+        save_markets(markets_file, configs)?;
+    }
+    let note = "Expiries passed before this file was written were marked told without an alert.\n";
+    crate::fsutil::write_private_atomic(&marker, note.as_bytes())?;
+    Ok(marked)
 }
 
 /// Writes markets.json for the dashboard's changes: [`save_markets`] in the

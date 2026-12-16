@@ -103,8 +103,13 @@ pub async fn run() -> Result<()> {
     // ── Shared engine state ────────────────────────────────────────────────────
     // Created up-front and shared with the dashboard, so the UI can read live
     // markets/orders even before the wallet is configured (engine idle until then).
-    let initial_configs = load_markets(&config.markets_file)?;
+    let mut initial_configs = load_markets(&config.markets_file)?;
     info!("Loaded {} market configs", initial_configs.len());
+    match crate::storage::adopt_legacy_expiries(&config.markets_file, &mut initial_configs, chrono::Utc::now()) {
+        Ok(0) => {}
+        Ok(n) => info!("First start with told-once expiries: {n} leg(s) already expired marked told, no alert"),
+        Err(e) => error!("One-time marking of expired legs failed (retried next start): {e:#}"),
+    }
     // Before the dashboard or any task starts: the bot never runs with other
     // reward-zone switches than the owner's, nor saves over a file it can't read.
     let zone_on = load_zone_switches(&config.markets_file, &config.alerts_file, &initial_configs)?;
@@ -865,18 +870,20 @@ async fn quote_loop<A: OrderApi>(
 ) {
     let mut ticker = tokio::time::interval(QUOTE_TIMER_INTERVAL);
     let climb_wake = Arc::clone(&state.read().await.climb_wake);
-    // When this loop last decided: set before it decides, so every climb due
-    // by then was decided on.
+    // When this loop last decided, on its clock and on the wall clock (for
+    // expiries): set before it decides, so every climb due and every expiry
+    // passed by then was decided on.
     let mut decided_at = tokio::time::Instant::now();
+    let mut decided_wall = chrono::Utc::now();
     loop {
         let due = {
             let s = state.read().await;
-            let expiry_due = next_expiry_due(&s, chrono::Utc::now(), tokio::time::Instant::now());
+            let expiry_due = next_expiry_due(&s, decided_wall, chrono::Utc::now(), tokio::time::Instant::now());
             pairing::next_climb_due(&s, decided_at).into_iter().chain(expiry_due).min()
         };
         tokio::select! {
             _ = ticker.tick() => {
-                decided_at = tokio::time::Instant::now();
+                (decided_at, decided_wall) = (tokio::time::Instant::now(), chrono::Utc::now());
                 check_open_orders(&state, &api, &alerter).await;
                 evaluate_all_markets(&state, &api, &alerter, &nudge).await;
             }
@@ -885,7 +892,7 @@ async fn quote_loop<A: OrderApi>(
             // (many legs re-pegging at once) and each check lists every farmed
             // market. The timer's check catches stray orders.
             _ = nudge.notified() => {
-                decided_at = tokio::time::Instant::now();
+                (decided_at, decided_wall) = (tokio::time::Instant::now(), chrono::Utc::now());
                 evaluate_all_markets(&state, &api, &alerter, &nudge).await;
             }
             // A climb clock started (on a book update or in a pass here): the
@@ -894,7 +901,7 @@ async fn quote_loop<A: OrderApi>(
             // A climb is due, or a leg expires: decide now, even if the book
             // has gone quiet.
             _ = sleep_until_due(due) => {
-                decided_at = tokio::time::Instant::now();
+                (decided_at, decided_wall) = (tokio::time::Instant::now(), chrono::Utc::now());
                 evaluate_all_markets(&state, &api, &alerter, &nudge).await;
             }
             _ = stop.changed() => {
@@ -904,16 +911,22 @@ async fn quote_loop<A: OrderApi>(
     }
 }
 
-/// When the next leg expires, on the quote loop's clock (`at` is `now`
-/// there): the earliest expiry still ahead. An edit nudges the loop, so a
-/// changed expiry is waited for from then on.
+/// When the quote loop must next decide for an expiry, on its clock (`at`
+/// is `now` there): the earliest expiry after `since`, when it last
+/// decided. One that passed since (during that pass, or while the loop
+/// woke for something else) is due at once; one by `since` was decided on.
+/// An edit nudges the loop, so a changed expiry is waited for from then on.
 fn next_expiry_due(
     s: &AppState,
+    since: chrono::DateTime<chrono::Utc>,
     now: chrono::DateTime<chrono::Utc>,
     at: tokio::time::Instant,
 ) -> Option<tokio::time::Instant> {
-    let next = s.configs.iter().map(|c| c.expires_at).filter(|t| *t > now).min()?;
-    at.checked_add((next - now).to_std().ok()?)
+    let next = s.configs.iter().map(|c| c.expires_at).filter(|t| *t > since).min()?;
+    match (next - now).to_std() {
+        Ok(ahead) => at.checked_add(ahead),
+        Err(_) => Some(at), // passed already
+    }
 }
 
 /// Sleep until `due`; with none, forever.
@@ -1720,12 +1733,14 @@ mod quote_loop_tests {
 #[cfg(test)]
 mod expiry_tests {
     use crate::engine::orderbook::TokenBook;
-    use crate::engine::test_support::{alerts, env, kind_of, leg, Env, Fake, TOKEN};
+    use crate::engine::quoter::{DeactivateReason, QuoteAction};
+    use crate::engine::test_support::{alerts, env, kind_of, leg, message_of, Env, Fake, TOKEN};
     use crate::engine::ws_manager::PlacedOrder;
     use crate::engine::{pairing, runner};
     use crate::types::{AlertKind, MarketConfig, OrderStatus};
     use chrono::{DateTime, Utc};
     use rust_decimal_macros::dec;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::sync::{watch, Notify};
@@ -1811,6 +1826,10 @@ mod expiry_tests {
         }
         assert_eq!((told(&e, "a"), told(&e, "b")), (1, 1), "{}", alerts(&e));
         assert_eq!(kind_of(&e, "Expired · leg a").0, AlertKind::Expired);
+        for id in ["a", "b"] {
+            let message = message_of(&e, &format!("Expired · leg {id}"));
+            assert!(message.ends_with("No order was resting — edit the leg to extend it"), "{message}");
+        }
         assert!(api.placed.lock().unwrap().is_empty() && api.cancelled.lock().unwrap().is_empty());
     }
 
@@ -1830,6 +1849,10 @@ mod expiry_tests {
         assert_eq!(*api.cancelled.lock().unwrap(), ["o1"]);
         assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
         assert_eq!((told(&e, "a"), told(&e, "b")), (1, 1), "{}", alerts(&e));
+        let had_order = message_of(&e, "Expired · leg a");
+        assert!(had_order.ends_with("Order cancelled — edit the leg to extend it"), "{had_order}");
+        let waited = message_of(&e, "Expired · leg b");
+        assert!(waited.ends_with("No order was resting — edit the leg to extend it"), "{waited}");
     }
 
     /// The quote loop wakes at the expiry itself: with no book message and
@@ -1928,22 +1951,24 @@ mod expiry_tests {
         assert_eq!(told(&e, "b"), 1, "{}", alerts(&e));
     }
 
-    /// The loop's wake: the earliest expiry still ahead, on its own clock.
-    /// Passed ones are not waited for; the latest time a leg can hold
-    /// doesn't overflow the clock.
+    /// The loop's wake: the earliest expiry after its last decision
+    /// (`since`), on its own clock. One passed since is due at once; one by
+    /// then was decided on; the latest time a leg can hold doesn't overflow.
     #[test]
-    fn the_wake_is_the_earliest_expiry_ahead() {
+    fn the_wake_is_the_earliest_expiry_since_the_last_decision() {
         let mut s = crate::engine::ws_manager::AppState::new("unused.json".into());
         let (now, at) = (Utc::now(), tokio::time::Instant::now());
-        assert_eq!(super::next_expiry_due(&s, now, at), None, "no legs");
+        let due = |s: &crate::engine::ws_manager::AppState, since| super::next_expiry_due(s, since, now, at);
+        assert_eq!(due(&s, now), None, "no legs");
         let leg_at = |id: &str, t: DateTime<Utc>| MarketConfig { expires_at: t, ..leg(id, dec!(0.01)) };
         s.configs = vec![leg_at("a", now - chrono::Duration::seconds(1)), leg_at("b", now)];
-        assert_eq!(super::next_expiry_due(&s, now, at), None, "all passed");
+        assert_eq!(due(&s, now), None, "all decided on");
+        assert_eq!(due(&s, now - chrono::Duration::seconds(2)), Some(at), "passed since: at once");
         s.configs.push(leg_at("c", now + chrono::Duration::seconds(9)));
         s.configs.push(leg_at("d", now + chrono::Duration::seconds(3)));
-        assert_eq!(super::next_expiry_due(&s, now, at), Some(at + Duration::from_secs(3)));
+        assert_eq!(due(&s, now), Some(at + Duration::from_secs(3)));
         s.configs = vec![leg_at("e", DateTime::<Utc>::MAX_UTC)];
-        assert!(super::next_expiry_due(&s, now, at).is_some_and(|due| due > at), "the latest time");
+        assert!(due(&s, now).is_some_and(|due| due > at), "the latest time");
     }
 
     /// A failed save still tells the expiry (once).
@@ -1956,6 +1981,162 @@ mod expiry_tests {
             pass(&e, &api).await;
         }
         assert_eq!((told(&e, "a"), told(&e, "b")), (1, 1), "{}", alerts(&e));
+    }
+
+    /// Lets held saves go when dropped too, so a failed assertion can't
+    /// leave a save thread waiting (the runtime would wait for it).
+    struct Release(Arc<AtomicBool>);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.store(true, SeqCst);
+        }
+    }
+
+    /// Saves of markets.json wait until `release` lets them go; `saves` counts them.
+    async fn held_saves(e: &Env) -> (Arc<AtomicUsize>, Release) {
+        let (saves, release) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+        let (count, gate) = (Arc::clone(&saves), Arc::clone(&release));
+        e.state.write().await.markets_writer = Arc::new(move |path, configs| {
+            while !gate.load(SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            count.fetch_add(1, SeqCst);
+            crate::storage::save_markets(path, configs)
+        });
+        (saves, Release(release))
+    }
+
+    /// Two farming legs expire together, and markets.json is slow to write:
+    /// both cancels go out while the one save of their marks is still being
+    /// written. Before, each expiry saved before the next leg was claimed.
+    #[tokio::test]
+    async fn legs_expiring_together_cancel_without_waiting_on_a_save() {
+        let (e, api) = farming(ago(1)).await;
+        let mut b = quoting("b");
+        (b.condition_id, b.token_id, b.expires_at) = ("0xdef".into(), "token-b".into(), ago(1));
+        {
+            let mut s = e.state.write().await;
+            s.configs.push(b);
+            s.books.insert("token-b".into(), book());
+            s.order_status.insert("b".into(), OrderStatus::Live { order_id: "o2".into(), price: dec!(0.28) });
+            let o2 = PlacedOrder { token_id: "token-b".into(), price: dec!(0.28), usd: dec!(150), released_at: None };
+            s.placed_orders.insert("o2".into(), o2);
+        }
+        api.open.lock().unwrap().insert("token-b".into(), vec!["o2".into()]);
+        let (saves, release) = held_saves(&e).await;
+        let (state, fake, alerter) = (Arc::clone(&e.state), Arc::clone(&api), Arc::clone(&e.alerter));
+        let pass = tokio::spawn(async move {
+            super::evaluate_all_markets(&state, &fake, &alerter, &Arc::new(Notify::new())).await;
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut cancelled = api.cancelled.lock().unwrap().clone();
+        cancelled.sort();
+        assert_eq!(cancelled, ["o1", "o2"], "a cancel waited on a save");
+        drop(release);
+        tokio::time::timeout(Duration::from_secs(5), pass).await.unwrap().unwrap();
+        assert_eq!(saves.load(SeqCst), 1, "one save for the pass");
+        assert_eq!((told(&e, "a"), told(&e, "b")), (1, 1), "{}", alerts(&e));
+        let b = saved(&e, "b");
+        assert_eq!(b.expiry_told, Some(b.expires_at), "the marks are saved");
+    }
+
+    /// Two legs expire 50 ms apart, and the pass for the first is slow (a
+    /// 300 ms save): the second, passed while it ran, is acted on at once
+    /// after it. Before, the wake only looked at expiries still ahead, so the
+    /// second waited for the next 30 s tick.
+    #[tokio::test]
+    async fn an_expiry_passing_during_a_slow_pass_is_acted_on_at_once() {
+        let first = Utc::now() + chrono::Duration::milliseconds(800);
+        let e = waiting(first).await;
+        {
+            let mut s = e.state.write().await;
+            s.configs[1].expires_at = first + chrono::Duration::milliseconds(50);
+            s.markets_writer = Arc::new(|path, configs| {
+                std::thread::sleep(Duration::from_millis(300));
+                crate::storage::save_markets(path, configs)
+            });
+        }
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let task = tokio::spawn(super::quote_loop(
+            Arc::clone(&e.state),
+            Arc::clone(&api),
+            Arc::clone(&e.alerter),
+            Arc::new(Notify::new()),
+            stop_rx,
+        ));
+        tokio::time::sleep(Duration::from_millis(1800)).await; // 1 s past the first, 28 s before the next tick
+        assert_eq!((told(&e, "a"), told(&e, "b")), (1, 1), "{}", alerts(&e));
+        stop_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+    }
+
+    /// The sweep tells leg a's expiry, the owner removes a, then a stale
+    /// Expired decision for it is carried out: nothing more is told.
+    #[tokio::test]
+    async fn a_stale_expiry_of_a_removed_leg_is_not_told() {
+        let e = waiting(ago(1)).await;
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        pass(&e, &api).await;
+        assert_eq!((told(&e, "a"), told(&e, "b")), (1, 1));
+        e.state.write().await.configs.retain(|c| c.id != "a");
+        let stale = pairing::Decision {
+            config_id: "a".into(),
+            action: QuoteAction::Deactivate { order_id: None, reason: DeactivateReason::Expired },
+            token_id: TOKEN.into(),
+            tick_size: dec!(0.01),
+        };
+        runner::execute(vec![stale], &api, &e.state, &e.alerter, &Arc::new(Notify::new())).await;
+        assert_eq!(alerts(&e).matches(r#""kind":"expired""#).count(), 2, "{}", alerts(&e));
+    }
+
+    /// First start of this version (no marker): legs already expired and
+    /// untold are marked told, saved, with no alert, and the marker written.
+    #[tokio::test]
+    async fn the_first_start_marks_old_expiries_told_silently() {
+        let mut old = leg("a", dec!(0.01));
+        (old.token_id, old.expires_at) = (BOOKLESS.into(), ago(60));
+        let mut running = leg("c", dec!(0.01));
+        running.token_id = BOOKLESS.into();
+        let e = env(vec![old, running]);
+        let path = e.dir.join("markets.json");
+        let marker = crate::storage::expiry_marker(&path);
+        assert!(!marker.exists());
+        let mut configs = crate::storage::load_markets(&path).unwrap();
+        assert_eq!(crate::storage::adopt_legacy_expiries(&path, &mut configs, Utc::now()).unwrap(), 1);
+        assert!(marker.exists(), "marker written");
+        let a = saved(&e, "a");
+        assert_eq!(a.expiry_told, Some(a.expires_at), "saved told");
+        assert_eq!(saved(&e, "c").expiry_told, None, "a leg still running is left alone");
+        let started = env(configs);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        for _ in 0..2 {
+            pass(&started, &api).await;
+        }
+        assert_eq!(told(&started, "a"), 0, "{}", alerts(&started));
+    }
+
+    /// A later start (the marker there): a leg that expired while the bot
+    /// was off, never told, is told once.
+    #[tokio::test]
+    async fn a_later_start_tells_a_leg_that_expired_while_off() {
+        let mut a = leg("a", dec!(0.01));
+        a.token_id = BOOKLESS.into();
+        let e = env(vec![a]);
+        let path = e.dir.join("markets.json");
+        let mut configs = crate::storage::load_markets(&path).unwrap();
+        assert_eq!(crate::storage::adopt_legacy_expiries(&path, &mut configs, Utc::now()).unwrap(), 0);
+        // The bot is stopped; the leg expires meanwhile.
+        configs[0].expires_at = ago(60);
+        crate::storage::save_markets(&path, &configs).unwrap();
+        let mut configs = crate::storage::load_markets(&path).unwrap();
+        assert_eq!(crate::storage::adopt_legacy_expiries(&path, &mut configs, Utc::now()).unwrap(), 0);
+        let started = env(configs);
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        for _ in 0..2 {
+            pass(&started, &api).await;
+        }
+        assert_eq!(told(&started, "a"), 1, "{}", alerts(&started));
     }
 }
 

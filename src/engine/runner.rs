@@ -258,9 +258,9 @@ async fn repeg<A: OrderApi>(
 
 /// Paused, expired or auto-paused: cancel the order the leg holds (or settle
 /// a placement in flight), then alert once. An expiry is told once per
-/// expiry time ([`first_telling`]): marked under the claim's lock, saved
-/// with the leg after the alert. A failed save is only logged; a crash
-/// before it tells the expiry again after the restart, rather than never.
+/// expiry time ([`first_telling`]), marked under the claim's lock; the mark
+/// is saved by the quote loop's next pass ([`tell_waiting_expiries`]), so no
+/// claim or cancel waits on a disk write. A leg removed since is not told.
 /// An auto-pause is saved after its cancel is dispatched, so a slow disk
 /// never holds up pulling the order, and only while the leg is still
 /// paused; a crash between the two leaves the leg unpaused on disk (an
@@ -304,9 +304,10 @@ async fn deactivate<A: OrderApi>(
                 _ => placer::settle_unplaced(&mut s, &config_id),
             };
             // Marked under the claim's lock, so two passes can't both tell it.
-            // A leg removed meanwhile can't be marked: it is told, as before.
+            // A leg removed meanwhile needs no Expired: the owner removed it.
             let newly_told = matches!(reason, DeactivateReason::Expired)
-                && s.configs.iter_mut().find(|c| c.id == config_id).is_none_or(first_telling);
+                && s.configs.iter_mut().find(|c| c.id == config_id).is_some_and(first_telling);
+            s.expiry_marks_unsaved |= newly_told;
             (true, target, newly_told)
         }
     };
@@ -361,35 +362,36 @@ async fn deactivate<A: OrderApi>(
                 "Order cancelled. Resume it from Farms.",
             );
         }
-        DeactivateReason::Expired if !newly_told => info!("Expiry of '{label}' already told"),
-        DeactivateReason::Expired => tell_expired(leg, alerter),
-    }
-    if newly_told {
-        if let Err(e) = placer::save_held(Arc::clone(state).write_owned().await).await {
-            error!("Failed to save markets after the expiry of '{label}': {e}");
-        }
+        DeactivateReason::Expired if !newly_told => info!("Expiry of '{label}' already told, or the leg removed"),
+        DeactivateReason::Expired => tell_expired(leg, alerter, ORDER_CANCELLED),
     }
 }
+
+const ORDER_CANCELLED: &str = "Order cancelled — edit the leg to extend it";
+const NO_ORDER: &str = "No order was resting — edit the leg to extend it";
 
 /// Tell the expiry of each leg past it with nothing to cancel: waiting
 /// (Idle) and not paused. A leg with an order is told by [`deactivate`] as
 /// its order is taken down; a paused leg is told once resumed, if still
-/// expired. Each expiry is told once ([`first_telling`]): marked, told,
-/// then saved, all under one lock. A failed save is only logged; such a
-/// leg, like one told just before a crash, is told again after a restart.
+/// expired. Each expiry is told once ([`first_telling`]): marked and told
+/// under one lock. Then every mark made since the last save, here or by
+/// [`deactivate`], is saved: one markets.json write per pass at most, after
+/// the pass's cancels went out. A failed save is only logged and not
+/// retried (the next save of markets.json, for any change, writes the
+/// marks too); a leg whose mark never reached the disk, like one told just
+/// before a crash, is told again after a restart.
 pub async fn tell_waiting_expiries(state: &Arc<RwLock<AppState>>, alerter: &Alerter) {
     let mut guard = Arc::clone(state).write_owned().await;
     let now = chrono::Utc::now();
     let s = &mut *guard;
-    let mut told = false;
     for c in &mut s.configs {
         let waiting = s.order_status.get(&c.id).is_none_or(|st| *st == OrderStatus::Idle);
         if waiting && !c.paused && c.expires_at <= now && first_telling(c) {
-            tell_expired(LegAlert::from(&*c), alerter);
-            told = true;
+            tell_expired(LegAlert::from(&*c), alerter, NO_ORDER);
+            s.expiry_marks_unsaved = true;
         }
     }
-    if !told {
+    if !std::mem::take(&mut s.expiry_marks_unsaved) {
         return;
     }
     if let Err(e) = placer::save_held(guard).await {
@@ -405,8 +407,8 @@ fn first_telling(c: &mut MarketConfig) -> bool {
     fresh
 }
 
-fn tell_expired(leg: LegAlert, alerter: &Alerter) {
-    leg.headed(alerter, AlertLevel::Info, AlertKind::Expired, "Expired", "Order cancelled — edit the leg to extend it");
+fn tell_expired(leg: LegAlert, alerter: &Alerter, detail: &str) {
+    leg.headed(alerter, AlertLevel::Info, AlertKind::Expired, "Expired", detail);
 }
 
 /// The leg has moved past a deactivation decided for it: resumed since an

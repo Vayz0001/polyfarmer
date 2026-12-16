@@ -135,6 +135,10 @@ pub struct AppState {
     /// the leg is still paused. Cleared once saved, on Resume and on Remove:
     /// one entry per leg at most.
     pub fill_pause_unsaved: HashSet<String>,
+    /// An expiry was marked told (`MarketConfig::expiry_told`) since the
+    /// last save: the quote loop's next pass saves it, once for all marked
+    /// meanwhile (`runner::tell_waiting_expiries`), so no cancel waits on it.
+    pub expiry_marks_unsaved: bool,
     /// The leg each of our recent orders was placed for, by order id: a fill
     /// the user channel reports (`engine::user_feed`) stops that leg even
     /// after it let go of the order (its cancel was confirmed first, or a
@@ -264,6 +268,7 @@ impl AppState {
             cancel_failures: HashMap::new(),
             fills_seen: HashMap::new(),
             fill_pause_unsaved: HashSet::new(),
+            expiry_marks_unsaved: false,
             order_legs: HashMap::new(),
             early_fills: HashMap::new(),
             markets_file,
