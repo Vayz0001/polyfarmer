@@ -17,6 +17,7 @@ use alloy::signers::SignerSync as _;
 use alloy::sol_types::{Eip712Domain, SolStruct as _};
 use reqwest::header::CONTENT_TYPE;
 use reqwest::{Method, StatusCode, Url};
+use serde::de::value::StrDeserializer;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -270,6 +271,7 @@ impl Relayer {
 
     /// Sends a body made by [`submit_body`], exactly as given (`POST /submit`). Never retried. Any error other than
     /// a refusal (401, 429, other 4xx) leaves open whether the relayer took the batch.
+    /// [`RedeemError::BuilderKeyUnreadable`] comes only from making the headers, before the request is sent.
     pub async fn submit(&self, body: &str) -> Result<SubmitReply, RedeemError> {
         const WHAT: &str = "the relayer's answer to the batch";
         let url = self.url(SUBMIT_PATH)?;
@@ -488,9 +490,11 @@ fn parse_safe_transaction(id: &str, reply: &Value) -> Result<RelayerTx, RedeemEr
     if tx.get("transactionID").and_then(Value::as_str) != Some(id) {
         return Err(bad_reply(WHAT, "another transaction"));
     }
+    // Text first: an enum decoder would also take `{"STATE_FAILED": null}`.
     let state = tx
         .get("state")
-        .and_then(|state| RelayerState::deserialize(state).ok())
+        .and_then(Value::as_str)
+        .and_then(|state| RelayerState::deserialize(StrDeserializer::<serde_json::Error>::new(state)).ok())
         .ok_or_else(|| bad_reply(WHAT, "no known state"))?;
     let tx_hash = match tx.get("transactionHash") {
         None | Some(Value::Null) => None,
@@ -1216,6 +1220,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unreadable_builder_key_stops_a_submit_before_it_is_sent() {
+        let mock = Mock::json(200, &format!(r#"{{"transactionID":"{TX_ID}","state":"STATE_NEW"}}"#)).await;
+        for (secret, passphrase) in [("not base64!", PASSPHRASE), (SECRET, "line\nbreak")] {
+            let creds = BuilderCreds::new(
+                KEY_ID.parse().unwrap(),
+                SecretString::from(secret.to_owned()),
+                SecretString::from(passphrase.to_owned()),
+            );
+            let relayer = Relayer::with_http(&mock.base, creds, http_builder().no_proxy()).unwrap();
+            let err = relayer.submit("{}").await.unwrap_err();
+            assert!(matches!(err, RedeemError::BuilderKeyUnreadable(_)), "{err:?}");
+        }
+        assert!(mock.seen().is_empty(), "nothing reached the relayer");
+    }
+
+    #[tokio::test]
     async fn a_malformed_transaction_id_is_refused_before_any_request() {
         let mock = Mock::json(200, "{}").await;
         let relayer = mock.relayer();
@@ -1381,6 +1401,16 @@ mod tests {
                 r#"[{{"transactionID":"{TX_ID}","transactionHash":"{TX_HASH}","state":"STATE_MINED","error":null}}]"#
             ),
         ] {
+            let mock = Mock::json(200, &reply).await;
+            let err = mock.relayer().safe_transaction(TX_ID).await.expect_err(&reply);
+            assert!(matches!(err, RedeemError::Transport(_)), "{reply}: {err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_safe_transaction_s_state_must_be_text() {
+        for state in [r#"{"STATE_FAILED":null}"#, r#"["STATE_FAILED"]"#, "7", "null", r#""STATE_failed""#] {
+            let reply = format!(r#"[{{"transactionID":"{TX_ID}","state":{state}}}]"#);
             let mock = Mock::json(200, &reply).await;
             let err = mock.relayer().safe_transaction(TX_ID).await.expect_err(&reply);
             assert!(matches!(err, RedeemError::Transport(_)), "{reply}: {err:?}");
