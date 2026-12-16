@@ -18,6 +18,7 @@ pub mod chain;
 pub mod job;
 pub mod plan;
 pub mod relayer;
+pub mod safe;
 
 /// Polygon mainnet.
 pub const POLYGON_CHAIN_ID: u64 = 137;
@@ -27,6 +28,9 @@ pub const ROUTER: Address = address!("0x12121212006e4CD160D18e3f00711DA5c3372600
 pub const POSITION_MANAGER: Address = address!("0x006F54F7f9A22e0000CC2AB60031000000ae9fEF");
 /// The `to` of every Deposit Wallet relayer request; only the relayer may call it.
 pub const DEPOSIT_WALLET_FACTORY: Address = address!("0x00000000000Fb5C9ADea0298D729A0CB3823Cc07");
+/// Safe's MultiSend 1.3.0 (canonical deployment), Polymarket's `SafeMultisend`: a Safe batch of two or more calls is
+/// one DelegateCall to it.
+pub const SAFE_MULTISEND: Address = address!("0xA238CBeb142c10Ef7Ad8442C6D1f9E89e07e7761");
 /// Calls per relayer batch. A batch is atomic: one failing call reverts all of them.
 pub const MAX_CALLS_PER_BATCH: usize = 15;
 /// Position ids per request (10 batches). The Positions tab lists at most 200 rows, and an unverified builder gets
