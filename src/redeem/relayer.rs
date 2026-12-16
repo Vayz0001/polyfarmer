@@ -3,6 +3,8 @@
 //! The relayer is the only way to run calls from a Deposit Wallet: it hands the signed batch to the wallet factory,
 //! which calls `wallet.execute(batch, signature)`. The wallet checks a plain ECDSA signature by its `owner()` over the
 //! batch's EIP-712 digest (WalletLib.sol), so the types and the domain here must match the contract's byte for byte.
+//! A Safe's transaction ([`super::safe`]) goes through the same `/submit`; its nonce and status have their own
+//! endpoints.
 //!
 //! Every request is time-limited and none is retried here: a refusal stops the job with the relayer's own words
 //! (the invariant "Outages back off, rejections pause. No retry storms").
@@ -37,6 +39,10 @@ const TOO_LARGE: &str = "an answer over 64 KiB, not read";
 const NONCE_PATH: &str = "/v1/account/transactions/params";
 const SUBMIT_PATH: &str = "/submit";
 const TRANSACTION_PATH: &str = "/v1/account/transactions/";
+/// A Safe's nonce (relayer-openapi.yaml `GET /nonce`).
+const SAFE_NONCE_PATH: &str = "/nonce";
+/// A transaction's status, documented for every type (relayer-openapi.yaml `GET /transaction`).
+const SAFE_TRANSACTION_PATH: &str = "/transaction";
 
 alloy::sol! {
     /// One call a Deposit Wallet makes (WalletLib.sol `Call`).
@@ -201,6 +207,18 @@ struct NonceReply {
     nonce: String,
 }
 
+/// One element of `GET /transaction`'s array.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SafeTransactionWire {
+    #[serde(rename = "transactionID")]
+    transaction_id: String,
+    /// Missing, null or `""` until the transaction is on-chain.
+    #[serde(default)]
+    transaction_hash: Option<String>,
+    state: RelayerState,
+}
+
 #[derive(Deserialize)]
 struct SubmitWire {
     #[serde(rename = "transactionID")]
@@ -250,6 +268,16 @@ impl Relayer {
         parse_decimal_u256(&reply.nonce).ok_or_else(|| bad_reply(WHAT, "not a decimal number"))
     }
 
+    /// The Safe nonce the relayer expects next from `signer`'s Safe (`GET /nonce?address=&type=SAFE`). Sent without
+    /// builder headers, as Polymarket's clients send it.
+    pub async fn safe_nonce(&self, signer: Address) -> Result<U256, RedeemError> {
+        const WHAT: &str = "the relayer's Safe nonce";
+        let mut url = self.url(SAFE_NONCE_PATH)?;
+        url.query_pairs_mut().append_pair("address", &signer.to_checksum(None)).append_pair("type", "SAFE");
+        let (reply, _) = self.get_unsigned::<NonceReply>(WHAT, url).await?;
+        parse_decimal_u256(&reply.nonce).ok_or_else(|| bad_reply(WHAT, "not a decimal number"))
+    }
+
     /// Sends a body made by [`submit_body`], exactly as given (`POST /submit`). Never retried. Any error other than
     /// a refusal (401, 429, other 4xx) leaves open whether the relayer took the batch.
     pub async fn submit(&self, body: &str) -> Result<SubmitReply, RedeemError> {
@@ -282,6 +310,30 @@ impl Relayer {
         Ok(RelayerTx { transaction_id: reply.transaction_id, state: reply.state, tx_hash, error })
     }
 
+    /// The state of a submitted Safe transaction (`GET /transaction?id=`): an array that must hold exactly that one
+    /// transaction. Sent without builder headers, as Polymarket's clients send it. A malformed `id` is refused before
+    /// any request.
+    pub async fn safe_transaction(&self, id: &str) -> Result<RelayerTx, RedeemError> {
+        const WHAT: &str = "the relayer's transaction status";
+        if !is_transaction_id(id) {
+            return Err(RedeemError::Transport("that relayer transaction id is malformed".to_owned()));
+        }
+        let mut url = self.url(SAFE_TRANSACTION_PATH)?;
+        url.query_pairs_mut().append_pair("id", id);
+        let (reply, _) = self.get_unsigned::<Vec<SafeTransactionWire>>(WHAT, url).await?;
+        let [tx] = <[SafeTransactionWire; 1]>::try_from(reply)
+            .map_err(|all| bad_reply(WHAT, &format!("{} transactions instead of one", all.len())))?;
+        if tx.transaction_id != id {
+            return Err(bad_reply(WHAT, "another transaction"));
+        }
+        let tx_hash = match tx.transaction_hash.as_deref() {
+            None | Some("") => None,
+            Some(hash) => Some(hash.parse::<B256>().map_err(|_| bad_reply(WHAT, "a malformed transaction hash"))?),
+        };
+        // This endpoint documents no failure reason.
+        Ok(RelayerTx { transaction_id: tx.transaction_id, state: tx.state, tx_hash, error: None })
+    }
+
     fn url(&self, path: &str) -> Result<Url, RedeemError> {
         self.base.join(path).map_err(|e| RedeemError::Transport(format!("bad relayer address: {e}")))
     }
@@ -305,6 +357,26 @@ impl Relayer {
         if let Some(body) = body {
             request = request.header(CONTENT_TYPE, "application/json").body(body.to_owned());
         }
+        self.exchange(what, request, remote).await
+    }
+
+    /// A GET without builder headers, for the endpoints Polymarket's clients call that way.
+    async fn get_unsigned<T: DeserializeOwned>(
+        &self,
+        what: &'static str,
+        url: Url,
+    ) -> Result<(T, RemoteText<'_>), RedeemError> {
+        let remote = RemoteText { creds: &self.creds, signature: String::new() };
+        self.exchange(what, self.http.get(url), remote).await
+    }
+
+    /// Sends `request`, time-limited from connect to the last byte, and decodes its 2xx answer; `remote` quotes it.
+    async fn exchange<'a, T: DeserializeOwned>(
+        &'a self,
+        what: &'static str,
+        request: reqwest::RequestBuilder,
+        remote: RemoteText<'a>,
+    ) -> Result<(T, RemoteText<'a>), RedeemError> {
         let exchange = async {
             let response = request.send().await.map_err(|e| transport_error(what, &e, &remote))?;
             let status = response.status();
@@ -1155,6 +1227,150 @@ mod tests {
         let err = mock.relayer().submit("{}").await.unwrap_err();
         let shown = format!("{err} {err:?}");
         assert!(!shown.contains(SECRET) && !shown.contains(PASSPHRASE), "{shown}");
+    }
+
+    // ---- Safe endpoints ------------------------------------------------------------------------------------------
+
+    /// No builder header: Polymarket's clients send these reads without them.
+    fn assert_unsigned(seen: &Seen) {
+        let builder: Vec<&String> = seen.headers.keys().filter(|name| name.starts_with("poly_builder")).collect();
+        assert!(builder.is_empty(), "{seen:?}");
+        assert_eq!(seen.body, "");
+        assert!(!seen.headers.contains_key("content-type"), "{seen:?}");
+    }
+
+    /// relayer-openapi.yaml's `GET /transaction` example for `TX_ID`, in `state` with `hash`.
+    fn safe_transaction_reply(state: &str, hash: &str) -> String {
+        format!(
+            r#"[{{"transactionID":"{TX_ID}","transactionHash":"{hash}","from":"0x6e0c80c90ea6c15917308f820eac91ce2724b5b5","to":"0x2791bca1f2de4661ed88a30c99a7a9449aa84174","proxyAddress":"0x6d8c4e9adf5748af82dabe2c6225207770d6b4fa","data":"0x","nonce":"60","value":"","signature":"0x01","state":"{state}","type":"SAFE","owner":"0x6e0c80c90ea6c15917308f820eac91ce2724b5b5","metadata":"","createdAt":"2024-07-14T21:13:08.819782Z","updatedAt":"2024-07-14T21:13:46.576639Z"}}]"#
+        )
+    }
+
+    #[tokio::test]
+    async fn the_safe_nonce_is_asked_for_the_signer_without_builder_headers() {
+        let mock = Mock::json(200, r#"{"nonce":"31"}"#).await;
+        assert_eq!(mock.relayer().safe_nonce(SIGNER).await.unwrap(), U256::from(31u64));
+        let seen = mock.only();
+        assert_eq!(seen.method, "GET");
+        assert_eq!(seen.target, "/nonce?address=0x6e0c80c90ea6c15917308F820Eac91Ce2724B5b5&type=SAFE");
+        assert_unsigned(&seen);
+    }
+
+    #[tokio::test]
+    async fn the_safe_nonce_must_be_a_decimal_uint256() {
+        for nonce in [r#""0x1f""#, r#""""#, r#""-1""#, r#""1.5""#, "31", "null"] {
+            let mock = Mock::json(200, &format!(r#"{{"nonce":{nonce}}}"#)).await;
+            let err = mock.relayer().safe_nonce(SIGNER).await.expect_err(nonce);
+            assert!(matches!(err, RedeemError::Transport(_)), "{nonce}: {err:?}");
+        }
+        let mock = Mock::json(200, "{}").await;
+        assert!(matches!(mock.relayer().safe_nonce(SIGNER).await, Err(RedeemError::Transport(_))));
+        let mock = Mock::json(400, r#"{"error":"invalid address"}"#).await;
+        let err = mock.relayer().safe_nonce(SIGNER).await.unwrap_err();
+        assert!(
+            matches!(&err, RedeemError::RelayerRejected { status: 400, message } if message == "invalid address"),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_safe_transaction_is_the_one_element_of_its_array() {
+        let states = [
+            ("STATE_NEW", RelayerState::New),
+            ("STATE_EXECUTED", RelayerState::Executed),
+            ("STATE_MINED", RelayerState::Mined),
+            ("STATE_CONFIRMED", RelayerState::Confirmed),
+            ("STATE_INVALID", RelayerState::Invalid),
+            ("STATE_FAILED", RelayerState::Failed),
+        ];
+        for (text, state) in states {
+            let mock = Mock::json(200, &safe_transaction_reply(text, TX_HASH)).await;
+            let tx = mock.relayer().safe_transaction(TX_ID).await.unwrap();
+            assert_eq!(
+                tx,
+                RelayerTx {
+                    transaction_id: TX_ID.to_owned(),
+                    state,
+                    tx_hash: Some(TX_HASH.parse().unwrap()),
+                    error: None
+                }
+            );
+            let seen = mock.only();
+            assert_eq!(seen.method, "GET");
+            assert_eq!(seen.target, format!("/transaction?id={TX_ID}"));
+            assert_unsigned(&seen);
+        }
+        let mock = Mock::json(200, &safe_transaction_reply("STATE_NEW", "")).await;
+        assert_eq!(mock.relayer().safe_transaction(TX_ID).await.unwrap().tx_hash, None);
+        let bare = format!(r#"[{{"transactionID":"{TX_ID}","state":"STATE_NEW"}}]"#);
+        let mock = Mock::json(200, &bare).await;
+        assert_eq!(mock.relayer().safe_transaction(TX_ID).await.unwrap().tx_hash, None);
+    }
+
+    #[tokio::test]
+    async fn a_safe_transaction_reply_must_hold_exactly_that_transaction() {
+        let one = safe_transaction_reply("STATE_MINED", TX_HASH);
+        let inner = one.trim_start_matches('[').trim_end_matches(']').to_owned();
+        for reply in [
+            "[]".to_owned(),
+            format!("[{inner},{inner}]"),
+            inner.clone(),
+            one.replace(TX_ID, "0190b317-0000-0000-0000-000000000000"),
+            safe_transaction_reply("STATE_PENDING", TX_HASH),
+            safe_transaction_reply("STATE_MINED", "0x1234"),
+            format!(r#"[{{"transactionID":"{TX_ID}","transactionHash":""}}]"#),
+            format!(r#"[{{"transaction_id":"{TX_ID}","transaction_hash":"","state":"STATE_NEW"}}]"#),
+            "null".to_owned(),
+        ] {
+            let mock = Mock::json(200, &reply).await;
+            let err = mock.relayer().safe_transaction(TX_ID).await.expect_err(&reply);
+            assert!(matches!(err, RedeemError::Transport(_)), "{reply}: {err:?}");
+        }
+        let mock = Mock::json(404, r#"{"error":"transaction not found"}"#).await;
+        let err = mock.relayer().safe_transaction(TX_ID).await.unwrap_err();
+        assert!(matches!(err, RedeemError::RelayerRejected { status: 404, .. }), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_malformed_safe_transaction_id_is_refused_before_any_request() {
+        let mock = Mock::json(200, "[]").await;
+        let relayer = mock.relayer();
+        for id in ["", "../submit", "a/b", "a?b=c", "a&id=b", "a b", "%2e%2e", &"a".repeat(65)] {
+            assert!(matches!(relayer.safe_transaction(id).await, Err(RedeemError::Transport(_))), "{id}");
+        }
+        assert!(mock.seen().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_relayer_times_out_the_safe_reads_within_the_limit() {
+        let relayer = loopback(&silent().await);
+        let limit = REQUEST_TIMEOUT + Duration::from_millis(10);
+
+        let start = tokio::time::Instant::now();
+        let r = tokio::time::timeout(HUNG, relayer.safe_nonce(SIGNER)).await.expect("the nonce read must end");
+        assert!(matches!(r, Err(RedeemError::Timeout(_))), "{r:?}");
+        assert!(start.elapsed() <= limit, "{:?}", start.elapsed());
+
+        let start = tokio::time::Instant::now();
+        let r = tokio::time::timeout(HUNG, relayer.safe_transaction(TX_ID)).await.expect("the status read must end");
+        assert!(matches!(r, Err(RedeemError::Timeout(_))), "{r:?}");
+        assert!(start.elapsed() <= limit, "{:?}", start.elapsed());
+    }
+
+    #[tokio::test]
+    async fn a_safe_submit_goes_to_the_same_signed_submit() {
+        use crate::redeem::safe;
+        let mock = Mock::json(200, &format!(r#"{{"transactionID":"{TX_ID}","state":"STATE_NEW"}}"#)).await;
+        let calls = vec![Call { target: ROUTER, value: U256::ZERO, data: CALL0_DATA }; 2];
+        let tx = safe::safe_tx(&calls, U256::from(31u64)).unwrap();
+        let body = safe::submit_body(SIGNER, WALLET, &tx, &[7u8; 65], METADATA).unwrap();
+        mock.relayer().submit(&body).await.unwrap();
+        let seen = mock.only();
+        assert_eq!(
+            (seen.method.as_str(), seen.target.as_str(), seen.body.as_str()),
+            ("POST", "/submit", body.as_str())
+        );
+        seen.assert_signed();
     }
 
     #[test]
