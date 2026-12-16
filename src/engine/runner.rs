@@ -24,7 +24,7 @@ use crate::engine::pairing::{self, Decision};
 use crate::engine::placer::{self, Fate, OrderApi};
 use crate::engine::quoter::{CancelReason, DeactivateReason, QuoteAction};
 use crate::engine::ws_manager::AppState;
-use crate::types::{AlertKind, AlertLevel, OrderStatus};
+use crate::types::{AlertKind, AlertLevel, MarketConfig, OrderStatus};
 
 /// Run one batch of decisions. Placements and cancels are spawned; the
 /// function returns once each decision has claimed (or skipped) its leg.
@@ -257,10 +257,14 @@ async fn repeg<A: OrderApi>(
 }
 
 /// Paused, expired or auto-paused: cancel the order the leg holds (or settle
-/// a placement in flight), then alert once. An auto-pause is saved after its
-/// cancel is dispatched, so a slow disk never holds up pulling the order, and
-/// only while the leg is still paused; a crash between the two leaves the
-/// leg unpaused on disk (an accepted trade-off). A decision the leg has moved
+/// a placement in flight), then alert once. An expiry is told once per
+/// expiry time ([`first_telling`]): marked under the claim's lock, saved
+/// with the leg after the alert. A failed save is only logged; a crash
+/// before it tells the expiry again after the restart, rather than never.
+/// An auto-pause is saved after its cancel is dispatched, so a slow disk
+/// never holds up pulling the order, and only while the leg is still
+/// paused; a crash between the two leaves the leg unpaused on disk (an
+/// accepted trade-off). A decision the leg has moved
 /// past by the time its order is claimed (resumed after an auto-pause,
 /// extended after an expiry) only finishes the cancel already claimed for its
 /// order: it pauses, saves, settles and alerts nothing. An auto-pause resumed
@@ -276,7 +280,7 @@ async fn deactivate<A: OrderApi>(
     reason: DeactivateReason,
 ) {
     let leg = LegAlert::find(&state.read().await.configs, &config_id, &config_id);
-    let label = &leg.label;
+    let label = leg.label.clone();
 
     // Mark Cancelling now, so later book events hold instead of alerting again.
     // Claim the decided order if the leg still holds it; otherwise settle what
@@ -284,7 +288,7 @@ async fn deactivate<A: OrderApi>(
     // or, if already past its last check before sending, its order is
     // cancelled when it lands), one that landed meanwhile is cancelled —
     // never left untracked.
-    let (stands, target) = {
+    let (stands, target, newly_told) = {
         let mut s = state.write().await;
         if superseded(&s, &config_id, &reason) {
             // Finish only a cancel already claimed for the decided order (an
@@ -293,13 +297,17 @@ async fn deactivate<A: OrderApi>(
             let claimed = order_id.filter(|oid| {
                 matches!(s.order_status.get(&config_id), Some(OrderStatus::Cancelling { order_id: o, .. }) if o == oid)
             });
-            (false, claimed)
+            (false, claimed, false)
         } else {
             let target = match &order_id {
                 Some(oid) if placer::begin_cancel(&mut s, &config_id, oid) => Some(oid.clone()),
                 _ => placer::settle_unplaced(&mut s, &config_id),
             };
-            (true, target)
+            // Marked under the claim's lock, so two passes can't both tell it.
+            // A leg removed meanwhile can't be marked: it is told, as before.
+            let newly_told = matches!(reason, DeactivateReason::Expired)
+                && s.configs.iter_mut().find(|c| c.id == config_id).is_none_or(first_telling);
+            (true, target, newly_told)
         }
     };
     if let Some(oid) = target {
@@ -353,16 +361,52 @@ async fn deactivate<A: OrderApi>(
                 "Order cancelled. Resume it from Farms.",
             );
         }
-        DeactivateReason::Expired => {
-            leg.headed(
-                alerter,
-                AlertLevel::Info,
-                AlertKind::Expired,
-                "Expired",
-                "Order cancelled — edit the leg to extend it",
-            );
+        DeactivateReason::Expired if !newly_told => info!("Expiry of '{label}' already told"),
+        DeactivateReason::Expired => tell_expired(leg, alerter),
+    }
+    if newly_told {
+        if let Err(e) = placer::save_held(Arc::clone(state).write_owned().await).await {
+            error!("Failed to save markets after the expiry of '{label}': {e}");
         }
     }
+}
+
+/// Tell the expiry of each leg past it with nothing to cancel: waiting
+/// (Idle) and not paused. A leg with an order is told by [`deactivate`] as
+/// its order is taken down; a paused leg is told once resumed, if still
+/// expired. Each expiry is told once ([`first_telling`]): marked, told,
+/// then saved, all under one lock. A failed save is only logged; such a
+/// leg, like one told just before a crash, is told again after a restart.
+pub async fn tell_waiting_expiries(state: &Arc<RwLock<AppState>>, alerter: &Alerter) {
+    let mut guard = Arc::clone(state).write_owned().await;
+    let now = chrono::Utc::now();
+    let s = &mut *guard;
+    let mut told = false;
+    for c in &mut s.configs {
+        let waiting = s.order_status.get(&c.id).is_none_or(|st| *st == OrderStatus::Idle);
+        if waiting && !c.paused && c.expires_at <= now && first_telling(c) {
+            tell_expired(LegAlert::from(&*c), alerter);
+            told = true;
+        }
+    }
+    if !told {
+        return;
+    }
+    if let Err(e) = placer::save_held(guard).await {
+        error!("Failed to save markets after telling expiries: {e}");
+    }
+}
+
+/// Mark `c`'s expiry told (`MarketConfig::expiry_told`). Returns whether it
+/// was untold until now, i.e. whether to tell it.
+fn first_telling(c: &mut MarketConfig) -> bool {
+    let fresh = c.expiry_told != Some(c.expires_at);
+    c.expiry_told = Some(c.expires_at);
+    fresh
+}
+
+fn tell_expired(leg: LegAlert, alerter: &Alerter) {
+    leg.headed(alerter, AlertLevel::Info, AlertKind::Expired, "Expired", "Order cancelled — edit the leg to extend it");
 }
 
 /// The leg has moved past a deactivation decided for it: resumed since an

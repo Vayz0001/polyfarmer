@@ -544,6 +544,25 @@ mod load_tests {
         }
     }
 
+    /// markets.json written before `expiry_told` existed loads, untold; a
+    /// leg never told writes no `expiry_told`, and a told one keeps it.
+    #[test]
+    fn expiry_told_is_optional_on_disk() {
+        let path = std::env::temp_dir().join(format!("pf-markets-{}.json", uuid::Uuid::new_v4()));
+        save_markets(&path, &[leg("old", "123", dec!(0.02))]).unwrap();
+        let written = fs::read_to_string(&path).unwrap();
+        assert!(!written.contains("expiry_told"), "{written}");
+        let loaded = load_markets(&path).unwrap();
+        assert_eq!(loaded[0].expiry_told, None);
+
+        let mut told = loaded[0].clone();
+        told.expiry_told = Some(told.expires_at);
+        save_markets(&path, &[told.clone()]).unwrap();
+        let loaded = load_markets(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        assert_eq!(loaded[0].expiry_told, Some(told.expires_at));
+    }
+
     /// A leg that fails validation is kept, paused, instead of vanishing: the
     /// next save would delete it for good and leave any resting order untracked.
     #[test]

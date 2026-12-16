@@ -852,9 +852,10 @@ async fn settle_placements(state: &RwLock<AppState>, limit: Duration) -> usize {
 // ── 30s fallback re-evaluation ────────────────────────────────────────────────
 
 /// The quote task: re-evaluates every market on the 30 s timer, whenever
-/// something nudges it and when a reward-zone climb is due
-/// (`pairing::next_climb_due`), until `stop` turns true. The stray-order check
-/// of every farmed market runs on the timer only.
+/// something nudges it, when a reward-zone climb is due
+/// (`pairing::next_climb_due`) and when a leg expires ([`next_expiry_due`]),
+/// until `stop` turns true. The stray-order check of every farmed market
+/// runs on the timer only.
 async fn quote_loop<A: OrderApi>(
     state: Arc<RwLock<AppState>>,
     api: Arc<A>,
@@ -868,7 +869,11 @@ async fn quote_loop<A: OrderApi>(
     // by then was decided on.
     let mut decided_at = tokio::time::Instant::now();
     loop {
-        let climb_due = pairing::next_climb_due(&*state.read().await, decided_at);
+        let due = {
+            let s = state.read().await;
+            let expiry_due = next_expiry_due(&s, chrono::Utc::now(), tokio::time::Instant::now());
+            pairing::next_climb_due(&s, decided_at).into_iter().chain(expiry_due).min()
+        };
         tokio::select! {
             _ = ticker.tick() => {
                 decided_at = tokio::time::Instant::now();
@@ -886,8 +891,9 @@ async fn quote_loop<A: OrderApi>(
             // A climb clock started (on a book update or in a pass here): the
             // next turn waits for it too.
             _ = climb_wake.notified() => {}
-            // A climb is due: decide now, even if the book has gone quiet.
-            _ = sleep_until_due(climb_due) => {
+            // A climb is due, or a leg expires: decide now, even if the book
+            // has gone quiet.
+            _ = sleep_until_due(due) => {
                 decided_at = tokio::time::Instant::now();
                 evaluate_all_markets(&state, &api, &alerter, &nudge).await;
             }
@@ -896,6 +902,18 @@ async fn quote_loop<A: OrderApi>(
             }
         }
     }
+}
+
+/// When the next leg expires, on the quote loop's clock (`at` is `now`
+/// there): the earliest expiry still ahead. An edit nudges the loop, so a
+/// changed expiry is waited for from then on.
+fn next_expiry_due(
+    s: &AppState,
+    now: chrono::DateTime<chrono::Utc>,
+    at: tokio::time::Instant,
+) -> Option<tokio::time::Instant> {
+    let next = s.configs.iter().map(|c| c.expires_at).filter(|t| *t > now).min()?;
+    at.checked_add((next - now).to_std().ok()?)
 }
 
 /// Sleep until `due`; with none, forever.
@@ -947,6 +965,7 @@ async fn evaluate_all_markets<A: OrderApi>(
     // legs, carried out by the same runner the book-update path uses.
     let actions = pairing::decide(&mut *state.write().await, |_| true, tokio::time::Instant::now());
     runner::execute(actions, executor, state, alerter, nudge).await;
+    runner::tell_waiting_expiries(state, alerter).await;
 }
 
 #[cfg(test)]
@@ -1695,6 +1714,248 @@ mod quote_loop_tests {
 
         stop_tx.send(true).unwrap();
         tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod expiry_tests {
+    use crate::engine::orderbook::TokenBook;
+    use crate::engine::test_support::{alerts, env, kind_of, leg, Env, Fake, TOKEN};
+    use crate::engine::ws_manager::PlacedOrder;
+    use crate::engine::{pairing, runner};
+    use crate::types::{AlertKind, MarketConfig, OrderStatus};
+    use chrono::{DateTime, Utc};
+    use rust_decimal_macros::dec;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::{watch, Notify};
+
+    /// A token no book has arrived for.
+    const BOOKLESS: &str = "no-book-token";
+
+    fn ago(secs: i64) -> DateTime<Utc> {
+        Utc::now() - chrono::Duration::seconds(secs)
+    }
+    fn told(e: &Env, id: &str) -> usize {
+        alerts(e).matches(&format!("Expired · leg {id}")).count()
+    }
+    /// Leg `id` as markets.json holds it now.
+    fn saved(e: &Env, id: &str) -> MarketConfig {
+        let legs = crate::storage::load_markets(&e.dir.join("markets.json")).unwrap();
+        legs.into_iter().find(|c| c.id == id).unwrap()
+    }
+    /// Leg `id`, 2¢ under a 30¢ best bid with $500 ahead ($400 needed): it
+    /// quotes 28¢, and holds an order there.
+    fn quoting(id: &str) -> MarketConfig {
+        let mut c = leg(id, dec!(0.01));
+        (c.distance, c.min_depth_between) = (dec!(0.02), dec!(400));
+        c
+    }
+    fn book() -> TokenBook {
+        let mut b = TokenBook { best_bid: Some(dec!(0.30)), best_ask: Some(dec!(0.31)), ..Default::default() };
+        b.bids.insert(dec!(0.30), dec!(500) / dec!(0.30));
+        b
+    }
+    /// Leg a waiting (Idle, no order) on a book, and leg b waiting with no
+    /// book at all, both expiring at `expires_at`.
+    async fn waiting(expires_at: DateTime<Utc>) -> Env {
+        let mut a = quoting("a");
+        a.expires_at = expires_at;
+        let mut b = leg("b", dec!(0.01));
+        (b.token_id, b.expires_at) = (BOOKLESS.into(), expires_at);
+        let e = env(vec![a, b]);
+        let mut book = book();
+        book.bids.insert(dec!(0.30), dec!(100)); // $30 ahead: a waits for depth
+        e.state.write().await.books.insert(TOKEN.into(), book);
+        e
+    }
+    /// Leg a resting at 28¢ as o1 (listed on the fake exchange), expiring at `expires_at`.
+    async fn farming(expires_at: DateTime<Utc>) -> (Env, Arc<Fake>) {
+        let mut a = quoting("a");
+        a.expires_at = expires_at;
+        let e = env(vec![a]);
+        {
+            let mut s = e.state.write().await;
+            s.books.insert(TOKEN.into(), book());
+            s.order_status.insert("a".into(), OrderStatus::Live { order_id: "o1".into(), price: dec!(0.28) });
+            let o1 = PlacedOrder { token_id: TOKEN.into(), price: dec!(0.28), usd: dec!(150), released_at: None };
+            s.placed_orders.insert("o1".into(), o1);
+        }
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        *api.keeps_book.lock().unwrap() = true;
+        api.open.lock().unwrap().insert(TOKEN.into(), vec!["o1".into()]);
+        (e, api)
+    }
+    /// One pass of the quote loop (timer or nudge), then let its tasks finish.
+    async fn pass(e: &Env, api: &Arc<Fake>) {
+        super::evaluate_all_markets(&e.state, api, &e.alerter, &Arc::new(Notify::new())).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    /// A book message for leg a's token, decided and carried out as the market feed does.
+    async fn book_message(e: &Env, api: &Arc<Fake>) {
+        let decided = pairing::decide(&mut *e.state.write().await, |_| true, tokio::time::Instant::now());
+        runner::execute(decided, api, &e.state, &e.alerter, &Arc::new(Notify::new())).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+
+    /// A leg waiting with no order when its expiry passes is told once, with
+    /// or without a book: further passes and book messages tell nothing more.
+    /// Before, only the cancel of an order told an expiry, so it never was.
+    #[tokio::test]
+    async fn a_waiting_leg_past_its_expiry_is_told_once() {
+        let e = waiting(ago(1)).await;
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        for _ in 0..3 {
+            pass(&e, &api).await;
+            book_message(&e, &api).await;
+        }
+        assert_eq!((told(&e, "a"), told(&e, "b")), (1, 1), "{}", alerts(&e));
+        assert_eq!(kind_of(&e, "Expired · leg a").0, AlertKind::Expired);
+        assert!(api.placed.lock().unwrap().is_empty() && api.cancelled.lock().unwrap().is_empty());
+    }
+
+    /// Unchanged: a farming leg past its expiry is cancelled and told once.
+    /// A waiting leg b expires beside it, so a second telling of a would
+    /// not be a repeat of the last alert, which the alerter drops.
+    #[tokio::test]
+    async fn a_farming_leg_past_its_expiry_is_cancelled_and_told_once() {
+        let (e, api) = farming(ago(1)).await;
+        let mut b = leg("b", dec!(0.01));
+        (b.token_id, b.expires_at) = (BOOKLESS.into(), ago(1));
+        e.state.write().await.configs.push(b);
+        for _ in 0..3 {
+            pass(&e, &api).await;
+            book_message(&e, &api).await;
+        }
+        assert_eq!(*api.cancelled.lock().unwrap(), ["o1"]);
+        assert_eq!(e.state.read().await.order_status.get("a"), Some(&OrderStatus::Idle));
+        assert_eq!((told(&e, "a"), told(&e, "b")), (1, 1), "{}", alerts(&e));
+    }
+
+    /// The quote loop wakes at the expiry itself: with no book message and
+    /// the next 30 s tick far off, the farming leg's order is cancelled and
+    /// both legs are told within moments of it. Real time: the expiry is a
+    /// wall-clock time. Before, it waited for the next tick.
+    #[tokio::test]
+    async fn the_quote_loop_acts_at_the_expiry_not_on_the_next_tick() {
+        let expires_at = Utc::now() + chrono::Duration::seconds(1);
+        let (e, api) = farming(expires_at).await;
+        let mut b = leg("b", dec!(0.01));
+        (b.token_id, b.expires_at) = (BOOKLESS.into(), expires_at);
+        e.state.write().await.configs.push(b);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let task = tokio::spawn(super::quote_loop(
+            Arc::clone(&e.state),
+            Arc::clone(&api),
+            Arc::clone(&e.alerter),
+            Arc::new(Notify::new()),
+            stop_rx,
+        ));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(api.cancelled.lock().unwrap().is_empty(), "cancelled before its expiry");
+        assert_eq!(told(&e, "a") + told(&e, "b"), 0, "told before the expiry");
+
+        tokio::time::sleep(Duration::from_millis(2500)).await; // 2 s past it, 27 s before the next tick
+        assert_eq!(*api.cancelled.lock().unwrap(), ["o1"], "not cancelled at its expiry");
+        assert_eq!((told(&e, "a"), told(&e, "b")), (1, 1), "{}", alerts(&e));
+
+        stop_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
+    }
+
+    /// The expiry told is saved with the leg. A restart then loads it told and
+    /// tells nothing; a leg that expired while the bot was off, never told,
+    /// is told once.
+    #[tokio::test]
+    async fn a_told_expiry_is_saved_and_a_restart_tells_only_the_untold() {
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        let (e, farmed) = farming(ago(1)).await;
+        pass(&e, &farmed).await;
+        let a = saved(&e, "a");
+        assert_eq!(a.expiry_told, Some(a.expires_at), "the farming leg's expiry is saved told");
+        let w = waiting(ago(1)).await;
+        pass(&w, &api).await;
+        let b = saved(&w, "b");
+        assert_eq!(b.expiry_told, Some(b.expires_at), "the waiting leg's expiry is saved told");
+
+        // Restart: the told legs, and one that expired while the bot was off.
+        let mut off = leg("c", dec!(0.01));
+        (off.token_id, off.expires_at) = (BOOKLESS.into(), ago(60));
+        let restarted = env(vec![saved(&e, "a"), saved(&w, "a"), saved(&w, "b"), off]);
+        for _ in 0..2 {
+            pass(&restarted, &api).await;
+        }
+        assert_eq!((told(&restarted, "a"), told(&restarted, "b")), (0, 0), "{}", alerts(&restarted));
+        assert_eq!(told(&restarted, "c"), 1, "{}", alerts(&restarted));
+    }
+
+    /// Extended after their expiry was told, both legs' next expiry is
+    /// told again, once each. (Two legs: the alerter drops a repeat of the
+    /// last alert within 3 s, which alternating legs never are.)
+    #[tokio::test]
+    async fn an_extended_leg_is_told_its_next_expiry_once() {
+        let e = waiting(ago(5)).await;
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        pass(&e, &api).await;
+        assert_eq!((told(&e, "a"), told(&e, "b")), (1, 1));
+        for c in &mut e.state.write().await.configs {
+            c.expires_at = Utc::now() + chrono::Duration::days(1);
+        }
+        pass(&e, &api).await;
+        assert_eq!((told(&e, "a"), told(&e, "b")), (1, 1), "told while extended");
+        for c in &mut e.state.write().await.configs {
+            c.expires_at = ago(1); // the extension ran out
+        }
+        for _ in 0..3 {
+            pass(&e, &api).await;
+        }
+        assert_eq!((told(&e, "a"), told(&e, "b")), (2, 2), "{}", alerts(&e));
+    }
+
+    /// Unchanged: a leg paused by hand is not told its expiry while paused.
+    /// Resumed still expired, it is told then, once.
+    #[tokio::test]
+    async fn a_paused_leg_is_told_its_expiry_only_once_resumed() {
+        let e = waiting(ago(1)).await;
+        e.state.write().await.configs[1].paused = true;
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        pass(&e, &api).await;
+        assert_eq!(told(&e, "b"), 0, "told while paused");
+        e.state.write().await.configs[1].paused = false;
+        for _ in 0..2 {
+            pass(&e, &api).await;
+        }
+        assert_eq!(told(&e, "b"), 1, "{}", alerts(&e));
+    }
+
+    /// The loop's wake: the earliest expiry still ahead, on its own clock.
+    /// Passed ones are not waited for; the latest time a leg can hold
+    /// doesn't overflow the clock.
+    #[test]
+    fn the_wake_is_the_earliest_expiry_ahead() {
+        let mut s = crate::engine::ws_manager::AppState::new("unused.json".into());
+        let (now, at) = (Utc::now(), tokio::time::Instant::now());
+        assert_eq!(super::next_expiry_due(&s, now, at), None, "no legs");
+        let leg_at = |id: &str, t: DateTime<Utc>| MarketConfig { expires_at: t, ..leg(id, dec!(0.01)) };
+        s.configs = vec![leg_at("a", now - chrono::Duration::seconds(1)), leg_at("b", now)];
+        assert_eq!(super::next_expiry_due(&s, now, at), None, "all passed");
+        s.configs.push(leg_at("c", now + chrono::Duration::seconds(9)));
+        s.configs.push(leg_at("d", now + chrono::Duration::seconds(3)));
+        assert_eq!(super::next_expiry_due(&s, now, at), Some(at + Duration::from_secs(3)));
+        s.configs = vec![leg_at("e", DateTime::<Utc>::MAX_UTC)];
+        assert!(super::next_expiry_due(&s, now, at).is_some_and(|due| due > at), "the latest time");
+    }
+
+    /// A failed save still tells the expiry (once).
+    #[tokio::test]
+    async fn an_expiry_is_told_even_when_the_save_fails() {
+        let e = waiting(ago(1)).await;
+        e.state.write().await.markets_writer = Arc::new(|_, _| Err(eyre::eyre!("disk full")));
+        let api = Fake::new(dec!(0.01), dec!(0.01));
+        for _ in 0..2 {
+            pass(&e, &api).await;
+        }
+        assert_eq!((told(&e, "a"), told(&e, "b")), (1, 1), "{}", alerts(&e));
     }
 }
 
