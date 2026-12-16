@@ -241,6 +241,11 @@ pub enum RedeemError {
     SafeTxNotRun {
         tx: B256,
     },
+    /// The Safe's state, read just before signing, carries another nonce than the one the batch would be signed with.
+    SafeNonceMoved {
+        signing: U256,
+        safe: U256,
+    },
     /// An earlier close-out's signed Safe transaction at `nonce` may still run: the Safe hasn't used that nonce yet.
     SafeNonceReserved {
         nonce: U256,
@@ -348,6 +353,11 @@ impl std::fmt::Display for RedeemError {
                     "The Safe ran the close-out in transaction {tx}, but its calls failed, so nothing was redeemed."
                 )
             }
+            RedeemError::SafeNonceMoved { signing, safe } => write!(
+                f,
+                "The Safe's nonce reads {safe}, not {signing} as this batch was about to be signed with, so nothing \
+                 was signed or sent."
+            ),
             RedeemError::SafeNonceReserved { nonce } => write!(
                 f,
                 "Earlier close-out: a signed Safe transaction at nonce {nonce} hasn't settled and may still run. \
