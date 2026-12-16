@@ -241,6 +241,10 @@ pub enum RedeemError {
     SafeTxNotRun {
         tx: B256,
     },
+    /// An earlier close-out's signed Safe transaction at `nonce` may still run: the Safe hasn't used that nonce yet.
+    SafeNonceReserved {
+        nonce: U256,
+    },
     /// Which call timed out.
     Timeout(&'static str),
     /// Network, RPC or decode error text.
@@ -344,6 +348,11 @@ impl std::fmt::Display for RedeemError {
                     "The Safe ran the close-out in transaction {tx}, but its calls failed, so nothing was redeemed."
                 )
             }
+            RedeemError::SafeNonceReserved { nonce } => write!(
+                f,
+                "Earlier close-out: a signed Safe transaction at nonce {nonce} hasn't settled and may still run. \
+                 Check polymarket.com before trying again."
+            ),
             RedeemError::SafeTxNotRun { tx } => write!(
                 f,
                 "Transaction {tx} didn't run this close-out's Safe transaction, which may still run. Check \

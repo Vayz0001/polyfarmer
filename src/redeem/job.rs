@@ -109,7 +109,8 @@ pub struct DryRun {
     /// Ids posted. The dialog's N is `plan.calls.len()`, which may be lower.
     pub selected: usize,
     /// A Deposit Wallet's: wallet type, owner, paused, nonce, approval and builder key, in that order. A Safe's:
-    /// wallet type, owner, guard, nonce, approval, signing and builder key.
+    /// wallet type, owner, guard, nonce, an earlier close-out's (only while it holds the Safe's nonce), approval,
+    /// signing and builder key.
     pub checks: Vec<Check>,
     /// The finalized (simulated) plan.
     pub plan: Plan,
@@ -601,13 +602,14 @@ async fn check_deposit_wallet<W: World>(world: &W, selection: &Selection) -> Res
 async fn check_safe<W: World>(world: &W, selection: &Selection) -> Result<DryRun, RedeemError> {
     let safe = world.wallet();
     let signer = world.signer().address();
-    let (version, state, rows, approved, pusd, key) = tokio::join!(
+    let (version, state, rows, approved, pusd, key, earlier) = tokio::join!(
         world.safe_version(),
         world.safe_state(safe),
         world.redeemable_rows(),
         world.router_approved(),
         world.pusd_balance(),
         world.key_status(),
+        read_job(world.data_dir(), world.now()),
     );
     let dry = |checks, plan: Plan, pusd_balance, builder_key, blocking| DryRun {
         wallet: safe,
@@ -632,7 +634,13 @@ async fn check_safe<W: World>(world: &W, selection: &Selection) -> Result<DryRun
         let blocking = Some(RedeemError::UnsupportedWallet(super::NOT_A_SAFE_1_3_0));
         return Ok(dry(checks, plan, pusd?, key?, blocking));
     }
-    let (state, rows, approved, pusd, key) = (state?, rows?, approved?, pusd?, key?);
+    let (state, rows, approved, pusd, key, earlier) = (state?, rows?, approved?, pusd?, key?, earlier?);
+    // Only this wallet's job: a start checks another wallet's against that wallet's own Safe.
+    let held = earlier
+        .filter(|job| is_ours(world, job))
+        .and_then(|job| signed_unsettled(&job))
+        .map(|(_, nonce)| nonce)
+        .filter(|nonce| state.nonce <= *nonce);
 
     let relayer_nonce = stored_relayer_nonce(world, &key, CloseoutWallet::Safe, signer);
     let (plan, relayer_nonce) = tokio::join!(plan_for(world, selection, &rows), relayer_nonce);
@@ -669,6 +677,10 @@ async fn check_safe<W: World>(world: &W, selection: &Selection) -> Result<DryRun
     add(check_row("Guard", unguarded, guard_detail), Some(RedeemError::SafeGuardSet));
     let (row, failure) = nonce_row(state.nonce, relayer_nonce);
     add(row, failure);
+    if let Some(nonce) = held {
+        let detail = format!("a signed Safe transaction at nonce {nonce} hasn't settled and may still run");
+        add(check_row("Earlier close-out", false, detail), Some(RedeemError::SafeNonceReserved { nonce }));
+    }
     add(approval_row(approved), Some(RedeemError::RouterNotApproved));
     match signing {
         Some(Ok(_)) => add(check_row("Signing", true, "matches the Safe".to_owned()), None),
@@ -859,10 +871,23 @@ async fn start_in<W: World>(
 ) -> Result<(Started, tokio::task::JoinHandle<()>), RedeemError> {
     // Claimed first, so a second click waits for nothing and plans nothing.
     let slot = RunSlot::claim(world.data_dir()).await?.ok_or(RedeemError::JobInProgress { other_wallet: None })?;
-    if let Some(job) = read_job(world.data_dir(), world.now()).await?.filter(|job| job.status == JobStatus::Running) {
+    let earlier = read_job(world.data_dir(), world.now()).await?;
+    if let Some(job) = earlier.as_ref().filter(|job| job.status == JobStatus::Running) {
         // Left running by an earlier process: `resume_if_needed` finishes it first, if it is this wallet's.
-        let other_wallet = (!is_ours(&*world, &job)).then_some(job.wallet);
+        let other_wallet = (!is_ours(&*world, job)).then_some(job.wallet);
         return Err(RedeemError::JobInProgress { other_wallet });
+    }
+    if let Some(mut job) = earlier {
+        if let Some((index, nonce)) = signed_unsettled(&job) {
+            // The new job would replace the only record of a signed transaction that may still run.
+            let chain = step(CHAIN_STEP_LIMIT, "the Safe's nonce", world.safe_nonce(job.wallet)).await?;
+            if chain <= nonce {
+                return Err(RedeemError::SafeNonceReserved { nonce });
+            }
+            tokio::time::timeout(DRY_RUN_LIMIT, settle_earlier(&*world, &mut job, index, &slot))
+                .await
+                .map_err(|_| RedeemError::Timeout("the earlier close-out's settlement"))??;
+        }
     }
     let dry = dry_run_in(&*world, &selection).await?;
     if let Some(blocking) = dry.blocking {
@@ -885,6 +910,34 @@ async fn start_in<W: World>(
     info!("Close-out {} started: {} positions in {} batches", job.job_id, started.calls, job.batches.len());
     let run = tokio::spawn(async move { run_job(&*world, &relayer, job, &slot).await });
     Ok((started, run))
+}
+
+/// The batch of a Safe job whose signed transaction may still run, and its nonce: one that reached signing and
+/// didn't end confirmed. A Safe signature never expires and a reverted `execTransaction` leaves its nonce unused, so
+/// that batch holds the nonce until the Safe's own nonce passes it. Batches are signed one at a time: a job has at
+/// most one. A Deposit Wallet batch carries a deadline instead, and holds nothing.
+fn signed_unsettled(job: &JobRecord) -> Option<(usize, U256)> {
+    if CloseoutWallet::of(job.wallet, job.signer) != CloseoutWallet::Safe {
+        return None;
+    }
+    job.batches.iter().find_map(|batch| match (batch.nonce, batch.state) {
+        (Some(_), BatchState::Confirmed) | (None, _) => None,
+        (Some(nonce), _) => Some((batch.index, nonce)),
+    })
+}
+
+/// An ended Safe job's signed batch once the Safe's nonce has passed its own: settled as any Safe batch whose nonce
+/// was used ([`safe_nonce_used`]), then the job's status with it. Signs nothing.
+async fn settle_earlier<W: World>(
+    world: &W,
+    job: &mut JobRecord,
+    index: usize,
+    held: &RunSlot,
+) -> Result<(), RedeemError> {
+    info!("Close-out {}: the Safe has used batch {}'s nonce; settling it", job.job_id, index + 1);
+    safe_nonce_used(world, job, index, &BatchCtx::new(held)).await?;
+    job.status = final_status(&job.batches);
+    write_job(world.data_dir(), job, Some(held)).await
 }
 
 /// The job file for a checked plan: every batch planned.
@@ -3622,6 +3675,214 @@ mod tests {
             .collect();
         let tx = safe::safe_tx(&calls, batch.nonce.unwrap()).unwrap();
         safe_log(job.wallet, safe::EXECUTION_SUCCESS, safe::digest(job.wallet, &tx))
+    }
+
+    /// An ended job of the fake's Safe: batch 0 confirmed at `START_NONCE` when `two`, then the signed batch in
+    /// `state` (at the next nonce) with `tx_hash` and `error`.
+    fn earlier_safe_job(
+        world: &Fake,
+        two: bool,
+        state: BatchState,
+        tx_hash: Option<B256>,
+        error: Option<String>,
+    ) -> JobRecord {
+        let batches = if two { vec![(3, BatchState::Confirmed, 0), (3, state, 0)] } else { vec![(3, state, 0)] };
+        let mut job = stored_job(&batches, final_status_of(state));
+        job.wallet = world.wallet();
+        let last = job.batches.last_mut().unwrap();
+        last.relayer_transaction_id = Some("tx-9".to_owned());
+        last.tx_hash = tx_hash;
+        last.error = error;
+        job
+    }
+
+    fn final_status_of(state: BatchState) -> JobStatus {
+        if state == BatchState::Failed {
+            JobStatus::Failed
+        } else {
+            JobStatus::Unknown
+        }
+    }
+
+    const HELD_ROW: &str = "Earlier close-out";
+
+    #[tokio::test(start_paused = true)]
+    async fn a_signed_safe_batch_that_hasn_t_settled_holds_its_nonce_against_any_new_close_out() {
+        let reverted = Some(RedeemError::ReceiptReverted { tx: B256::repeat_byte(0xcd) }.to_string());
+        let cases = [
+            ("unknown", false, BatchState::Unknown, None, Some(SAFE_UNSETTLED_TEXT.to_owned())),
+            ("reverted", false, BatchState::Failed, Some(B256::repeat_byte(0xcd)), reverted),
+            ("relayer failed", false, BatchState::Failed, None, Some(RELAYER_FAILURE.to_owned())),
+            ("second batch", true, BatchState::Unknown, None, Some(SAFE_UNSETTLED_TEXT.to_owned())),
+        ];
+        for (what, two, state, tx_hash, error) in cases {
+            let dir = TempDir::new();
+            let world = Arc::new(fake_safe(6, &dir));
+            let job = earlier_safe_job(&world, two, state, tx_hash, error);
+            let held = job.batches.last().unwrap().nonce.unwrap();
+            write_job(&dir.0, &job, None).await.unwrap();
+            let before = std::fs::read(dir.0.join(JOB_FILE)).unwrap();
+            world.with(|s| s.chain.nonce = held);
+            let selection = select(&[elon(3), elon(4), elon(5)]);
+
+            let dry = dry_run_in(&*world, &selection).await.unwrap();
+            assert!(matches!(dry.blocking, Some(RedeemError::SafeNonceReserved { nonce }) if nonce == held), "{what}");
+            let row = check_named(&dry, HELD_ROW);
+            assert!(!row.ok, "{what}");
+            assert_eq!(
+                row.detail,
+                format!("a signed Safe transaction at nonce {held} hasn't settled and may still run")
+            );
+            assert_eq!(
+                RedeemError::SafeNonceReserved { nonce: held }.to_string(),
+                format!(
+                    "Earlier close-out: a signed Safe transaction at nonce {held} hasn't settled and may still run. \
+                     Check polymarket.com before trying again."
+                )
+            );
+            assert!(dry.checks.iter().filter(|c| c.name != HELD_ROW).all(|c| c.ok), "{what}: {:?}", dry.checks);
+
+            let refused = start_in(Arc::clone(&world), selection, dry.digest).await.map(|_| ()).unwrap_err();
+            assert!(
+                matches!(refused, RedeemError::SafeNonceReserved { nonce } if nonce == held),
+                "{what}: {refused:?}"
+            );
+            assert_eq!(std::fs::read(dir.0.join(JOB_FILE)).unwrap(), before, "{what}: the record stays as it was");
+            assert!(world.submits().is_empty(), "{what}");
+            assert_eq!(world.with(|s| (s.keys_created, s.hash_reads)), (0, 1), "{what}: only the dialog's hash read");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_running_safe_job_s_signing_batch_holds_its_nonce_in_the_dialog_too() {
+        let dir = TempDir::new();
+        let world = Arc::new(fake_safe(3, &dir));
+        let mut job = stored_job(&[(3, BatchState::Signing, 0)], JobStatus::Running);
+        job.wallet = world.wallet();
+        write_job(&dir.0, &job, None).await.unwrap();
+        let dry = dry_run_in(&*world, &select(&ids(3))).await.unwrap();
+        assert!(matches!(dry.blocking, Some(RedeemError::SafeNonceReserved { .. })), "{:?}", dry.blocking);
+        let refused = start_in(Arc::clone(&world), select(&ids(3)), dry.digest).await.map(|_| ()).unwrap_err();
+        assert!(matches!(refused, RedeemError::JobInProgress { other_wallet: None }), "{refused:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn once_the_safe_passes_a_held_nonce_the_earlier_batch_is_settled_before_a_new_job() {
+        /// An earlier batch as recorded, its receipt (status, and the topic of the Safe's log for its digest), and
+        /// what it settles to.
+        struct Case {
+            what: &'static str,
+            state: BatchState,
+            tx_hash: Option<B256>,
+            error: Option<String>,
+            mined: Option<(bool, B256)>,
+            settled: (BatchState, Option<String>),
+            status: JobStatus,
+        }
+        let hash = B256::repeat_byte(0xcd);
+        let unsettled = || Some(SAFE_UNSETTLED_TEXT.to_owned());
+        let unproven = (BatchState::Unknown, Some(SAFE_UNPROVEN_TEXT.to_owned()));
+        let cases = [
+            Case {
+                what: "no hash",
+                state: BatchState::Unknown,
+                tx_hash: None,
+                error: unsettled(),
+                mined: None,
+                settled: unproven.clone(),
+                status: JobStatus::Unknown,
+            },
+            Case {
+                what: "proven",
+                state: BatchState::Unknown,
+                tx_hash: Some(hash),
+                error: unsettled(),
+                mined: Some((true, safe::EXECUTION_SUCCESS)),
+                settled: (BatchState::Confirmed, None),
+                status: JobStatus::Done,
+            },
+            Case {
+                what: "reverted",
+                state: BatchState::Failed,
+                tx_hash: Some(hash),
+                error: Some(RedeemError::ReceiptReverted { tx: hash }.to_string()),
+                mined: Some((false, safe::EXECUTION_SUCCESS)),
+                settled: unproven.clone(),
+                status: JobStatus::Unknown,
+            },
+            Case {
+                what: "calls failed",
+                state: BatchState::Unknown,
+                tx_hash: Some(hash),
+                error: unsettled(),
+                mined: Some((true, safe::EXECUTION_FAILURE)),
+                settled: (BatchState::Failed, Some(RedeemError::SafeCallsFailed { tx: hash }.to_string())),
+                status: JobStatus::Failed,
+            },
+            Case {
+                what: "other event",
+                state: BatchState::Unknown,
+                tx_hash: Some(hash),
+                error: unsettled(),
+                mined: Some((true, B256::repeat_byte(0x44))),
+                settled: unproven,
+                status: JobStatus::Unknown,
+            },
+        ];
+        for Case { what, state, tx_hash, error, mined, settled, status } in cases {
+            let dir = TempDir::new();
+            let world = Arc::new(fake_safe(6, &dir));
+            let job = earlier_safe_job(&world, false, state, tx_hash, error);
+            write_job(&dir.0, &job, None).await.unwrap();
+            world.with(|s| {
+                // Something used the held nonce; the earlier batch's positions read 0.
+                s.chain.nonce = U256::from(START_NONCE + 1);
+                for k in 0..3 {
+                    s.chain.balances.insert(elon(k), U256::ZERO);
+                }
+                if let (Some(hash), Some((success, topic))) = (tx_hash, mined) {
+                    s.chain.receipts.insert(hash, ReceiptStatus { success, block: 1 });
+                    let mut log = stored_safe_success(&job, 0);
+                    log.topics = vec![topic];
+                    s.chain.receipt_logs.insert(hash, if success { vec![log] } else { Vec::new() });
+                }
+            });
+            let selection = select(&[elon(3), elon(4), elon(5)]);
+            let dry = dry_run_in(&*world, &selection).await.unwrap();
+            assert!(dry.blocking.is_none(), "{what}: {:?}", dry.blocking);
+            assert!(dry.checks.iter().all(|c| c.name != HELD_ROW), "{what}");
+
+            // A start that stops at its own dry run still leaves the earlier batch settled.
+            let changed = start_in(Arc::clone(&world), selection.clone(), B256::ZERO).await.map(|_| ()).unwrap_err();
+            assert!(matches!(changed, RedeemError::PlanChanged), "{what}: {changed:?}");
+            let earlier = job_on_disk(&dir).await;
+            assert_eq!(earlier.job_id, job.job_id, "{what}");
+            assert_eq!((earlier.batches[0].state, earlier.batches[0].error.clone()), settled, "{what}");
+            assert_eq!(earlier.status, status, "{what}");
+            assert!(world.submits().is_empty(), "{what}");
+
+            let (started, run) = start_in(Arc::clone(&world), selection, dry.digest).await.unwrap();
+            run.await.unwrap();
+            let next = job_on_disk(&dir).await;
+            assert_ne!(next.job_id, job.job_id, "{what}");
+            assert_eq!((started.calls, next.status), (3, JobStatus::Done), "{what}");
+            assert_eq!(world.submits(), [(U256::from(START_NONCE + 1), 3)], "{what}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_deposit_wallet_s_earlier_close_out_holds_no_nonce() {
+        let dir = TempDir::new();
+        let world = Arc::new(fake(6, &dir));
+        let mut job = stored_job(&[(3, BatchState::Unknown, 0)], JobStatus::Unknown);
+        job.batches[0].error = Some(UNKNOWN_TEXT.to_owned());
+        write_job(&dir.0, &job, None).await.unwrap();
+        let selection = select(&[elon(3), elon(4), elon(5)]);
+        let dry = dry_run_in(&*world, &selection).await.unwrap();
+        assert!(dry.blocking.is_none() && dry.checks.iter().all(|c| c.name != HELD_ROW), "{:?}", dry.checks);
+        let (_, run) = start_in(Arc::clone(&world), selection, dry.digest).await.unwrap();
+        run.await.unwrap();
+        assert_eq!(world.submits(), [(U256::from(START_NONCE), 3)]);
     }
 
     // ── Restart ────────────────────────────────────────────────────────────────
