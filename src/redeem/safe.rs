@@ -16,11 +16,12 @@
 use alloy::primitives::{b256, Address, Bytes, B256, U256};
 use alloy::signers::local::PrivateKeySigner;
 use alloy::signers::SignerSync as _;
-use alloy::sol_types::{Eip712Domain, SolCall as _, SolStruct as _};
+use alloy::sol_types::{Eip712Domain, SolCall as _, SolEvent, SolStruct as _};
 use serde::Serialize;
 
 use super::relayer::Call;
 use super::{RedeemError, POLYGON_CHAIN_ID, SAFE_MULTISEND};
+use crate::wallet_detect::ReceiptLog;
 
 /// `VERSION()` of the one Safe this envelope is written for.
 pub const SAFE_VERSION: &str = "1.3.0";
@@ -52,6 +53,27 @@ alloy::sol! {
     interface IMultiSend {
         function multiSend(bytes transactions);
     }
+
+    /// GnosisSafe.sol v1.3.0: emitted by `execTransaction` with the hash it checked the signatures against, once the
+    /// transaction ran and its calls succeeded or failed.
+    event ExecutionSuccess(bytes32 txHash, uint256 payment);
+    event ExecutionFailure(bytes32 txHash, uint256 payment);
+}
+
+/// Topic 0 of [`ExecutionSuccess`].
+pub const EXECUTION_SUCCESS: B256 = <ExecutionSuccess as SolEvent>::SIGNATURE_HASH;
+/// Topic 0 of [`ExecutionFailure`].
+pub const EXECUTION_FAILURE: B256 = <ExecutionFailure as SolEvent>::SIGNATURE_HASH;
+
+/// What a Safe did with one of its transactions, as the logs of a mined transaction tell it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Execution {
+    /// `ExecutionSuccess`: it ran, and its calls succeeded.
+    Succeeded,
+    /// `ExecutionFailure`: it ran, so its nonce is used, and its calls failed.
+    Failed,
+    /// Neither: it didn't run in that transaction.
+    NotSeen,
 }
 
 /// The Safe transaction that makes `calls` at `nonce`, as Polymarket's clients build it. No calls is
@@ -74,6 +96,30 @@ pub fn safe_tx(calls: &[Call], nonce: U256) -> Result<SafeTx, RedeemError> {
         refundReceiver: Address::ZERO,
         nonce,
     })
+}
+
+/// What `logs` say `safe` did with its transaction of `digest`. Only the Safe's own event for exactly that hash
+/// counts: emitted by `safe`, the event's topic alone (nothing in it is indexed), then the hash and the payment.
+pub fn execution(logs: &[ReceiptLog], safe: Address, digest: B256) -> Execution {
+    let emitted = |event: B256| {
+        logs.iter().any(|log| {
+            log.address == safe && log.topics == [event] && log.data.len() == 64 && log.data[..32] == digest[..]
+        })
+    };
+    match (emitted(EXECUTION_SUCCESS), emitted(EXECUTION_FAILURE)) {
+        (true, false) => Execution::Succeeded,
+        (false, true) => Execution::Failed,
+        // Neither, or both, which one Safe can't emit for one hash.
+        _ => Execution::NotSeen,
+    }
+}
+
+/// The log `execTransaction` emits from `emitter`: `topic`, then `hash` and a payment of 0. For tests.
+#[cfg(test)]
+pub(crate) fn execution_log(emitter: Address, topic: B256, hash: B256) -> ReceiptLog {
+    let mut data = hash.to_vec();
+    data.extend_from_slice(&[0u8; 32]);
+    ReceiptLog { address: emitter, topics: vec![topic], data: data.into() }
 }
 
 /// `multiSend(transactions)` calldata, each call packed as MultiSend.sol reads it: operation (1 byte, a Call), target
@@ -276,6 +322,50 @@ mod tests {
         encoded.extend_from_slice(VECTOR_SAFE.into_word().as_slice());
         assert_eq!(domain(VECTOR_SAFE).separator(), keccak256(encoded));
         assert_eq!(keccak256("guard_manager.guard.address"), GUARD_STORAGE_SLOT);
+    }
+
+    #[test]
+    fn the_execution_events_are_gnosis_safe_1_3_0_s() {
+        // GnosisSafe.sol v1.3.0: `event ExecutionSuccess(bytes32 txHash, uint256 payment)` and its failure twin, no
+        // field indexed: the hash is the first word of the data.
+        let success = keccak256("ExecutionSuccess(bytes32,uint256)");
+        let failure = keccak256("ExecutionFailure(bytes32,uint256)");
+        assert_eq!(success, b256!("0x442e715f626346e8c54381002da614f62bee8d27386535b2521ec8540898556e"));
+        assert_eq!(failure, b256!("0x23428b18acfb3ea64b08dc0c1d296ea9c09702c09083ca5272e64d115b687d23"));
+        assert_eq!(EXECUTION_SUCCESS, success);
+        assert_eq!(EXECUTION_FAILURE, failure);
+    }
+
+    #[test]
+    fn only_the_safe_s_own_event_for_the_digest_says_what_it_did() {
+        let (safe, digest) = (VECTOR_SAFE, TWO_APPROVES_DIGEST);
+        let ran = execution_log(safe, EXECUTION_SUCCESS, digest);
+        let failed = execution_log(safe, EXECUTION_FAILURE, digest);
+        let noise = ReceiptLog { address: USDC, topics: vec![B256::repeat_byte(1)], data: Bytes::new() };
+        assert_eq!(execution(&[noise.clone(), ran.clone()], safe, digest), Execution::Succeeded);
+        assert_eq!(execution(&[failed.clone(), noise.clone()], safe, digest), Execution::Failed);
+        assert_eq!(execution(&[], safe, digest), Execution::NotSeen);
+        assert_eq!(execution(&[noise], safe, digest), Execution::NotSeen);
+
+        let mut extra_topic = ran.clone();
+        extra_topic.topics.push(digest);
+        let mut short = ran.clone();
+        short.data = Bytes::copy_from_slice(&ran.data[..63]);
+        let mut long = ran.clone();
+        long.data = [ran.data.as_ref(), &[0u8; 32]].concat().into();
+        for other in [
+            execution_log(USDC, EXECUTION_SUCCESS, digest),
+            execution_log(safe, EXECUTION_SUCCESS, B256::repeat_byte(0x06)),
+            execution_log(safe, keccak256("ExecutionFromModuleSuccess(address)"), digest),
+            ReceiptLog { address: safe, topics: Vec::new(), data: ran.data.clone() },
+            extra_topic,
+            short,
+            long,
+        ] {
+            assert_eq!(execution(std::slice::from_ref(&other), safe, digest), Execution::NotSeen, "{other:?}");
+        }
+        // Both for one digest can't come from one Safe: neither is believed.
+        assert_eq!(execution(&[ran, failed], safe, digest), Execution::NotSeen);
     }
 
     #[test]

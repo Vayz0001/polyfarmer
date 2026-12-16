@@ -16,8 +16,8 @@ use futures_util::stream::{self, StreamExt, TryStreamExt};
 use super::plan::{PlannedCall, PositionId, Simulation};
 use super::safe::{SafeTx, GUARD_STORAGE_SLOT};
 use super::{RedeemError, POSITION_MANAGER, ROUTER};
-pub use crate::wallet_detect::ReceiptStatus;
 use crate::wallet_detect::{self, CallOutcome};
+pub use crate::wallet_detect::{Receipt, ReceiptLog, ReceiptStatus};
 
 alloy::sol! {
     interface IDepositWallet {
@@ -172,6 +172,13 @@ pub async fn simulate(
 /// The receipt of `tx`; `None` while it isn't mined.
 pub async fn receipt(rpc: Option<&str>, tx: B256) -> Result<Option<ReceiptStatus>, RedeemError> {
     wallet_detect::eth_get_transaction_receipt(rpc, tx).await.map_err(|e| read_error("the transaction receipt", &e))
+}
+
+/// [`receipt`] with the transaction's logs, each read exactly.
+pub async fn receipt_with_logs(rpc: Option<&str>, tx: B256) -> Result<Option<Receipt>, RedeemError> {
+    wallet_detect::eth_get_transaction_receipt_with_logs(rpc, tx)
+        .await
+        .map_err(|e| read_error("the transaction receipt", &e))
 }
 
 async fn wallet_state_via(t: &impl EthCall, wallet: Address) -> Result<WalletState, RedeemError> {
