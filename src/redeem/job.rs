@@ -802,8 +802,9 @@ async fn check_proxy<W: World>(world: &W, selection: &Selection) -> Result<DryRu
         .and_then(|job| signed_unsettled(&job))
         .map(|(_, nonce)| nonce)
         .filter(|nonce| hub <= *nonce);
-    // Batch 1 is signed only for a relay the relayer names at the hub's own nonce.
-    let relay = payload.as_ref().ok().copied().filter(|payload| payload.nonce == hub);
+    // Batch 1 is signed only for a relay the relayer names at the hub's own nonce, and never at a nonce an earlier
+    // signed request may still use: a second signature there is a second request the relay could send.
+    let relay = payload.as_ref().ok().copied().filter(|payload| payload.nonce == hub && held.is_none());
 
     let plan = plan_for(world, selection, &rows).await?;
     let batch_rows = match plan.batches().next() {
@@ -5115,12 +5116,15 @@ mod tests {
             format!("a signed relayed transaction at relay hub nonce {held} hasn't settled and may still run")
         );
         assert!(dry.checks.iter().filter(|c| c.name != HELD_ROW).all(|c| c.ok), "{:?}", dry.checks);
+        // Nothing is signed at a nonce a signed request may still use: no Signing row, nothing for the hub to check.
+        assert!(dry.checks.iter().all(|c| c.name != "Signing"), "{:?}", dry.checks);
+        assert_eq!(world.with(|s| (s.relay_checks, s.checked_signature.clone())), (0, None));
 
         let refused = start_in(Arc::clone(&world), selection, dry.digest).await.map(|_| ()).unwrap_err();
         assert!(matches!(refused, RedeemError::ProxyNonceReserved { nonce } if nonce == held), "{refused:?}");
         assert_eq!(std::fs::read(dir.0.join(JOB_FILE)).unwrap(), before, "the record stays as it was");
         assert!(world.submits().is_empty());
-        assert_eq!(world.with(|s| (s.keys_created, s.relay_checks)), (0, 1), "only the dialog's signing check");
+        assert_eq!(world.with(|s| (s.keys_created, s.relay_checks)), (0, 0), "nothing was signed or checked");
     }
 
     #[tokio::test(start_paused = true)]
