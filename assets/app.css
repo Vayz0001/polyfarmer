@@ -552,6 +552,8 @@ body:has(#pf-drawer.open) .toasts { right: 436px; }
 .modal-details { margin-top: 10px; font-size: 12px; }
 .modal-details > summary { color: var(--muted); cursor: pointer; }
 .modal-details > .kv-row { padding: 3px 0 3px 14px; }
+/* A check's detail can hold a whole wallet address: on a phone it wraps inside the close-out dialog. */
+#pf-closeout .modal-details > .kv-row .v { min-width: 0; overflow-wrap: anywhere; }
 
 /* Share card: the preview scales down with the viewport (16:9 kept). */
 .share-dlg { width: min(960px, calc(100vw - 24px)); max-width: none; max-height: calc(100vh - 24px); margin: auto; padding: 0; border: 0; border-radius: 10px; background: var(--panel); color: var(--fg); box-shadow: var(--pop); }
