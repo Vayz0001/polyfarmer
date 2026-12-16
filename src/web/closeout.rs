@@ -22,7 +22,7 @@ use uuid::Uuid;
 use crate::redeem::builder_key::KeyStatus;
 use crate::redeem::job::{self, BatchState, Check, DryRun, JobRecord, JobStatus, RedeemCtx, Started};
 use crate::redeem::plan::{PlannedCall, Selection};
-use crate::redeem::{RedeemError, Refusal, ROUTER};
+use crate::redeem::{self, RedeemError, Refusal, ROUTER};
 use crate::rewards::market_data;
 use crate::types::EnginePhase;
 
@@ -173,12 +173,16 @@ async fn redeem_ctx(state: &WebState) -> Result<RedeemCtx, RedeemError> {
     Ok(RedeemCtx { executor, store: Arc::clone(&state.store), rpc: state.polygon_rpc_url.clone(), tracked_conditions })
 }
 
-/// How the running engine signs orders for the configured wallet: what kind of wallet it is. `None` until the engine
-/// has signed in for this wallet. No network read.
+/// What kind of wallet the configured one is, from how the running engine signs its orders, when that proves it
+/// ([`redeem::verified_kind`]). `None` until the engine has signed in for this wallet, or when its kind isn't proven.
+/// No network read.
 pub(super) async fn signed_in_kind(state: &WebState) -> Option<SignatureType> {
     let configured = state.wallet_address().and_then(|w| Address::from_str(&w).ok())?;
     let (executor, _) = state.engine_handle.get().await?;
-    (executor.wallet() == configured).then(|| executor.signature_type())
+    if executor.wallet() != configured {
+        return None;
+    }
+    redeem::verified_kind(executor.signature_type(), configured, executor.signer.address())
 }
 
 /// The posted fields. Everything but `pos` must come once.

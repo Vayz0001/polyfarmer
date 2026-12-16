@@ -906,4 +906,56 @@ mod tests {
         assert!(!out.contains(SAFE_NOTE), "{out}");
         assert!(out.contains(r#"id="positions-bulk""#), "{out}");
     }
+    // ── what the sign-in proves, and keeping the page in step ──────────────
+
+    const SIGNER: alloy::primitives::Address = alloy::primitives::Address::repeat_byte(0x44);
+
+    #[test]
+    fn a_proven_safe_gets_the_note_and_no_picks() {
+        let safe = polymarket_client_sdk_v2::derive_safe_wallet(SIGNER, polymarket_client_sdk_v2::POLYGON).unwrap();
+        let kind = redeem::verified_kind(SignatureType::GnosisSafe, safe, SIGNER);
+        assert_eq!(closeout_note(kind).as_deref(), Some(SAFE_NOTE));
+        let out = positions_table(&wallet_rows(), &[], None).for_wallet(kind).render().unwrap();
+        assert!(!out.contains("<input"), "{out}");
+        assert!(!out.contains("positions-select-resolved"), "{out}");
+    }
+
+    #[test]
+    fn a_safe_only_by_the_sign_in_fallback_keeps_the_picks() {
+        let kind =
+            redeem::verified_kind(SignatureType::GnosisSafe, alloy::primitives::Address::repeat_byte(0x33), SIGNER);
+        assert_eq!(closeout_note(kind), None, "no note: the dry run decides");
+        let out = positions_table(&wallet_rows(), &[], None).for_wallet(kind).render().unwrap();
+        assert!(out.contains("Select all resolved (4)"), "{out}");
+        assert!(out.contains(&format!(r#"class="bulk-pick" data-pos="{}""#, v2_id(0, 0))), "{out}");
+    }
+
+    #[test]
+    fn the_table_says_whether_it_offers_close_out() {
+        let table =
+            |rows: &[portfolio::Position], kind| positions_table(rows, &[], None).for_wallet(kind).render().unwrap();
+        let rows = wallet_rows();
+        assert!(
+            table(&rows, Some(SignatureType::GnosisSafe)).contains(r#"<div class="book-info" data-closeout="off">"#)
+        );
+        assert!(table(&rows, Some(SignatureType::Poly1271)).contains(r#"<div class="book-info" data-closeout="on">"#));
+        assert!(table(&rows, None).contains(r#"<div class="book-info" data-closeout="on">"#));
+        assert!(table(&[], Some(SignatureType::GnosisSafe)).contains(r#"data-closeout="off""#), "with no rows too");
+        let failed = PositionsTableTemplate::failed("Could not load positions".into()).render().unwrap();
+        assert!(!failed.contains("data-closeout"), "a failed load doesn't know: {failed}");
+    }
+
+    #[test]
+    fn the_page_says_what_it_was_rendered_with() {
+        let off = page_html(super::closeout_note(Some(SignatureType::GnosisSafe)));
+        assert!(
+            off.contains(r#"<section class="panel" id="positions-panel" tabindex="-1" data-closeout="off">"#),
+            "{off}"
+        );
+        let on = page_html(None);
+        assert!(
+            on.contains(r#"<section class="panel" id="positions-panel" tabindex="-1" data-closeout="on">"#),
+            "{on}"
+        );
+    }
 }

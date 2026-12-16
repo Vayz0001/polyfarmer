@@ -29,7 +29,9 @@
 {# Looks again every 15 s while idle (app.js skips it while its poller runs),
    so a job begun elsewhere or during a reload shows up. #}
 <div id="closeout-status" hx-get="/positions/closeout/status" hx-trigger="load, every 15s"></div>
-<section class="panel" id="positions-panel" tabindex="-1">
+{#- Whether this page was rendered offering close-out; the table says it again on every refresh, and app.js
+    reloads the page once when the two differ. -#}
+<section class="panel" id="positions-panel" tabindex="-1" data-closeout="{% if closeout_note.is_some() %}off{% else %}on{% endif %}">
   <div class="panel-head">
     <div class="seg sm" id="pos-tabs">
       <button type="button" class="selected" aria-pressed="true" data-action="position-tab" data-tab="open">Open positions</button>

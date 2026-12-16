@@ -10,6 +10,7 @@
 
 use alloy::primitives::{address, Address, B256, U256};
 use polymarket_client_sdk_v2::clob::types::SignatureType;
+use polymarket_client_sdk_v2::{derive_proxy_wallet, derive_safe_wallet, POLYGON};
 
 pub mod builder_auth;
 pub mod builder_key;
@@ -36,6 +37,22 @@ pub const MAX_SELECTED: usize = 150;
 /// only a Deposit Wallet so far.
 pub fn closeout_supported(kind: SignatureType) -> bool {
     kind == SignatureType::Poly1271
+}
+
+/// The kind the bot signed in as, `kind` for orders made by `wallet` and signed by `signer`, if it proves what the
+/// wallet is; `None` if not. A Deposit Wallet was checked on-chain at sign-in. Every other kind counts only at the
+/// address it implies: the signer itself, or the Proxy wallet or Safe derived from it. Sign-in also signs as a Gnosis
+/// Safe for any address it can't place (a wrong address, a Deposit Wallet not yet deployed), so a Safe anywhere else
+/// proves nothing. Pure: no network.
+pub fn verified_kind(kind: SignatureType, wallet: Address, signer: Address) -> Option<SignatureType> {
+    let at = match kind {
+        SignatureType::Poly1271 => return Some(kind),
+        SignatureType::Eoa => Some(signer),
+        SignatureType::Proxy => derive_proxy_wallet(signer, POLYGON),
+        SignatureType::GnosisSafe => derive_safe_wallet(signer, POLYGON),
+        _ => None,
+    };
+    (at == Some(wallet)).then_some(kind)
 }
 
 /// What the wallet the bot signs orders for as `kind` is, completing "This wallet is …". The kinds read as
@@ -298,6 +315,31 @@ mod tests {
         assert!(!closeout_supported(SignatureType::GnosisSafe));
         assert!(!closeout_supported(SignatureType::Proxy));
         assert!(!closeout_supported(SignatureType::Eoa));
+    }
+
+    const SIGNER: Address = Address::repeat_byte(0x44);
+    const ELSEWHERE: Address = Address::repeat_byte(0x33);
+
+    #[test]
+    fn a_safe_is_known_only_at_the_signers_derived_address() {
+        let safe = derive_safe_wallet(SIGNER, POLYGON).unwrap();
+        assert_eq!(verified_kind(SignatureType::GnosisSafe, safe, SIGNER), Some(SignatureType::GnosisSafe));
+        // Sign-in's fallback for an address it can't place: a wrong address, or a Deposit Wallet not yet deployed.
+        assert_eq!(verified_kind(SignatureType::GnosisSafe, ELSEWHERE, SIGNER), None);
+    }
+
+    #[test]
+    fn a_proxy_wallet_and_an_eoa_are_known_at_their_own_addresses_only() {
+        let proxy = derive_proxy_wallet(SIGNER, POLYGON).unwrap();
+        assert_eq!(verified_kind(SignatureType::Proxy, proxy, SIGNER), Some(SignatureType::Proxy));
+        assert_eq!(verified_kind(SignatureType::Proxy, ELSEWHERE, SIGNER), None);
+        assert_eq!(verified_kind(SignatureType::Eoa, SIGNER, SIGNER), Some(SignatureType::Eoa));
+        assert_eq!(verified_kind(SignatureType::Eoa, ELSEWHERE, SIGNER), None);
+    }
+
+    #[test]
+    fn a_deposit_wallet_is_known_from_its_on_chain_check_at_sign_in() {
+        assert_eq!(verified_kind(SignatureType::Poly1271, ELSEWHERE, SIGNER), Some(SignatureType::Poly1271));
     }
 
     #[test]

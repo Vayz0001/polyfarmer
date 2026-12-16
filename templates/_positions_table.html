@@ -23,7 +23,7 @@
 <div class="panel-body"><div class="alert err"><svg class="i"><use href="#i-warn"/></svg>{{ e }}</div></div>
 {% else %}
 {% if let Some(e) = job_error %}<div class="panel-body"><div class="alert err"><svg class="i"><use href="#i-warn"/></svg>{{ e }}</div></div>{% endif %}
-<div class="book-info">
+<div class="book-info" data-closeout="{% if picks %}on{% else %}off{% endif %}">
   <span>Value <b class="num">{{ total_value }}</b></span>
   <span>Unrealized P&amp;L <b class="num {{ pnl_tone }}">{{ total_pnl }}</b></span>
   {% if let Some(c) = to_collect %}<span>To collect <b class="num pos">{{ c }}</b></span>{% endif %}

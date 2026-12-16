@@ -1392,6 +1392,26 @@
   }
 
   // ── Positions: close out resolved positions ───────────────────────────
+  // The page decides once whether it offers close-out (the bar, or the note
+  // in its place); the table decides again on every refresh (its picks), as
+  // the engine signs in or the wallet changes. When the table's answer
+  // (data-closeout) differs from the page's, reload the page, once for each
+  // answer, so a page that keeps disagreeing can't reload in a loop.
+  function initCloseoutSync() {
+    var panel = $("#positions-panel"), body = $("#pos-body"); if (!panel || !body) return;
+    var KEY = "pf-closeout-reloaded";
+    body.addEventListener("htmx:afterSwap", function () {
+      var marker = $("[data-closeout]", body); if (!marker) return;
+      var answer = marker.dataset.closeout;
+      try {
+        if (answer === panel.dataset.closeout) { sessionStorage.removeItem(KEY); return; }
+        if (sessionStorage.getItem(KEY) === answer) return;
+        sessionStorage.setItem(KEY, answer);
+      } catch (_) { return; }   // no guard without storage: no reload
+      location.reload();
+    });
+  }
+
   // The bar posts the picked ids to the dry run, whose answer fills the dialog
   // (#pf-closeout-body). The dialog's own form, not the live selection, starts
   // the run; its answer is the poller, put into #closeout-status. While the
@@ -3031,6 +3051,7 @@
     initDrawer();
     initMarketsBulk();
     initPositionsCloseout();
+    initCloseoutSync();
     initShare();
     initBell();
     mvInit();
