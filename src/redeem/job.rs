@@ -1547,8 +1547,9 @@ fn record_calls(calls: &[CallRecord]) -> Vec<relayer::Call> {
     calls.iter().map(|call| relayer::Call { target: call.target, value: U256::ZERO, data: call.data.clone() }).collect()
 }
 
-/// What a mined transaction did with a batch. For a Proxy, anything but `NotThisBatch` is said only of the
-/// transaction that sent the hub the batch's own request ([`proxy::relays`]).
+/// What a mined transaction did with a batch. For a Proxy, anything but `NotThisBatch` is said only of a transaction
+/// that asks the hub to run the batch's calls for the signer at the batch's nonce, signed with the signer's key
+/// ([`proxy::relays`]).
 enum Mined {
     /// It ran the batch. For a Safe: the Safe's `ExecutionSuccess` of the batch's transaction is in it. For a Proxy:
     /// the hub's `TransactionRelayed` with status OK, and the batch's position transfers.
@@ -1588,9 +1589,9 @@ async fn mined<W: World>(world: &W, job: &JobRecord, index: usize, tx: B256) -> 
             let (receipt, sent) = tokio::join!(world.safe_receipt(tx), world.transaction(tx));
             let Some(receipt) = receipt? else { return Ok(None) };
             let sent = sent?.ok_or_else(|| RedeemError::Transport(format!("transaction {tx} isn't known yet")))?;
-            // The hub's events about the signer say nothing of this batch unless the transaction sent the hub this
-            // very request: another request of the signer's, or an earlier one for the same positions, would read
-            // the same.
+            // The hub's events about the signer say nothing of this batch unless the transaction asks the hub to run
+            // the batch's calls for the signer at its nonce, signed with the signer's key: another request of the
+            // signer's, or an earlier one for the same positions, would read the same.
             if !proxy::relays(&sent, job.signer, &data, nonce) {
                 return Ok(Some(Mined::NotThisBatch(RedeemError::ProxyTxNotRelayed { tx })));
             }

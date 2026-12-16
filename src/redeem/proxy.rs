@@ -13,7 +13,8 @@
 //!   and the relay is the one Polymarket's relayer names for this request. Nothing in it expires;
 //! - a relayed call can fail inside a mined transaction that succeeded, so only the hub's own `TransactionRelayed`
 //!   with status OK, together with the position transfers of exactly the batch's calls, proves the batch ran; and
-//!   only in a transaction that is a relay sending the hub exactly the bot's signed request ([`relays`]).
+//!   only in a transaction in which a relay asks the hub to run the batch's calls for the signer at the batch's
+//!   nonce, signed with the signer's key ([`relays`]).
 
 use alloy::primitives::{address, keccak256, Address, Bytes, Signature, B256, U256};
 use alloy::signers::local::PrivateKeySigner;
@@ -233,12 +234,12 @@ struct SignatureParams {
     relay: String,
 }
 
-/// Whether `tx` is a relay sending the hub `signer`'s request to run `data` at hub nonce `nonce`, as the bot signs
-/// it: a call of the hub's `relayCall`, its input exactly that call's encoding, from `signer` to the factory with
-/// `data`, no fee, no gas price and `nonce`, and a signature that recovers to `signer` over that request with the
-/// call's gas limit and the transaction's sender as the relay. The job file keeps neither the gas limit nor the relay;
-/// the signature binds both, as only the bot's key makes it. The approval data is the relay's, not signed, and the
-/// factory doesn't read it.
+/// Whether `tx` is a relay asking the hub to run `data` on the factory for `signer` at hub nonce `nonce`, signed with
+/// `signer`'s key: a call of the hub's `relayCall`, its input exactly that call's encoding, from `signer` to the
+/// factory with `data`, no fee, no gas price and `nonce`, and a signature that recovers to `signer` over that request
+/// with the call's gas limit and the transaction's sender as the relay. The job file keeps neither the gas limit nor
+/// the relay, so of those only that `signer`'s key signed them is proven. The approval data is the relay's, not
+/// signed, and the factory doesn't read it.
 pub fn relays(tx: &SentTx, signer: Address, data: &Bytes, nonce: U256) -> bool {
     if tx.to != Some(RELAY_HUB) {
         return false;
