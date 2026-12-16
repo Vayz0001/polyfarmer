@@ -1,16 +1,19 @@
-//! Closing out resolved Polymarket V2 positions from a Deposit Wallet, gasless.
+//! Closing out resolved Polymarket V2 positions from a Deposit Wallet or a Polymarket Gnosis Safe, gasless.
 //!
 //! The owner ticks resolved rows on the Positions tab; only their position ids come from the browser. The server
 //! re-reads the rows (Data API) and the chain, plans one `Router.redeem` call per row ([`plan`]), shows that plan as
 //! a dry run, and on confirmation sends it in batches through Polymarket's relayer, signed by the wallet's owner.
 //! A redeem burns the tokens and mints their payout (0 for a losing outcome) as pUSD to the wallet itself.
 //!
-//! v1 handles Deposit Wallets and V2 binary / neg-risk positions only; everything else is refused with a reason.
-//! Nothing here touches orders or the engine.
+//! Deposit Wallets and Polymarket's Gnosis Safes (v1.3.0, the bot's signer the one owner) are handled, and V2
+//! binary / neg-risk positions only; everything else is refused with a reason. Nothing here touches orders or the
+//! engine.
 
-use alloy::primitives::{address, Address, B256, U256};
+use alloy::primitives::{address, keccak256, Address, B256, U256};
 use polymarket_client_sdk_v2::clob::types::SignatureType;
 use polymarket_client_sdk_v2::{derive_proxy_wallet, derive_safe_wallet, POLYGON};
+
+use plan::Plan;
 
 pub mod builder_auth;
 pub mod builder_key;
@@ -18,6 +21,7 @@ pub mod chain;
 pub mod job;
 pub mod plan;
 pub mod relayer;
+pub mod safe;
 
 /// Polygon mainnet.
 pub const POLYGON_CHAIN_ID: u64 = 137;
@@ -27,16 +31,49 @@ pub const ROUTER: Address = address!("0x12121212006e4CD160D18e3f00711DA5c3372600
 pub const POSITION_MANAGER: Address = address!("0x006F54F7f9A22e0000CC2AB60031000000ae9fEF");
 /// The `to` of every Deposit Wallet relayer request; only the relayer may call it.
 pub const DEPOSIT_WALLET_FACTORY: Address = address!("0x00000000000Fb5C9ADea0298D729A0CB3823Cc07");
+/// Safe's MultiSend 1.3.0 (canonical deployment), Polymarket's `SafeMultisend`: a Safe batch of two or more calls is
+/// one DelegateCall to it.
+pub const SAFE_MULTISEND: Address = address!("0xA238CBeb142c10Ef7Ad8442C6D1f9E89e07e7761");
 /// Calls per relayer batch. A batch is atomic: one failing call reverts all of them.
 pub const MAX_CALLS_PER_BATCH: usize = 15;
 /// Position ids per request (10 batches). The Positions tab lists at most 200 rows, and an unverified builder gets
 /// 100 relayer transactions a day.
 pub const MAX_SELECTED: usize = 150;
 
-/// Whether closing out works for the wallet the bot signs orders for as `kind`, the engine's choice at sign-in:
-/// only a Deposit Wallet so far.
+/// Whether closing out works for the wallet the bot signs orders for as `kind`, the engine's choice at sign-in: a
+/// Deposit Wallet or a Gnosis Safe. Which Safe, and every other condition, the dry run checks.
 pub fn closeout_supported(kind: SignatureType) -> bool {
-    kind == SignatureType::Poly1271
+    matches!(kind, SignatureType::Poly1271 | SignatureType::GnosisSafe)
+}
+
+/// The kind of wallet a close-out runs from: how its batches are signed and sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseoutWallet {
+    /// A Polymarket Deposit Wallet: the relayer's `WALLET` batches ([`relayer`]).
+    DepositWallet,
+    /// The Gnosis Safe Polymarket's factory deploys for the signer: the relayer's `SAFE` transactions ([`safe`]).
+    Safe,
+}
+
+impl CloseoutWallet {
+    /// A Safe exactly when `wallet` is the one Polymarket's Safe factory makes for `signer` ([`verified_kind`]).
+    /// Anything else takes the Deposit Wallet path, whose on-chain check refuses what isn't one. Pure, so a job file
+    /// needs no field for it.
+    pub fn of(wallet: Address, signer: Address) -> Self {
+        match verified_kind(SignatureType::GnosisSafe, wallet, signer) {
+            Some(_) => Self::Safe,
+            None => Self::DepositWallet,
+        }
+    }
+
+    /// The digest the owner confirms. A Deposit Wallet's is the plan's own; a Safe's is keccak256("SAFE" ‖ that), so
+    /// a confirmation never starts a plan for the other kind of wallet.
+    pub fn plan_digest(self, plan: &Plan) -> B256 {
+        match self {
+            Self::DepositWallet => plan.digest(),
+            Self::Safe => keccak256([b"SAFE".as_slice(), plan.digest().as_slice()].concat()),
+        }
+    }
 }
 
 /// The kind the bot signed in as, `kind` for orders made by `wallet` and signed by `signer`, if it proves what the
@@ -67,6 +104,9 @@ pub fn wallet_is(kind: SignatureType) -> &'static str {
         _ => "not a Deposit Wallet",
     }
 }
+
+/// "This wallet is …" for the signer's Safe address when no Gnosis Safe 1.3.0 answers there.
+pub const NOT_A_SAFE_1_3_0: &str = "not a deployed Gnosis Safe 1.3.0";
 
 /// Why a row is not in the plan. Shown to the owner next to the row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,11 +159,21 @@ impl std::fmt::Display for Refusal {
 #[derive(Debug)]
 pub enum RedeemError {
     EngineNotRunning,
-    /// What the wallet is, completing "This wallet is …": [`wallet_is`], or "not a Deposit Wallet".
+    /// What the wallet is, completing "This wallet is …": [`wallet_is`], "not a Deposit Wallet" or
+    /// [`NOT_A_SAFE_1_3_0`].
     UnsupportedWallet(&'static str),
     /// `wallet.owner()` is not this bot's signer.
     OwnerMismatch,
     WalletPaused,
+    /// The Safe's owners aren't exactly this bot's signer, or it needs more than one signature.
+    SafeOwners,
+    /// The Safe has a transaction guard.
+    SafeGuardSet,
+    /// The Safe's `getTransactionHash` differs from the digest the bot would sign.
+    SafeHashMismatch {
+        safe: B256,
+        ours: B256,
+    },
     /// `PositionManager.isApprovedForAll(wallet, Router)` is false.
     RouterNotApproved,
     NothingSelected,
@@ -183,6 +233,23 @@ pub enum RedeemError {
     ReceiptReverted {
         tx: B256,
     },
+    /// The Safe ran the batch's transaction in `tx` (`ExecutionFailure`), so its nonce is used, and its calls failed.
+    SafeCallsFailed {
+        tx: B256,
+    },
+    /// `tx` succeeded without the Safe's `ExecutionSuccess` of the batch's transaction.
+    SafeTxNotRun {
+        tx: B256,
+    },
+    /// The Safe's state, read just before signing, carries another nonce than the one the batch would be signed with.
+    SafeNonceMoved {
+        signing: U256,
+        safe: U256,
+    },
+    /// An earlier close-out's signed Safe transaction at `nonce` may still run: the Safe hasn't used that nonce yet.
+    SafeNonceReserved {
+        nonce: U256,
+    },
     /// Which call timed out.
     Timeout(&'static str),
     /// Network, RPC or decode error text.
@@ -195,13 +262,27 @@ impl std::fmt::Display for RedeemError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             RedeemError::EngineNotRunning => f.write_str("Start the bot first."),
-            RedeemError::UnsupportedWallet(what) => {
-                write!(f, "Closing out from here works with a Polymarket Deposit Wallet. This wallet is {what}.")
-            }
+            RedeemError::UnsupportedWallet(what) => write!(
+                f,
+                "Closing out from here works with a Polymarket Deposit Wallet or Gnosis Safe. This wallet is {what}."
+            ),
             RedeemError::OwnerMismatch => {
                 f.write_str("This Deposit Wallet's owner isn't this bot's signer, so the bot can't act for it.")
             }
             RedeemError::WalletPaused => f.write_str("This Deposit Wallet is paused. Nothing was sent."),
+            RedeemError::SafeOwners => f.write_str(
+                "This Safe isn't run by this bot's signer alone (its one owner, 1 signature needed), so the bot \
+                 can't act for it. Nothing was sent.",
+            ),
+            RedeemError::SafeGuardSet => f.write_str(
+                "This Safe has a transaction guard, which could refuse or change what the bot sends. Nothing was \
+                 sent.",
+            ),
+            RedeemError::SafeHashMismatch { safe, ours } => write!(
+                f,
+                "This Safe hashes the close-out as {safe}, not {ours} as the bot would sign it, so nothing was \
+                 signed or sent."
+            ),
             RedeemError::RouterNotApproved => f.write_str(
                 "Polymarket's Router isn't allowed to move this wallet's V2 positions. Open polymarket.com with this \
                  account and accept the approval prompt, then try again.",
@@ -266,6 +347,27 @@ impl std::fmt::Display for RedeemError {
                 write!(f, "Batch {} failed ({state}): {message}", batch.saturating_add(1))
             }
             RedeemError::ReceiptReverted { tx } => write!(f, "The close-out transaction {tx} reverted on-chain."),
+            RedeemError::SafeCallsFailed { tx } => {
+                write!(
+                    f,
+                    "The Safe ran the close-out in transaction {tx}, but its calls failed, so nothing was redeemed."
+                )
+            }
+            RedeemError::SafeNonceMoved { signing, safe } => write!(
+                f,
+                "The Safe's nonce reads {safe}, not {signing} as this batch was about to be signed with, so nothing \
+                 was signed or sent."
+            ),
+            RedeemError::SafeNonceReserved { nonce } => write!(
+                f,
+                "Earlier close-out: a signed Safe transaction at nonce {nonce} hasn't settled and may still run. \
+                 Check polymarket.com before trying again."
+            ),
+            RedeemError::SafeTxNotRun { tx } => write!(
+                f,
+                "Transaction {tx} didn't run this close-out's Safe transaction, which may still run. Check \
+                 polymarket.com before trying again."
+            ),
             RedeemError::Timeout(what) => write!(f, "Timed out waiting for {what}."),
             RedeemError::Transport(message) => write!(f, "Couldn't reach Polymarket or Polygon: {message}"),
             RedeemError::JobFile(why) => write!(f, "The close-out record (data/closeout.json) can't be used: {why}"),
@@ -285,6 +387,11 @@ mod tests {
         assert_eq!(ROUTER.to_string(), "0x12121212006e4CD160D18e3f00711DA5c3372600");
         assert_eq!(POSITION_MANAGER.to_string(), "0x006F54F7f9A22e0000CC2AB60031000000ae9fEF");
         assert_eq!(DEPOSIT_WALLET_FACTORY.to_string(), "0x00000000000Fb5C9ADea0298D729A0CB3823Cc07");
+    }
+
+    #[test]
+    fn the_multisend_address_matches_safe_deployments_checksum() {
+        assert_eq!(SAFE_MULTISEND.to_string(), "0xA238CBeb142c10Ef7Ad8442C6D1f9E89e07e7761");
     }
 
     #[test]
@@ -310,9 +417,9 @@ mod tests {
     }
 
     #[test]
-    fn closeout_is_supported_for_a_deposit_wallet_only() {
+    fn closeout_is_supported_for_a_deposit_wallet_or_a_safe() {
         assert!(closeout_supported(SignatureType::Poly1271));
-        assert!(!closeout_supported(SignatureType::GnosisSafe));
+        assert!(closeout_supported(SignatureType::GnosisSafe));
         assert!(!closeout_supported(SignatureType::Proxy));
         assert!(!closeout_supported(SignatureType::Eoa));
     }
@@ -359,14 +466,60 @@ mod tests {
     #[test]
     fn an_unsupported_wallet_says_what_it_is() {
         assert_eq!(
-            RedeemError::UnsupportedWallet(wallet_is(SignatureType::GnosisSafe)).to_string(),
-            "Closing out from here works with a Polymarket Deposit Wallet. This wallet is a Gnosis Safe (browser \
-             wallet)."
+            RedeemError::UnsupportedWallet(wallet_is(SignatureType::Proxy)).to_string(),
+            "Closing out from here works with a Polymarket Deposit Wallet or Gnosis Safe. This wallet is a Proxy \
+             wallet (email/Magic)."
         );
         assert_eq!(
             RedeemError::UnsupportedWallet("not a Deposit Wallet").to_string(),
-            "Closing out from here works with a Polymarket Deposit Wallet. This wallet is not a Deposit Wallet."
+            "Closing out from here works with a Polymarket Deposit Wallet or Gnosis Safe. This wallet is not a \
+             Deposit Wallet."
         );
+    }
+
+    #[test]
+    fn a_safe_that_cant_be_used_says_why() {
+        assert_eq!(
+            RedeemError::UnsupportedWallet(NOT_A_SAFE_1_3_0).to_string(),
+            "Closing out from here works with a Polymarket Deposit Wallet or Gnosis Safe. This wallet is not a \
+             deployed Gnosis Safe 1.3.0."
+        );
+        assert_eq!(
+            RedeemError::SafeOwners.to_string(),
+            "This Safe isn't run by this bot's signer alone (its one owner, 1 signature needed), so the bot can't \
+             act for it. Nothing was sent."
+        );
+        assert_eq!(
+            RedeemError::SafeGuardSet.to_string(),
+            "This Safe has a transaction guard, which could refuse or change what the bot sends. Nothing was sent."
+        );
+        let text = RedeemError::SafeHashMismatch { safe: B256::repeat_byte(1), ours: B256::repeat_byte(2) }.to_string();
+        assert!(text.starts_with("This Safe hashes the close-out as 0x0101"), "{text}");
+        assert!(text.ends_with("0202 as the bot would sign it, so nothing was signed or sent."), "{text}");
+    }
+
+    /// Hardhat's account #0 and the Safe Polymarket's factory makes for it (py-builder-relayer-client test_safe.py).
+    const VECTOR_SIGNER: Address = address!("0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266");
+    const VECTOR_SAFE: Address = address!("0xd93B25cb943D14d0d34FBaF01Fc93a0f8b5F6E47");
+
+    #[test]
+    fn the_wallet_is_a_safe_only_when_it_is_the_signers_polymarket_safe() {
+        assert_eq!(CloseoutWallet::of(VECTOR_SAFE, VECTOR_SIGNER), CloseoutWallet::Safe);
+        // Another signer's Safe, the signer itself, and any other wallet take the Deposit Wallet path.
+        assert_eq!(CloseoutWallet::of(VECTOR_SAFE, ROUTER), CloseoutWallet::DepositWallet);
+        assert_eq!(CloseoutWallet::of(VECTOR_SIGNER, VECTOR_SIGNER), CloseoutWallet::DepositWallet);
+        let deposit = address!("0x3393b07edc7ba5180db56eb0c64f8eb3ed018537");
+        assert_eq!(CloseoutWallet::of(deposit, VECTOR_SIGNER), CloseoutWallet::DepositWallet);
+    }
+
+    #[test]
+    fn the_confirmed_digest_commits_to_the_kind_of_wallet() {
+        let plan = Plan { wallet: VECTOR_SAFE, calls: Vec::new(), refused: Vec::new() };
+        let deposit = CloseoutWallet::DepositWallet.plan_digest(&plan);
+        let safe = CloseoutWallet::Safe.plan_digest(&plan);
+        assert_eq!(deposit, plan.digest(), "a Deposit Wallet's confirmation is unchanged");
+        assert_eq!(safe, keccak256([b"SAFE".as_slice(), plan.digest().as_slice()].concat()));
+        assert_ne!(safe, deposit);
     }
 
     #[test]

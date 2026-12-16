@@ -1,5 +1,6 @@
-//! Read-only Polygon calls for a close-out: the wallet's state, position balances, payout previews, the Router
-//! approval, a simulation of each planned `Router.redeem`, and transaction receipts.
+//! Read-only Polygon calls for a close-out: the wallet's state (a Deposit Wallet's or a Safe's), position balances,
+//! payout previews, the Router approval, a simulation of each planned `Router.redeem`, the hash a Safe gives a
+//! transaction, and transaction receipts.
 //!
 //! Every read is a public `eth_call` (or a receipt lookup) through [`wallet_detect`]: the configured RPC first, then
 //! the public fallbacks, each request limited to 4 s. Nothing here signs or sends a transaction. The caller bounds the
@@ -13,9 +14,10 @@ use alloy::sol_types::SolCall;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 
 use super::plan::{PlannedCall, PositionId, Simulation};
+use super::safe::{SafeTx, GUARD_STORAGE_SLOT};
 use super::{RedeemError, POSITION_MANAGER, ROUTER};
-pub use crate::wallet_detect::ReceiptStatus;
 use crate::wallet_detect::{self, CallOutcome};
+pub use crate::wallet_detect::{Receipt, ReceiptLog, ReceiptStatus};
 
 alloy::sol! {
     interface IDepositWallet {
@@ -23,6 +25,28 @@ alloy::sol! {
         /// When the wallet was paused (Unix seconds), 0 if it isn't.
         function paused() external view returns (uint256);
         function nonce() external view returns (uint256);
+    }
+
+    /// GnosisSafe.sol v1.3.0: the views a close-out reads.
+    interface IGnosisSafe {
+        function VERSION() external view returns (string);
+        function getOwners() external view returns (address[]);
+        function getThreshold() external view returns (uint256);
+        function nonce() external view returns (uint256);
+        /// StorageAccessible: `length` words of storage from slot `offset`.
+        function getStorageAt(uint256 offset, uint256 length) external view returns (bytes);
+        function getTransactionHash(
+            address to,
+            uint256 value,
+            bytes data,
+            uint8 operation,
+            uint256 safeTxGas,
+            uint256 baseGas,
+            uint256 gasPrice,
+            address gasToken,
+            address refundReceiver,
+            uint256 _nonce
+        ) external view returns (bytes32);
     }
 
     interface IPositionManager {
@@ -45,6 +69,18 @@ pub struct WalletState {
     /// `paused()` is non-zero (it holds the pause time).
     pub paused: bool,
     /// The next relayer batch must carry exactly this nonce.
+    pub nonce: U256,
+}
+
+/// A Safe's own view of who may act for it and how.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SafeState {
+    pub owners: Vec<Address>,
+    /// Owner signatures a transaction needs.
+    pub threshold: U256,
+    /// The transaction guard; zero when none is set.
+    pub guard: Address,
+    /// The next transaction must carry exactly this nonce.
     pub nonce: U256,
 }
 
@@ -76,6 +112,27 @@ impl EthCall for Polygon<'_> {
 /// `owner()`, `paused()` and `nonce()` of the Deposit Wallet.
 pub async fn wallet_state(rpc: Option<&str>, wallet: Address) -> Result<WalletState, RedeemError> {
     wallet_state_via(&Polygon(rpc), wallet).await
+}
+
+/// The Safe's `VERSION()`. `None` when the address answers nothing (no contract there yet) or reverts (a contract
+/// that isn't a Safe); a reply that isn't exactly an ABI string is an error.
+pub async fn safe_version(rpc: Option<&str>, safe: Address) -> Result<Option<String>, RedeemError> {
+    safe_version_via(&Polygon(rpc), safe).await
+}
+
+/// The Safe's owners, threshold, guard and nonce.
+pub async fn safe_state(rpc: Option<&str>, safe: Address) -> Result<SafeState, RedeemError> {
+    safe_state_via(&Polygon(rpc), safe).await
+}
+
+/// The Safe's `nonce()`.
+pub async fn safe_nonce(rpc: Option<&str>, safe: Address) -> Result<U256, RedeemError> {
+    read(&Polygon(rpc), safe, IGnosisSafe::nonceCall {}, "the Safe's nonce").await
+}
+
+/// `getTransactionHash` of `tx`: the digest the Safe itself checks owner signatures against.
+pub async fn safe_transaction_hash(rpc: Option<&str>, safe: Address, tx: &SafeTx) -> Result<B256, RedeemError> {
+    safe_transaction_hash_via(&Polygon(rpc), safe, tx).await
 }
 
 /// `PositionManager.balanceOfBatch([wallet; n], ids)`, in requests of 50 ids.
@@ -117,6 +174,13 @@ pub async fn receipt(rpc: Option<&str>, tx: B256) -> Result<Option<ReceiptStatus
     wallet_detect::eth_get_transaction_receipt(rpc, tx).await.map_err(|e| read_error("the transaction receipt", &e))
 }
 
+/// [`receipt`] with the transaction's logs, each read exactly.
+pub async fn receipt_with_logs(rpc: Option<&str>, tx: B256) -> Result<Option<Receipt>, RedeemError> {
+    wallet_detect::eth_get_transaction_receipt_with_logs(rpc, tx)
+        .await
+        .map_err(|e| read_error("the transaction receipt", &e))
+}
+
 async fn wallet_state_via(t: &impl EthCall, wallet: Address) -> Result<WalletState, RedeemError> {
     let (owner, paused, nonce) = futures_util::try_join!(
         read(t, wallet, IDepositWallet::ownerCall {}, "the wallet's owner"),
@@ -124,6 +188,51 @@ async fn wallet_state_via(t: &impl EthCall, wallet: Address) -> Result<WalletSta
         read(t, wallet, IDepositWallet::nonceCall {}, "the wallet's nonce"),
     )?;
     Ok(WalletState { owner, paused: !paused.is_zero(), nonce })
+}
+
+async fn safe_version_via(t: &impl EthCall, safe: Address) -> Result<Option<String>, RedeemError> {
+    const WHAT: &str = "the Safe's version";
+    let call = IGnosisSafe::VERSIONCall {}.abi_encode();
+    match t.eth_call(None, safe, call).await.map_err(|e| read_error(WHAT, &e))? {
+        CallOutcome::Returned(reply) if reply.is_empty() => Ok(None),
+        CallOutcome::Returned(reply) => decode_exact::<IGnosisSafe::VERSIONCall>(&reply)
+            .map(Some)
+            .map_err(|why| RedeemError::Transport(format!("{WHAT}: unreadable reply: {why}"))),
+        CallOutcome::Reverted(_) => Ok(None),
+    }
+}
+
+async fn safe_state_via(t: &impl EthCall, safe: Address) -> Result<SafeState, RedeemError> {
+    const GUARD: &str = "the Safe's guard";
+    let guard_slot = IGnosisSafe::getStorageAtCall { offset: GUARD_STORAGE_SLOT.into(), length: U256::from(1u8) };
+    let (owners, threshold, guard, nonce) = futures_util::try_join!(
+        read(t, safe, IGnosisSafe::getOwnersCall {}, "the Safe's owners"),
+        read(t, safe, IGnosisSafe::getThresholdCall {}, "the Safe's threshold"),
+        read(t, safe, guard_slot, GUARD),
+        read(t, safe, IGnosisSafe::nonceCall {}, "the Safe's nonce"),
+    )?;
+    // One storage word holding an address: exactly 32 bytes, the top 12 zero.
+    let guard = match <[u8; 32]>::try_from(guard.as_ref()) {
+        Ok(word) if word[..12].iter().all(|b| *b == 0) => Address::from_word(word.into()),
+        _ => return Err(RedeemError::Transport(format!("{GUARD}: unreadable reply: not one address word"))),
+    };
+    Ok(SafeState { owners, threshold, guard, nonce })
+}
+
+async fn safe_transaction_hash_via(t: &impl EthCall, safe: Address, tx: &SafeTx) -> Result<B256, RedeemError> {
+    let call = IGnosisSafe::getTransactionHashCall {
+        to: tx.to,
+        value: tx.value,
+        data: tx.data.clone(),
+        operation: tx.operation,
+        safeTxGas: tx.safeTxGas,
+        baseGas: tx.baseGas,
+        gasPrice: tx.gasPrice,
+        gasToken: tx.gasToken,
+        refundReceiver: tx.refundReceiver,
+        _nonce: tx.nonce,
+    };
+    read(t, safe, call, "the Safe's transaction hash").await
 }
 
 async fn balances_via(
@@ -696,6 +805,219 @@ mod tests {
         simulate_via(&slow, WALLET, &calls).await.unwrap();
         assert_eq!(slow.peak.load(SeqCst), MAX_IN_FLIGHT);
         assert_eq!(MAX_IN_FLIGHT, 8);
+    }
+
+    // ---- Safe reads ----------------------------------------------------------------------------------------------
+
+    const SAFE: Address = address!("0xd93B25cb943D14d0d34FBaF01Fc93a0f8b5F6E47");
+    const GUARD_SLOT_WORD: &str = "4a204f620c8c5ccdca3fd54d003badd85ba500436a431f0cbda4f558c93c34c8";
+
+    /// An ABI `string` or `bytes` return: offset, length, the bytes padded to a word.
+    fn abi_bytes(bytes: &[u8]) -> String {
+        let mut padded = bytes.to_vec();
+        padded.resize(bytes.len().div_ceil(32) * 32, 0);
+        word(32) + &word(bytes.len() as u64) + &hex::encode(padded)
+    }
+
+    fn address_word(address: Address) -> String {
+        format!("000000000000000000000000{}", hex::encode(address))
+    }
+
+    /// A healthy Safe: `owners`, threshold 1, `guard`, nonce 8.
+    fn safe_node(owners: Vec<Address>, guard: Address) -> Fake {
+        Fake::new(move |_, _, data| match hex::encode(&data[..4]).as_str() {
+            "ffa1ad74" => returned(&abi_bytes(b"1.3.0")),
+            "a0e67e2b" => {
+                let mut out = word(32) + &word(owners.len() as u64);
+                for owner in &owners {
+                    out += &address_word(*owner);
+                }
+                returned(&out)
+            }
+            "e75235b8" => returned(&word(1)),
+            "affed0e0" => returned(&word(8)),
+            "5624b25b" => {
+                assert_eq!(hex::encode(&data[4..]), format!("{GUARD_SLOT_WORD}{}", word(1)));
+                // `bytes` of one storage word.
+                returned(&(word(32) + &word(32) + &address_word(guard)))
+            }
+            other => Err(eyre::eyre!("unexpected call {other}")),
+        })
+    }
+
+    #[test]
+    fn safe_calls_are_gnosis_safe_1_3_0_s() {
+        assert_eq!(selector("VERSION()"), "ffa1ad74");
+        assert_eq!(hex::encode(IGnosisSafe::VERSIONCall {}.abi_encode()), "ffa1ad74");
+        assert_eq!(hex::encode(IGnosisSafe::getOwnersCall {}.abi_encode()), selector("getOwners()"));
+        assert_eq!(hex::encode(IGnosisSafe::getThresholdCall {}.abi_encode()), selector("getThreshold()"));
+        assert_eq!(hex::encode(IGnosisSafe::nonceCall {}.abi_encode()), "affed0e0");
+        let storage = IGnosisSafe::getStorageAtCall { offset: GUARD_STORAGE_SLOT.into(), length: U256::from(1) };
+        assert_eq!(
+            hex::encode(storage.abi_encode()),
+            selector("getStorageAt(uint256,uint256)") + GUARD_SLOT_WORD + &word(1)
+        );
+        assert_eq!(
+            selector("getTransactionHash(address,uint256,bytes,uint8,uint256,uint256,uint256,address,address,uint256)"),
+            hex::encode(IGnosisSafe::getTransactionHashCall::SELECTOR)
+        );
+    }
+
+    #[tokio::test]
+    async fn safe_state_reads_owners_threshold_guard_and_nonce_from_the_safe() {
+        let fake = safe_node(vec![SIGNER], Address::ZERO);
+        let state = safe_state_via(&fake, SAFE).await.unwrap();
+        assert_eq!(
+            state,
+            SafeState { owners: vec![SIGNER], threshold: U256::from(1), guard: Address::ZERO, nonce: U256::from(8) }
+        );
+        let asked = fake.requests();
+        assert_eq!(asked.len(), 4);
+        assert!(asked.iter().all(|(from, to, _)| from.is_none() && *to == SAFE));
+
+        let guard = address!("0x1111111111111111111111111111111111111111");
+        let fake = safe_node(vec![SIGNER, WALLET], guard);
+        let state = safe_state_via(&fake, SAFE).await.unwrap();
+        assert_eq!((state.owners, state.guard), (vec![SIGNER, WALLET], guard));
+    }
+
+    #[tokio::test]
+    async fn a_safe_version_is_none_where_no_safe_answers_and_an_error_when_unreadable() {
+        let fake = safe_node(vec![SIGNER], Address::ZERO);
+        assert_eq!(safe_version_via(&fake, SAFE).await.unwrap().as_deref(), Some("1.3.0"));
+        assert_eq!(fake.requests(), vec![(None, SAFE, hex::decode("ffa1ad74").unwrap())]);
+        // No contract at the address: an empty reply.
+        let nothing = Fake::new(|_, _, _| Ok(CallOutcome::Returned(Vec::new())));
+        assert_eq!(safe_version_via(&nothing, SAFE).await.unwrap(), None);
+        let other = Fake::new(|_, _, _| Ok(CallOutcome::Reverted("execution reverted".into())));
+        assert_eq!(safe_version_via(&other, SAFE).await.unwrap(), None);
+        let older = Fake::new(|_, _, _| returned(&abi_bytes(b"1.1.1")));
+        assert_eq!(safe_version_via(&older, SAFE).await.unwrap().as_deref(), Some("1.1.1"));
+        // Not a string, a string with a word too many, and no answer: errors, never "not a Safe".
+        for bad in [word(1), abi_bytes(b"1.3.0") + &word(0)] {
+            let fake = Fake::new(move |_, _, _| returned(&bad));
+            assert!(matches!(safe_version_via(&fake, SAFE).await, Err(RedeemError::Transport(_))));
+        }
+        let down = Fake::new(|_, _, _| Err(eyre::eyre!("connection refused")));
+        assert!(matches!(safe_version_via(&down, SAFE).await, Err(RedeemError::Transport(_))));
+    }
+
+    #[tokio::test]
+    async fn malformed_safe_replies_are_errors_not_answers() {
+        let guard_reply = |reply: String| {
+            Fake::new(move |_, _, data| match hex::encode(&data[..4]).as_str() {
+                "a0e67e2b" => returned(&(word(32) + &word(1) + &address_word(SIGNER))),
+                "5624b25b" => returned(&reply),
+                _ => returned(&word(1)),
+            })
+        };
+        let zero = word(0);
+        // The guard word: one byte short, two words, junk above the address, and the exact word (which reads).
+        for bad in [
+            word(32) + &word(31) + &zero,
+            word(32) + &word(64) + &zero + &zero,
+            word(32) + &word(32) + &"ff".repeat(12) + &hex::encode(SIGNER),
+        ] {
+            assert!(matches!(safe_state_via(&guard_reply(bad), SAFE).await, Err(RedeemError::Transport(_))));
+        }
+        let exact = word(32) + &word(32) + &address_word(SIGNER);
+        assert_eq!(safe_state_via(&guard_reply(exact), SAFE).await.unwrap().guard, SIGNER);
+
+        // Owners with an extra word; an empty reply (no contract); a revert; no node.
+        let extra = Fake::new(|_, _, data| match hex::encode(&data[..4]).as_str() {
+            "a0e67e2b" => returned(&(word(32) + &word(1) + &address_word(SIGNER) + &word(0))),
+            "5624b25b" => returned(&(word(32) + &word(32) + &word(0))),
+            _ => returned(&word(1)),
+        });
+        assert!(matches!(safe_state_via(&extra, SAFE).await, Err(RedeemError::Transport(_))));
+        let empty = Fake::new(|_, _, _| Ok(CallOutcome::Returned(Vec::new())));
+        assert!(matches!(safe_state_via(&empty, SAFE).await, Err(RedeemError::Transport(_))));
+        let reverted = Fake::new(|_, _, _| Ok(CallOutcome::Reverted("execution reverted".into())));
+        assert!(matches!(safe_state_via(&reverted, SAFE).await, Err(RedeemError::Transport(_))));
+        let down = Fake::new(|_, _, _| Err(eyre::eyre!("connection refused")));
+        assert!(matches!(safe_state_via(&down, SAFE).await, Err(RedeemError::Transport(_))));
+    }
+
+    #[tokio::test]
+    async fn the_safe_transaction_hash_asks_the_safe_about_every_field() {
+        let calls: Vec<crate::redeem::relayer::Call> = (0..2)
+            .map(|k| {
+                let p = planned(k);
+                crate::redeem::relayer::Call { target: p.target, value: U256::ZERO, data: p.data }
+            })
+            .collect();
+        let tx = crate::redeem::safe::safe_tx(&calls, U256::from(8)).unwrap();
+        let hash = B256::repeat_byte(0x5a);
+        let fake = Fake::new(move |_, _, _| returned(&hex::encode(hash)));
+        assert_eq!(safe_transaction_hash_via(&fake, SAFE, &tx).await.unwrap(), hash);
+        let [(from, to, data)] = <[Request; 1]>::try_from(fake.requests()).unwrap();
+        assert_eq!((from, to), (None, SAFE));
+        let asked = IGnosisSafe::getTransactionHashCall::abi_decode(&data).unwrap();
+        assert_eq!(
+            (asked.to, asked.value, &asked.data, asked.operation, asked._nonce),
+            (tx.to, tx.value, &tx.data, tx.operation, tx.nonce)
+        );
+        assert_eq!((asked.safeTxGas, asked.baseGas, asked.gasPrice), (tx.safeTxGas, tx.baseGas, tx.gasPrice));
+        assert_eq!((asked.gasToken, asked.refundReceiver), (tx.gasToken, tx.refundReceiver));
+
+        let long = Fake::new(move |_, _, _| returned(&(hex::encode(hash) + &word(0))));
+        assert!(matches!(safe_transaction_hash_via(&long, SAFE, &tx).await, Err(RedeemError::Transport(_))));
+        let reverted = Fake::new(|_, _, _| Ok(CallOutcome::Reverted("execution reverted".into())));
+        assert!(matches!(safe_transaction_hash_via(&reverted, SAFE, &tx).await, Err(RedeemError::Transport(_))));
+    }
+
+    #[test]
+    fn the_safe_reads_can_run_on_a_spawned_task() {
+        fn spawnable<T: Send + 'static>(_: &T) {}
+        // Built, never polled: no request is sent.
+        let tx = crate::redeem::safe::safe_tx(
+            &[crate::redeem::relayer::Call { target: ROUTER, value: U256::ZERO, data: planned(0).data }],
+            U256::ZERO,
+        )
+        .unwrap();
+        spawnable(&safe_version(None, SAFE));
+        spawnable(&safe_state(None, SAFE));
+        spawnable(&safe_nonce(None, SAFE));
+        let tx: &'static _ = Box::leak(Box::new(tx));
+        spawnable(&safe_transaction_hash(None, SAFE, tx));
+    }
+
+    /// Read-only calls to Safe's own public 1.3.0 contracts on Polygon: the singleton answers `getTransactionHash`
+    /// for itself as any Safe proxy does for its own address. Run by hand: `cargo test -- --ignored live_`.
+    #[tokio::test]
+    #[ignore = "reads Polygon"]
+    async fn live_the_safe_1_3_0_singleton_hashes_as_we_do() {
+        use crate::redeem::{safe, SAFE_MULTISEND};
+        const SINGLETON: Address = address!("0xd9Db270c1B5E3Bd161E8c8503c55cEABeE709552");
+        // (Its getOwners() hits an invalid opcode: the singleton has no owner list, so safe_state can't read it.)
+        assert_eq!(safe_version(None, SINGLETON).await.unwrap().as_deref(), Some(safe::SAFE_VERSION));
+        // MultiSend at its address is safe-deployments' MultiSend 1.3.0 (`codeHash`).
+        let request = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "eth_getCode", "params": [SAFE_MULTISEND.to_string(), "latest"]
+        });
+        let reply: serde_json::Value = reqwest::Client::new()
+            .post(wallet_detect::DEFAULT_RPC_URLS[0])
+            .timeout(std::time::Duration::from_secs(10))
+            .json(&request)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let code = hex::decode(reply["result"].as_str().unwrap().trim_start_matches("0x")).unwrap();
+        assert_eq!(
+            keccak256(code),
+            alloy::primitives::b256!("0x0208282bd262360d0320862c5ac70f375f5ed3b9d89a83a615b4d398415bdc83")
+        );
+        for n in [1u64, 2, 15] {
+            let calls: Vec<crate::redeem::relayer::Call> = (0..n)
+                .map(|k| crate::redeem::relayer::Call { target: ROUTER, value: U256::ZERO, data: planned(k).data })
+                .collect();
+            let tx = safe::safe_tx(&calls, U256::from(n)).unwrap();
+            assert_eq!(tx.to, if n == 1 { ROUTER } else { SAFE_MULTISEND });
+            assert_eq!(safe_transaction_hash(None, SINGLETON, &tx).await.unwrap(), safe::digest(SINGLETON, &tx), "{n}");
+        }
     }
 
     #[test]

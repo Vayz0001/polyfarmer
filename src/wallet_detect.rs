@@ -23,7 +23,7 @@
 //! even if our local derivation constants go stale again: we only ever
 //! surface candidates that actually exist on-chain.
 
-use alloy::primitives::{address, keccak256, Address, B256};
+use alloy::primitives::{address, keccak256, Address, Bytes, B256};
 use eyre::{eyre, Result};
 use polymarket_client_sdk_v2::{derive_proxy_wallet, derive_safe_wallet, POLYGON};
 use serde_json::{json, Value};
@@ -341,6 +341,21 @@ pub struct ReceiptStatus {
     pub block: u64,
 }
 
+/// One log of a mined transaction: the contract that emitted it, its topics and its data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiptLog {
+    pub address: Address,
+    pub topics: Vec<B256>,
+    pub data: Bytes,
+}
+
+/// A mined transaction with its logs, from `eth_getTransactionReceipt`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Receipt {
+    pub status: ReceiptStatus,
+    pub logs: Vec<ReceiptLog>,
+}
+
 /// `eth_call` of `data` on `to` (from `from` when given) against `configured_rpc`, then [`DEFAULT_RPC_URLS`]. A
 /// revert is an answer and ends the search; a network or server error moves on to the next RPC. `Err` only when none
 /// could answer.
@@ -379,15 +394,30 @@ pub async fn eth_get_transaction_receipt(configured_rpc: Option<&str>, tx: B256)
     receipt_first(&rpc_urls(configured_rpc), tx).await
 }
 
+/// [`eth_get_transaction_receipt`] with the transaction's logs, each read exactly: a receipt whose logs don't read
+/// is not an answer.
+pub async fn eth_get_transaction_receipt_with_logs(configured_rpc: Option<&str>, tx: B256) -> Result<Option<Receipt>> {
+    read_receipt_first(&rpc_urls(configured_rpc), tx, receipt_with_logs_of).await
+}
+
 /// [`eth_get_transaction_receipt`] over exactly `urls`, in order.
 async fn receipt_first(urls: &[&str], tx: B256) -> Result<Option<ReceiptStatus>> {
+    read_receipt_first(urls, tx, receipt_of).await
+}
+
+/// The receipt of `tx` over exactly `urls`, in order, as `read` takes it from a node's `result`.
+async fn read_receipt_first<T>(
+    urls: &[&str],
+    tx: B256,
+    read: fn(B256, &Value) -> Result<Option<T>>,
+) -> Result<Option<T>> {
     let client = strict_rpc_http()?;
     let mut unmined = false;
     let mut last_err = eyre!("no RPC configured");
     for url in urls {
         let rpc = Rpc { client: client.clone(), url: (*url).to_string() };
         let reply = rpc.request_2xx("eth_getTransactionReceipt", json!([tx.to_string()])).await;
-        match reply.and_then(|reply| rpc.result(reply)).and_then(|result| receipt_of(tx, &result)) {
+        match reply.and_then(|reply| rpc.result(reply)).and_then(|result| read(tx, &result)) {
             Ok(Some(receipt)) => return Ok(Some(receipt)),
             // An answer, but this node may lag: ask the rest before saying "not mined".
             Ok(None) => unmined = true,
@@ -442,6 +472,55 @@ fn receipt_of(tx: B256, result: &Value) -> Result<Option<ReceiptStatus>> {
         }
     }
     parse_receipt(result)
+}
+
+/// [`receipt_of`] with the receipt's logs, each read by [`parse_log`].
+fn receipt_with_logs_of(tx: B256, result: &Value) -> Result<Option<Receipt>> {
+    let Some(status) = receipt_of(tx, result)? else { return Ok(None) };
+    let logs = result.get("logs").and_then(Value::as_array).ok_or_else(|| eyre!("receipt has no logs"))?;
+    let logs = logs.iter().map(|log| parse_log(tx, log)).collect::<Result<Vec<_>>>()?;
+    Ok(Some(Receipt { status, logs }))
+}
+
+/// One log of `tx`'s receipt: an object with a 20-byte address, at most four 32-byte topics and hex data, not
+/// removed by a reorg, and naming `tx` when it names a transaction at all.
+fn parse_log(tx: B256, log: &Value) -> Result<ReceiptLog> {
+    const MAX_TOPICS: usize = 4;
+    let log = log.as_object().ok_or_else(|| eyre!("a receipt log isn't an object"))?;
+    let text = |name: &str| log.get(name).and_then(Value::as_str).ok_or_else(|| eyre!("a receipt log has no {name}"));
+    let address = Address::from_slice(&hex_exactly(text("address")?, Some(20))?);
+    let topics = log.get("topics").and_then(Value::as_array).ok_or_else(|| eyre!("a receipt log has no topics"))?;
+    if topics.len() > MAX_TOPICS {
+        return Err(eyre!("a receipt log has {} topics", topics.len()));
+    }
+    let topics = topics
+        .iter()
+        .map(|topic| {
+            let topic = topic.as_str().ok_or_else(|| eyre!("a receipt log topic isn't text"))?;
+            Ok(B256::from_slice(&hex_exactly(topic, Some(32))?))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let data = Bytes::from(hex_exactly(text("data")?, None)?);
+    if log.get("removed").is_some_and(|removed| removed != &Value::Bool(false)) {
+        return Err(eyre!("a receipt log was removed"));
+    }
+    if let Some(named) = log.get("transactionHash") {
+        let named = named.as_str().map(|hash| hex_exactly(hash, Some(32))).transpose()?;
+        if named.as_deref() != Some(tx.as_slice()) {
+            return Err(eyre!("a log in the receipt for {tx} is for another transaction"));
+        }
+    }
+    Ok(ReceiptLog { address, topics, data })
+}
+
+/// `0x`, then hex digits for exactly `len` bytes when given, else for any whole number of bytes.
+fn hex_exactly(text: &str, len: Option<usize>) -> Result<Vec<u8>> {
+    let digits = text.strip_prefix("0x").ok_or_else(|| eyre!("{text:?} doesn't start with 0x"))?;
+    let bytes = hex::decode(digits).map_err(|e| eyre!("bad hex {text:?}: {e}"))?;
+    match len {
+        Some(len) if bytes.len() != len => Err(eyre!("{text:?} isn't {len} bytes")),
+        _ => Ok(bytes),
+    }
 }
 
 /// The `result` of `eth_getTransactionReceipt`: `null` while not mined.
@@ -675,6 +754,104 @@ mod tests {
         ] {
             assert!(parse_receipt(&bad).is_err(), "{bad}");
         }
+    }
+
+    /// A mined receipt of `tx` carrying `logs`.
+    fn receipt_with(tx: B256, logs: Value) -> Value {
+        json!({"transactionHash": tx, "status": "0x1", "blockNumber": "0x10", "logs": logs})
+    }
+
+    /// A log as nodes send it: lower-case hex, with its block and transaction fields.
+    fn node_log(tx: B256, address: &str, topics: Value, data: &str) -> Value {
+        json!({
+            "address": address, "topics": topics, "data": data, "blockNumber": "0x10", "transactionHash": tx,
+            "transactionIndex": "0x0", "blockHash": B256::repeat_byte(0x99), "logIndex": "0x3", "removed": false
+        })
+    }
+
+    #[test]
+    fn a_receipt_with_logs_reads_every_log_exactly() {
+        let tx = B256::repeat_byte(0x67);
+        let emitter = "0xd93b25cb943d14d0d34fbaf01fc93a0f8b5f6e47";
+        let topic = B256::repeat_byte(0x44);
+        let data = format!("0x{}{}", "06".repeat(32), "00".repeat(32));
+        let logs = json!([node_log(tx, emitter, json!([topic]), &data), node_log(tx, emitter, json!([]), "0x")]);
+        let found = receipt_with_logs_of(tx, &receipt_with(tx, logs)).unwrap().unwrap();
+        assert_eq!(found.status, ReceiptStatus { success: true, block: 16 });
+        assert_eq!(
+            found.logs,
+            [
+                ReceiptLog {
+                    address: emitter.parse().unwrap(),
+                    topics: vec![topic],
+                    data: hex::decode(&data[2..]).unwrap().into()
+                },
+                ReceiptLog { address: emitter.parse().unwrap(), topics: Vec::new(), data: Default::default() },
+            ]
+        );
+        assert_eq!(receipt_with_logs_of(tx, &Value::Null).unwrap(), None);
+        let reverted = json!({"transactionHash": tx, "status": "0x0", "blockNumber": "0x10", "logs": []});
+        assert_eq!(receipt_with_logs_of(tx, &reverted).unwrap().unwrap().logs, []);
+    }
+
+    #[test]
+    fn a_receipt_whose_logs_dont_read_exactly_is_an_error() {
+        let tx = B256::repeat_byte(0x67);
+        let emitter = "0xd93b25cb943d14d0d34fbaf01fc93a0f8b5f6e47";
+        let topic = json!([B256::repeat_byte(0x44)]);
+        let log = |address: &str, topics: Value, data: &str| node_log(tx, address, topics, data);
+        let mut removed = log(emitter, topic.clone(), "0x");
+        removed["removed"] = json!(true);
+        let mut elsewhere = log(emitter, topic.clone(), "0x");
+        elsewhere["transactionHash"] = json!(B256::repeat_byte(0x68));
+        let five = json!([B256::ZERO, B256::ZERO, B256::ZERO, B256::ZERO, B256::ZERO]);
+        for logs in [
+            json!(null),
+            json!({}),
+            json!(["log"]),
+            json!([[emitter, topic.clone(), "0x"]]),
+            json!([{"topics": topic.clone(), "data": "0x"}]),
+            json!([{"address": emitter, "data": "0x"}]),
+            json!([{"address": emitter, "topics": topic.clone()}]),
+            json!([log("0xd93b25cb943d14d0d34fbaf01fc93a0f8b5f6e", topic.clone(), "0x")]),
+            json!([log("d93b25cb943d14d0d34fbaf01fc93a0f8b5f6e47", topic.clone(), "0x")]),
+            json!([log(emitter, json!(["0x44"]), "0x")]),
+            json!([log(emitter, json!([7]), "0x")]),
+            json!([log(emitter, json!("0x44"), "0x")]),
+            json!([log(emitter, five, "0x")]),
+            json!([log(emitter, topic.clone(), "0x0")]),
+            json!([log(emitter, topic.clone(), "")]),
+            json!([log(emitter, topic.clone(), "0xzz")]),
+            json!([removed]),
+            json!([elsewhere]),
+        ] {
+            let mut receipt = receipt_with(tx, logs.clone());
+            if logs.is_null() {
+                receipt.as_object_mut().unwrap().remove("logs");
+            }
+            assert!(receipt_with_logs_of(tx, &receipt).is_err(), "{logs}");
+        }
+        // The receipt itself is read as strictly as without logs.
+        let other = receipt_with(B256::repeat_byte(0x68), json!([]));
+        assert!(receipt_with_logs_of(tx, &other).is_err());
+    }
+
+    #[tokio::test]
+    async fn the_receipt_with_logs_is_asked_like_the_receipt() {
+        let tx = B256::repeat_byte(0x67);
+        let refused = refused_url().await;
+        let lagging = Node::answering(json!({"result": null})).await;
+        let mined = Node::answering(json!({"result": receipt_with(tx, json!([]))})).await;
+        let urls = [refused.as_str(), &lagging.url, &mined.url];
+        let found = read_receipt_first(&urls, tx, receipt_with_logs_of).await.unwrap().unwrap();
+        assert_eq!((found.status.success, found.logs.len()), (true, 0));
+        let asked = mined.requests();
+        assert_eq!(asked[0]["method"], "eth_getTransactionReceipt");
+        assert_eq!(asked[0]["params"], json!([tx.to_string()]));
+        assert_eq!(
+            read_receipt_first(&[refused.as_str(), &lagging.url], tx, receipt_with_logs_of).await.unwrap(),
+            None
+        );
     }
 
     /// A JSON-RPC node on loopback: answers every POST with `status` and `body`, and keeps each request body.
