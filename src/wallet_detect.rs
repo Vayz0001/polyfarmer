@@ -368,6 +368,34 @@ pub(crate) async fn eth_call_any(
     eth_call_first(&rpc_urls(configured_rpc), from, to, data).await
 }
 
+/// What a node said to one `eth_estimateGas`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GasOutcome {
+    /// The call runs with this much gas.
+    Estimated(u64),
+    /// The call reverts, a definite answer: the node's message, then the revert data when it sent any.
+    Reverted(String),
+}
+
+/// The code at `address`, exactly (empty when there is no contract), from `configured_rpc`, then
+/// [`DEFAULT_RPC_URLS`]. The first answer wins; a network or server error, or a reply that isn't exactly hex bytes,
+/// moves on to the next RPC. `Err` only when none could answer.
+pub(crate) async fn eth_get_code_any(configured_rpc: Option<&str>, address: Address) -> Result<Vec<u8>> {
+    get_code_first(&rpc_urls(configured_rpc), address).await
+}
+
+/// `eth_estimateGas` of `data` from `from` to `to`, from `configured_rpc`, then [`DEFAULT_RPC_URLS`]. A revert is
+/// an answer and ends the search; a network or server error, or a reply that isn't a gas quantity, moves on to the
+/// next RPC. `Err` only when none could answer.
+pub(crate) async fn eth_estimate_gas_any(
+    configured_rpc: Option<&str>,
+    from: Address,
+    to: Address,
+    data: &[u8],
+) -> Result<GasOutcome> {
+    estimate_gas_first(&rpc_urls(configured_rpc), from, to, data).await
+}
+
 /// `configured_rpc` (if set), then [`DEFAULT_RPC_URLS`].
 fn rpc_urls(configured_rpc: Option<&str>) -> Vec<&str> {
     configured_rpc.into_iter().chain(DEFAULT_RPC_URLS.iter().copied()).collect()
@@ -429,6 +457,62 @@ async fn read_receipt_first<T>(
     } else {
         Err(last_err)
     }
+}
+
+/// [`eth_get_code_any`] over exactly `urls`, in order.
+async fn get_code_first(urls: &[&str], address: Address) -> Result<Vec<u8>> {
+    let client = strict_rpc_http()?;
+    let mut last_err = eyre!("no RPC configured");
+    for url in urls {
+        let rpc = Rpc { client: client.clone(), url: (*url).to_string() };
+        let reply = rpc.request_2xx("eth_getCode", json!([address.to_string(), "latest"])).await;
+        let code = reply.and_then(|reply| rpc.result(reply)).and_then(|result| {
+            let text = result.as_str().ok_or_else(|| eyre!("eth_getCode result isn't text"))?;
+            hex_exactly(text, None)
+        });
+        match code {
+            Ok(code) => return Ok(code),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+/// [`eth_estimate_gas_any`] over exactly `urls`, in order.
+async fn estimate_gas_first(urls: &[&str], from: Address, to: Address, data: &[u8]) -> Result<GasOutcome> {
+    let client = strict_rpc_http()?;
+    let mut last_err = eyre!("no RPC configured");
+    // The call object alone: the node estimates against its latest state.
+    let params = json!([{"from": from.to_string(), "to": to.to_string(), "data": format!("0x{}", hex::encode(data))}]);
+    for url in urls {
+        let rpc = Rpc { client: client.clone(), url: (*url).to_string() };
+        let reply = rpc.request_2xx("eth_estimateGas", params.clone()).await;
+        match reply.and_then(|reply| parse_estimate_reply(&reply).map_err(|e| eyre!("{e} (from {})", rpc.url))) {
+            Ok(outcome) => return Ok(outcome),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+/// A JSON-RPC reply to `eth_estimateGas`: a gas quantity, a revert ([`is_revert_error`]), or an error.
+fn parse_estimate_reply(reply: &Value) -> Result<GasOutcome> {
+    if reply.get("error").is_some() && reply.get("result").is_some() {
+        return Err(eyre!("RPC reply has both a result and an error"));
+    }
+    if let Some(error) = reply.get("error") {
+        if !is_revert_error(error) {
+            return Err(eyre!("RPC error: {error}"));
+        }
+        return Ok(GasOutcome::Reverted(revert_reason(error)));
+    }
+    let result = reply.get("result").and_then(Value::as_str).ok_or_else(|| eyre!("RPC reply has no gas estimate"))?;
+    // A quantity: "0x" and 1 to 16 hex digits, so it fits a u64.
+    let digits = result
+        .strip_prefix("0x")
+        .filter(|digits| (1..=16).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| eyre!("gas estimate {result:?} isn't a hex quantity"))?;
+    u64::from_str_radix(digits, 16).map(GasOutcome::Estimated).map_err(|e| eyre!("gas estimate {result:?}: {e}"))
 }
 
 /// The `eth_call` params: the call object (with `from` only when given), at the latest block.
@@ -857,6 +941,94 @@ mod tests {
             read_receipt_first(&[refused.as_str(), &lagging.url], tx, receipt_with_logs_of).await.unwrap(),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn the_code_is_read_exactly_from_the_first_rpc_that_answers() {
+        let refused = refused_url().await;
+        let broken = Node::with_body("502 Bad Gateway", "bad gateway").await;
+        let limited = Node::answering(json!({"error":{"code":-32005,"message":"rate limited"}})).await;
+        let both = Node::answering(json!({"result":"0x60", "error":{"code":-32000,"message":"odd"}})).await;
+        let answering = Node::answering(json!({"result":"0x6001"})).await;
+        let urls = [refused.as_str(), &broken.url, &limited.url, &both.url, &answering.url];
+        assert_eq!(get_code_first(&urls, WALLET).await.unwrap(), vec![0x60, 0x01]);
+        let asked = answering.requests();
+        assert_eq!(asked[0]["method"], "eth_getCode");
+        assert_eq!(asked[0]["params"], json!(["0x3393B07edC7Ba5180Db56eb0c64F8eB3ED018537", "latest"]));
+
+        // No contract is an answer too.
+        let empty = Node::answering(json!({"result":"0x"})).await;
+        assert_eq!(get_code_first(&[empty.url.as_str(), &answering.url], WALLET).await.unwrap(), Vec::<u8>::new());
+        assert!(answering.requests().len() == 1, "the RPC after an answer isn't asked");
+
+        for bad in [json!("0x6"), json!("6001"), json!("0xzz"), json!(""), json!(42), json!(null), json!(["0x60"])] {
+            let node = Node::answering(json!({ "result": bad })).await;
+            let code = get_code_first(&[node.url.as_str(), &answering.url], WALLET).await.unwrap();
+            assert_eq!(code, vec![0x60, 0x01], "moved past {bad}");
+            assert!(get_code_first(&[node.url.as_str()], WALLET).await.is_err(), "{bad}");
+        }
+        let overloaded =
+            Node::with_body("503 Service Unavailable", r#"{"jsonrpc":"2.0","id":1,"result":"0x60"}"#).await;
+        assert!(get_code_first(&[overloaded.url.as_str()], WALLET).await.is_err());
+        assert!(get_code_first(&[refused.as_str(), &broken.url, &limited.url], WALLET).await.is_err());
+        assert!(get_code_first(&[], WALLET).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_gas_estimate_is_a_quantity_or_a_revert() {
+        let to = DEPOSIT_WALLET_FACTORY;
+        let refused = refused_url().await;
+        let limited = Node::answering(json!({"error":{"code":-32005,"message":"rate limited"}})).await;
+        let answering = Node::answering(json!({"result":"0x5208"})).await;
+        let urls = [refused.as_str(), &limited.url, &answering.url];
+        assert_eq!(estimate_gas_first(&urls, WALLET, to, &[0xab]).await.unwrap(), GasOutcome::Estimated(21_000));
+        let asked = answering.requests();
+        assert_eq!(asked[0]["method"], "eth_estimateGas");
+        assert_eq!(
+            asked[0]["params"],
+            json!([{"from": "0x3393B07edC7Ba5180Db56eb0c64F8eB3ED018537",
+                    "to": "0x00000000000Fb5C9ADea0298D729A0CB3823Cc07", "data": "0xab"}])
+        );
+
+        // A revert is an answer: the RPC after it isn't asked.
+        let reverting = Node::answering(json!({"error":{"code":3,"message":"execution reverted","data":"0x01"}})).await;
+        let urls = [reverting.url.as_str(), &answering.url];
+        assert_eq!(
+            estimate_gas_first(&urls, WALLET, to, &[]).await.unwrap(),
+            GasOutcome::Reverted("execution reverted (0x01)".into())
+        );
+        assert_eq!(answering.requests().len(), 1);
+        let geth = Node::answering(json!({"error":{"code":-32000,"message":"execution reverted"}})).await;
+        assert_eq!(
+            estimate_gas_first(&[geth.url.as_str()], WALLET, to, &[]).await.unwrap(),
+            GasOutcome::Reverted("execution reverted".into())
+        );
+
+        // Not a quantity, or not only one: that node can't answer.
+        let too_big = format!("0x1{}", "0".repeat(16));
+        for bad in [
+            json!({"result":"0x"}),
+            json!({"result":"5208"}),
+            json!({"result":"0xzz"}),
+            json!({"result": too_big}),
+            json!({"result": 21000}),
+            json!({"result": null}),
+            json!({"result":"0x5208", "error":{"code":3,"message":"execution reverted"}}),
+            json!({"error":{"code":-32000,"message":"gas required exceeds allowance (30000000)"}}),
+        ] {
+            let node = Node::answering(bad.clone()).await;
+            let urls = [node.url.as_str(), &answering.url];
+            assert_eq!(
+                estimate_gas_first(&urls, WALLET, to, &[]).await.unwrap(),
+                GasOutcome::Estimated(21_000),
+                "{bad}"
+            );
+            assert!(estimate_gas_first(&[node.url.as_str()], WALLET, to, &[]).await.is_err(), "{bad}");
+        }
+        let overloaded =
+            Node::with_body("503 Service Unavailable", r#"{"jsonrpc":"2.0","id":1,"result":"0x5208"}"#).await;
+        assert!(estimate_gas_first(&[overloaded.url.as_str()], WALLET, to, &[]).await.is_err());
+        assert!(estimate_gas_first(&[], WALLET, to, &[]).await.is_err());
     }
 
     /// A JSON-RPC node on loopback: answers every POST with `status` and `body`, and keeps each request body.

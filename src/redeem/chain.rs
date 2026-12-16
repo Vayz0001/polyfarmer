@@ -1,6 +1,7 @@
 //! Read-only Polygon calls for a close-out: the wallet's state (a Deposit Wallet's or a Safe's), position balances,
 //! payout previews, the Router approval, a simulation of each planned `Router.redeem`, the hash a Safe gives a
-//! transaction, and transaction receipts.
+//! transaction, a Proxy wallet's code, the relay hub's nonce and check of a signed request, a Proxy batch's test run
+//! and gas estimate, and transaction receipts.
 //!
 //! Every read is a public `eth_call` (or a receipt lookup) through [`wallet_detect`]: the configured RPC first, then
 //! the public fallbacks, each request limited to 4 s. Nothing here signs or sends a transaction. The caller bounds the
@@ -9,14 +10,15 @@
 use std::collections::HashMap;
 use std::future::Future;
 
-use alloy::primitives::{Address, B256, U256};
+use alloy::primitives::{Address, Bytes, B256, U256};
 use alloy::sol_types::SolCall;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 
 use super::plan::{PlannedCall, PositionId, Simulation};
+use super::proxy::{self, RelayRequest, PROXY_FACTORY, RELAY_HUB};
 use super::safe::{SafeTx, GUARD_STORAGE_SLOT};
 use super::{RedeemError, POSITION_MANAGER, ROUTER};
-use crate::wallet_detect::{self, CallOutcome};
+use crate::wallet_detect::{self, CallOutcome, GasOutcome};
 pub use crate::wallet_detect::{Receipt, ReceiptLog, ReceiptStatus};
 
 alloy::sol! {
@@ -47,6 +49,28 @@ alloy::sol! {
             address refundReceiver,
             uint256 _nonce
         ) external view returns (bytes32);
+    }
+
+    /// GSN v1 RelayHub.sol: the views a Proxy close-out reads.
+    interface IRelayHub {
+        /// The nonce the next relayed request from `from` must carry.
+        function getNonce(address from) external view returns (uint256);
+        /// 0 when the hub would relay the request now: the signature recovers to `from` over the request's hash,
+        /// `nonce` is the hub's for `from`, and `to` accepts the call. Otherwise its PreconditionCheck (1 wrong
+        /// signature, 2 wrong nonce, 3 the recipient reverted, 4 an invalid recipient answer) or the recipient's own
+        /// code above 10.
+        function canRelay(
+            address relay,
+            address from,
+            address to,
+            bytes encodedFunction,
+            uint256 transactionFee,
+            uint256 gasPrice,
+            uint256 gasLimit,
+            uint256 nonce,
+            bytes signature,
+            bytes approvalData
+        ) external view returns (uint256 status, bytes recipientContext);
     }
 
     interface IPositionManager {
@@ -169,6 +193,47 @@ pub async fn simulate(
     simulate_via(&Polygon(rpc), wallet, calls).await
 }
 
+/// The code at `address`, exactly; empty where there is no contract.
+pub async fn code(rpc: Option<&str>, address: Address) -> Result<Vec<u8>, RedeemError> {
+    wallet_detect::eth_get_code_any(rpc, address).await.map_err(|e| read_error("the wallet's code", &e))
+}
+
+/// The relay hub's nonce for `signer`.
+pub async fn hub_nonce(rpc: Option<&str>, signer: Address) -> Result<U256, RedeemError> {
+    hub_nonce_via(&Polygon(rpc), signer).await
+}
+
+/// The relay hub's `canRelay` of `request` signed with `signature`: 0 when it would relay it now.
+pub async fn can_relay(rpc: Option<&str>, request: &RelayRequest, signature: &[u8; 65]) -> Result<U256, RedeemError> {
+    can_relay_via(&Polygon(rpc), request, signature).await
+}
+
+/// A Proxy batch (`data`, `calls` calls) as an `eth_call` of the factory from `signer`: the factory runs it from the
+/// signer's Proxy wallet, as it does for the hub. `Ok(Err(reason))` when it reverts. Return data that isn't exactly
+/// one empty return per call means something else ran, an error.
+pub async fn proxy_test_run(
+    rpc: Option<&str>,
+    signer: Address,
+    data: &Bytes,
+    calls: usize,
+) -> Result<Result<(), String>, RedeemError> {
+    proxy_test_run_via(&Polygon(rpc), signer, data, calls).await
+}
+
+/// `eth_estimateGas` of `data` from `from` to `to`. `Ok(Err(reason))` when the call reverts.
+pub async fn estimate_gas(
+    rpc: Option<&str>,
+    from: Address,
+    to: Address,
+    data: &Bytes,
+) -> Result<Result<u64, String>, RedeemError> {
+    match wallet_detect::eth_estimate_gas_any(rpc, from, to, data).await {
+        Ok(GasOutcome::Estimated(gas)) => Ok(Ok(gas)),
+        Ok(GasOutcome::Reverted(why)) => Ok(Err(why)),
+        Err(e) => Err(read_error("the batch's gas estimate", &e)),
+    }
+}
+
 /// The receipt of `tx`; `None` while it isn't mined.
 pub async fn receipt(rpc: Option<&str>, tx: B256) -> Result<Option<ReceiptStatus>, RedeemError> {
     wallet_detect::eth_get_transaction_receipt(rpc, tx).await.map_err(|e| read_error("the transaction receipt", &e))
@@ -233,6 +298,52 @@ async fn safe_transaction_hash_via(t: &impl EthCall, safe: Address, tx: &SafeTx)
         _nonce: tx.nonce,
     };
     read(t, safe, call, "the Safe's transaction hash").await
+}
+
+async fn hub_nonce_via(t: &impl EthCall, signer: Address) -> Result<U256, RedeemError> {
+    read(t, RELAY_HUB, IRelayHub::getNonceCall { from: signer }, "the relay hub's nonce").await
+}
+
+async fn can_relay_via(t: &impl EthCall, request: &RelayRequest, signature: &[u8; 65]) -> Result<U256, RedeemError> {
+    let call = IRelayHub::canRelayCall {
+        relay: request.relay,
+        from: request.from,
+        to: PROXY_FACTORY,
+        encodedFunction: request.data.clone(),
+        transactionFee: proxy::TRANSACTION_FEE,
+        gasPrice: proxy::GAS_PRICE,
+        gasLimit: request.gas_limit,
+        nonce: request.nonce,
+        signature: Bytes::copy_from_slice(signature),
+        approvalData: Bytes::new(),
+    };
+    read(t, RELAY_HUB, call, "the relay hub's check").await.map(|answer| answer.status)
+}
+
+async fn proxy_test_run_via(
+    t: &impl EthCall,
+    signer: Address,
+    data: &Bytes,
+    calls: usize,
+) -> Result<Result<(), String>, RedeemError> {
+    const WHAT: &str = "the batch's test run";
+    match t.eth_call(Some(signer), PROXY_FACTORY, data.to_vec()).await.map_err(|e| read_error(WHAT, &e))? {
+        CallOutcome::Returned(reply) => {
+            let returns = decode_exact::<proxy::proxyCall>(&reply)
+                .map_err(|why| RedeemError::Transport(format!("{WHAT}: unreadable reply: {why}")))?;
+            // redeem returns nothing: anything else means something else ran.
+            if returns.len() == calls && returns.iter().all(|r| r.is_empty()) {
+                Ok(Ok(()))
+            } else {
+                Err(RedeemError::Transport(format!(
+                    "{WHAT}: {} return values ({} empty) for {calls} calls",
+                    returns.len(),
+                    returns.iter().filter(|r| r.is_empty()).count()
+                )))
+            }
+        }
+        CallOutcome::Reverted(why) => Ok(Err(why)),
+    }
 }
 
 async fn balances_via(
@@ -964,6 +1075,131 @@ mod tests {
         assert!(matches!(safe_transaction_hash_via(&long, SAFE, &tx).await, Err(RedeemError::Transport(_))));
         let reverted = Fake::new(|_, _, _| Ok(CallOutcome::Reverted("execution reverted".into())));
         assert!(matches!(safe_transaction_hash_via(&reverted, SAFE, &tx).await, Err(RedeemError::Transport(_))));
+    }
+
+    const SIGNER_WORD: &str = "000000000000000000000000e2d1db006b8042c99aa8ae31a0ada8d9b7f11c4e";
+
+    #[tokio::test]
+    async fn the_relay_hub_is_asked_for_the_signer_s_nonce() {
+        assert_eq!(selector("getNonce(address)"), "2d0335ab");
+        let hub = Fake::new(|_, _, _| returned(&word(7)));
+        assert_eq!(hub_nonce_via(&hub, SIGNER).await.unwrap(), U256::from(7u8));
+        let [(from, to, data)] = <[Request; 1]>::try_from(hub.requests()).unwrap();
+        assert_eq!((from, to), (None, RELAY_HUB));
+        assert_eq!(hex::encode(data), format!("2d0335ab{SIGNER_WORD}"));
+
+        let long = Fake::new(|_, _, _| returned(&(word(7) + &word(0))));
+        assert!(matches!(hub_nonce_via(&long, SIGNER).await, Err(RedeemError::Transport(_))));
+        let reverted = Fake::new(|_, _, _| Ok(CallOutcome::Reverted("execution reverted".into())));
+        assert!(matches!(hub_nonce_via(&reverted, SIGNER).await, Err(RedeemError::Transport(_))));
+    }
+
+    fn relay_request() -> RelayRequest {
+        RelayRequest {
+            from: SIGNER,
+            data: Bytes::from(vec![0x34, 0xee, 0x97, 0x91, 0xaa]),
+            gas_limit: U256::from(1_200_000u64),
+            nonce: U256::from(9u8),
+            relay: address!("0xae700edfd9ab986395f3999fe11177b9903a52f1"),
+        }
+    }
+
+    /// `canRelay`'s ABI return: the status, then empty recipient context.
+    fn can_relay_reply(status: u64) -> String {
+        word(status) + &word(0x40) + &word(0)
+    }
+
+    #[tokio::test]
+    async fn the_relay_hub_checks_exactly_the_signed_request() {
+        assert_eq!(
+            selector("canRelay(address,address,address,bytes,uint256,uint256,uint256,uint256,bytes,bytes)"),
+            "2b601747"
+        );
+        let request = relay_request();
+        let mut signature = [0u8; 65];
+        signature[0] = 0x11;
+        signature[64] = 0x1b;
+        let hub = Fake::new(|_, _, _| returned(&can_relay_reply(0)));
+        assert_eq!(can_relay_via(&hub, &request, &signature).await.unwrap(), U256::ZERO);
+        let [(from, to, data)] = <[Request; 1]>::try_from(hub.requests()).unwrap();
+        assert_eq!((from, to), (None, RELAY_HUB));
+        // abi.encode written out: relay, from, to, offset(data), fee, gas price, gas limit, nonce, offset(signature),
+        // offset(approvalData), then data, signature (65 bytes in 3 words) and empty approval data.
+        let expected = format!(
+            "2b601747{}{SIGNER_WORD}{}{}{}{}{}{}{}{}{}{}{}{}{}",
+            "000000000000000000000000ae700edfd9ab986395f3999fe11177b9903a52f1",
+            "000000000000000000000000ab45c5a4b0c941a2f231c04c3f49182e1a254052",
+            word(0x140),
+            word(0),
+            word(0),
+            word(1_200_000),
+            word(9),
+            word(0x180),
+            word(0x200),
+            word(5) + "34ee9791aa" + &"00".repeat(27),
+            word(65),
+            "11".to_owned() + &"00".repeat(63),
+            "1b".to_owned() + &"00".repeat(31),
+            word(0),
+        );
+        assert_eq!(hex::encode(data), expected);
+
+        let refused = Fake::new(|_, _, _| returned(&can_relay_reply(2)));
+        assert_eq!(can_relay_via(&refused, &request, &signature).await.unwrap(), U256::from(2u8));
+        let long = Fake::new(|_, _, _| returned(&(can_relay_reply(0) + &word(0))));
+        assert!(matches!(can_relay_via(&long, &request, &signature).await, Err(RedeemError::Transport(_))));
+        let bare = Fake::new(|_, _, _| returned(&word(0)));
+        assert!(matches!(can_relay_via(&bare, &request, &signature).await, Err(RedeemError::Transport(_))));
+        let reverted = Fake::new(|_, _, _| Ok(CallOutcome::Reverted("execution reverted".into())));
+        assert!(matches!(can_relay_via(&reverted, &request, &signature).await, Err(RedeemError::Transport(_))));
+    }
+
+    /// An ABI `bytes[]` return of `items`.
+    fn bytes_array(items: &[&[u8]]) -> String {
+        let mut head = word(32) + &word(items.len() as u64);
+        let mut tail = String::new();
+        let mut at = items.len() * 32;
+        for item in items {
+            head += &word(at as u64);
+            let padded = item.len().div_ceil(32) * 32;
+            tail += &(word(item.len() as u64) + &hex::encode(item) + &"00".repeat(padded - item.len()));
+            at += 32 + padded;
+        }
+        head + &tail
+    }
+
+    #[tokio::test]
+    async fn the_proxy_test_run_goes_to_the_factory_from_the_signer() {
+        let data = Bytes::from(vec![0x34, 0xee, 0x97, 0x91, 0x01]);
+        let ok = Fake::new(|_, _, _| returned(&bytes_array(&[&[], &[]])));
+        assert_eq!(proxy_test_run_via(&ok, SIGNER, &data, 2).await.unwrap(), Ok(()));
+        assert_eq!(ok.requests(), vec![(Some(SIGNER), PROXY_FACTORY, data.to_vec())]);
+
+        let reverted = Fake::new(|_, _, _| Ok(CallOutcome::Reverted("execution reverted".into())));
+        assert_eq!(proxy_test_run_via(&reverted, SIGNER, &data, 2).await.unwrap(), Err("execution reverted".into()));
+        for unexpected in [
+            bytes_array(&[&[], &[1]]),
+            bytes_array(&[&[]]),
+            bytes_array(&[&[], &[], &[]]),
+            bytes_array(&[&[], &[]]) + &word(0),
+            String::new(),
+        ] {
+            let fake = Fake::new(move |_, _, _| returned(&unexpected));
+            assert!(matches!(proxy_test_run_via(&fake, SIGNER, &data, 2).await, Err(RedeemError::Transport(_))));
+        }
+    }
+
+    #[test]
+    fn the_proxy_reads_can_run_on_a_spawned_task() {
+        fn spawnable<T: Send + 'static>(_: &T) {}
+        // Built, never polled: no request is sent.
+        let request: &'static RelayRequest = Box::leak(Box::new(relay_request()));
+        let data: &'static Bytes = Box::leak(Box::new(request.data.clone()));
+        spawnable(&code(None, WALLET));
+        spawnable(&hub_nonce(None, SIGNER));
+        spawnable(&can_relay(None, request, &[0u8; 65]));
+        spawnable(&proxy_test_run(None, SIGNER, data, 1));
+        spawnable(&estimate_gas(None, SIGNER, PROXY_FACTORY, data));
     }
 
     #[test]

@@ -438,6 +438,52 @@ mod tests {
         assert_eq!(sign(&vector_signer(), &request).unwrap().as_slice(), VECTOR_SIGNATURE.as_ref());
     }
 
+    /// Read-only, on Polygon: the factory's implementation, hub and wallet code are the ones the bot requires, and
+    /// the relay hub itself accepts the vector's signature over the bot's request hash (`canRelay` checks the
+    /// signature first, so a wrong-nonce answer already proves it), then a fresh request at the hub's nonce signed by
+    /// the public vector key outright. Nothing is submitted. Run by hand: `cargo test -- --ignored live_`.
+    #[tokio::test]
+    #[ignore = "reads Polygon"]
+    async fn live_the_relay_hub_accepts_what_the_bot_signs() {
+        use crate::redeem::chain;
+        use crate::wallet_detect::{eth_call_any, CallOutcome};
+        alloy::sol! {
+            function version() returns (string);
+            function getImplementation() returns (address);
+            function getHubAddr() returns (address);
+        }
+        let ask = |to: Address, data: Vec<u8>| async move {
+            match eth_call_any(None, None, to, &data).await.unwrap() {
+                CallOutcome::Returned(reply) => reply,
+                CallOutcome::Reverted(why) => panic!("reverted: {why}"),
+            }
+        };
+        let version = ask(RELAY_HUB, versionCall {}.abi_encode()).await;
+        assert_eq!(versionCall::abi_decode_returns(&version).unwrap(), "1.0.0");
+        let implementation = ask(PROXY_FACTORY, getImplementationCall {}.abi_encode()).await;
+        assert_eq!(
+            getImplementationCall::abi_decode_returns(&implementation).unwrap(),
+            address!("0x44e999d5c2f66ef0861317f9a4805ac2e90aeb4f")
+        );
+        let hub = ask(PROXY_FACTORY, getHubAddrCall {}.abi_encode()).await;
+        assert_eq!(getHubAddrCall::abi_decode_returns(&hub).unwrap(), RELAY_HUB);
+
+        let nonce = chain::hub_nonce(None, VECTOR_SIGNER).await.unwrap();
+        let mut vector = [0u8; 65];
+        vector.copy_from_slice(&VECTOR_SIGNATURE);
+        let status = chain::can_relay(None, &vector_request(), &vector).await.unwrap();
+        let expected = if nonce.is_zero() { 0u8 } else { 2 };
+        assert_eq!(status, U256::from(expected), "hub nonce {nonce}: 1 would be a wrong signature");
+
+        let fresh = RelayRequest { nonce, ..vector_request() };
+        let signature = sign(&vector_signer(), &fresh).unwrap();
+        assert_eq!(chain::can_relay(None, &fresh, &signature).await.unwrap(), U256::ZERO);
+        // Another relay than the one signed for is a wrong signature.
+        let mut elsewhere = fresh.clone();
+        elsewhere.relay = USDC;
+        assert_eq!(chain::can_relay(None, &elsewhere, &signature).await.unwrap(), U256::from(1u8));
+    }
+
     #[test]
     fn the_request_hash_is_rlx_and_every_field_packed() {
         let request = vector_request();
