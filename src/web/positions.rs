@@ -14,8 +14,10 @@ use tower_sessions::Session;
 
 use crate::redeem::job::{self, JobRecord, JobStatus, RowOutcome};
 use crate::redeem::plan::{self, PositionId};
+use crate::redeem::RedeemError;
 use crate::rewards::{market_data, portfolio};
 
+use super::closeout::is_wallets;
 use super::dashboard::{cents, fill_rows, load_failed, recent_activity, usd, FillRow};
 use super::shell::{render, shell, Shell};
 use super::state::WebState;
@@ -84,6 +86,8 @@ pub struct PositionRow {
 const NOT_RESOLVED: &str = "Market not resolved yet";
 /// The pick of a row whose close-out batch hasn't finished.
 const CLOSING: &str = "Closing…";
+/// Every pick while `data/closeout.json` can't be read.
+const JOB_UNREADABLE: &str = "Close-out unavailable: data/closeout.json can't be read";
 
 impl PositionRow {
     /// Why its pick is disabled, or `None` when it can be ticked.
@@ -104,6 +108,14 @@ impl PositionRow {
             RowOutcome::Unknown => Some(("Unknown: check polymarket.com before trying again".into(), "neg")),
             RowOutcome::Closing | RowOutcome::Closed { .. } => None,
         }
+    }
+
+    /// With its pick disabled for `why`, unless it already is.
+    fn locked(mut self, why: Option<&str>) -> Self {
+        if let (Some(why), Ok(())) = (why, &self.selectable) {
+            self.selectable = Err(why.to_owned());
+        }
+        self
     }
 
     /// Its outcome in the latest job; a row still closing can't be picked again.
@@ -292,6 +304,16 @@ fn positions_table(
     tracked: &[String],
     job: Option<&JobRecord>,
 ) -> PositionsTableTemplate {
+    build_table(positions, tracked, job, None)
+}
+
+/// [`positions_table`], with every pick disabled for `locked` when it is given.
+fn build_table(
+    positions: &[portfolio::Position],
+    tracked: &[String],
+    job: Option<&JobRecord>,
+    locked: Option<&str>,
+) -> PositionsTableTemplate {
     let outcomes = job.map(job::row_outcomes).unwrap_or_default();
     let outcome = |p: &portfolio::Position| PositionId::parse(&p.token_id).ok().and_then(|id| outcomes.get(&id));
     // The Data API has been seen to repeat a row across pages: keep the first.
@@ -302,7 +324,7 @@ fn positions_table(
         .filter(|p| p.token_id.is_empty() || seen.insert(p.token_id.as_str()))
         .filter(|p| !matches!(outcome(p), Some(RowOutcome::Closed { .. })))
         .collect();
-    let row = |p: &portfolio::Position| position_row(p, tracked).with_job(outcome(p));
+    let row = |p: &portfolio::Position| position_row(p, tracked).with_job(outcome(p)).locked(locked);
 
     let total_value: Decimal = unique.iter().map(|p| p.current_value).sum();
     let total_pnl: Decimal = unique.iter().map(|p| p.unrealized_pnl).sum();
@@ -340,6 +362,24 @@ fn positions_table(
     }
 }
 
+/// The table with the close-out record as `read` from the data directory. Only the configured `wallet`'s record
+/// counts. One that can't be read is shown, and no row can be picked: a close-out would refuse to start anyway.
+fn table_for(
+    positions: &[portfolio::Position],
+    tracked: &[String],
+    read: Result<Option<JobRecord>, RedeemError>,
+    wallet: &str,
+) -> PositionsTableTemplate {
+    match read {
+        Ok(job) => positions_table(positions, tracked, job.as_ref().filter(|j| is_wallets(j, Some(wallet)))),
+        Err(e) => {
+            let mut table = build_table(positions, tracked, None, Some(JOB_UNREADABLE));
+            table.job_error = Some(e.to_string());
+            table
+        }
+    }
+}
+
 /// GET /positions/table?tab=open|trades
 pub async fn table(State(state): State<WebState>, Query(p): Query<TabParams>) -> Html<String> {
     let tracked: Vec<String> = state.engine.read().await.configs.iter().map(|c| c.condition_id.clone()).collect();
@@ -359,18 +399,9 @@ pub async fn table(State(state): State<WebState>, Query(p): Query<TabParams>) ->
         tokio::time::timeout(TIMEOUT, portfolio::positions(&owner, 200)).await.map_err(|_| eyre::eyre!("timeout"))?
     });
     let (res, job) = tokio::join!(fetch, job::status(state.store.dir()));
-    let positions = match res {
-        Ok(positions) => positions,
-        Err(e) => return render(&PositionsTableTemplate::failed(load_failed("Could not load positions", &e))),
-    };
-    match job {
-        Ok(job) => render(&positions_table(&positions, &tracked, job.as_ref())),
-        // Shown, never taken for "no job": the rows can't say what a close-out did to them.
-        Err(e) => {
-            let mut table = positions_table(&positions, &tracked, None);
-            table.job_error = Some(e.to_string());
-            render(&table)
-        }
+    match res {
+        Ok(positions) => render(&table_for(&positions, &tracked, job, &user)),
+        Err(e) => render(&PositionsTableTemplate::failed(load_failed("Could not load positions", &e))),
     }
 }
 
@@ -760,5 +791,33 @@ mod tests {
         let out = positions_table(&rows, &[], Some(&job)).render().unwrap();
         let tag = pick(&out, &format!(r#"aria-label="{EV}: Closing…""#));
         assert!(tag.contains(" checked disabled") && !tag.contains("data-pos"), "{tag}");
+    }
+
+    #[test]
+    fn another_wallets_job_hides_nothing() {
+        let rows = [open("o", dec!(5), dec!(0)), v2_row(0, EV, dec!(3)), v2_row(7, EV, dec!(7))];
+        let mut job = fixtures::job(JobStatus::Done, &[BatchState::Confirmed], 1, U256::from(3_000_000u64));
+        let own = fixtures::WALLET.to_string();
+        let mine = table_for(&rows, &[], Ok(Some(job.clone())), &own);
+        assert_eq!(mine.total_value, "$12.00", "this wallet's job hides its closed row");
+
+        job.wallet = alloy::primitives::Address::repeat_byte(0x99);
+        let t = table_for(&rows, &[], Ok(Some(job)), &own);
+        assert_eq!((t.total_value.as_str(), t.to_collect.as_deref()), ("$15.00", Some("$10.00")));
+        let out = t.render().unwrap();
+        assert!(out.contains(&format!(r#"data-pos="{}""#, v2_id(0, 0))), "{out}");
+        assert!(out.contains("Select all resolved (2)"), "{out}");
+    }
+
+    #[test]
+    fn an_unreadable_job_file_locks_every_pick() {
+        let rows =
+            [open("o", dec!(5), dec!(0)), v2_row(0, EV, dec!(3)), v2_row(7, EV, dec!(0)), v2_row(8, EV, dec!(0))];
+        let read = Err(RedeemError::JobFile("expected value".into()));
+        let out = table_for(&rows, &[], read, &fixtures::WALLET.to_string()).render().unwrap();
+        assert!(out.contains("The close-out record (data/closeout.json) can&#39;t be used: expected value"), "{out}");
+        assert!(!out.contains(r#"class="bulk-pick" data-pos"#), "no pick is enabled: {out}");
+        assert!(!out.contains("positions-select-resolved"), "{out}");
+        assert!(out.contains(r#"aria-label="Select all resolved positions" disabled"#), "{out}");
     }
 }

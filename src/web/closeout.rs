@@ -7,7 +7,7 @@ use std::future::Future;
 use std::str::FromStr as _;
 use std::sync::Arc;
 
-use alloy::primitives::{B256, U256};
+use alloy::primitives::{Address, B256, U256};
 use askama::Template;
 use axum::extract::{Query, State};
 use axum::http::{HeaderValue, StatusCode};
@@ -18,7 +18,7 @@ use serde::Deserialize;
 use tower_sessions::Session;
 use uuid::Uuid;
 
-use crate::redeem::job::{self, DryRun, JobRecord, JobStatus, RedeemCtx, Started};
+use crate::redeem::job::{self, BatchState, DryRun, JobRecord, JobStatus, RedeemCtx, Started};
 use crate::redeem::plan::{PlannedCall, Selection};
 use crate::redeem::{RedeemError, Refusal, ROUTER};
 use crate::rewards::market_data;
@@ -37,7 +37,8 @@ const START_STOPPED: &str =
     "The close-out stopped before it could say whether it started. Reload the page before trying again.";
 /// An unverified builder's relayer transactions per day (Polymarket's limit; one batch is one transaction).
 const DAILY_RELAYER_TRANSACTIONS: usize = 100;
-/// How long a signed batch stays valid (`job`'s batch lifetime), for the dialog's wording.
+/// How long a signed batch stays valid, for the dialog's wording. Mirrors `BATCH_LIFETIME_SECS` in
+/// `redeem/job.rs` (private there): change both together.
 const BATCH_VALID_MINUTES: u64 = 10;
 /// pUSD and V2 position amounts have 6 decimals.
 const BASE_UNIT_DECIMALS: u32 = 6;
@@ -47,6 +48,11 @@ const CENT_OF_A_SHARE: u64 = 10_000;
 const NO_BUILDER_KEY: &str = "none stored";
 /// The toast body the poller carries is the browser's; keep it short.
 const MAX_EVENT_TEXT: usize = 200;
+/// A finished job that confirmed nothing and failed nothing: its batches' fate isn't known.
+const OUTCOME_UNKNOWN: &str = "Close-out outcome unknown";
+const OUTCOME_UNKNOWN_BODY: &str = "Check polymarket.com before trying again.";
+/// A job left running while the bot is stopped: only a running bot can finish it.
+const PAUSED: &str = "Close-out paused: start the bot to finish it.";
 
 /// The poller's query: the job it watches and the toast body, both from the run's answer.
 #[derive(Deserialize)]
@@ -139,13 +145,19 @@ where
 /// GET /positions/closeout/status?job=&event=: the poller while a job runs; the result toast for the poller that
 /// sees it finish.
 pub async fn status(State(state): State<WebState>, Query(q): Query<StatusQuery>) -> Response {
+    let wallet = state.wallet_address();
+    let read = job::status(state.store.dir()).await;
     // Only a running bot can find out what became of a job a restart interrupted.
-    if let Ok(ctx) = redeem_ctx(&state).await {
-        if let Err(e) = job::resume_if_needed(ctx).await {
-            tracing::warn!("Couldn't resume the interrupted close-out: {e}");
-        }
-    }
-    status_response(job::status(state.store.dir()).await, &q)
+    status_with(read, wallet.as_deref(), &q, || async {
+        let ctx = redeem_ctx(&state).await?;
+        job::resume_if_needed(ctx).await
+    })
+    .await
+}
+
+/// Whether `job` is the configured `wallet`'s. A record of another wallet says nothing about this one's rows.
+pub(super) fn is_wallets(job: &JobRecord, wallet: Option<&str>) -> bool {
+    wallet.and_then(|w| Address::from_str(w).ok()) == Some(job.wallet)
 }
 
 /// What a close-out needs from the running bot. The engine lock is read once and let go before any await.
@@ -323,8 +335,8 @@ fn plan_dialog(csrf: String, dry: &DryRun) -> DialogTemplate {
         checks: check_rows(dry),
         checks_ok: first_failed.is_none(),
         summary: match first_failed {
-            None => format!("Checks passed · plan {}", short_hex(&digest)),
-            Some(check) => format!("{} check failed · plan {}", check.name, short_hex(&digest)),
+            None => format!("Checks passed · plan {}", short_hex(&digest, 4)),
+            Some(check) => format!("{} check failed · plan {}", check.name, short_hex(&digest, 4)),
         },
         digest,
         recheck: n > 0,
@@ -417,7 +429,7 @@ fn check_rows(dry: &DryRun) -> Vec<CheckRow> {
             "Each call",
             format!(
                 "Router {} redeem(conditionId, outcome, amount), amount = the on-chain balance above",
-                short_hex(&ROUTER.to_string())
+                short_hex(&ROUTER.to_string(), 2)
             ),
         ));
         rows.push(info("Payouts", "go to this wallet only; there is no recipient field".into()));
@@ -425,10 +437,12 @@ fn check_rows(dry: &DryRun) -> Vec<CheckRow> {
     rows
 }
 
-/// "0x5e1f…a90c": the first and last 2 bytes of a 0x-prefixed hex string.
-fn short_hex(hex: &str) -> String {
-    match (hex.get(..6), hex.get(hex.len().saturating_sub(4)..)) {
-        (Some(head), Some(tail)) if hex.len() > 10 => format!("{head}…{tail}"),
+/// The first and last `bytes` bytes of a 0x-prefixed hex string: "0x1212…2600" for 2.
+fn short_hex(hex: &str, bytes: usize) -> String {
+    let digits = bytes.saturating_mul(2);
+    let head_end = digits.saturating_add(2);
+    match (hex.get(..head_end), hex.get(hex.len().saturating_sub(digits)..)) {
+        (Some(head), Some(tail)) if hex.len() > head_end.saturating_add(digits) => format!("{head}…{tail}"),
         _ => hex.to_owned(),
     }
 }
@@ -498,7 +512,9 @@ enum StatusView {
     Running(Poll),
     /// Polls no more.
     Finished,
-    /// The job file can't be read.
+    /// Polls no more, and says why (another wallet's job, the bot stopped).
+    Note(String),
+    /// The job file can't be read, or the interrupted job can't be resumed.
     Failed(String),
 }
 
@@ -509,7 +525,7 @@ struct Poll {
     vals: String,
 }
 
-fn running(count: usize, job: Uuid, event: Option<&str>) -> StatusView {
+fn running_view(count: usize, job: Uuid, event: Option<&str>) -> StatusView {
     let mut vals = serde_json::json!({ "job": job.to_string() });
     if let Some(event) = event {
         vals["event"] = event.into();
@@ -524,7 +540,7 @@ fn started_response(started: &Started) -> Response {
         [one] => one.clone(),
         many => format!("{} events", many.len()),
     };
-    let view = running(started.calls, started.job_id, Some(&event));
+    let view = running_view(started.calls, started.job_id, Some(&event));
     let mut resp = render(&StatusTemplate { view }).into_response();
     let headers = resp.headers_mut();
     headers.insert("HX-Trigger", HeaderValue::from_static("pf:positions-refresh"));
@@ -533,21 +549,50 @@ fn started_response(started: &Started) -> Response {
     resp
 }
 
-fn status_response(read: Result<Option<JobRecord>, RedeemError>, q: &StatusQuery) -> Response {
+/// The status fragment for the job file as `read`, with the configured `wallet`. `resume` finishes a job a restart
+/// interrupted; it fails with [`RedeemError::EngineNotRunning`] while the bot is stopped.
+async fn status_with<R, Fut>(
+    read: Result<Option<JobRecord>, RedeemError>,
+    wallet: Option<&str>,
+    q: &StatusQuery,
+    resume: R,
+) -> Response
+where
+    R: FnOnce() -> Fut,
+    Fut: Future<Output = Result<(), RedeemError>>,
+{
+    let fragment = |view| render(&StatusTemplate { view }).into_response();
     let job = match read {
         Ok(Some(job)) => job,
-        Ok(None) => return render(&StatusTemplate { view: StatusView::Empty }).into_response(),
-        Err(e) => return render(&StatusTemplate { view: StatusView::Failed(e.to_string()) }).into_response(),
+        Ok(None) => return fragment(StatusView::Empty),
+        Err(e) => return fragment(StatusView::Failed(e.to_string())),
     };
-    let event = q.event.as_deref().map(|e| e.chars().take(MAX_EVENT_TEXT).collect::<String>());
-    if job.status == JobStatus::Running {
-        let count = job.batches.iter().map(|b| b.calls.len()).sum();
-        let view = running(count, job.job_id, event.as_deref());
-        return render(&StatusTemplate { view }).into_response();
+    let running = job.status == JobStatus::Running;
+    if !is_wallets(&job, wallet) {
+        return fragment(if running {
+            StatusView::Note(format!(
+                "An unfinished close-out of another wallet ({}) is in data/closeout.json. Switch back to that \
+                 wallet to finish it.",
+                short_hex(&job.wallet.to_string(), 2)
+            ))
+        } else {
+            StatusView::Empty
+        });
     }
-    let resp = render(&StatusTemplate { view: StatusView::Finished }).into_response();
-    // Only the poller that watched this job toasts; a page load after the fact says nothing.
+    // Only the poller that watched this job toasts, with the label its run gave it; anything else gets neither.
     let watched = q.job.as_deref().and_then(|id| Uuid::parse_str(id).ok()) == Some(job.job_id);
+    let event = q.event.as_deref().filter(|_| watched).map(|e| e.chars().take(MAX_EVENT_TEXT).collect::<String>());
+    if running {
+        return match resume().await {
+            Ok(()) => {
+                let count = job.batches.iter().map(|b| b.calls.len()).sum();
+                fragment(running_view(count, job.job_id, event.as_deref()))
+            }
+            Err(RedeemError::EngineNotRunning) => fragment(StatusView::Note(PAUSED.into())),
+            Err(e) => fragment(StatusView::Failed(e.to_string())),
+        };
+    }
+    let resp = fragment(StatusView::Finished);
     if !watched {
         return resp;
     }
@@ -558,6 +603,12 @@ fn status_response(read: Result<Option<JobRecord>, RedeemError>, q: &StatusQuery
     resp
 }
 
+/// No batch confirmed or failed, and at least one expired or ended unknown: nobody knows what it did.
+fn unknown_only(job: &JobRecord) -> bool {
+    let any = |states: &[BatchState]| job.batches.iter().any(|b| states.contains(&b.state));
+    !any(&[BatchState::Confirmed, BatchState::Failed]) && any(&[BatchState::Unknown, BatchState::Expired])
+}
+
 /// The finished job's toast: title, body and tone.
 fn result_toast(job: &JobRecord, event: &str) -> (String, String, ResultTone) {
     let s = job::summary(job);
@@ -566,6 +617,8 @@ fn result_toast(job: &JobRecord, event: &str) -> (String, String, ResultTone) {
     if s.closed > 0 && s.closed == s.total {
         let noun = if s.closed == 1 { "position" } else { "positions" };
         (format!("Closed {} {noun} · received {received}", s.closed), event.to_owned(), ResultTone::Pos)
+    } else if s.closed == 0 && unknown_only(job) {
+        (OUTCOME_UNKNOWN.into(), OUTCOME_UNKNOWN_BODY.into(), ResultTone::Caution)
     } else if s.closed > 0 {
         let not_closed = s.total.saturating_sub(s.closed);
         (
@@ -765,6 +818,7 @@ mod tests {
         store.set_password("test-password-123").unwrap();
         let engine = Arc::new(tokio::sync::RwLock::new(crate::engine::ws_manager::AppState::new(dir.0.join("m.json"))));
         let state = WebState::new(Arc::new(store), engine);
+        state.set_wallet_address(Some(fixtures::WALLET.to_string()));
         let session = Session::new(None, Arc::new(state.sessions.clone()), None);
         crate::web::auth::begin_session(&session, &state).await;
         let csrf = crate::web::auth::csrf_token(&session).await;
@@ -934,7 +988,7 @@ mod tests {
         assert!(html.contains(r#"class="btn primary""#) && html.contains(">Close out 29</button>"), "{html}");
         assert!(html.contains(r#"hx-post="/positions/closeout/run""#), "{html}");
         let digest = dry.digest.to_string();
-        let short = format!("Checks passed · plan {}…{}", &digest[..6], &digest[62..]);
+        let short = format!("Checks passed · plan {}…{}", &digest[..10], &digest[58..]);
         assert!(html.contains(&format!("<summary>{short}</summary>")), "{html}");
         assert!(html.contains(&format!(r#"name="digest" value="{digest}""#)), "{html}");
         assert!(html.contains(r#"<details class="modal-details">"#), "closed by default: {html}");
@@ -1074,11 +1128,29 @@ mod tests {
         assert!(headers.get("HX-Trigger").is_none());
     }
 
+    /// The status fragment for `read`, the configured wallet being the fixtures' one.
+    async fn status_of(
+        read: Result<Option<JobRecord>, RedeemError>,
+        q: &StatusQuery,
+        resumed: Result<(), RedeemError>,
+    ) -> (StatusCode, HeaderMap, String) {
+        let wallet = fixtures::WALLET.to_string();
+        text(status_with(read, Some(&wallet), q, || async { resumed }).await).await
+    }
+
+    fn query(job: Option<Uuid>, event: Option<&str>) -> StatusQuery {
+        StatusQuery { job: job.map(|j| j.to_string()), event: event.map(str::to_owned) }
+    }
+
+    fn other_wallet(mut job: JobRecord) -> JobRecord {
+        job.wallet = alloy::primitives::Address::repeat_byte(0x99);
+        job
+    }
+
     #[tokio::test]
     async fn a_running_job_polls() {
-        let a = app().await;
-        a.write_job(&fixtures::job(JobStatus::Running, &[BatchState::Submitted, BatchState::Planned], 29, U256::ZERO));
-        let (status, headers, body) = a.get("/positions/closeout/status").await;
+        let job = fixtures::job(JobStatus::Running, &[BatchState::Submitted, BatchState::Planned], 29, U256::ZERO);
+        let (status, headers, body) = status_of(Ok(Some(job)), &query(None, None), Ok(())).await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains(r#"hx-get="/positions/closeout/status""#), "{body}");
         assert!(body.contains(r#"hx-trigger="every 2s""#) && body.contains(r#"hx-swap="outerHTML""#), "{body}");
@@ -1128,15 +1200,15 @@ mod tests {
         assert_eq!(toast["tone"], "caution");
     }
 
-    #[test]
-    fn toasts_for_one_position_and_for_none() {
-        let q = StatusQuery { job: Some(JOB_ID.to_string()), event: None };
+    #[tokio::test]
+    async fn toasts_for_one_position_and_for_none() {
+        let q = query(Some(JOB_ID), None);
         let one = fixtures::job(JobStatus::Done, &[BatchState::Confirmed], 1, U256::from(1_000_000u64));
-        let headers = status_response(Ok(Some(one)), &q).headers().clone();
+        let (_, headers, _) = status_of(Ok(Some(one)), &q, Ok(())).await;
         assert_eq!(pf_result(&headers).unwrap()["title"], "Closed 1 position · received $1.00");
 
         let none = fixtures::job(JobStatus::Failed, &[BatchState::Failed], 2, U256::ZERO);
-        let headers = status_response(Ok(Some(none)), &q).headers().clone();
+        let (_, headers, _) = status_of(Ok(Some(none)), &q, Ok(())).await;
         let toast = pf_result(&headers).unwrap();
         assert_eq!(toast["title"], "Close-out failed");
         assert_eq!(toast["body"], "Batch 1 failed (STATE_FAILED): reverted");
@@ -1151,5 +1223,75 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("The close-out record (data/closeout.json) can&#39;t be used"), "{body}");
         assert!(!body.contains("hx-trigger"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_job_whose_fate_is_unknown_says_so_not_failed() {
+        let q = query(Some(JOB_ID), None);
+        for state in [BatchState::Unknown, BatchState::Expired] {
+            let job = fixtures::job(JobStatus::Unknown, &[state, BatchState::Planned], 20, U256::ZERO);
+            let (_, headers, _) = status_of(Ok(Some(job)), &q, Ok(())).await;
+            let toast = pf_result(&headers).unwrap_or_else(|| panic!("{state:?}: {headers:?}"));
+            assert_eq!(toast["title"], "Close-out outcome unknown", "{state:?}");
+            assert_eq!(toast["body"], "Check polymarket.com before trying again.", "{state:?}");
+            assert_eq!(toast["tone"], "caution", "{state:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn another_wallets_finished_job_gives_no_toast() {
+        let a = app().await;
+        a.write_job(&other_wallet(fixtures::job(JobStatus::Done, &[BatchState::Confirmed], 3, U256::ZERO)));
+        let (status, headers, body) = a.get(&format!("/positions/closeout/status?job={JOB_ID}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(pf_result(&headers).is_none() && headers.get("HX-Trigger-After-Settle").is_none(), "{headers:?}");
+        assert!(!body.contains("hx-trigger"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn another_wallets_running_job_is_named_not_polled() {
+        let job = other_wallet(fixtures::job(JobStatus::Running, &[BatchState::Submitted], 3, U256::ZERO));
+        let (_, headers, body) = status_of(Ok(Some(job)), &query(Some(JOB_ID), None), Ok(())).await;
+        assert!(
+            body.contains(
+                "An unfinished close-out of another wallet (0x9999…9999) is in data/closeout.json. Switch back to \
+                 that wallet to finish it."
+            ),
+            "{body}"
+        );
+        assert!(body.contains(r#"class="alert"#), "{body}");
+        assert!(!body.contains("every 2s") && !body.contains("data-running"), "{body}");
+        assert!(pf_result(&headers).is_none(), "{headers:?}");
+    }
+
+    #[tokio::test]
+    async fn the_event_label_is_kept_only_for_its_own_job() {
+        let job = fixtures::job(JobStatus::Running, &[BatchState::Submitted], 3, U256::ZERO);
+        let (_, _, body) = status_of(Ok(Some(job.clone())), &query(Some(JOB_ID), Some("Tweets")), Ok(())).await;
+        assert!(body.contains("Tweets"), "{body}");
+        let (_, _, body) = status_of(Ok(Some(job.clone())), &query(Some(Uuid::nil()), Some("Tweets")), Ok(())).await;
+        assert!(!body.contains("Tweets") && body.contains("every 2s"), "{body}");
+        let (_, _, body) = status_of(Ok(Some(job)), &query(None, Some("Tweets")), Ok(())).await;
+        assert!(!body.contains("Tweets") && body.contains("every 2s"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_resume_is_shown_not_polled() {
+        let job = fixtures::job(JobStatus::Running, &[BatchState::Submitted], 3, U256::ZERO);
+        let resumed = Err(RedeemError::Transport("rpc down".into()));
+        let (_, headers, body) = status_of(Ok(Some(job)), &query(Some(JOB_ID), None), resumed).await;
+        assert!(body.contains(r#"class="alert err""#) && body.contains("rpc down"), "{body}");
+        assert!(!body.contains("every 2s") && !body.contains("data-running"), "{body}");
+        assert!(pf_result(&headers).is_none(), "{headers:?}");
+    }
+
+    #[tokio::test]
+    async fn a_running_job_with_the_bot_stopped_is_paused_not_polled() {
+        let a = app().await;
+        a.write_job(&fixtures::job(JobStatus::Running, &[BatchState::Submitted], 3, U256::ZERO));
+        let (status, _, body) = a.get(&format!("/positions/closeout/status?job={JOB_ID}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("Close-out paused: start the bot to finish it."), "{body}");
+        assert!(!body.contains("every 2s") && !body.contains("data-running"), "{body}");
     }
 }
