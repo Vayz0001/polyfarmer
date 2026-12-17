@@ -1610,17 +1610,6 @@ pub(super) struct TodayRead {
 }
 
 impl TodayRead {
-    /// `input` as if read the moment its latest reading on `day` landed:
-    /// never stale.
-    #[cfg(test)]
-    pub(super) fn fresh(input: TodayInput, day: NaiveDate) -> Self {
-        let latest = match &input.readings {
-            Readings::Read(samples) => readings_on(samples, day).last().map(|s| s.at),
-            Readings::Failed => None,
-        };
-        TodayRead { at: latest.unwrap_or_else(|| day_start(day)), input, unreadable: Vec::new() }
-    }
-
     /// What Today draws from the readings on `day`: [`samples_key`], and
     /// while the latest is stale the minute its stretch without samples
     /// runs to. The KPI row names it too, so a change redraws the chart.
@@ -1828,18 +1817,6 @@ pub(super) struct TodaySeries {
     /// Where the stretch without samples after a stale latest reading ends
     /// ([`TodayRead`]); `None` while it is fresh.
     stale_until: Option<DateTime<Utc>>,
-}
-
-/// [`series`] read the moment the latest reading landed, every day back
-/// readable.
-#[cfg(test)]
-pub(super) fn today_series(
-    day: NaiveDate,
-    samples: &[Sample],
-    prior: &[(NaiveDate, Vec<Sample>)],
-    average: Option<Decimal>,
-) -> TodaySeries {
-    series(day, samples, backs(day, prior, &[]), average, None)
 }
 
 fn series(
@@ -2482,21 +2459,6 @@ fn line_view(s: &Span, key: &'static str, surface: Surface, now: Option<(NaiveDa
 #[cfg(test)]
 pub(super) fn chart(payouts: &[DailyPayout], last: NaiveDate, surface: Surface, now: Option<Decimal>) -> Chart {
     chart_with_readings(payouts, last, surface, now, None)
-}
-
-/// [`chart_with_readings`] with today's readings read the moment the latest
-/// landed, every day back readable.
-#[cfg(test)]
-pub(super) fn chart_with_today(
-    payouts: &[DailyPayout],
-    last: NaiveDate,
-    surface: Surface,
-    now: Option<Decimal>,
-    today_input: Option<&TodayInput>,
-) -> Chart {
-    let day = last.succ_opt().unwrap_or(last);
-    let read = today_input.map(|t| TodayRead::fresh(t.clone(), day));
-    chart_with_readings(payouts, last, surface, now, read.as_ref())
 }
 
 /// The chart for `payouts` up to `last` (yesterday). `now`, today so far, is
@@ -3812,13 +3774,27 @@ mod tests {
         every_day(LAST() - Duration::days(29), LAST(), avg)
     }
 
+    /// A minute after the latest reading of `readings` on [`TODAY`] (00:01
+    /// before the first): drawn then, the latest reading is Now.
+    fn a_minute_after_the_latest(readings: &Readings) -> DateTime<Utc> {
+        let latest = match readings {
+            Readings::Read(samples) => readings_on(samples, TODAY()).last().map(|s| s.at),
+            Readings::Failed => None,
+        };
+        latest.unwrap_or(at_on(TODAY(), 0, 0)) + Duration::minutes(1)
+    }
+
+    /// The chart with Today drawn from `readings` and `prior` (every day
+    /// back readable), a minute after the latest reading.
     fn today_chart(
         payouts: &[DailyPayout],
         readings: Readings,
         prior: Vec<(NaiveDate, Vec<Sample>)>,
         surface: Surface,
     ) -> Chart {
-        chart_with_today(payouts, LAST(), surface, None, Some(&TodayInput { readings, prior }))
+        let at = a_minute_after_the_latest(&readings);
+        let read = TodayRead { input: TodayInput { readings, prior }, at, unreadable: Vec::new() };
+        chart_with_readings(payouts, LAST(), surface, None, Some(&read))
     }
 
     fn today_of(c: &Chart) -> &View {
@@ -3949,7 +3925,7 @@ mod tests {
     fn a_reading_revised_down_is_drawn_as_it_is() {
         let samples =
             vec![reading(TODAY(), 6, 0, dec!(1)), reading(TODAY(), 6, 1, dec!(2)), reading(TODAY(), 6, 2, dec!(1.5))];
-        let t = today_series(TODAY(), &samples, &[], Some(dec!(24)));
+        let t = series(TODAY(), &samples, Vec::new(), Some(dec!(24)), None);
         assert_eq!(t.latest.map(|l| l.total), Some(dec!(1.5)));
         let scale = Scale::new([dec!(0), dec!(2)]);
         let path = step_path(&samples, &scale);
@@ -3978,9 +3954,9 @@ mod tests {
         let c = today_chart(&week_paying(dec!(24)), Readings::Read(at6(dec!(5))), Vec::new(), Surface::Rewards);
         let chip = today_of(&c).chip.as_ref().unwrap();
         assert_eq!((chip.text.as_str(), chip.up, today_of(&c).total_note.as_str()), ("−$1.00", false, "behind pace"));
-        let t = today_series(TODAY(), &at6(dec!(5)), &[], Some(dec!(24)));
+        let t = series(TODAY(), &at6(dec!(5)), Vec::new(), Some(dec!(24)), None);
         assert_eq!((t.pace_now, t.vs_pace), (Some(dec!(6)), Some(dec!(-1))));
-        assert_eq!(today_series(TODAY(), &at6(dec!(5)), &[], None).vs_pace, None, "no average, no pace");
+        assert_eq!(series(TODAY(), &at6(dec!(5)), Vec::new(), None, None).vs_pace, None, "no average, no pace");
         // The card: its own short stats.
         let c = today_chart(&week_paying(dec!(24)), Readings::Read(at6(dec!(8))), Vec::new(), Surface::Overview);
         let labels: Vec<&str> = today_of(&c).stats.iter().map(|s| s.label.as_str()).collect();
@@ -4278,7 +4254,9 @@ mod tests {
             assert_eq!(key(Some(dec!(1))), key(Some(dec!(2))), "{surface:?}");
             let today = |now, n: u32| {
                 let readings = Readings::Read(minutes(TODAY(), 60, 60 + n, &|_| dec!(1)));
-                chart_with_today(&[], LAST(), surface, now, Some(&TodayInput { readings, prior: Vec::new() })).key
+                let at = a_minute_after_the_latest(&readings);
+                let read = TodayRead { input: TodayInput { readings, prior: Vec::new() }, at, unreadable: Vec::new() };
+                chart_with_readings(&[], LAST(), surface, now, Some(&read)).key
             };
             assert_eq!(today(Some(dec!(1)), 2), today(Some(dec!(3)), 2), "{surface:?}");
             assert_ne!(today(None, 2), today(None, 3), "{surface:?}: a new reading is drawn");

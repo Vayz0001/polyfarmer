@@ -989,7 +989,7 @@ pub struct CardQuery {
     have: Option<String>,
 }
 
-/// [`overview_rewards_with`] without the Today range.
+/// [`overview_rewards_read`] without the Today range.
 #[cfg(test)]
 async fn overview_rewards_from<F, Fut>(
     cache: &Arc<TtlCache<Vec<portfolio::Activity>>>,
@@ -1002,26 +1002,7 @@ where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: Future<Output = eyre::Result<Vec<portfolio::Activity>>> + Send + 'static,
 {
-    overview_rewards_with(cache, payouts, today, so_far, None, have).await
-}
-
-/// [`overview_rewards_read`] with today's readings read the moment the
-/// latest landed, every day back readable.
-#[cfg(test)]
-async fn overview_rewards_with<F, Fut>(
-    cache: &Arc<TtlCache<Vec<portfolio::Activity>>>,
-    payouts: Option<(String, F)>,
-    today: NaiveDate,
-    so_far: Option<Decimal>,
-    readings: Option<&rewards_chart::TodayInput>,
-    have: Option<&str>,
-) -> Option<Html<String>>
-where
-    F: FnOnce() -> Fut + Send + 'static,
-    Fut: Future<Output = eyre::Result<Vec<portfolio::Activity>>> + Send + 'static,
-{
-    let read = readings.map(|r| rewards_chart::TodayRead::fresh(r.clone(), today));
-    overview_rewards_read(cache, payouts, today, so_far, read.as_ref(), have).await
+    overview_rewards_read(cache, payouts, today, so_far, None, have).await
 }
 
 /// [`overview_rewards`] from `cache`, reading the payouts of the wallet
@@ -3301,22 +3282,27 @@ mod tests {
     /// switch, first, and 7D still opens.
     #[tokio::test]
     async fn the_card_is_sent_again_when_a_reading_lands_and_only_then() {
-        use super::super::rewards_chart::{Readings, TodayInput};
+        use super::super::rewards_chart::{Readings, TodayInput, TodayRead};
         use super::super::today_samples::Sample;
         let cache = Arc::new(TtlCache::new(REWARDS_TTL));
         cache.put("0xabc", payouts_paying(dec!(3.5)));
         let today = Utc::now().date_naive();
         let at = |m: i64| today.and_hms_opt(8, 0, 0).unwrap().and_utc() + chrono::Duration::minutes(m);
-        let input = |n: i64| TodayInput {
-            readings: Readings::Read((0..n).map(|m| Sample { at: at(m), total: dec!(0.5) }).collect()),
-            prior: Vec::new(),
+        // `n` readings a minute apart from 08:00, read a minute after the latest.
+        let input = |n: i64| TodayRead {
+            input: TodayInput {
+                readings: Readings::Read((0..n).map(|m| Sample { at: at(m), total: dec!(0.5) }).collect()),
+                prior: Vec::new(),
+            },
+            at: at(n),
+            unreadable: Vec::new(),
         };
-        let card = |have: Option<String>, readings: TodayInput| {
+        let card = |have: Option<String>, readings: TodayRead| {
             let cache = Arc::clone(&cache);
             async move {
                 let fetch = || async { Err::<Vec<portfolio::Activity>, _>(eyre::eyre!("fresh: not asked")) };
                 let payouts = Some(("0xabc".to_string(), fetch));
-                overview_rewards_with(&cache, payouts, today, Some(dec!(0.5)), Some(&readings), have.as_deref()).await
+                overview_rewards_read(&cache, payouts, today, Some(dec!(0.5)), Some(&readings), have.as_deref()).await
             }
         };
         let Some(Html(first)) = card(None, input(3)).await else { panic!("the first poll draws the card") };
@@ -3336,19 +3322,20 @@ mod tests {
     /// one message.
     #[tokio::test]
     async fn a_wallet_before_its_first_payout_has_today_on_the_card() {
-        use super::super::rewards_chart::{Readings, TodayInput};
+        use super::super::rewards_chart::{Readings, TodayInput, TodayRead};
         use super::super::today_samples::Sample;
         let cache = Arc::new(TtlCache::new(REWARDS_TTL));
         cache.put("0xabc", Vec::new());
         let today = Utc::now().date_naive();
         let at = today.and_hms_opt(8, 0, 0).unwrap().and_utc();
         let input = TodayInput { readings: Readings::Read(vec![Sample { at, total: dec!(0.5) }]), prior: Vec::new() };
-        let card = |readings: Option<TodayInput>| {
+        let input = TodayRead { input, at: at + chrono::Duration::minutes(1), unreadable: Vec::new() };
+        let card = |readings: Option<TodayRead>| {
             let cache = Arc::clone(&cache);
             async move {
                 let fetch = || async { Err::<Vec<portfolio::Activity>, _>(eyre::eyre!("fresh: not asked")) };
                 let payouts = Some(("0xabc".to_string(), fetch));
-                overview_rewards_with(&cache, payouts, today, Some(dec!(0.5)), readings.as_ref(), None).await
+                overview_rewards_read(&cache, payouts, today, Some(dec!(0.5)), readings.as_ref(), None).await
             }
         };
         let Some(Html(html)) = card(Some(input)).await else { panic!("the card is drawn") };
