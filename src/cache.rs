@@ -168,7 +168,13 @@ impl<V: Clone + Send + 'static> TtlCache<V> {
     /// Cached value young enough to show (see [`Self::useless_after`]),
     /// without fetching anything.
     pub fn peek_capped(&self, key: &str) -> Option<V> {
-        self.peek_aged(key).and_then(|(v, _, age)| (age < self.useless_after()).then_some(v))
+        self.peek_showable(key).and_then(|(v, showable)| showable.then_some(v))
+    }
+
+    /// Cached value and whether it is young enough to show, read under one
+    /// lock: a value landing meanwhile can't make "none yet" look like "too old".
+    pub fn peek_showable(&self, key: &str) -> Option<(V, bool)> {
+        self.peek_aged(key).map(|(v, _, age)| (v, age < self.useless_after()))
     }
 
     /// Age past which an entry is too old to show as anything useful: eviction

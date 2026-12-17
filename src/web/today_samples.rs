@@ -195,10 +195,20 @@ pub async fn prune(root: &Path, today: NaiveDate) -> std::io::Result<Pruned> {
         Err(e) => return Err(e),
     };
     while let Some(wallet) = wallets.next_entry().await? {
-        if wallet.file_name().to_str().is_some_and(is_wallet_dir) {
-            if let Err(e) = prune_wallet(&wallet.path(), today, &mut pruned).await {
+        if !wallet.file_name().to_str().is_some_and(is_wallet_dir) {
+            continue;
+        }
+        // Never followed out of the samples folder: a link is no wallet folder.
+        match tokio::fs::symlink_metadata(wallet.path()).await {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => continue,
+            Err(e) => {
                 pruned.failed.push((wallet.path(), e));
+                continue;
             }
+        }
+        if let Err(e) = prune_wallet(&wallet.path(), today, &mut pruned).await {
+            pruned.failed.push((wallet.path(), e));
         }
     }
     Ok(pruned)
@@ -446,6 +456,23 @@ mod tests {
         assert_eq!(pruned.failed.iter().map(|(path, _)| path.clone()).collect::<Vec<_>>(), [stuck]);
         assert_eq!(std::fs::read_dir(wallet_dir(&dir, W)).unwrap().count(), 1, "only the stuck one is left");
         assert_eq!(std::fs::read_dir(wallet_dir(&dir, W2)).unwrap().count(), 0);
+    }
+
+    /// An address-named link is not a wallet folder: pruning never follows
+    /// it out of the samples folder.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pruning_never_follows_a_link() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let elsewhere = temp_dir();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let outside = elsewhere.join("2020-01-01.jsonl");
+        std::fs::write(&outside, b"").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, wallet_dir(&dir, W)).unwrap();
+        let pruned = prune(&dir, day("2026-12-17")).await.unwrap();
+        assert_eq!((pruned.deleted, pruned.failed.len()), (0, 0));
+        assert!(outside.exists());
     }
 
     /// Two wallets sampled on one day keep two series.

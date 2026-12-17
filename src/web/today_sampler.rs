@@ -75,7 +75,7 @@ where
     C: Fn() -> DateTime<Utc>,
     S: Future<Output = ()>,
 {
-    caches.reward_feed.set(FeedState::Running { failing: false });
+    let mut failing = false;
     let _release = FeedRelease(Arc::clone(&caches));
     tokio::pin!(stop);
     let mut backoff = Backoff::default();
@@ -85,6 +85,7 @@ where
     loop {
         let at = now();
         let day = at.date_naive();
+        caches.reward_feed.set(FeedState::Running { day, failing });
         if pruned_on != Some(day) {
             pruned_on = Some(day);
             prunes_failing = prune(&dir, day, prunes_failing).await;
@@ -96,12 +97,16 @@ where
         match &read {
             Read::NoEngine => {}
             Read::Total { wallet, total } => {
-                caches.reward_feed.set(FeedState::Running { failing: false });
+                failing = false;
+                caches.reward_feed.set(FeedState::Running { day, failing });
                 // Not raced with `stop`: a write once begun is finished.
                 let written = today_samples::append(&dir, *wallet, &Sample { at, total: *total }).await;
                 writes_failing = log_write(written, writes_failing);
             }
-            Read::Failed(_) => caches.reward_feed.set(FeedState::Running { failing: true }),
+            Read::Failed(_) => {
+                failing = true;
+                caches.reward_feed.set(FeedState::Running { day, failing });
+            }
         }
         let (wait, change) = backoff.after(&read);
         match (change, &read) {
@@ -427,7 +432,15 @@ mod tests {
         samples_on(dir, WALLET, d).await.unwrap().samples.iter().map(|s| s.total).collect()
     }
 
-    const RUNNING: FeedState = FeedState::Running { failing: false };
+    /// The day the page tests read, whatever the machine's date.
+    fn pinned() -> NaiveDate {
+        day("2026-12-17")
+    }
+
+    /// The sampler running for `day`, its reads not failing.
+    fn running(day: NaiveDate) -> FeedState {
+        FeedState::Running { day, failing: false }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn without_the_engine_nothing_is_fetched_or_sampled() {
@@ -436,7 +449,7 @@ mod tests {
         let fake = Fake::without_engine();
         let sampler = start(&dir, &caches, &fake, at("2026-12-17T10:00:00Z"));
         run_for(Duration::from_secs(300)).await;
-        assert_eq!(caches.reward_feed.state(), RUNNING);
+        assert_eq!(caches.reward_feed.state(), running(day("2026-12-17")));
         sampler.stop().await;
         assert!(fake.calls().is_empty());
         assert_eq!(samples_on(&dir, WALLET, day("2026-12-17")).await.unwrap(), DaySamples::default());
@@ -471,9 +484,9 @@ mod tests {
         let fake = Fake::new([Answer::Total(dec!(1)), Answer::Fail("502 Bad Gateway"), Answer::Total(dec!(2))]);
         let sampler = start(&dir, &caches, &fake, at("2026-12-17T10:00:00Z"));
         run_for(Duration::from_secs(90)).await;
-        assert_eq!(caches.reward_feed.state(), FeedState::Running { failing: true });
+        assert_eq!(caches.reward_feed.state(), FeedState::Running { day: day("2026-12-17"), failing: true });
         run_for(Duration::from_secs(60)).await;
-        assert_eq!(caches.reward_feed.state(), RUNNING);
+        assert_eq!(caches.reward_feed.state(), running(day("2026-12-17")));
         sampler.stop().await;
         assert_eq!(fake.calls().len(), 3);
         let read = samples_on(&dir, WALLET, day("2026-12-17")).await.unwrap();
@@ -574,7 +587,7 @@ mod tests {
         let store = crate::creds::CredentialStore::open(e.dir.join("data")).unwrap();
         let mut state = WebState::new(Arc::new(store), Arc::clone(&e.state));
         state.caches = Arc::new(Caches { reward_markets: Arc::new(TtlCache::new(ttl)), ..Default::default() });
-        (e, state, Utc::now().date_naive())
+        (e, state, pinned())
     }
 
     /// A page fetch that counts its calls.
@@ -636,7 +649,7 @@ mod tests {
         };
         let ago = |age: Duration| std::time::Instant::now().checked_sub(age).unwrap();
 
-        caches.reward_feed.set(RUNNING);
+        caches.reward_feed.set(running(today));
         caches.reward_markets.put_at(&key, entries_of(dec!(7)), ago(ttl * 2));
         for _ in 0..20 {
             assert_eq!(overview(&state), Capped::Value(dec!(7)), "stale, but young enough to show");
@@ -659,7 +672,7 @@ mod tests {
         assert!(matches!(no_engine, TodayRead::Ready(_)), "without the engine nothing is fed: as before");
 
         let empty = web_state(ttl);
-        empty.1.caches.reward_feed.set(FeedState::Running { failing: true });
+        empty.1.caches.reward_feed.set(FeedState::Running { day: today, failing: true });
         assert_eq!(
             super::super::dashboard::rewards_read_on(&empty.1, &key, Some(counting(&fetches, dec!(9)))),
             Capped::Unavailable
@@ -696,7 +709,7 @@ mod tests {
         let fetches = Arc::new(AtomicUsize::new(0));
         let read = || super::super::rewards::entries_with(&state, &key, Some(counting(&fetches, dec!(9))));
 
-        state.caches.reward_feed.set(RUNNING);
+        state.caches.reward_feed.set(running(today));
         let table = super::super::rewards::table_from(&state, read().await).await.0;
         let kpis = super::super::rewards::kpis_from(&state, today, read().await, Ok(Vec::new()));
         assert!(!table.contains("Could not load") && !table.contains("alert err"), "{table}");
@@ -705,7 +718,7 @@ mod tests {
         assert!(kpis.contains("on its way"), "{kpis}");
         assert!(!logs.text().contains("WARN"), "{}", logs.text());
 
-        state.caches.reward_feed.set(FeedState::Running { failing: true });
+        state.caches.reward_feed.set(FeedState::Running { day: today, failing: true });
         let table = super::super::rewards::table_from(&state, read().await).await.0;
         let kpis = super::super::rewards::kpis_from(&state, today, read().await, Ok(Vec::new()));
         assert!(table.contains("Could not load"), "{table}");
@@ -739,6 +752,118 @@ mod tests {
             let other = html(read).await;
             assert!(!other.contains("data-pf-repoll"), "{what}: {other}");
         }
+    }
+
+    /// A page racing the sampler's first answer never takes "no value yet"
+    /// for "too old": each read classifies one snapshot of the cache. The
+    /// key appears and disappears (a one-entry cache, another key evicting
+    /// it) while pages read it; every value in it is fresh.
+    #[test]
+    fn a_read_racing_the_first_answer_is_never_a_false_failure() {
+        let caches = Arc::new(Caches {
+            reward_markets: Arc::new(TtlCache::with_capacity(SAMPLE_EVERY, 1)),
+            ..Default::default()
+        });
+        let key = pinned().to_string();
+        caches.reward_feed.set(running(pinned()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = std::thread::spawn({
+            let (caches, stop, key) = (Arc::clone(&caches), Arc::clone(&stop), key.clone());
+            move || {
+                while !stop.load(SeqCst) {
+                    caches.reward_markets.put(&key, entries_of(dec!(1)));
+                    caches.reward_markets.put("other", entries_of(dec!(1)));
+                }
+            }
+        });
+        let started = std::time::Instant::now();
+        let mut false_failures = 0;
+        while started.elapsed() < Duration::from_secs(2) && false_failures == 0 {
+            if caches.fed_entries(&key) == Some(Capped::Unavailable) {
+                false_failures += 1;
+            }
+        }
+        stop.store(true, SeqCst);
+        writer.join().unwrap();
+        assert_eq!(false_failures, 0);
+    }
+
+    /// The feed follows the sampler's own clock, not the wall clock: a page
+    /// reading the sampler's day is fed, whatever today is for the machine.
+    #[tokio::test(start_paused = true)]
+    async fn pages_follow_the_samplers_day_not_the_wall_clock() {
+        let (_e, state, _) = web_state(SAMPLE_EVERY);
+        let fake = Fake::new([Answer::Hang]);
+        let sampler = start(&temp_dir(), &state.caches, &fake, at("2020-02-29T12:00:00Z"));
+        run_for(Duration::from_secs(1)).await;
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let read = super::super::dashboard::rewards_read_on(&state, "2020-02-29", Some(counting(&fetches, dec!(9))));
+        assert_eq!(read, Capped::Pending);
+        let next_day =
+            super::super::dashboard::rewards_read_on(&state, "2020-03-01", Some(counting(&fetches, dec!(9))));
+        assert_eq!(next_day, Capped::Pending, "after midnight, before the sampler's midnight read");
+        let yesterday =
+            super::super::dashboard::rewards_read_on(&state, "2020-02-28", Some(counting(&fetches, dec!(9))));
+        assert_eq!(yesterday, Capped::Pending, "another day: the page fetches it");
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        sampler.stop().await;
+        assert_eq!(fetches.load(SeqCst), 1, "only yesterday's key was fetched by the page");
+    }
+
+    /// The KPI row reads today again after waiting for the payouts: a first
+    /// sample that landed meanwhile shows, not "on its way".
+    #[tokio::test]
+    async fn the_kpi_row_shows_a_first_sample_that_lands_while_payouts_load() {
+        let (_e, state, today) = web_state(SAMPLE_EVERY);
+        let key = today.to_string();
+        state.caches.reward_feed.set(running(today));
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let payouts = async {
+            tokio::task::yield_now().await;
+            state.caches.reward_markets.put(&key, entries_of(dec!(2)));
+            Ok(Vec::new())
+        };
+        let kpis = super::super::rewards::kpis_with(
+            &state,
+            today,
+            || super::super::rewards::entries_with(&state, &key, Some(counting(&fetches, dec!(9)))),
+            payouts,
+        )
+        .await;
+        assert!(kpis.contains("$2.00") && !kpis.contains("on its way"), "{kpis}");
+        assert_eq!(fetches.load(SeqCst), 0);
+    }
+
+    /// The KPI row looks again in 2 s while today is on its way, and only then.
+    #[tokio::test]
+    async fn the_kpi_row_looks_again_soon_only_while_pending() {
+        use super::super::rewards::kpis_from;
+        const REPOLL: &str = r##"<div hidden data-pf-repoll hx-get="/rewards/kpis" hx-trigger="load delay:2s" hx-target="#rewards-kpis" hx-swap="innerHTML"></div>"##;
+        let (_e, state, today) = web_state(SAMPLE_EVERY);
+        let pending = kpis_from(&state, today, TodayRead::Pending, Ok(Vec::new()));
+        assert_eq!(pending.matches(REPOLL).count(), 1, "{pending}");
+        for (read, what) in [
+            (TodayRead::Ready(entries_of(dec!(1))), "ready"),
+            (TodayRead::Failed(eyre::eyre!("down")), "failed"),
+            (TodayRead::NoEngine, "engine not running"),
+        ] {
+            let other = kpis_from(&state, today, read, Ok(Vec::new()));
+            assert!(!other.contains("data-pf-repoll"), "{what}: {other}");
+        }
+    }
+
+    /// While Pending, a table with no farmed markets says today is on its
+    /// way, not "No markets yet" (a wallet may earn from removed markets).
+    #[tokio::test]
+    async fn a_pending_table_without_farmed_markets_shows_loading() {
+        let (_e, state, _) = web_state(SAMPLE_EVERY);
+        let html = super::super::rewards::table_from(&state, TodayRead::Pending).await.0;
+        assert!(!html.contains("No markets yet"), "{html}");
+        assert!(html.contains("rewards are on their way"), "{html}");
+        let ready = super::super::rewards::table_from(&state, TodayRead::Ready(Arc::new(Vec::new()))).await.0;
+        assert!(ready.contains("No markets yet"), "{ready}");
     }
 
     fn failed(why: &str) -> Read {

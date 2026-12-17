@@ -370,6 +370,8 @@ struct KpisTemplate {
     kpis: Vec<Kpi>,
     rank: RankView,
     now: NowFigure,
+    /// Today's figure is on its way: look again soon, not at the next 30 s poll.
+    repoll: bool,
 }
 
 /// Today so far for the history chart's Now point, refreshed with the KPI
@@ -399,7 +401,22 @@ pub async fn kpis(State(state): State<WebState>) -> Html<String> {
 
 /// The KPI row on the UTC day `day`: every window in it ends on that one day.
 async fn kpis_on(state: &WebState, day: NaiveDate) -> String {
-    let (today, payouts) = tokio::join!(entries_on(state, day), load_payouts(state));
+    kpis_with(state, day, || entries_on(state, day), load_payouts(state)).await
+}
+
+/// [`kpis_on`], reading today's entries with `read_today` while `payouts` load.
+pub(super) async fn kpis_with<R, RFut, P>(state: &WebState, day: NaiveDate, read_today: R, payouts: P) -> String
+where
+    R: Fn() -> RFut,
+    RFut: Future<Output = TodayRead>,
+    P: Future<Output = Result<Vec<DailyPayout>, String>>,
+{
+    let (today, payouts) = tokio::join!(read_today(), payouts);
+    // The sampler's first value of the day may have landed while the payouts loaded.
+    let today = match today {
+        TodayRead::Pending => read_today().await,
+        read => read,
+    };
     kpis_from(state, day, today, payouts)
 }
 
@@ -411,6 +428,7 @@ pub(super) fn kpis_from(
     payouts: Result<Vec<DailyPayout>, String>,
 ) -> String {
     let yesterday = day - chrono::Duration::days(1);
+    let repoll = matches!(today, TodayRead::Pending);
     let today_total = match &today {
         TodayRead::Ready(entries) => Some(total_earned(entries)),
         TodayRead::NoEngine | TodayRead::Pending | TodayRead::Failed(_) => None,
@@ -491,7 +509,7 @@ pub(super) fn kpis_from(
         }
     }
 
-    render(&KpisTemplate { kpis, rank: rank_view(state), now }).0
+    render(&KpisTemplate { kpis, rank: rank_view(state), now, repoll }).0
 }
 
 /// `user`'s cached rank, refreshed in the background, so a caller never waits

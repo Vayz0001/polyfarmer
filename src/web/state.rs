@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use polymarket_client_sdk_v2::clob::types::response::UserRewardsEarningResponse;
 use rust_decimal::Decimal;
 use tokio::sync::broadcast::error::RecvError;
@@ -141,16 +141,20 @@ impl Default for Caches {
     }
 }
 
-/// Whether the today sampler (`today_sampler`) runs, and whether its reads
-/// are failing. While it runs and the engine does, today's key of
-/// `Caches::reward_markets` is fetched by the sampler alone, once a minute,
-/// and pages only read it ([`Caches::fed_entries`]), however many are open.
+/// Whether the today sampler (`today_sampler`) runs, for which UTC day, and
+/// whether its reads are failing. While it runs and the engine does, the key
+/// of its day (and of any later one, as midnight passes before its midnight
+/// read) in `Caches::reward_markets` is fetched by the sampler alone, once a
+/// minute, and pages only read it ([`Caches::fed_entries`]), however many
+/// are open.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum FeedState {
     /// No sampler: pages fetch today's entries for themselves.
     #[default]
     Off,
     Running {
+        /// The UTC day it samples, by its clock.
+        day: NaiveDate,
         /// Its last read failed.
         failing: bool,
     },
@@ -171,19 +175,20 @@ impl RewardFeed {
 
 impl Caches {
     /// What a page may show of the reward entries under `key` (a UTC date)
-    /// when the engine runs: `None` unless the sampler runs and `key` is
-    /// today's, and then the page fetches for itself. Otherwise the value,
-    /// if young enough to show; else "unavailable" when it is too old or the
-    /// sampler's reads are failing, and "pending" before its first value of
-    /// the day.
+    /// when the engine runs: `None` unless the sampler runs and `key` is its
+    /// day or later, and then the page fetches for itself. Otherwise, from
+    /// one look at the cache: the value, if young enough to show; else
+    /// "unavailable" when it is too old or the sampler's reads are failing,
+    /// and "pending" before its first value of the day.
     pub(super) fn fed_entries(&self, key: &str) -> Option<Capped<Arc<Vec<UserRewardsEarningResponse>>>> {
-        let FeedState::Running { failing } = self.reward_feed.state() else { return None };
-        if key != Utc::now().date_naive().to_string() {
+        let FeedState::Running { day, failing } = self.reward_feed.state() else { return None };
+        if !key.parse::<NaiveDate>().is_ok_and(|key_day| key_day >= day) {
             return None;
         }
-        Some(match self.reward_markets.peek_capped(key) {
-            Some(entries) => Capped::Value(entries),
-            None if failing || self.reward_markets.peek(key).is_some() => Capped::Unavailable,
+        Some(match self.reward_markets.peek_showable(key) {
+            Some((entries, true)) => Capped::Value(entries),
+            Some((_, false)) => Capped::Unavailable,
+            None if failing => Capped::Unavailable,
             None => Capped::Pending,
         })
     }
