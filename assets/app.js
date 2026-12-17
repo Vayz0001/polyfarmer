@@ -2394,9 +2394,16 @@
   // and reads the points (`.rc-pt`, placed at percentages of their SVG) under
   // the pointer, a finger or the arrow keys. The charts arrive by htmx, and
   // the picks are applied in the same task as the swap: no flash of defaults.
-  var rcTablesOpen = {};   // surface → "Show as table" open, kept across the Overview's polls
-  // A stored pick, or `d` when there is none or it isn't one of `allowed`.
-  function rcPref(key, allowed, d) { var v = pref(key, d); return allowed.indexOf(v) < 0 ? d : v; }
+  var rcTablesOpen = {};   // surface → "Show as table" open, kept across polls and redraws
+  // Picks made on this page apply even when the browser won't store them
+  // (storage off or full): storing is best-effort.
+  var rcPicks = {};
+  function rcPick(key, v) { rcPicks[key] = v; setPref(key, v); }
+  // A pick, or `d` when there is none or it isn't one of `allowed`.
+  function rcPref(key, allowed, d) {
+    var v = Object.prototype.hasOwnProperty.call(rcPicks, key) ? rcPicks[key] : pref(key, d);
+    return allowed.indexOf(v) < 0 ? d : v;
+  }
   function rcRange(rc) { return rcPref("pf-rc-range-" + rc.dataset.rc, ["7", "30", "all"], "7"); }
   // Per day or running total: one pick for every range of a surface.
   function rcMode(rc) { return rcPref("pf-rc-mode-" + rc.dataset.rc, ["per", "total"], "per"); }
@@ -2443,32 +2450,46 @@
       b.disabled = !on;
     });
   }
-  // Shows or hides today so far (its lanes, its points and its key).
+  // Shows or hides today so far (its lanes, its points, its key and what a
+  // screen reader hears). Nothing happens, an open readout included, unless
+  // that changes. The server draws it shown.
   function rcNowShown(rc, on) {
-    $$("[data-rc-lane]", rc).forEach(function (lane) {
-      lane.classList.toggle("rc-off", !on);
-      lane.parentNode.classList.toggle("has-lane", on);
-    });
+    if ((rc._rcNow !== false) === on) return;
+    rc._rcNow = on;
     $$("[data-rc-now-key]", rc).forEach(function (k) { k.classList.toggle("rc-off", !on); });
-    $$(".rc-plot", rc).forEach(rcHide);
+    $$("[data-rc-lane]", rc).forEach(function (lane) {
+      var plot = lane.parentNode;
+      lane.classList.toggle("rc-off", !on);
+      plot.classList.toggle("has-lane", on);
+      if (plot._rcFull === undefined) plot._rcFull = plot.getAttribute("aria-label");
+      plot.setAttribute("aria-label", on ? plot._rcFull : plot.dataset.rcLabel || plot._rcFull);
+      rcHide(plot);
+      var pts = rcPoints(plot), last = pts[pts.length - 1];
+      if (plot._rc) plot._rc.idx = pts.length - 1;
+      plot.setAttribute("aria-valuemax", String(pts.length));
+      plot.setAttribute("aria-valuenow", String(pts.length));
+      if (last) { var d = last.el.dataset; plot.setAttribute("aria-valuetext", d.name + ", " + d.value + ", " + d.note); }
+    });
   }
-  // The Rewards page's KPI row refreshes every 30 s with today's figure: the
-  // history chart asks for a fresh drawing when the figure or the UTC day
-  // changed, and hides the Now point when there is no figure. Each figure is
-  // asked for once, so a chart that can't agree never loops.
+  // The Rewards page's KPI row refreshes every 30 s with today's figure, the
+  // UTC day and what has been paid. When the history chart disagrees (a new
+  // day, figure or payout), its Now point hides at once and the chart is
+  // drawn again; it shows again only once the two agree, so a slow or failed
+  // redraw never shows an old figure as Now. Each state is asked for once, so
+  // a chart that can't agree never loops.
   var rcAsked = "";
   function rcSyncNow(kpis) {
     var mark = $("[data-rc-now]", kpis), box = $(".rw-history"), rc = box && $(".rc", box);
     if (!mark || !rc || !window.htmx) return;
-    var amount = mark.dataset.amount, lane = $("[data-rc-lane]", rc);
-    var stale = rc.dataset.today !== mark.dataset.day || (amount !== undefined && (!lane || lane.dataset.amount !== amount));
-    var ask = mark.dataset.day + " " + (amount || "");
+    var m = mark.dataset, lane = $("[data-rc-lane]", rc);
+    var stale = rc.dataset.today !== m.day || (m.amount !== undefined && (!lane || lane.dataset.amount !== m.amount)) ||
+      (m.paid !== undefined && m.paid !== rc.dataset.paid);
+    rcNowShown(rc, !stale && m.amount !== undefined && !!lane);
+    var ask = [m.day, m.amount || "", m.paid || ""].join(" ");
     if (stale && ask !== rcAsked && box.isConnected) {
       rcAsked = ask;
       htmx.ajax("GET", box.getAttribute("hx-get"), { source: box, target: box, swap: "innerHTML" }).catch(function () {});
-      return;
     }
-    rcNowShown(rc, rc.dataset.today === mark.dataset.day && amount !== undefined && !!lane && lane.dataset.amount === amount);
   }
   function rcPoints(plot) {
     return $$(".rc-pt", plot).filter(function (c) { return !c.closest(".rc-off"); })
@@ -2573,7 +2594,7 @@
     if (!e.target.matches("[data-rc-compare]")) return;
     var view = e.target.closest("[data-rc-view]");
     if (!view) return;
-    setPref("pf-rc-compare-" + view.dataset.rcView, e.target.checked ? "on" : "off");
+    rcPick("pf-rc-compare-" + view.dataset.rcView, e.target.checked ? "on" : "off");
     rcSyncPrior(view);
     $$(".rc-plot", view).forEach(rcHide);
   });
@@ -2791,12 +2812,12 @@
       case "collapse": setCollapsed(el.dataset.key, el.getAttribute("aria-expanded") === "true"); break;
       case "rc-range": case "rc-mode": case "rc-style": {
         var rc = el.closest(".rc"), what = el.dataset.action.slice(3);
-        if (rc) { setPref("pf-rc-" + what + "-" + rc.dataset.rc, el.dataset[what]); rcApply(rc); }
+        if (rc) { rcPick("pf-rc-" + what + "-" + rc.dataset.rc, el.dataset[what]); rcApply(rc); }
         break;
       }
       case "rc-prior": {
         var rcv = el.closest("[data-rc-view]");
-        if (rcv) { setPref("pf-rc-back-" + rcv.dataset.rcView, el.dataset.n); rcSyncPrior(rcv); $$(".rc-plot", rcv).forEach(rcHide); }
+        if (rcv) { rcPick("pf-rc-back-" + rcv.dataset.rcView, el.dataset.n); rcSyncPrior(rcv); $$(".rc-plot", rcv).forEach(rcHide); }
         break;
       }
       case "range": if (MV) { MV.range = el.dataset.range; $$("#ranges button").forEach(function (b) { b.classList.toggle("selected", b === el); }); mvLoadChart(); } break;

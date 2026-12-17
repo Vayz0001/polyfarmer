@@ -35,13 +35,9 @@ const MARKETS_CONFIG_TIMEOUT: Duration = Duration::from_secs(20);
 
 // ── History series + chart (shared with Overview) ───────────────────────────
 
-/// The last `days` UTC days (oldest first, ending yesterday — today isn't
-/// paid until after midnight UTC), with 0 for days without a payout.
-pub(super) fn history_series(payouts: &[DailyPayout], days: i64) -> Vec<(NaiveDate, Decimal)> {
-    history_series_to(payouts, days, Utc::now().date_naive() - chrono::Duration::days(1))
-}
-
-/// [`history_series`] ending on `last` rather than on yesterday.
+/// The `days` UTC days ending on `last` (oldest first; the caller passes
+/// yesterday, as today isn't paid until after midnight UTC), with 0 for days
+/// without a payout.
 pub(super) fn history_series_to(payouts: &[DailyPayout], days: i64, last: NaiveDate) -> Vec<(NaiveDate, Decimal)> {
     (0..days)
         .rev()
@@ -337,6 +333,8 @@ struct NowFigure {
     /// The exact amount, as the chart's Now lane carries it; `None` without a figure.
     amount: Option<String>,
     value: String,
+    /// [`rewards_chart::paid_key`] of the payouts; `None` when they couldn't be read.
+    paid: Option<String>,
 }
 
 pub struct RankView {
@@ -348,8 +346,13 @@ pub struct RankView {
 
 /// GET /rewards/kpis — today so far, yesterday, last 7 days, all time, rewards rank.
 pub async fn kpis(State(state): State<WebState>) -> Html<String> {
-    let day = Utc::now().date_naive();
-    let (today, payouts) = tokio::join!(entries_on(&state, day), load_payouts(&state));
+    Html(kpis_on(&state, Utc::now().date_naive()).await)
+}
+
+/// The KPI row on the UTC day `day`: every window in it ends on that one day.
+async fn kpis_on(state: &WebState, day: NaiveDate) -> String {
+    let yesterday = day - chrono::Duration::days(1);
+    let (today, payouts) = tokio::join!(entries_on(state, day), load_payouts(state));
     let today_total = match &today {
         Some(Ok(entries)) => Some(total_earned(entries)),
         _ => None,
@@ -358,6 +361,7 @@ pub async fn kpis(State(state): State<WebState>) -> Html<String> {
         day: day.to_string(),
         amount: today_total.map(|v| v.normalize().to_string()),
         value: today_total.map(money).unwrap_or_default(),
+        paid: payouts.as_ref().ok().map(|days| rewards_chart::paid_key(days, yesterday)),
     };
 
     let today_kpi = match today {
@@ -383,7 +387,6 @@ pub async fn kpis(State(state): State<WebState>) -> Html<String> {
     let mut kpis = vec![today_kpi];
     match &payouts {
         Ok(days) => {
-            let yesterday = day - chrono::Duration::days(1);
             kpis.push(match days.iter().find(|d| d.earned_day == yesterday) {
                 Some(d) => Kpi {
                     label: "Yesterday",
@@ -400,7 +403,7 @@ pub async fn kpis(State(state): State<WebState>) -> Html<String> {
                     pos: true,
                 },
             });
-            let series = history_series(days, 30);
+            let series = history_series_to(days, 30, yesterday);
             kpis.push(Kpi {
                 label: "Last 7 days",
                 value: money(sum_last_days(&series, 7)),
@@ -427,7 +430,7 @@ pub async fn kpis(State(state): State<WebState>) -> Html<String> {
         }
     }
 
-    render(&KpisTemplate { kpis, rank: rank_view(&state), now })
+    render(&KpisTemplate { kpis, rank: rank_view(state), now }).0
 }
 
 /// `user`'s cached rank, refreshed in the background, so a caller never waits
@@ -709,7 +712,7 @@ mod tests {
     fn series_fills_missing_days_and_sums() {
         let yesterday = Utc::now().date_naive() - chrono::Duration::days(1);
         let days = vec![payout(yesterday, dec!(2)), payout(yesterday - chrono::Duration::days(10), dec!(5))];
-        let s = history_series(&days, 30);
+        let s = history_series_to(&days, 30, yesterday);
         assert_eq!(s.len(), 30);
         assert_eq!(s.last().unwrap(), &(yesterday, dec!(2)));
         assert_eq!(sum_last_days(&s, 7), dec!(2));
@@ -935,6 +938,58 @@ mod tests {
         }
         // On the running total, Now is the paid total plus today, still provisional.
         assert!(with.contains("data-name=\"Today so far · Dec 16\" data-value=\"$38.84\""), "{with}");
+    }
+
+    /// Payouts of `amount` paid on each of `days` (for the day before each).
+    fn payouts_paid_on(days: &[NaiveDate], amount: Decimal) -> Vec<portfolio::Activity> {
+        days.iter()
+            .map(|day| {
+                serde_json::from_value(serde_json::json!({
+                    "timestamp": day.and_hms_opt(0, 0, 10).unwrap().and_utc().timestamp(),
+                    "type": "REWARD",
+                    "usdc_size": amount,
+                }))
+                .unwrap()
+            })
+            .collect()
+    }
+
+    /// Every window of the KPI row ends on the day the request read, once.
+    #[tokio::test]
+    async fn the_kpi_row_counts_its_windows_from_the_one_day_it_read() {
+        let (_env, state) = position_reward_state();
+        let wallet = "0x0000000000000000000000000000000000000000";
+        state.set_wallet_address(Some(wallet.into()));
+        let day = NaiveDate::from_ymd_opt(2026, 6, 10).unwrap();
+        state.caches.reward_payouts.put(wallet, payouts_paid_on(&[day, day - chrono::Duration::days(3)], dec!(2)));
+        let html = kpis_on(&state, day).await;
+        let tile = |label: &str| {
+            let (_, rest) = html.split_once(&format!("<div class=\"k\">{label}</div>")).unwrap();
+            rest.split("</div>").next().unwrap().rsplit('>').next().unwrap().to_string()
+        };
+        assert_eq!(tile("Yesterday"), "$2.00", "{html}");
+        assert_eq!(tile("Last 7 days"), "$4.00", "{html}");
+        assert!(html.contains(&format!("data-day=\"{day}\"")), "{html}");
+    }
+
+    /// The KPI row and the history chart name the same paid state, so a
+    /// payout landing (with today's figure unchanged) redraws the chart.
+    #[tokio::test]
+    async fn the_kpi_marker_and_the_chart_name_the_same_paid_state() {
+        let (_env, state) = position_reward_state();
+        let wallet = "0x0000000000000000000000000000000000000000";
+        state.set_wallet_address(Some(wallet.into()));
+        state.caches.reward_payouts.put(wallet, payouts_of(dec!(1.5)));
+        let paid = |html: &str, at: &str| {
+            let (_, rest) = html.split_once(at).unwrap();
+            let (_, rest) = rest.split_once("data-paid=\"").unwrap();
+            rest.split('"').next().unwrap().to_string()
+        };
+        let Html(kpi) = kpis(State(state.clone())).await;
+        let Html(history) = history(State(state.clone())).await;
+        let marker = paid(&kpi, "data-rc-now");
+        assert!(!marker.is_empty(), "{kpi}");
+        assert_eq!(marker, paid(&history, "<div class=\"rc\""), "{history}");
     }
 
     /// Today's entries paying `amount` in all, cached for today (and tomorrow,

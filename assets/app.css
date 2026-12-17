@@ -478,6 +478,7 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
 .rc-split { stroke: var(--muted); stroke-dasharray: 2 4; }
 .rc-lane .rc-split { stroke-dasharray: 4 4; }
 .rc-lane-bg { fill: var(--bid); opacity: .045; }
+.rc-link { stroke: var(--bid); stroke-width: 1.6; stroke-dasharray: 1 4; stroke-linecap: round; opacity: .75; }
 .rc-line { fill: none; stroke: var(--accent); stroke-width: 2.7; stroke-linejoin: round; stroke-linecap: round; }
 .rc-shade-top { stop-color: var(--accent); stop-opacity: .2; }
 .rc-shade-end { stop-color: var(--accent); stop-opacity: 0; }

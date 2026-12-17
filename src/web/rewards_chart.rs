@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{Datelike, Duration, NaiveDate};
+use chrono::{Datelike, Days, Duration, NaiveDate};
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 
@@ -261,7 +261,9 @@ pub(super) fn all_time(h: &History) -> Option<AllTime> {
         .rev()
         .map(|k| {
             let end = h.last - Duration::days(k * bucket_days);
-            let start = (end - Duration::days(bucket_days - 1)).max(first);
+            // The oldest bucket is cut at the first payout, which can be
+            // the first representable day: clamp before subtracting.
+            let start = end.checked_sub_days(Days::new(bucket_days.unsigned_abs() - 1)).map_or(first, |s| s.max(first));
             let amount = b.sums.get(&k).copied().unwrap_or(Some(Decimal::ZERO)).filter(|_| !h.unsummable);
             let top = b.tops.get(&k).copied().unwrap_or(Paid { date: start, amount: Decimal::ZERO });
             Period { start, end, amount, top }
@@ -312,6 +314,22 @@ pub(super) fn all_time(h: &History) -> Option<AllTime> {
     let total = if h.unsummable { None } else { h.by_day.values().try_fold(Decimal::ZERO, |a, v| a.checked_add(*v)) };
     let running = if total.is_some() { running(periods.iter().map(|p| p.amount)) } else { vec![None; periods.len()] };
     Some(AllTime { periods, bucket_days, first, last: h.last, days, total, best_day, best_week, running })
+}
+
+/// What has been paid for the days up to `last`: the latest paid day, how
+/// many days were paid and a hash of every day and amount. It changes when a
+/// payout lands or is corrected, so the KPI row (which refreshes every 30 s)
+/// can tell that the history chart is out of date even when today's figure
+/// isn't, and the Overview card's poll can skip an unchanged chart.
+pub(super) fn paid_key(payouts: &[DailyPayout], last: NaiveDate) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut paid: Vec<(NaiveDate, Decimal)> =
+        payouts.iter().filter(|p| p.earned_day <= last).map(|p| (p.earned_day, p.amount)).collect();
+    paid.sort_unstable();
+    let Some(&(latest, _)) = paid.last() else { return "none".into() };
+    let mut h = DefaultHasher::new();
+    paid.hash(&mut h);
+    format!("{latest}/{}/{:016x}", paid.len(), h.finish())
 }
 
 /// "Dec 9 – 15", "Nov 16 – Dec 15", "Dec 28, 2026 – Jan 3, 2027"; one day is "Dec 9".
@@ -374,6 +392,8 @@ pub(super) struct Chart {
     pub empty: bool,
     /// The UTC day of the Now point ("2026-12-16"): the day after the last one.
     pub today: String,
+    /// What has been paid ([`paid_key`]), for app.js to compare with the KPI row.
+    pub paid: String,
     pub views: Vec<View>,
 }
 
@@ -420,6 +440,8 @@ pub(super) struct Plot {
     pub lane: Option<String>,
     pub bars: bool,
     pub aria_label: String,
+    /// `aria_label` without the Now sentence, for when app.js hides Now.
+    pub label_without_now: Option<String>,
     pub points: usize,
     /// What a screen reader hears before any key is pressed: the last point.
     pub valuetext: String,
@@ -764,10 +786,18 @@ fn spread(n: usize, intervals: usize) -> Vec<usize> {
 }
 
 /// Today so far in its own lane right of the plot, never joined to the paid
-/// line: at `base` (the running total through yesterday, or $0) plus
+/// line but joined to the last paid point (`from`, its height) by a dotted
+/// connector: at `base` (the running total through yesterday, or $0) plus
 /// `amount`. app.js redraws the chart when the KPI row brings a new figure
 /// and hides the point when there is none.
-fn now_lane(scale: &Scale, today: NaiveDate, base: Decimal, amount: Decimal, running: bool) -> Option<(Point, String)> {
+fn now_lane(
+    scale: &Scale,
+    today: NaiveDate,
+    base: Decimal,
+    amount: Decimal,
+    running: bool,
+    from: Option<f64>,
+) -> Option<(Point, String)> {
     let value = base.checked_add(amount)?;
     let point = Point {
         x: 62.0,
@@ -785,9 +815,14 @@ fn now_lane(scale: &Scale, today: NaiveDate, base: Decimal, amount: Decimal, run
     let body = format!(
         "{grid}<rect class=\"rc-lane-bg\" x=\"24%\" y=\"0\" width=\"76%\" height=\"100%\"/>\
          <line class=\"rc-split\" x1=\"24%\" x2=\"24%\" y1=\"0\" y2=\"100%\"/>\
-         <circle class=\"rc-ring\" cx=\"62%\" cy=\"{y:.3}%\" r=\"10\"/>{dot}{label}\
+         {link}<circle class=\"rc-ring\" cx=\"62%\" cy=\"{y:.3}%\" r=\"10\"/>{dot}{label}\
          <text class=\"rc-tick rc-mint\" x=\"62%\" y=\"100%\" dy=\"21\" text-anchor=\"middle\">Now</text>",
         grid = scale.grid(Grid::Lines),
+        // From the last paid point, at the lane's left edge (the plot's right
+        // edge), to Now: dotted, so it never reads as a paid day.
+        link = from.map_or(String::new(), |y0| {
+            format!("<line class=\"rc-link\" x1=\"0\" y1=\"{y0:.3}%\" x2=\"62%\" y2=\"{:.3}%\"/>", point.y)
+        }),
         y = point.y,
         dot = point.circle(6.0, "rc-now"),
         label = value_label(62.0, point.y, &point.value, " rc-mint", -17),
@@ -911,7 +946,11 @@ fn line_plot(s: &Span, key: &str, surface: Surface, mode: Mode, now: Option<(Nai
     let mut aria_label = keyboard_hint(what, &range);
     let mut lane = None;
     let mut last_text = points.last().map(Point::text);
-    if let Some((point, markup)) = now.and_then(|(day, b, v)| now_lane(&scale, day, b, v, mode == Mode::Running)) {
+    let from = points.last().filter(|p| p.x >= 100.0).map(|p| p.y);
+    let mut label_without_now = None;
+    if let Some((point, markup)) = now.and_then(|(day, b, v)| now_lane(&scale, day, b, v, mode == Mode::Running, from))
+    {
+        label_without_now = Some(aria_label.clone());
         aria_label += " The last point, Now, is today so far: provisional, not paid yet.";
         last_text = Some(point.text());
         lane = Some(markup);
@@ -921,6 +960,7 @@ fn line_plot(s: &Span, key: &str, surface: Surface, mode: Mode, now: Option<(Nai
         points: points.len() + usize::from(lane.is_some()),
         lane,
         bars: false,
+        label_without_now,
         aria_label,
         valuetext: last_text.unwrap_or_default(),
     }
@@ -980,6 +1020,7 @@ fn bars_plot(m: &Span, surface: Surface) -> Plot {
         svg: svg("rc-svg", "", &body),
         lane: None,
         bars: true,
+        label_without_now: None,
         aria_label: keyboard_hint("Daily payouts", &range),
         points: points.len(),
         valuetext: points.last().map(Point::text).unwrap_or_default(),
@@ -1081,6 +1122,7 @@ fn all_plot(a: &AllTime, surface: Surface, mode: Mode) -> Plot {
         svg: svg("rc-svg", "", &body),
         lane: None,
         bars: false,
+        label_without_now: None,
         aria_label: keyboard_hint(what, &span_label(a.first, a.last)),
         points: points.len(),
         valuetext: points.last().map(Point::text).unwrap_or_default(),
@@ -1212,7 +1254,14 @@ pub(super) fn chart(payouts: &[DailyPayout], last: NaiveDate, surface: Surface, 
     let mini = surface == Surface::Overview;
     let today = last.succ_opt().unwrap_or(last);
     let Some(all) = all_time(&h) else {
-        return Chart { surface: surface_key(surface), mini, empty: true, today: today.to_string(), views: Vec::new() };
+        return Chart {
+            surface: surface_key(surface),
+            mini,
+            empty: true,
+            today: today.to_string(),
+            paid: paid_key(payouts, last),
+            views: Vec::new(),
+        };
     };
     let fig = Figures { mini };
     let w = week(&h);
@@ -1300,6 +1349,7 @@ pub(super) fn chart(payouts: &[DailyPayout], last: NaiveDate, surface: Surface, 
         mini,
         empty: false,
         today: today.to_string(),
+        paid: paid_key(payouts, last),
         views: vec![week_view, month_view, all_view],
     }
 }
@@ -1784,6 +1834,98 @@ mod tests {
         assert_eq!((up.text.as_str(), up.up), ("+151.9%", true));
         let down = chip(dec!(-12.34));
         assert_eq!((down.text.as_str(), down.up), ("−12.3%", false));
+    }
+
+    #[test]
+    fn a_receipt_on_the_first_representable_day_does_not_panic() {
+        let first = NaiveDate::MIN.succ_opt().unwrap();
+        for day in [NaiveDate::MIN, first] {
+            let payouts = vec![
+                DailyPayout { earned_day: day, paid_at: payout(LAST(), dec!(0)).paid_at, amount: dec!(1) },
+                payout(LAST(), dec!(2)),
+            ];
+            for surface in [Surface::Rewards, Surface::Overview] {
+                let c = chart(&payouts, LAST(), surface, Some(dec!(1)));
+                assert_eq!(c.views[2].total, "$3.00", "{day}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_paid_key_moves_when_a_payout_lands_and_only_then() {
+        let mut payouts = every_day(LAST() - Duration::days(9), LAST() - Duration::days(1), dec!(1));
+        let before = chart(&payouts, LAST(), Surface::Rewards, None).paid;
+        assert_eq!(before, paid_key(&payouts, LAST()));
+        assert!(!before.is_empty());
+        // Today's receipt (after the last day) changes nothing paid.
+        payouts.push(payout(LAST() + Duration::days(1), dec!(5)));
+        assert_eq!(paid_key(&payouts, LAST()), before);
+        // Yesterday's lands: a $0 day becomes paid.
+        payouts.push(payout(LAST(), dec!(0.5)));
+        let after = paid_key(&payouts, LAST());
+        assert_ne!(after, before);
+        assert_eq!(chart(&payouts, LAST(), Surface::Overview, None).paid, after);
+        // A correction to an earlier day too, even one that keeps the total.
+        payouts.push(payout(LAST() - Duration::days(4), dec!(0.25)));
+        let corrected = paid_key(&payouts, LAST());
+        assert_ne!(corrected, after);
+        let mut moved = payouts.clone();
+        moved.retain(|p| p.earned_day != LAST() - Duration::days(4) || p.amount != dec!(0.25));
+        moved.push(payout(LAST() - Duration::days(5), dec!(0.25)));
+        assert_ne!(paid_key(&moved, LAST()), corrected, "same days and total, other amounts");
+        assert_eq!(paid_key(&[], LAST()), paid_key(&[], LAST()));
+    }
+
+    /// `attr` of the first element with class `class` in `svg`.
+    fn class_attr(svg: &str, class: &str, attr: &str) -> Option<String> {
+        let (_, rest) = svg.split_once(&format!("class=\"{class}\""))?;
+        let tag = rest.split('>').next()?;
+        let (_, v) = tag.split_once(&format!(" {attr}=\""))?;
+        v.split('"').next().map(str::to_string)
+    }
+
+    #[test]
+    fn the_now_point_is_joined_to_the_last_paid_point_by_a_dotted_line() {
+        let payouts = every_day(LAST() - Duration::days(40), LAST(), dec!(1));
+        for surface in [Surface::Rewards, Surface::Overview] {
+            let c = chart(&payouts, LAST(), surface, Some(dec!(2.5)));
+            for view in &c.views[..2] {
+                for mode in ["per", "total"] {
+                    let p = plot(view, mode);
+                    let lane = p.lane.as_ref().unwrap();
+                    let last_y = format!("{:.3}", point_and_zero_y(&p.svg, "Tue, Dec 15").0);
+                    let now_y = format!("{:.3}", point_and_zero_y(lane, "Today so far · Dec 16").0);
+                    assert_eq!(class_attr(lane, "rc-link", "x1").as_deref(), Some("0"), "{} {mode}", view.key);
+                    assert_eq!(
+                        class_attr(lane, "rc-link", "y1"),
+                        Some(format!("{last_y}%")),
+                        "from the last paid point"
+                    );
+                    assert_eq!(class_attr(lane, "rc-link", "y2"), Some(format!("{now_y}%")), "to Now");
+                    assert_eq!(class_attr(lane, "rc-link", "x2").as_deref(), Some("62%"));
+                }
+            }
+            assert!(!plot(&c.views[1], "bars").svg.contains("rc-link"), "none on the bars");
+            assert!(
+                c.views[2].plots.iter().all(|p| !p.plot.svg.contains("rc-link") && p.plot.lane.is_none()),
+                "none on All"
+            );
+        }
+        let without = chart(&payouts, LAST(), Surface::Rewards, None);
+        assert!(without.views.iter().flat_map(|v| &v.plots).all(|p| !p.plot.svg.contains("rc-link")));
+    }
+
+    #[test]
+    fn a_plot_with_now_says_how_it_reads_without_it() {
+        let payouts = every_day(LAST() - Duration::days(10), LAST(), dec!(1));
+        let c = chart(&payouts, LAST(), Surface::Rewards, Some(dec!(2)));
+        let p = plot(&c.views[0], "per");
+        assert!(p.aria_label.ends_with("provisional, not paid yet."), "{}", p.aria_label);
+        assert_eq!(
+            p.label_without_now.as_deref(),
+            Some("Daily payouts in UTC, Dec 9 – 15. Use the left and right arrow keys to read each amount.")
+        );
+        assert!(plot(&chart(&payouts, LAST(), Surface::Rewards, None).views[0], "per").label_without_now.is_none());
     }
 
     #[test]

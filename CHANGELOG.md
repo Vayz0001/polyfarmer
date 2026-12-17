@@ -38,8 +38,9 @@ anything may change between releases.
   a line of the last seven paid days; 30D a line of the last 30, or the old bars (quieter, the latest 7 days wider
   and lighter) with "Line | Bars". On the Rewards page each is compared with the period before as a coloured dashed
   line, aligned day by day (untick it to hide it, or show up to 4 prior weeks or 30-day periods, each in its own
-  colour and dash). A green "Now" dot shows today so far in its own lane on both pages, marked provisional, and
-  never counts in a paid total; it follows the 30 s refresh and goes when there is no figure. All plots every payout
+  colour and dash). A green "Now" dot shows today so far in its own lane on both pages, joined to the last paid day
+  by a dotted line, marked provisional, and never counts in a paid total; it follows the 30 s refresh (and a new
+  payout) and goes when there is no figure. All plots every payout
   since the first: by day up to 90 days, then weekly totals, with the all-time total, best day and best week.
   "Per day | Running total" (All: "Per week") draws the running total instead: on 7D and 30D from $0 on the first
   day, with the prior periods as running totals too, so you can see whether you are ahead of their pace. Every pick

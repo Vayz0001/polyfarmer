@@ -13,4 +13,4 @@
   </div>
 </div>
 {#- Today so far for the history chart's Now point (app.js). #}
-<span hidden data-rc-now data-day="{{ now.day }}"{% if let Some(a) = now.amount %} data-amount="{{ a }}" data-value="{{ now.value }}"{% endif %}></span>
+<span hidden data-rc-now data-day="{{ now.day }}"{% if let Some(p) = now.paid %} data-paid="{{ p }}"{% endif %}{% if let Some(a) = now.amount %} data-amount="{{ a }}" data-value="{{ now.value }}"{% endif %}></span>

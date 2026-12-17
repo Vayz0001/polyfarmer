@@ -1,7 +1,7 @@
 {% if let Some(e) = error %}
 <div class="feed-empty">{{ e }}</div>
 {% else if let Some(chart) = chart %}
-<div class="rc mini" data-rc="{{ chart.surface }}" data-today="{{ chart.today }}">
+<div class="rc mini" data-rc="{{ chart.surface }}" data-today="{{ chart.today }}" data-paid="{{ chart.paid }}">
   {% if !chart.empty %}{% include "_rewards_switch.html" %}{% endif %}
   {% include "_rewards_chart.html" %}
 </div>
