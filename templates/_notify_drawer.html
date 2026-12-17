@@ -12,7 +12,7 @@
     <input type="hidden" name="csrf" value="{{ csrf_token }}" />
     <div class="field">
       <label><input type="checkbox" name="fills" value="true"{% if t.fills %} checked{% endif %} /> Fills</label>
-      <label><input type="checkbox" name="pauses" value="true"{% if t.pauses %} checked{% endif %} /> Pauses &amp; expiry</label>
+      <label title="Also tells you when Polymarket stops paying rewards on a market"><input type="checkbox" name="pauses" value="true"{% if t.pauses %} checked{% endif %} /> Pauses &amp; expiry</label>
       <label><input type="checkbox" name="orders" value="true"{% if t.orders %} checked{% endif %} /> Orders placed &amp; cancelled</label>
       <label><input type="checkbox" name="errors" value="true"{% if t.errors %} checked{% endif %} /> Errors &amp; rejections</label>
     </div>

@@ -352,7 +352,13 @@ pub async fn run() -> Result<()> {
 
     // Tells the owner when a farmed market leaves Polymarket's rewards
     // program (public reads, alert only: nothing is paused or changed).
-    rewards_left::spawn(Arc::clone(&state), Arc::clone(&alerter), stop_rx.clone());
+    match rewards_ended_file(&config.markets_file, &config.alerts_file) {
+        Ok(file) => rewards_left::spawn(Arc::clone(&state), Arc::clone(&alerter), file, stop_rx.clone()),
+        Err(e) => {
+            error!("{e:#}");
+            alerter.error(AlertKind::Engine, None, format!("{e:#}"));
+        }
+    }
 
     // markets.json needs no poll loop: everything that writes it (web handlers,
     // the engine) updates `AppState` first, and ws_manager re-derives its
@@ -646,6 +652,25 @@ fn load_zone_switches(markets_file: &Path, alerts_file: &Path, configs: &[Market
         info!("Reward zone on for {} markets", on.len());
     }
     Ok(on)
+}
+
+/// Where the reward-program watch keeps the markets it told out of the
+/// program (`storage::rewards_ended_file`). MARKETS_FILE and ALERTS_FILE can
+/// name that very file, under that name or another: then the error, and the
+/// watch doesn't run, as it would write over the legs or the alerts.
+fn rewards_ended_file(markets_file: &Path, alerts_file: &Path) -> Result<PathBuf> {
+    let file = crate::storage::rewards_ended_file(markets_file);
+    let file_resolved = resolved(&file);
+    for (which, setting, other) in [("markets", "MARKETS_FILE", markets_file), ("alerts", "ALERTS_FILE", alerts_file)] {
+        if other == file || resolved(other) == file_resolved {
+            eyre::bail!(
+                "The rewards-ended file {} is the {which} file ({setting}), so a market leaving Polymarket's \
+                 rewards program won't be told. Move or rename the {which} file and point {setting} at its new path.",
+                file.display()
+            );
+        }
+    }
+    Ok(file)
 }
 
 /// The hourly summary: how many legs are unpaused and how many orders are live.
@@ -1059,6 +1084,45 @@ mod forget_unfarmed_alerts_tests {
         let notifications = Notifications::load(dir.clone(), None);
         assert_eq!(forget_unfarmed_alerts(&notifications, HashSet::new()).await, Ok(0));
         assert_eq!(std::fs::read_to_string(dir.join("notify.json")).unwrap(), "not json");
+    }
+}
+
+#[cfg(test)]
+mod rewards_ended_startup_tests {
+    use super::rewards_ended_file;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn folder() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pf-ended-start-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_usual_layout_keeps_it_beside_markets_json() {
+        let dir = folder();
+        let file = rewards_ended_file(&dir.join("markets.json"), &dir.join("alerts.json")).unwrap();
+        assert_eq!(file, dir.join("rewards_ended.json"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// MARKETS_FILE or ALERTS_FILE naming the file, under its name or
+    /// another, is refused (the watch then doesn't run), and nothing is written.
+    #[test]
+    fn a_markets_or_alerts_file_that_is_the_rewards_ended_file_is_refused() {
+        let dir = folder();
+        fs::create_dir(dir.join("sub")).unwrap();
+        let ended = dir.join("rewards_ended.json");
+        let err = format!("{:#}", rewards_ended_file(&ended, &dir.join("alerts.json")).unwrap_err());
+        assert!(err.contains(&format!("{} is the markets file (MARKETS_FILE)", ended.display())), "{err}");
+        let other_name = dir.join("sub").join("..").join("rewards_ended.json");
+        let err = format!("{:#}", rewards_ended_file(&dir.join("markets.json"), &other_name).unwrap_err());
+        assert!(err.contains("is the alerts file (ALERTS_FILE)"), "{err}");
+        fs::write(&ended, b"alerts\n").unwrap();
+        assert!(rewards_ended_file(&dir.join("markets.json"), &other_name).is_err(), "an existing file too");
+        assert_eq!(fs::read(&ended).unwrap(), b"alerts\n");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

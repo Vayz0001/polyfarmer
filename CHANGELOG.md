@@ -10,15 +10,19 @@ anything may change between releases.
 ### Added
 
 - **An alert when a farmed market leaves Polymarket's rewards program.** While the engine runs, it reads each farmed
-  market's public reward config (`/rewards/markets/{condition_id}`, no credentials) once every 10 minutes, the reads
-  spread over the 10 minutes (at least 2 s apart) with a 10 s time limit each; a failed read, a 429 or a read past its
-  limit waits 1 minute before the next read, doubling up to 30 minutes, and never counts as leaving. After two clean
-  empty answers in a row, the Activity feed (and Discord, under the market's "pauses" switch) says once "Rewards ended
-  · <leg>: Polymarket no longer pays rewards on this market. The leg keeps farming until you pause or remove it."
-  Paused legs are watched too (the alert then says the leg is paused), and several legs on one market get one alert.
-  Nothing is paused or changed. The markets told are saved in `rewards_ended.json` beside markets.json (a list of
-  condition ids, as zone.json), so a restart doesn't tell them again; a market seen back in the program is told again
-  if it leaves again. A market no leg farms any more is forgotten.
+  market's public reward config (`/rewards/markets/{condition_id}`, no credentials), one market at a time: each at
+  most once every 10 minutes, the reads spread over the 10 minutes (at least 2 s apart), with a 10 s time limit each.
+  A failed read, a 429 or a read past its limit never counts as leaving: it starts that market's count again, and the
+  next read waits at least 1 minute, doubling up to 30 minutes (never less than the usual spacing). After two clean
+  empty answers in a row, the Activity feed (and Discord, under the market's "Pauses & expiry" switch, whose tooltip
+  now says so) says once "Rewards ended · <leg>: Polymarket no longer pays rewards on this market. The leg keeps
+  farming until you pause or remove it." Only unpaused, unexpired legs are said to farm ("1 of its 2 legs keeps
+  farming…", "The leg is paused."). Paused legs are watched; a market whose legs have all expired is not (a closed
+  market's legs expire at its end), until one is extended. Several legs on one market get one alert. Nothing is paused
+  or changed. The markets told are saved in `rewards_ended.json` beside markets.json (a list of condition ids, as
+  zone.json), so a restart doesn't tell them again; a market seen back in the program is told again if it leaves
+  again. A market no longer farmed is forgotten. If MARKETS_FILE or ALERTS_FILE names that file, the watch doesn't run
+  and an error alert says which setting to change.
 - **A payout calendar on the Rewards page.** Beside the rewards chart, the last 30 paid days (ending on the latest
   day Polymarket has paid, UTC) as tiles in Monday-first weeks, each with its day, the amount paid (in full; from $10k
   in the short form, "$12.3k", with the full amount in its label) and a small bar against the best day shown. Tiles
