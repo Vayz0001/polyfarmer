@@ -22,8 +22,9 @@
 //!     rewards charts on awkward data (e.g. DEMO_REWARDS=steady-max-last).
 //!     Optional: DEMO_TODAY=<shape> writes today's readings so far (a minute
 //!     apart, as the today sampler does) and four days back for the Today
-//!     range, from one of the shapes in `today_shape` (default steady; none
-//!     writes nothing). Today's figure is then the latest reading.
+//!     range, from one of the shapes in `today_shape`. Today's figure is then
+//!     the latest reading. Unset, no readings are written (an earlier run's
+//!     are cleared), so DEMO_REWARDS's figure for today stays as it is.
 
 #![expect(
     clippy::print_stdout,
@@ -550,6 +551,9 @@ fn today_shape(name: &str, back: i64, minute: i64, now: i64) -> Option<Option<De
         // Three readings today, far apart.
         "few" if back == 0 => [now / 5, now / 2, now].contains(&minute).then_some(steady),
         "few" => Some(steady),
+        // The bot stopped two hours ago: no reading since.
+        "stopped" if back == 0 => (minute <= now - 120).then_some(steady),
+        "stopped" => Some(steady),
         "none" if back == 0 => None,
         "none" => Some(steady),
         _ => return None,
@@ -557,11 +561,16 @@ fn today_shape(name: &str, back: i64, minute: i64, now: i64) -> Option<Option<De
 }
 
 /// `DEMO_TODAY`'s readings in the demo data dir, for the demo wallet: today
-/// up to now and four days back, replacing what an earlier run wrote. The
-/// latest reading, which is today's figure.
+/// up to now and four days back, replacing what an earlier run wrote (unset:
+/// none). The latest reading, which is today's figure.
 async fn seed_today_samples(dir: &str) -> eyre::Result<Option<Decimal>> {
-    let name = std::env::var("DEMO_TODAY").unwrap_or_else(|_| "steady".into());
-    today_shape(&name, 0, 0, 0).ok_or_else(|| eyre::eyre!("DEMO_TODAY: no shape {name:?}"))?;
+    let name = match std::env::var("DEMO_TODAY") {
+        Ok(name) => {
+            today_shape(&name, 0, 0, 0).ok_or_else(|| eyre::eyre!("DEMO_TODAY: no shape {name:?}"))?;
+            Some(name)
+        }
+        Err(_) => None,
+    };
     let root = today_samples::dir_in(std::path::Path::new(dir));
     let wallet = DEMO_ADDRESS.parse().wrap_err("demo wallet")?;
     let now = Utc::now();
@@ -576,9 +585,10 @@ async fn seed_today_samples(dir: &str) -> eyre::Result<Option<Decimal>> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e).wrap_err("clear the demo's earlier readings"),
         }
+        let Some(name) = &name else { continue };
         let last = if back == 0 { now_minute } else { 1439 };
         for minute in 0..=last {
-            let Some(Some(total)) = today_shape(&name, back, minute, now_minute) else { continue };
+            let Some(Some(total)) = today_shape(name, back, minute, now_minute) else { continue };
             let at = start_of(day) + Duration::minutes(minute) + Duration::seconds(20);
             if at > now {
                 break;

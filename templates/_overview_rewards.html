@@ -2,7 +2,7 @@
 <div class="feed-empty">{{ e }}</div>
 {% else if let Some(chart) = chart %}
 <div class="rc mini" data-rc="{{ chart.surface }}" data-today="{{ chart.today }}" data-paid="{{ chart.paid }}" data-key="{{ chart.key }}">
-  {% if !chart.empty %}{% include "_rewards_switch.html" %}{% endif %}
+  {% if !chart.empty || chart.has_today %}{% include "_rewards_switch.html" %}{% endif %}
   {% include "_rewards_chart.html" %}
 </div>
 {% else %}

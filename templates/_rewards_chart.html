@@ -1,20 +1,22 @@
-{#- The rewards chart's views (Today, 7D, 30D, All), inside a `.rc` root that also holds the range switch. Needs `chart` in scope. Each view has a plot per mode (Today has one); app.js shows the one picked. 7D shows until app.js applies a remembered pick. #}
-{%- if chart.empty %}
+{#- The rewards chart's views (Today, 7D, 30D, All), inside a `.rc` root that also holds the range switch. Needs `chart` in scope. Each view has a plot per mode (Today has one); app.js shows the one picked. 7D shows until app.js applies a remembered pick. Before any payout only Today (when drawn) has more than a message. #}
+{%- if chart.empty && !chart.has_today %}
 <div class="rc-empty">No payouts yet. Each UTC day is paid shortly after the following midnight UTC.</div>
 {%- else %}
 {%- for v in chart.views %}
 <div class="rc-view" data-rc-view="{{ v.key }}"{% if v.key != "7" %} hidden{% endif %}>
+  {%- if v.hero %}
   <div class="rc-hero">
     <div>
       <div class="rc-kicker">{{ v.kicker }}</div>
-      <div class="rc-statline"><strong class="rc-total">{{ v.total }}</strong>{% if let Some(c) = v.chip %}<span class="rc-chip{% if !c.up %} down{% endif %}"><svg width="13" height="13" viewBox="0 0 24 24" aria-hidden="true">{% if c.up %}<path d="M5 19 19 5M6 5h13v13"/>{% else %}<path d="M5 5l14 14M19 6v13H6"/>{% endif %}</svg>{{ c.text }}</span>{% endif %}<span class="rc-note">{{ v.total_note }}</span></div>
+      <div class="rc-statline"{% if v.key == "today" %} data-rc-today-now{% endif %}><strong class="rc-total">{{ v.total }}</strong>{% if let Some(c) = v.chip %}<span class="rc-chip{% if !c.up %} down{% endif %}"><svg width="13" height="13" viewBox="0 0 24 24" aria-hidden="true">{% if c.up %}<path d="M5 19 19 5M6 5h13v13"/>{% else %}<path d="M5 5l14 14M19 6v13H6"/>{% endif %}</svg>{{ c.text }}</span>{% endif %}<span class="rc-note">{{ v.total_note }}</span></div>
     </div>
     {%- if !chart.mini %}
     <div class="rc-stats">{% for s in v.stats %}<div><span class="k">{{ s.label }}</span><span class="v">{{ s.value }}</span></div>{% endfor %}</div>
     {%- endif %}
   </div>
+  {%- endif %}
   {%- if let Some(e) = v.error %}
-  <div class="rc-empty" data-rc-mode="today" data-rc-title="Today so far">{{ e }}</div>
+  <div class="rc-empty" data-rc-mode="{{ v.key }}" data-rc-title="{{ v.heading }}">{{ e }}</div>
   {%- else %}
   {%- if v.modes %}
   <div class="rc-tools">
@@ -49,22 +51,25 @@
     {%- endif %}
     {%- for p in v.legend.prior %}
     {%- if loop.first %}
-    <label class="rc-key rc-compare"><input type="checkbox" data-rc-compare checked aria-label="Compare with the prior {{ v.legend.prior_unit }}, {{ p }}"><svg class="rc-sw" aria-hidden="true"><line class="rc-prior p1" x1="1" y1="5" x2="25" y2="5"/></svg>{{ p }}</label>
+    <label class="rc-key rc-compare"><input type="checkbox" data-rc-compare checked aria-label="Compare with the prior {{ v.legend.prior_unit }}, {{ p }}"><svg class="rc-sw" aria-hidden="true"><line class="rc-prior p1" x1="1" y1="5" x2="25" y2="5"/></svg>{{ p }}{% if v.legend.is_unreadable(loop.index) %} · couldn&#39;t read{% endif %}</label>
     {%- else %}
-    <span class="rc-key rc-off" data-prior-key="{{ loop.index }}"><svg class="rc-sw" aria-hidden="true"><line class="rc-prior p{{ loop.index }}" x1="1" y1="5" x2="25" y2="5"/></svg>{{ p }}</span>
+    <span class="rc-key rc-off" data-prior-key="{{ loop.index }}"><svg class="rc-sw" aria-hidden="true"><line class="rc-prior p{{ loop.index }}" x1="1" y1="5" x2="25" y2="5"/></svg>{{ p }}{% if v.legend.is_unreadable(loop.index) %} · couldn&#39;t read{% endif %}</span>
     {%- endif %}
     {%- endfor %}
     {%- if v.legend.prior.len() > 1 %}
-    <span class="rc-key rc-back"><span id="rc-back-{{ chart.surface }}-{{ v.key }}">{{ v.legend.prior_control }}</span><span class="seg sm" role="group" aria-labelledby="rc-back-{{ chart.surface }}-{{ v.key }}">{% for n in 1..v.legend.prior.len() + 1 %}<button type="button" data-action="rc-prior" data-n="{{ n }}" aria-pressed="{% if n == 1 %}true{% else %}false{% endif %}" aria-label="Compare with {{ n }} prior {{ v.legend.prior_unit }}{% if n > 1 %}s{% endif %}">{{ n }}</button>{% endfor %}</span></span>
+    <span class="rc-key rc-back"><span id="rc-back-{{ chart.surface }}-{{ v.key }}">{{ v.legend.prior_control }}</span><span class="seg sm" role="group" aria-labelledby="rc-back-{{ chart.surface }}-{{ v.key }}">{% for n in 1..v.legend.prior.len() + 1 %}<button type="button" data-action="rc-prior" data-n="{{ n }}" aria-pressed="{% if n == 1 %}true{% else %}false{% endif %}" aria-label="Compare with {{ n }} prior {{ v.legend.prior_unit }}{% if n > 1 %}s{% endif %}"{% if v.legend.is_unreadable(n) %} disabled data-unreadable title="Couldn&#39;t read {{ v.legend.prior[n - 1] }}&#39;s samples"{% endif %}>{{ n }}</button>{% endfor %}</span></span>
     {%- endif %}
-    {%- if v.legend.gaps %}
-    <span class="rc-key"><svg class="rc-sw" aria-hidden="true"><line class="rc-gap" x1="1" y1="5" x2="25" y2="5"/></svg>No samples</span>
+    {%- if v.legend.gaps || !v.legend.gap_priors.is_empty() %}
+    <span class="rc-key"{% if !v.legend.gaps %} data-rc-gap-priors="{{ v.legend.gap_priors }}"{% endif %}><svg class="rc-sw" aria-hidden="true"><line class="rc-gap" x1="1" y1="5" x2="25" y2="5"/></svg>No samples</span>
     {%- endif %}
     {%- if v.legend.now %}
     <span class="rc-key" data-rc-now-key><i class="rc-pin"></i>Now <span class="rc-prov">· provisional</span></span>
     {%- endif %}
     {%- if v.legend.latest %}
-    <span class="rc-key"><i class="rc-pin"></i>Now <span class="rc-prov">· provisional</span></span>
+    <span class="rc-key" data-rc-today-now><i class="rc-pin"></i>Now <span class="rc-prov">· provisional</span></span>
+    {%- endif %}
+    {%- if let Some(t) = v.legend.last_reading %}
+    <span class="rc-key" data-rc-today-now><i class="rc-pin"></i>Last reading {{ t }}</span>
     {%- endif %}
   </div>
   {%- if let Some(earlier) = v.legend.bars_main %}

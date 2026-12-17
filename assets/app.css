@@ -520,7 +520,7 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
 .rc-cursor { width: 12px; height: 12px; transform: translate(-50%, -50%); border: 2px solid var(--fg); border-radius: 50%; box-shadow: 0 0 0 2px var(--bg); background: var(--accent); }
 .rc-cursor[data-kind="bar"] { background: var(--bar); }
 .rc-cursor[data-kind="recent"] { background: var(--accent-2); }
-.rc-cursor[data-kind="now"], .rc-cursor[data-kind="accrued"] { background: var(--bid); }
+.rc-cursor[data-kind="now"], .rc-cursor[data-kind="accrued"], .rc-cursor[data-kind="last"] { background: var(--bid); }
 .rc-cursor[data-kind="gap"] { background: var(--muted); }
 .rc-tip.gap b { color: var(--muted); }
 .rc-tip { z-index: 2; min-width: 135px; padding: 9px 12px; border-radius: var(--r-sm); background: var(--panel-2); box-shadow: var(--pop); color: var(--fg-2); font-size: 11.5px; line-height: 1.65; white-space: nowrap; max-width: 100%; }

@@ -2454,7 +2454,12 @@
     });
     $$('[data-action="rc-prior"]', view).forEach(function (b) {
       b.setAttribute("aria-pressed", String(on && +b.dataset.n === n));
-      b.disabled = !on;
+      // A day back whose samples couldn't be read stays unavailable.
+      b.disabled = !on || b.hasAttribute("data-unreadable");
+    });
+    // Today: "No samples" for a gap that only days back have, while one is drawn.
+    $$("[data-rc-gap-priors]", view).forEach(function (k) {
+      k.classList.toggle("rc-off", !on || !k.dataset.rcGapPriors.split(" ").some(function (p) { return +p <= n; }));
     });
   }
   // Shows or hides today so far (its lanes, its points, its key and what a
@@ -2470,13 +2475,28 @@
       plot.classList.toggle("has-lane", on);
       if (plot._rcFull === undefined) plot._rcFull = plot.getAttribute("aria-label");
       plot.setAttribute("aria-label", on ? plot._rcFull : plot.dataset.rcLabel || plot._rcFull);
-      rcHide(plot);
-      var pts = rcPoints(plot), last = pts[pts.length - 1];
-      if (plot._rc) plot._rc.idx = pts.length - 1;
-      plot.setAttribute("aria-valuemax", String(pts.length));
-      plot.setAttribute("aria-valuenow", String(pts.length));
-      if (last) { var d = last.el.dataset; plot.setAttribute("aria-valuetext", d.name + ", " + d.value + ", " + d.note); }
+      rcRepoint(plot);
     });
+  }
+  // Shows or hides Today's latest reading (its point, label, line and ring,
+  // the headline and its key) as rcNowShown does today's figure: hidden
+  // while the page's UTC day is ahead of the plot's.
+  function rcTodayShown(rc, on) {
+    var marks = $$("[data-rc-today-now]", rc), plot = $('[data-rc-view="today"] .rc-plot', rc);
+    if (!marks.length || (rc._rcToday !== false) === on) return;
+    rc._rcToday = on;
+    marks.forEach(function (el) { el.classList.toggle("rc-off", !on); });
+    if (plot) rcRepoint(plot);
+  }
+  // After a plot's points show or hide: its readout closes, the keyboard
+  // starts again from the last point, and a screen reader hears that one.
+  function rcRepoint(plot) {
+    rcHide(plot);
+    var pts = rcPoints(plot), last = pts[pts.length - 1];
+    if (plot._rc) plot._rc.idx = pts.length - 1;
+    plot.setAttribute("aria-valuemax", String(pts.length));
+    plot.setAttribute("aria-valuenow", String(pts.length));
+    if (last) { var d = last.el.dataset; plot.setAttribute("aria-valuetext", d.name + ", " + d.value + ", " + d.note); }
   }
   // The Rewards page's KPI row refreshes every 30 s with today's figure, the
   // UTC day, what has been paid and today's latest reading. When the history
@@ -2494,6 +2514,7 @@
       (m.paid !== undefined && m.paid !== rc.dataset.paid);
     var behind = m.samples !== undefined && m.samples !== rc.dataset.samples;
     rcNowShown(rc, !stale && m.amount !== undefined && !!lane);
+    rcTodayShown(rc, rc.dataset.today === m.day);
     var ask = [m.day, m.amount || "", m.paid || "", m.samples || ""].join(" ");
     if ((stale || behind) && ask !== rcAsked && box.isConnected) {
       rcAsked = ask;
