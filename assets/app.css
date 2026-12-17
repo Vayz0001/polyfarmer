@@ -634,7 +634,12 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
 .cal-nav [data-cal-step="prev"] .i { transform: rotate(180deg); }
 .cal-nav .btn:disabled { opacity: .4; cursor: default; }
 /* The tiles size their text from the grid's width (cqi) and the longest
-   amount (--cal-chars, Geist Mono's 0.6 em a character), so it always fits. */
+   amount (--cal-chars, Geist Mono's 0.6 em a character), so it always fits.
+   An amount is never under 9 px: where the longest in full would be, the
+   tiles from $1,000 say it in short (.s, "$6.19k", sized by --cal-short).
+   Container queries can't read a variable, so the server names the longest
+   in full (data-cal-x, 9-14 characters; 15: always short) and each length
+   has its width: 9 px x 0.62 a character. The label and title stay exact. */
 .cal-body { container: cal / inline-size; }
 .cal-hero { display: flex; align-items: flex-end; justify-content: space-between; flex-wrap: wrap; gap: 10px 20px; margin-bottom: 14px; }
 .cal-kicker { font-size: 12px; color: var(--fg-2); margin-bottom: 4px; }
@@ -649,7 +654,17 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
 .cal-t:focus-visible { outline: 2px solid var(--accent-2); outline-offset: 2px; }
 .cal-t[aria-pressed="true"] { box-shadow: 0 0 0 2px var(--panel), 0 0 0 4px var(--fg); }
 .cal-d { max-width: 100%; font-size: min(11px, calc(var(--fit) / 3.7)); line-height: 1.3; white-space: nowrap; opacity: .9; }
-.cal-v { max-width: 100%; font: 600 min(13px, calc(var(--fit) / (var(--cal-chars, 6) * 0.62))) / 1.25 var(--mono); letter-spacing: -.02em; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.cal-v { container: calv / inline-size; align-self: stretch; min-width: 0; font: 600 13px / 1.25 var(--mono); letter-spacing: -.02em; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.cal-v .x { display: block; font-size: min(13px, calc(100cqi / (var(--cal-chars, 6) * 0.62))); }
+.cal-v .s { display: none; font-size: min(13px, calc(100cqi / (var(--cal-short, 6) * 0.62))); }
+@container calv (width < 50.22px) { [data-cal-x="9"] .cal-v .x { display: none; } [data-cal-x="9"] .cal-v .s { display: block; } }
+@container calv (width < 55.8px) { [data-cal-x="10"] .cal-v .x { display: none; } [data-cal-x="10"] .cal-v .s { display: block; } }
+@container calv (width < 61.38px) { [data-cal-x="11"] .cal-v .x { display: none; } [data-cal-x="11"] .cal-v .s { display: block; } }
+@container calv (width < 66.96px) { [data-cal-x="12"] .cal-v .x { display: none; } [data-cal-x="12"] .cal-v .s { display: block; } }
+@container calv (width < 72.54px) { [data-cal-x="13"] .cal-v .x { display: none; } [data-cal-x="13"] .cal-v .s { display: block; } }
+@container calv (width < 78.12px) { [data-cal-x="14"] .cal-v .x { display: none; } [data-cal-x="14"] .cal-v .s { display: block; } }
+[data-cal-x="15"] .cal-v .x { display: none; }
+[data-cal-x="15"] .cal-v .s { display: block; }
 .cal-bar { display: block; min-width: 2px; height: 3px; margin-top: auto; border-radius: 2px; background: currentColor; opacity: .85; }
 .cal .h0 { --heat: var(--cal-0); --ink: var(--cal-ink-0); }
 .cal .h1 { --heat: var(--cal-1); --ink: var(--cal-ink-1); }

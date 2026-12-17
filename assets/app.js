@@ -2707,26 +2707,61 @@
     tiles.forEach(function (t) { t.tabIndex = t === to ? 0 : -1; });
     to.focus();
   });
-  var calStep = null;
+  // A request for the calendar (its first load, ‹ ›, or a reload below) is
+  // in flight while calBusy. calStep is the step pressed, for afterSwap to
+  // keep the focus on; it is cleared once that request ends, whatever came of
+  // it, so a later reload never moves the focus.
+  var calStep = null, calBusy = false, calWant = "", calAsked = "";
+  function calRequest(e) {
+    var box = $("#rewards-calendar");
+    return box && e.detail && e.detail.target === box ? box : null;
+  }
   document.addEventListener("htmx:beforeRequest", function (e) {
-    var el = e.detail && e.detail.elt;
-    if (el && el.dataset && el.dataset.calStep) calStep = el.dataset.calStep;
+    if (!calRequest(e)) return;
+    calBusy = true;
+    var el = e.detail.elt;
+    calStep = el && el.dataset && el.dataset.calStep ? el.dataset.calStep : null;
   });
   document.addEventListener("htmx:afterSwap", function (e) {
     if (e.target.id !== "rewards-calendar" || !calStep) return;
     var want = calStep, b = $('[data-cal-step="' + want + '"]', e.target);
-    calStep = null;
     if (b && b.disabled) b = $('[data-cal-step="' + (want === "prev" ? "next" : "prev") + '"]', e.target);
     if (b && !b.disabled) b.focus();
   });
-  // Each payout state is asked for once, so a calendar that can't agree never loops.
-  var calAsked = "";
+  // afterRequest comes after the swap. A load that failed (no answer, or the
+  // server's error state, data-cal-retry) is marked so the next KPI poll asks
+  // again; a payout state is remembered only once its reload has succeeded.
+  document.addEventListener("htmx:afterRequest", function (e) {
+    var box = calRequest(e);
+    if (!box) return;
+    var ok = e.detail.successful && !$(".cal[data-cal-retry]", box);
+    calBusy = false;
+    calStep = null;
+    if (ok) {
+      if (calWant) calAsked = calWant;
+      delete box.dataset.calFailed;
+    } else {
+      calAsked = "";
+      if (!$(".cal", box)) box.dataset.calFailed = "";
+      var mark = $("#rewards-kpis [data-rc-now]");
+      if (mark) mark._calTried = true;
+    }
+    calWant = "";
+  });
+  // Each payout state is asked for once it has loaded, so a calendar that
+  // can't agree never loops; a failed load is asked for again at most once a
+  // KPI poll (each poll brings a new [data-rc-now], marked once tried or
+  // failed), never on its own swap or another panel's.
   function calSyncPaid(kpis) {
-    var mark = $("[data-rc-now]", kpis), box = $("#rewards-calendar"), cal = box && $(".cal[data-cal-latest]", box);
-    if (!mark || !cal || !window.htmx) return;
-    var paid = mark.dataset.paid;
-    if (paid === undefined || paid === cal.dataset.calPaid || paid === calAsked) return;
-    calAsked = paid;
+    var mark = $("[data-rc-now]", kpis), box = $("#rewards-calendar");
+    if (!mark || !box || !window.htmx || calBusy || mark._calTried) return;
+    var cal = $(".cal", box), paid = mark.dataset.paid;
+    var failed = cal ? cal.hasAttribute("data-cal-retry") : box.dataset.calFailed !== undefined;
+    var stale = !!cal && cal.hasAttribute("data-cal-latest") && paid !== undefined &&
+      paid !== cal.dataset.calPaid && paid !== calAsked;
+    if (!failed && !stale) return;
+    mark._calTried = true;
+    calWant = stale ? paid : "";
     htmx.ajax("GET", box.getAttribute("hx-get"), { source: box, target: box, swap: "innerHTML" }).catch(function () {});
   }
 

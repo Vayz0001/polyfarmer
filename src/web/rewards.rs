@@ -2137,7 +2137,7 @@ mod tests {
         // One leading blank: Nov 17 is a Tuesday. The legend has real figures.
         assert_eq!(html.matches("class=\"cal-blank\"").count(), 1);
         assert!(html.contains("<span class=\"v\">$26.33</span>") && html.contains("<span class=\"v\">$32.58</span>"));
-        assert!(html.contains("style=\"--cal-chars: 6\""));
+        assert!(html.contains("style=\"--cal-chars: 6; --cal-short: 6\">"), "under $1,000 nothing shortens");
         assert!(html.contains("data-cal-paid=\"2026-12-16/60/"));
     }
 
@@ -2179,5 +2179,47 @@ mod tests {
         let html = calendar_template(Err(message.into()), today, None).render().unwrap();
         assert!(html.contains("Unavailable") && !html.contains("<em") && !html.contains("Unavailable & retrying"));
         assert!(!html.contains("data-cal-latest"), "{html}");
+    }
+
+    #[test]
+    fn a_calendar_that_failed_to_load_is_marked_to_be_asked_again() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let html = calendar_template(Err("Polymarket timed out".into()), today, None).render().unwrap();
+        assert!(html.contains("<div class=\"cal\" data-cal-retry>"), "app.js asks again at the next KPI poll: {html}");
+        assert!(html.contains("Polymarket timed out"));
+        for page in [calendar_markup(Vec::new(), today, None), calendar_markup(calendar_days(today), today, None)] {
+            assert!(!page.contains("data-cal-retry"), "only a failed load is asked again: {page}");
+        }
+    }
+
+    #[test]
+    fn a_calendar_tile_from_1000_carries_a_short_amount_for_a_narrow_tile() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let mut days = paid_days(today, 60, dec!(28.8));
+        let dec14 = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        days.iter_mut().filter(|p| p.earned_day == dec14).for_each(|p| p.amount = dec!(6194.54));
+        let html = calendar_markup(days, today, None);
+        assert!(html.contains("style=\"--cal-chars: 9; --cal-short: 6\" data-cal-x=\"9\""), "{html}");
+        let after = html.split("data-date=\"2026-12-14\"").nth(1).unwrap();
+        assert!(
+            after.contains(
+                "<span class=\"cal-v\"><span class=\"x\">$6,194.54</span><span class=\"s\">$6.19k</span></span>"
+            ),
+            "{after}"
+        );
+        assert!(
+            cal_tile(&html, "2026-12-14").contains("aria-label=\"Mon Dec 14, $6,194.54 paid\""),
+            "the label stays exact"
+        );
+        let small = html.split("data-date=\"2026-12-13\"").nth(1).unwrap();
+        assert!(
+            small.contains(
+                "<span class=\"cal-v\"><span class=\"x\">$28.80</span><span class=\"s\">$28.80</span></span>"
+            ),
+            "{small}"
+        );
+        // Under $1,000 a day nothing is shortened.
+        let html = calendar_markup(calendar_days(today), today, None);
+        assert!(html.contains("style=\"--cal-chars: 6; --cal-short: 6\">") && !html.contains("data-cal-x"), "{html}");
     }
 }

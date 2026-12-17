@@ -6,7 +6,7 @@
 
 use chrono::{Datelike, Days, NaiveDate};
 use rust_decimal::prelude::ToPrimitive;
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, RoundingStrategy};
 
 use super::rewards_chart::{self, dollars, span_label, Day, History};
 use crate::rewards::portfolio::DailyPayout;
@@ -84,8 +84,11 @@ pub(super) struct Tile {
     pub date: String,
     /// "Nov 17" on the first tile and the 1st of a month, else "18".
     pub label: String,
-    /// What the tile says: "$32.58", "$12.3k" from $10k, or "no payout".
+    /// What the tile says: "$32.58", "$6,194.54" or "no payout".
     pub amount: String,
+    /// What it says when the page's amounts in full won't fit its tiles:
+    /// [`short_amount`] from $1,000 ("$6.19k"), else `amount`.
+    pub short: String,
     /// "Mon Dec 14, $32.58 paid".
     pub aria: String,
     pub paid: Paid,
@@ -98,6 +101,13 @@ pub(super) struct Tile {
     pub head: String,
     pub full: String,
     pub vs: String,
+}
+
+impl Tile {
+    /// It says an amount (in full and in short), not "no payout".
+    pub fn has_amount(&self) -> bool {
+        self.paid != Paid::None
+    }
 }
 
 /// A weekday column's heading.
@@ -160,9 +170,14 @@ pub(super) struct Calendar {
     /// Empty cells before the first day, so it falls under its weekday.
     pub blanks: usize,
     pub tiles: Vec<Tile>,
-    /// The longest amount on a tile, in characters: app.css sizes the
-    /// amounts so it fits.
+    /// The longest amount in full on a tile, in characters: app.css sizes
+    /// the amounts so it fits.
     pub chars: usize,
+    /// The longest a tile says in short ([`Tile::short`]), likewise.
+    pub short_chars: usize,
+    /// Some tile has a short amount: app.css shows the short ones when the
+    /// amounts in full would be under 9 px.
+    pub shortens: bool,
     pub legend: Option<Legend>,
     /// The weekdays in the page, Monday first.
     pub lenses: Vec<Lens>,
@@ -184,6 +199,12 @@ impl Calendar {
     pub fn is_latest(&self) -> bool {
         self.next.is_none()
     }
+
+    /// The longest amount in full that app.css knows a tile width for (9 to
+    /// 14 characters; 15 for longer: always short), when a tile shortens.
+    pub fn squeeze(&self) -> Option<usize> {
+        self.shortens.then_some(self.chars.min(15))
+    }
 }
 
 const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
@@ -201,7 +222,8 @@ pub(super) fn calendar(payouts: &[DailyPayout], last: NaiveDate, asked: Option<N
     let days: Vec<Day> = dates.iter().map(|d| h.on(*d)).collect();
     let total = h.sum(&days);
     let average = rewards_chart::average(total, &days);
-    let best = rewards_chart::best(&days);
+    // A page where no day paid above $0 has no best day to name.
+    let best = rewards_chart::best(&days).filter(|b| b.amount > Decimal::ZERO);
     let receipts: Vec<Option<Decimal>> = dates.iter().map(|d| h.paid_on(*d)).collect();
     let scale = Scale::of(&receipts);
     let selected = best.and_then(|b| dates.iter().position(|d| *d == b.date)).unwrap_or(dates.len() - 1);
@@ -212,10 +234,8 @@ pub(super) fn calendar(payouts: &[DailyPayout], last: NaiveDate, asked: Option<N
         .enumerate()
         .map(|(i, (date, receipt))| {
             let paid = scale.paid(*receipt);
-            let (amount, full) = match receipt {
-                Some(v) => (tile_amount(*v), dollars(*v)),
-                None => (NO_PAYOUT.to_string(), NO_PAYOUT.to_string()),
-            };
+            let full = receipt.map_or(NO_PAYOUT.to_string(), dollars);
+            let short = receipt.and_then(short_amount).unwrap_or_else(|| full.clone());
             Tile {
                 date: date.to_string(),
                 label: if i == 0 || date.day() == 1 { date.format("%b %-d") } else { date.format("%-d") }.to_string(),
@@ -223,7 +243,8 @@ pub(super) fn calendar(payouts: &[DailyPayout], last: NaiveDate, asked: Option<N
                     Some(_) => format!("{}, {full} paid", date.format("%a %b %-d")),
                     None => format!("{}, {NO_PAYOUT}", date.format("%a %b %-d")),
                 },
-                amount,
+                amount: full.clone(),
+                short,
                 paid,
                 bar: scale.bar(*receipt),
                 weekday: weekday(*date),
@@ -233,7 +254,10 @@ pub(super) fn calendar(payouts: &[DailyPayout], last: NaiveDate, asked: Option<N
             }
         })
         .collect();
-    let chars = tiles.iter().filter(|t| t.paid != Paid::None).map(|t| t.amount.chars().count()).max().unwrap_or(0);
+    let paid_tiles = || tiles.iter().filter(|t| t.paid != Paid::None);
+    let chars = paid_tiles().map(|t| t.amount.chars().count()).max().unwrap_or(0);
+    let short_chars = paid_tiles().map(|t| t.short.chars().count()).max().unwrap_or(0);
+    let shortens = paid_tiles().any(|t| t.short != t.amount);
     let lenses = (0..7)
         .filter_map(|wd| {
             let mine: Vec<usize> = (0..dates.len()).filter(|i| tiles[*i].weekday == wd).collect();
@@ -285,6 +309,8 @@ pub(super) fn calendar(payouts: &[DailyPayout], last: NaiveDate, asked: Option<N
         blanks: weekday(w.start),
         tiles,
         chars,
+        short_chars,
+        shortens,
         legend: scale.legend(),
         lenses,
         selected,
@@ -358,14 +384,32 @@ impl Scale {
     }
 }
 
-/// A tile's amount: in full below $10k, else short ("$12.3k") as on the
-/// Overview card, so it fits a tile: its title and label carry it in full.
-pub(super) fn tile_amount(v: Decimal) -> String {
-    if v >= Decimal::from(10_000) {
-        crate::rewards::market_data::fmt_usd(v)
-    } else {
-        dollars(v)
+/// A tile's amount in short, for tiles too narrow for it in full: from
+/// $1,000 (to the cent, as shown in full) 3 significant digits and k, M or B
+/// ("$6.19k", "$12.3k", "$619k", "$1.23M"); `None` below, where the amount in
+/// full is short enough.
+pub(super) fn short_amount(v: Decimal) -> Option<String> {
+    let away = RoundingStrategy::MidpointAwayFromZero;
+    let cents = v.round_dp_with_strategy(2, away);
+    let abs = cents.abs();
+    if abs < Decimal::ONE_THOUSAND {
+        return None;
     }
+    let sign = if cents.is_sign_negative() { "-" } else { "" };
+    let mut unit = Decimal::ONE_THOUSAND;
+    for suffix in ["k", "M", "B"] {
+        let scaled = abs / unit;
+        // 2 decimals under 10, 1 under 100, none under 1,000: 3 digits,
+        // moving up a unit when rounding reaches 1,000 ("$999.5k" is "$1.00M").
+        for (dp, below) in [(2, 10), (1, 100), (0, 1000)] {
+            let r = scaled.round_dp_with_strategy(dp, away);
+            if r < Decimal::from(below) {
+                return Some(format!("{sign}${r:.prec$}{suffix}", prec = dp as usize));
+            }
+        }
+        unit *= Decimal::ONE_THOUSAND;
+    }
+    Some(format!("{sign}${}B", (abs / Decimal::from(1_000_000_000)).round_dp_with_strategy(0, away)))
 }
 
 #[cfg(test)]
@@ -592,21 +636,60 @@ mod tests {
     }
 
     #[test]
-    fn tiles_say_the_amount_in_full_below_10k_and_short_from_there() {
-        assert_eq!(tile_amount(dec!(32.58)), "$32.58");
-        assert_eq!(tile_amount(dec!(9999.99)), "$9,999.99");
-        assert_eq!(tile_amount(dec!(0.004)), "<$0.01");
-        assert_eq!(tile_amount(dec!(10000)), "$10.0k");
-        assert_eq!(tile_amount(dec!(12345.67)), "$12.3k");
-        assert_eq!(tile_amount(dec!(1234567.89)), "$1.2M");
-        assert_eq!(tile_amount(dec!(-12.5)), "-$12.50");
-        assert_eq!(tile_amount(dec!(-25000)), "-$25,000.00");
-        let c = cal(&days(d(2026, 11, 17), last(), &|i| if i == 2 { dec!(12345.67) } else { dec!(1234.5) }), None);
+    fn tiles_say_the_amount_in_full_and_from_1000_also_short_for_narrow_tiles() {
+        let c = cal(
+            &days(d(2026, 11, 17), last(), &|i| match i {
+                2 => dec!(12345.67),
+                3 => dec!(999.5),
+                _ => dec!(1234.5),
+            }),
+            None,
+        );
         let big = tile(&c, "2026-11-19");
-        assert_eq!(big.amount, "$12.3k");
+        assert_eq!((big.amount.as_str(), big.short.as_str()), ("$12,345.67", "$12.3k"));
         assert_eq!(big.aria, "Thu Nov 19, $12,345.67 paid", "the label is exact");
         assert_eq!(big.full, "$12,345.67");
-        assert_eq!(c.chars, "$1,234.50".len(), "the longest amount on a tile");
+        let small = tile(&c, "2026-11-20");
+        assert_eq!(
+            (small.amount.as_str(), small.short.as_str()),
+            ("$999.50", "$999.50"),
+            "nothing shorter under $1,000"
+        );
+        assert_eq!(c.chars, "$12,345.67".len(), "the longest amount in full");
+        assert_eq!(c.short_chars, "$999.50".len(), "the longest a narrow tile says");
+        assert!(c.shortens);
+        // A page under $1,000 a day has nothing to shorten.
+        let c = cal(&days(d(2026, 11, 17), last(), &|_| dec!(32.58)), None);
+        assert!(!c.shortens);
+        assert_eq!((c.chars, c.short_chars), (6, 6));
+    }
+
+    #[test]
+    fn from_1000_the_short_amount_keeps_3_significant_digits() {
+        let short = |v| short_amount(v);
+        assert_eq!(short(dec!(32.58)), None);
+        assert_eq!(short(dec!(999.99)), None);
+        assert_eq!(short(dec!(-999.99)), None);
+        assert_eq!(short(dec!(999.995)).as_deref(), Some("$1.00k"), "rounded to the cent first, as shown in full");
+        assert_eq!(short(dec!(1000)).as_deref(), Some("$1.00k"));
+        assert_eq!(short(dec!(6194.54)).as_deref(), Some("$6.19k"));
+        assert_eq!(short(dec!(9994.99)).as_deref(), Some("$9.99k"));
+        assert_eq!(short(dec!(9995)).as_deref(), Some("$10.0k"));
+        assert_eq!(short(dec!(12345.67)).as_deref(), Some("$12.3k"));
+        assert_eq!(short(dec!(99950)).as_deref(), Some("$100k"));
+        assert_eq!(short(dec!(619400)).as_deref(), Some("$619k"));
+        assert_eq!(short(dec!(999500)).as_deref(), Some("$1.00M"));
+        assert_eq!(short(dec!(1234567.89)).as_deref(), Some("$1.23M"));
+        assert_eq!(short(dec!(2500000000)).as_deref(), Some("$2.50B"));
+        assert_eq!(short(dec!(-1234.5)).as_deref(), Some("-$1.23k"));
+    }
+
+    #[test]
+    fn a_page_where_no_day_paid_above_zero_names_no_best_day() {
+        let c = cal(&days(d(2026, 11, 17), last(), &|i| if i == 4 { dec!(-1.25) } else { Decimal::ZERO }), None);
+        assert_eq!((c.best_label.as_str(), c.best_value.as_str()), ("Best day", "—"));
+        assert_eq!(c.selected, c.tiles.len() - 1, "the lens starts on the last day");
+        assert_eq!(c.tiles[c.selected].date, "2026-12-16");
     }
 
     #[test]

@@ -17,10 +17,10 @@
     </div>
     <div class="cal-stats"><div><span class="k">Daily average</span><span class="v">{{ c.average }}</span></div><div><span class="k">{{ c.best_label }}</span><span class="v">{{ c.best_value }}</span></div></div>
   </div>
-  <div class="cal-grid" role="group" aria-labelledby="cal-title" aria-describedby="cal-keys" style="--cal-chars: {{ c.chars }}">
+  <div class="cal-grid" role="group" aria-labelledby="cal-title" aria-describedby="cal-keys" style="--cal-chars: {{ c.chars }}; --cal-short: {{ c.short_chars }}"{% if let Some(x) = c.squeeze() %} data-cal-x="{{ x }}"{% endif %}>
     {%- for h in c.heads %}<div class="cal-h{% if h.on %} on{% endif %}" data-wd="{{ loop.index0 }}" aria-hidden="true">{{ h.name }}</div>{% endfor %}
     {%- for _ in 0..c.blanks %}<div class="cal-blank" aria-hidden="true"></div>{% endfor %}
-    {%- for t in c.tiles %}<button type="button" class="cal-t {{ t.paid.class() }}" data-action="cal-day" data-date="{{ t.date }}" data-wd="{{ t.weekday }}" data-head="{{ t.head }}" data-full="{{ t.full }}" data-vs="{{ t.vs }}" aria-label="{{ t.aria }}" aria-pressed="{% if loop.index0 == c.selected %}true{% else %}false{% endif %}" tabindex="{% if loop.index0 == c.selected %}0{% else %}-1{% endif %}" title="{{ t.full }}"><span class="cal-d">{{ t.label }}</span><span class="cal-v">{{ t.amount }}</span>{% if !t.bar.is_empty() %}<span class="cal-bar" style="width: {{ t.bar }}%"></span>{% endif %}</button>{% endfor %}
+    {%- for t in c.tiles %}<button type="button" class="cal-t {{ t.paid.class() }}" data-action="cal-day" data-date="{{ t.date }}" data-wd="{{ t.weekday }}" data-head="{{ t.head }}" data-full="{{ t.full }}" data-vs="{{ t.vs }}" aria-label="{{ t.aria }}" aria-pressed="{% if loop.index0 == c.selected %}true{% else %}false{% endif %}" tabindex="{% if loop.index0 == c.selected %}0{% else %}-1{% endif %}" title="{{ t.full }}"><span class="cal-d">{{ t.label }}</span><span class="cal-v">{% if t.has_amount() %}<span class="x">{{ t.amount }}</span><span class="s">{{ t.short }}</span>{% else %}{{ t.amount }}{% endif %}</span>{% if !t.bar.is_empty() %}<span class="cal-bar" style="width: {{ t.bar }}%"></span>{% endif %}</button>{% endfor %}
   </div>
   <p id="cal-keys" hidden>Arrow keys move between days; Enter shows the day's weekday below.</p>
   {%- if let Some(l) = c.legend %}
@@ -42,7 +42,7 @@
 </div>
 </div>
 {%- else %}
-<div class="cal"{% if error.is_none() %} data-cal-latest data-cal-paid="{{ paid }}"{% endif %}>
+<div class="cal"{% if error.is_none() %} data-cal-latest data-cal-paid="{{ paid }}"{% else %} data-cal-retry{% endif %}>
 <div class="panel-head"><h2>Payout calendar</h2></div>
 <div class="panel-body">
   {%- if let Some(e) = error %}
