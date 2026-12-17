@@ -158,6 +158,16 @@ pub fn save_zone_markets(path: &Path, markets: &BTreeSet<String>) -> Result<()> 
     crate::fsutil::write_private_atomic(path, data.as_bytes())
 }
 
+// ── rewards_ended.json ────────────────────────────────────────────────────────
+
+/// Where the markets told out of Polymarket's rewards program are saved:
+/// `rewards_ended.json` beside markets.json, in zone.json's format (a sorted
+/// JSON list of condition ids, read and written by [`load_zone_markets`] and
+/// [`save_zone_markets`]). No file: none told.
+pub fn rewards_ended_file(markets_file: &Path) -> PathBuf {
+    markets_file.with_file_name("rewards_ended.json")
+}
+
 // ── alerts.json ───────────────────────────────────────────────────────────────
 
 /// Max size of alerts.json before rotation (10 MB).

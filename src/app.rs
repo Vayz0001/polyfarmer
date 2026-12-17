@@ -6,7 +6,7 @@ use crate::engine::alerts::{count, Alerter, LegAlert};
 use crate::engine::executor::{cancel_orders_for_tokens, shutdown_sweep, Executor, PLACE_LIMIT};
 use crate::engine::placer::{Bulk, OrderApi};
 use crate::engine::ws_manager::AppState;
-use crate::engine::{heartbeat, pairing, placer, runner, user_feed, ws_manager, zone_data};
+use crate::engine::{heartbeat, pairing, placer, rewards_left, runner, user_feed, ws_manager, zone_data};
 use crate::notify::{DashboardUrl, HttpTransport, Notifications, Transport};
 use crate::storage::load_markets;
 use crate::types::{AlertKind, EnginePhase, MarketConfig, OrderStatus, WsCommand};
@@ -349,6 +349,10 @@ pub async fn run() -> Result<()> {
     zone_data::spawn(Arc::clone(&state), Arc::clone(&executor), Arc::clone(&quote_nudge), stop_rx.clone());
 
     heartbeat::spawn(Arc::clone(&executor), Arc::clone(&alerter), Arc::clone(&state), stop_rx.clone());
+
+    // Tells the owner when a farmed market leaves Polymarket's rewards
+    // program (public reads, alert only: nothing is paused or changed).
+    rewards_left::spawn(Arc::clone(&state), Arc::clone(&alerter), stop_rx.clone());
 
     // markets.json needs no poll loop: everything that writes it (web handlers,
     // the engine) updates `AppState` first, and ws_manager re-derives its

@@ -12,6 +12,7 @@ pub mod orderbook;
 pub mod pairing;
 pub mod placer;
 pub mod quoter;
+pub mod rewards_left;
 pub mod runner;
 #[cfg(test)]
 pub(crate) mod test_support;
