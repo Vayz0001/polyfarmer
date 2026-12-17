@@ -18,13 +18,14 @@ anything may change between releases.
   now says so) says once "Rewards ended · <leg>: Polymarket no longer pays rewards on this market (it may have
   closed). The leg stays active until you pause or remove it." Only unpaused, unexpired legs are counted as active ("1
   of its 2 legs stays active…", "The leg is paused."). Paused legs are watched; a market whose legs have all expired
-  is not (a closed market's legs expire at its end), until one is extended, and one whose last leg expires or is
-  removed while it waits for its turn is not read. A market removed and added again is still read at most once every
-  10 minutes. Several legs on one market get one alert. Nothing is paused or changed. The markets told are saved in
-  `rewards_ended.json` beside markets.json (a list of condition ids, as zone.json), so a restart doesn't tell them
-  again; a market seen back in the program is told again if it leaves again. A market no longer farmed is forgotten.
-  If MARKETS_FILE or ALERTS_FILE names that file, the watch doesn't run and an error alert says which setting to
-  change.
+  is not, until one is extended. A leg's expiry is yours (7 days by default, or never), not the market's end: a farmed
+  market that closes before its legs expire answers the same empty list, so it is told once too ("it may have
+  closed"). A market whose last leg expires or is removed while it waits for its turn is not read. A market removed
+  and added again is still read at most once every 10 minutes. Several legs on one market get one alert. Nothing is
+  paused or changed. The markets told are saved in `rewards_ended.json` beside markets.json (a list of condition ids,
+  as zone.json), so a restart doesn't tell them again; a market seen back in the program is told again if it leaves
+  again. A market no longer farmed is forgotten. If MARKETS_FILE or ALERTS_FILE names that file, the watch doesn't run
+  and an error alert says which setting to change.
 - **A payout calendar on the Rewards page.** Beside the rewards chart, the last 30 paid days (ending on the latest
   day Polymarket has paid, UTC) as tiles in Monday-first weeks, each with its day, the amount paid (in full; from $10k
   in the short form, "$12.3k", with the full amount in its label) and a small bar against the best day shown. Tiles

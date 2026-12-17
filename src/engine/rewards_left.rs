@@ -203,8 +203,10 @@ impl Watcher {
 /// The alert about market `cid` leaving the program: about its first live
 /// leg (else its first unexpired one), saying which legs are still active
 /// (unpaused, unexpired). It never says they farm: an empty answer is also
-/// what a closed market gets, and a leg set to never expire outlives it. `None` when every leg on it has
-/// expired or none is left: it farms nothing to tell about.
+/// what a closed market gets, and a leg's expiry is the owner's (7 days by
+/// default, or never), not the market's end, so a market can close while
+/// its legs are active. `None` when every leg on it has expired or none is
+/// left: it farms nothing to tell about.
 fn describe(configs: &[MarketConfig], cid: &str, now: DateTime<Utc>) -> Option<(LegAlert, String)> {
     let legs: Vec<&MarketConfig> = configs.iter().filter(|c| c.condition_id.eq_ignore_ascii_case(cid)).collect();
     let live = |c: &&&MarketConfig| !c.paused && c.expires_at > now;
@@ -224,9 +226,11 @@ fn describe(configs: &[MarketConfig], cid: &str, now: DateTime<Utc>) -> Option<(
 
 /// The distinct condition ids of the markets with a leg not expired,
 /// lowercase. Paused legs count: their market's program matters once they
-/// are resumed. A market whose legs have all expired farms nothing (a closed
-/// market's legs expire at its end): it is watched again once one is
-/// extended. An id that isn't a condition id is never read.
+/// are resumed. A market whose legs have all expired farms nothing: it is
+/// watched again once one is extended. Expiry is the owner's (7 days by
+/// default, or never), not the market's end: a farmed market that closes
+/// before its legs expire answers empty too, and is told once ("it may have
+/// closed"). An id that isn't a condition id is never read.
 fn farmed(configs: &[MarketConfig], now: DateTime<Utc>) -> BTreeSet<String> {
     configs
         .iter()
@@ -536,8 +540,8 @@ mod tests {
         assert!(alerts(&e).contains("The leg is paused."), "{}", alerts(&e));
     }
 
-    /// A market whose legs have all expired has stopped farming, a closed
-    /// market among them (it answers an empty list too): nothing is told.
+    /// A market whose legs have all expired has stopped farming: nothing is
+    /// told, whatever it answers.
     #[tokio::test]
     async fn a_market_whose_legs_have_all_expired_is_not_told() {
         let e = env(vec![expired(on("a", A)), expired(paused(on("b", A)))]);
@@ -798,8 +802,7 @@ mod tests {
         assert_eq!(told(&e), 1);
     }
 
-    /// The loop doesn't read a market whose legs have all expired (a closed
-    /// market's legs expire at its end).
+    /// The loop doesn't read a market whose legs have all expired.
     #[tokio::test(start_paused = true)]
     async fn a_closed_market_with_expired_legs_is_not_read() {
         let e = env(vec![expired(on("a", A)), on("b", B)]);
