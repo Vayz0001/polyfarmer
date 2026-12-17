@@ -46,6 +46,10 @@ const _: () = {
     let sweep = (if settle > cancel { settle } else { cancel }) + SHUTDOWN_LANDED_LIMIT.as_secs() + cancel;
     assert!(sweep + SHUTDOWN_NOTIFY_LIMIT.as_secs() < 60);
 };
+/// Shutdown: how long the today rewards sampler may take to end. It follows
+/// the same latch, so it has ended long before; waited for alongside the
+/// cancels, so it adds nothing to the budget above.
+const TODAY_SAMPLER_STOP_LIMIT: Duration = Duration::from_secs(5);
 const QUOTE_TIMER_INTERVAL: Duration = Duration::from_secs(30);
 const HOURLY_SUMMARY_INTERVAL: Duration = Duration::from_secs(3600);
 /// How often the boot task re-checks for a newly-configured wallet (cheap,
@@ -161,7 +165,7 @@ pub async fn run() -> Result<()> {
     // ── Spawn: web dashboard (reachable even before the wallet is configured) ──
     // Returns a handle the boot task awaits, so configuring a wallet in the
     // dashboard starts the engine immediately — no restart on first run.
-    let (wallet_ready, engine_handle) = {
+    let (wallet_ready, engine_handle, today_sampler) = {
         let web_state = crate::web::WebState::with_config(
             Arc::clone(&store),
             Arc::clone(&state),
@@ -183,6 +187,11 @@ pub async fn run() -> Result<()> {
         // The capital held, for the share card's APR: from the same balance
         // read, so after the wallet address too.
         crate::web::capital::spawn_sampler(web_state.clone());
+        // Samples nothing until the engine runs; stops with the shutdown latch.
+        let today_sampler = crate::web::today_sampler::spawn(&web_state, {
+            let mut shutdown = shutdown.clone();
+            async move { shutdown.wait().await }
+        });
         let bind = config.dashboard_bind.clone();
         match tokio::net::TcpListener::bind(&bind).await {
             Ok(listener) => {
@@ -200,14 +209,14 @@ pub async fn run() -> Result<()> {
                         error!("Web server error: {}", e);
                     }
                 });
-                (ready, handle)
+                (ready, handle, today_sampler)
             }
             // No dashboard means no way to configure a wallet at runtime; the
             // wait-loop below falls back to its periodic re-check of the file.
             // The engine handle is still shared with the daily summary.
             Err(e) => {
                 error!("Failed to bind dashboard on {}: {}", bind, e);
-                (Arc::new(tokio::sync::Notify::new()), web_state.engine_handle.clone())
+                (Arc::new(tokio::sync::Notify::new()), web_state.engine_handle.clone(), today_sampler)
             }
         }
     };
@@ -387,7 +396,8 @@ pub async fn run() -> Result<()> {
     // ── Graceful shutdown: Ctrl+C, SIGTERM, or closing the window on Windows ──
     shutdown.wait().await;
     info!("Shutdown signal received — cancelling bot orders...");
-    shut_down(&state, &*executor, &alerter, &stop_tx).await;
+    // Alongside the cancels, so the sampler's wait adds nothing to the stop budget.
+    tokio::join!(shut_down(&state, &*executor, &alerter, &stop_tx), stop_today_sampler(today_sampler));
     flush_notifications(&notifications).await;
     info!("Shutdown complete");
     Ok(())
@@ -780,6 +790,18 @@ async fn wait_or_exit(wallet_ready: &Notify, retry_after: Duration, shutdown: &m
         _ = shutdown.wait() => {
             info!("Shutdown requested before the engine started");
             true
+        }
+    }
+}
+
+/// Wait for the today sampler, which follows the shutdown latch, to end, so
+/// no sample is cut off mid-write; bounded, as shutdown must finish.
+async fn stop_today_sampler(sampler: tokio::task::JoinHandle<()>) {
+    match tokio::time::timeout(TODAY_SAMPLER_STOP_LIMIT, sampler).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => warn!("Shutdown: the today rewards sampler ended badly: {e}"),
+        Err(_) => {
+            warn!("Shutdown: the today rewards sampler didn't stop within {}s", TODAY_SAMPLER_STOP_LIMIT.as_secs())
         }
     }
 }

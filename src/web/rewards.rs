@@ -83,9 +83,13 @@ pub(super) async fn today_entries(state: &WebState) -> Option<eyre::Result<Arc<V
     entries_on(state, Utc::now().date_naive()).await
 }
 
-/// [`today_entries`] for the UTC day `day` (its cache key and fetch).
+/// [`today_entries`] for the UTC day `day` (its cache key and fetch). A day
+/// the today sampler feeds (`RewardFeed`) is only read, never fetched.
 async fn entries_on(state: &WebState, day: NaiveDate) -> Option<eyre::Result<Arc<Vec<UserRewardsEarningResponse>>>> {
     let key = day.to_string();
+    if state.caches.reward_feed.feeds(&key) {
+        return state.caches.reward_markets.peek(&key).map(|(v, _)| Ok(v));
+    }
     match state.engine_handle.get().await {
         Some((executor, _)) => {
             Some(state.caches.reward_markets.get_or_fetch(&key, || fetch_entries_on(executor, day)).await)
@@ -101,11 +105,15 @@ pub(super) async fn today_entries_cached(state: &WebState) -> Option<Arc<Vec<Use
 }
 
 /// [`today_entries_cached`] for the UTC day `day` (its cache key and fetch).
+/// A day the today sampler feeds (`RewardFeed`) is only read, never fetched.
 pub(super) async fn entries_cached_on(
     state: &WebState,
     day: NaiveDate,
 ) -> Option<Arc<Vec<UserRewardsEarningResponse>>> {
     let key = day.to_string();
+    if state.caches.reward_feed.feeds(&key) {
+        return state.caches.reward_markets.peek(&key).map(|(v, _)| v);
+    }
     match state.engine_handle.get().await {
         Some((executor, _)) => state.caches.reward_markets.get_swr(&key, move || fetch_entries_on(executor, day)),
         None => state.caches.reward_markets.peek(&key).map(|(v, _)| v),

@@ -9,6 +9,13 @@ anything may change between releases.
 
 ### Added
 
+- **The bot records "today so far" through the day.** While the engine runs, it reads today's accrued rewards (the
+  "Today so far" figure) once a minute and appends it to `<data dir>/today_samples.v1/YYYY-MM-DD.jsonl`, one file per
+  UTC day, kept for 35 days. A failed read records nothing; on a 429 or repeated failures it waits longer (doubling up
+  to 15 minutes) and goes back to every minute after a success. That one read a minute is now the only one: while it
+  runs, the Overview, Rewards, market and share-card figures read its value instead of asking Polymarket themselves,
+  however many pages are open (they still ask for themselves before its first reading, e.g. just after a start).
+  For the coming "Today" chart; nothing new shows yet.
 - **Close out resolved positions from the Positions tab, gasless.** Tick resolved rows (or "Select all resolved"),
   then "Close out". A dialog shows what each one pays, checked on-chain, and the total. Nothing is sent until you
   confirm. The bot then redeems them through Polymarket's relayer in batches of at most 15, so Polymarket pays the gas.

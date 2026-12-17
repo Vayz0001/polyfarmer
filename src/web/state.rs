@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use polymarket_client_sdk_v2::clob::types::response::UserRewardsEarningResponse;
 use rust_decimal::Decimal;
 use tokio::sync::broadcast::error::RecvError;
@@ -34,7 +34,9 @@ use super::session_store::BoundedSessionStore;
 const SCORING_TTL: Duration = Duration::from_secs(15);
 const BALANCE_TTL: Duration = Duration::from_secs(15);
 const PORTFOLIO_TTL: Duration = Duration::from_secs(15);
-const REWARDS_TTL: Duration = Duration::from_secs(30);
+/// The today sampler's period (`today_sampler::SAMPLE_EVERY`): a page that
+/// fetches for itself (no sampler value yet) asks no more often than it.
+const REWARDS_TTL: Duration = Duration::from_secs(60);
 const PAYOUTS_TTL: Duration = Duration::from_secs(300);
 /// A market's minimum order size is set when it is listed and rarely changes;
 /// ten minutes keeps repeat edits off the network while a change still shows
@@ -106,8 +108,12 @@ pub struct Caches {
     pub value: Arc<TtlCache<Decimal>>,
     pub activity: Arc<TtlCache<Vec<Activity>>>,
     /// Today's per-market reward entries (earning % and $ so far), keyed by
-    /// UTC date. One heavy call shared by Overview, Rewards and the market view.
+    /// UTC date. One heavy call shared by Overview, Rewards and the market
+    /// view, made once a minute by the today sampler (see [`RewardFeed`]).
     pub reward_markets: Arc<TtlCache<Arc<Vec<UserRewardsEarningResponse>>>>,
+    /// Which day's `reward_markets` the today sampler keeps fresh: pages only
+    /// read that key, never fetch it.
+    pub reward_feed: RewardFeed,
     /// Full reward payout history (one payout a day — slow-moving).
     pub reward_payouts: Arc<TtlCache<Vec<Activity>>>,
     /// Your PolyRewards leaderboard rank, keyed by wallet address.
@@ -126,11 +132,33 @@ impl Default for Caches {
             value: Arc::new(TtlCache::new(PORTFOLIO_TTL)),
             activity: Arc::new(TtlCache::new(PORTFOLIO_TTL)),
             reward_markets: Arc::new(TtlCache::new(REWARDS_TTL)),
+            reward_feed: RewardFeed::default(),
             reward_payouts: Arc::new(TtlCache::new(PAYOUTS_TTL)),
             // An hour after a success, five minutes after a failure (see `LpRank::ttl`).
             lp_rank: Arc::new(TtlCache::new(lp_rank::REFRESH_EVERY).with_ttl_for(LpRank::ttl)),
             min_order_size: Arc::new(TtlCache::new(MIN_ORDER_TTL)),
         }
+    }
+}
+
+/// The UTC day whose reward entries the today sampler (`today_sampler`)
+/// fetches every minute into `Caches::reward_markets`. While it feeds a day,
+/// that day's key is fetched by the sampler alone: pages only read it, so
+/// however many are open, Polymarket is asked once a minute. Until its first
+/// value of a day (engine not running yet, just after start or midnight) and
+/// once it has stopped, it feeds none and pages fetch for themselves.
+#[derive(Debug, Default)]
+pub struct RewardFeed(std::sync::Mutex<Option<NaiveDate>>);
+
+impl RewardFeed {
+    /// Whether the sampler feeds the cache key `key` (a UTC date).
+    pub fn feeds(&self, key: &str) -> bool {
+        self.0.lock_or_recover().is_some_and(|day| day.to_string() == key)
+    }
+
+    /// The sampler feeds `day` from now on (`None`: no day).
+    pub(super) fn set(&self, day: Option<NaiveDate>) {
+        *self.0.lock_or_recover() = day;
     }
 }
 

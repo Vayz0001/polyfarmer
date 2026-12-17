@@ -152,6 +152,12 @@ impl<V: Clone + Send + 'static> TtlCache<V> {
         })
     }
 
+    /// Cached value young enough to show (see [`Self::useless_after`]),
+    /// without fetching anything.
+    pub fn peek_capped(&self, key: &str) -> Option<V> {
+        self.peek_aged(key).and_then(|(v, _, age)| (age < self.useless_after()).then_some(v))
+    }
+
     /// Age past which an entry is too old to show as anything useful: eviction
     /// drops it first, and [`Self::get_swr_or_fetch`] waits for a new value.
     fn useless_after(&self) -> Duration {
@@ -419,6 +425,17 @@ mod tests {
         // The failed refresh freed its slot: the next stale read refreshes again.
         assert_eq!(c.get_swr_or_fetch("k", || async { Ok::<_, &str>(3) }).await, Ok(1));
         settle(&c, "k", 3).await;
+    }
+
+    #[test]
+    fn peek_capped_hides_only_a_value_too_old_to_show() {
+        let c: TtlCache<u32> = TtlCache::new(TTL);
+        assert_eq!(c.peek_capped("k"), None);
+        c.put_at("k", 1, ago(TTL * 3 / 2));
+        assert_eq!(c.peek_capped("k"), Some(1), "stale but young enough to show");
+        c.put_at("k", 1, ago(TTL * 4 + Duration::from_secs(1)));
+        assert_eq!(c.peek_capped("k"), None);
+        assert_eq!(c.peek("k"), Some((1, false)), "still cached");
     }
 
     #[tokio::test]
