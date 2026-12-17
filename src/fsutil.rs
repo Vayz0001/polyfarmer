@@ -110,7 +110,7 @@ pub fn open_private_append(path: &Path) -> std::io::Result<fs::File> {
 }
 
 /// Best-effort fsync of the containing directory so the rename itself is durable.
-fn sync_parent(path: &Path) {
+pub fn sync_parent(path: &Path) {
     #[cfg(unix)]
     if let Some(parent) = path.parent() {
         let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };

@@ -83,6 +83,15 @@ impl SeenRows {
         Merged { entries: Arc::new(entries), unlisted: Arc::new(unlisted) }
     }
 
+    /// Take `newer`'s rows (seen after these) over these, market by market.
+    pub(super) fn absorb(&mut self, newer: SeenRows) {
+        for (id, row) in newer.rows {
+            let changed = self.rows.get(&id) != Some(&row);
+            self.rows.insert(id, row);
+            self.unsaved |= changed;
+        }
+    }
+
     /// Changed since last saved (or read).
     pub(super) fn unsaved(&self) -> bool {
         self.unsaved
@@ -337,10 +346,9 @@ pub(super) async fn save(root: &Path, seen: &mut SeenRows) -> std::io::Result<()
     out.sync_all().await?;
     drop(out);
     tokio::fs::rename(&temp, &path).await?;
-    // The rename itself survives a crash once the folder is synced.
-    #[cfg(unix)]
-    tokio::fs::File::open(dir).await?.sync_all().await?;
     seen.unsaved = false;
+    // Best effort: the file is saved whether or not the folder syncs.
+    let _ = tokio::task::spawn_blocking(move || crate::fsutil::sync_parent(&path)).await;
     Ok(())
 }
 
@@ -583,5 +591,25 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink(root.join("nowhere"), &path).unwrap();
         assert!(matches!(load(&root, WALLET, d).await, Err(LoadError::Invalid(_))), "a link, even a dangling one");
+    }
+
+    /// Rows seen after a file's are taken over it, market by market.
+    #[test]
+    fn newer_rows_are_taken_over_saved_ones() {
+        let d = day("2026-12-17");
+        let mut saved = SeenRows::new(WALLET, d);
+        saved.merge(&[row(1, &["2"]), row(2, &["1"])]);
+        saved.unsaved = false;
+        let mut newer = SeenRows::new(WALLET, d);
+        newer.merge(&[row(2, &["1.5"]), row(3, &["3.71"])]);
+        saved.absorb(newer);
+        assert!(saved.unsaved());
+        let rows: Vec<_> = saved.rows.values().cloned().collect();
+        assert_eq!(rows, [row(1, &["2"]), row(2, &["1.5"]), row(3, &["3.71"])]);
+        saved.unsaved = false;
+        let mut same = SeenRows::new(WALLET, d);
+        same.merge(&[row(3, &["3.71"])]);
+        saved.absorb(same);
+        assert!(!saved.unsaved(), "nothing new");
     }
 }

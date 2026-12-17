@@ -164,7 +164,8 @@ anything may change between releases.
   fell by what it had earned, though Polymarket still pays it. The bot now remembers each market's last row of the
   day and keeps counting it: every "today so far" figure (Overview, Rewards, the chart's Today range, the share card)
   includes it, and the "Today, by market" table shows it with its amount and a "No longer listed" tag ("—" for its
-  share and daily rewards, as on the market page: Polymarket no longer gives them). A market listed again shows its
+  share and daily rewards there, and for "Your share of today's rewards" in the market page's position panel:
+  Polymarket no longer gives them). A market listed again shows its
   new row. The rows are saved beside the day's readings
   (`<data dir>/today_samples.v1/<wallet>/YYYY-MM-DD.rows.json`, owner-only, kept 35 days), so a restart during the
   day keeps them; each UTC day starts fresh. No extra Polymarket call. It is the bot's once-a-minute reading that

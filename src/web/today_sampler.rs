@@ -231,8 +231,8 @@ enum Read {
 
 /// `day`'s total, fetched, its entries cached for the pages with the markets
 /// Polymarket no longer lists added back from `rows` (read from the samples
-/// folder `dir` for a new wallet or day; none while that file can't be
-/// read). A failed fetch is a failure, never the last value.
+/// folder `dir` for a new wallet or day). A failed fetch is a failure, never
+/// the last value.
 async fn read_total<E, EFut, F>(
     caches: &Caches,
     dir: &std::path::Path,
@@ -249,16 +249,10 @@ where
     let asked = std::time::Instant::now();
     match fetch.await {
         Ok(fetched) => {
-            let (listed, unlisted) = match rows.of(dir, wallet, day).await {
-                Some(seen) => {
-                    let merged = seen.merge(&fetched);
-                    (merged.entries, merged.unlisted)
-                }
-                None => (fetched, Arc::default()),
-            };
-            caches.reward_unlisted.set(unlisted);
-            caches.reward_markets.put_answer(&day.to_string(), Arc::clone(&listed), asked);
-            Read::Total { wallet, total: total_earned(&listed) }
+            let merged = rows.of(dir, wallet, day).await.merge(&fetched);
+            caches.reward_unlisted.set(merged.unlisted);
+            caches.reward_markets.put_answer(&day.to_string(), Arc::clone(&merged.entries), asked);
+            Read::Total { wallet, total: total_earned(&merged.entries) }
         }
         Err(e) => Read::Failed(e),
     }
@@ -268,8 +262,12 @@ where
 /// file's reads and saves are failing, so each streak is logged once.
 #[derive(Debug, Default)]
 struct Rows {
-    /// The rows of the wallet and day sampled; `None` until their file is read.
+    /// The rows of the wallet and day sampled, their file read (or found
+    /// missing, or set aside); `None` until then. Only these are saved.
     seen: Option<SeenRows>,
+    /// The rows seen while their file can't be read: never saved, and taken
+    /// over the file's rows once it reads again (they are newer).
+    pending: Option<SeenRows>,
     load_failing: bool,
     save_failing: bool,
 }
@@ -277,39 +275,49 @@ struct Rows {
 impl Rows {
     /// `wallet`'s rows of `day`, from their file in the samples folder `dir`
     /// for a new wallet or day. A file that is no rows is set aside (logged)
-    /// and replaced at the next save; one that can't be read for now leaves
-    /// them `None`, to be read again at the next read and never saved over.
-    async fn of(&mut self, dir: &std::path::Path, wallet: Address, day: NaiveDate) -> Option<&mut SeenRows> {
-        if !self.seen.as_ref().is_some_and(|seen| seen.is_for(wallet, day)) {
-            self.seen = match today_rows::load(dir, wallet, day).await {
-                Ok(seen) => {
-                    if self.load_failing {
-                        tracing::info!("today's reward rows are read again");
-                    }
-                    self.load_failing = false;
-                    Some(seen)
-                }
-                Err(LoadError::Invalid(e)) => {
-                    tracing::warn!(
-                        "today's reward rows set aside: {e:#}. Markets Polymarket stopped listing earlier today may \
-                         be missing from today's total"
-                    );
-                    self.load_failing = false;
-                    Some(SeenRows::new(wallet, day))
-                }
-                Err(LoadError::Unreadable(e)) => {
-                    if !self.load_failing {
-                        tracing::warn!(
-                            "today's reward rows couldn't be read: {e:#}. Markets Polymarket no longer lists are left \
-                             out until they are; retried at each read (no more warnings until then)"
-                        );
-                    }
-                    self.load_failing = true;
-                    None
-                }
-            };
+    /// and replaced at the next save. While it can't be read for now, the
+    /// rows seen meanwhile are kept apart, it is read again at the next
+    /// read, and nothing is saved over it.
+    async fn of(&mut self, dir: &std::path::Path, wallet: Address, day: NaiveDate) -> &mut SeenRows {
+        if self.seen.as_ref().is_some_and(|seen| seen.is_for(wallet, day)) {
+            // Inserts nothing: they are there. (Returning `as_mut()` from an
+            // `if let` here would hold the borrow past it.)
+            return self.seen.get_or_insert_with(|| SeenRows::new(wallet, day));
         }
-        self.seen.as_mut()
+        self.seen = None;
+        if !self.pending.as_ref().is_some_and(|pending| pending.is_for(wallet, day)) {
+            self.pending = None;
+        }
+        let mut loaded = match today_rows::load(dir, wallet, day).await {
+            Ok(seen) => {
+                if self.load_failing {
+                    tracing::info!("today's reward rows are read again");
+                }
+                seen
+            }
+            Err(LoadError::Invalid(e)) => {
+                tracing::warn!(
+                    "today's reward rows set aside: {e:#}. Markets Polymarket stopped listing earlier today may be \
+                     missing from today's total"
+                );
+                SeenRows::new(wallet, day)
+            }
+            Err(LoadError::Unreadable(e)) => {
+                if !self.load_failing {
+                    tracing::warn!(
+                        "today's reward rows couldn't be read: {e:#}. Only markets seen since count if Polymarket \
+                         no longer lists them; retried at each read (no more warnings until then)"
+                    );
+                }
+                self.load_failing = true;
+                return self.pending.get_or_insert_with(|| SeenRows::new(wallet, day));
+            }
+        };
+        self.load_failing = false;
+        if let Some(pending) = self.pending.take() {
+            loaded.absorb(pending);
+        }
+        self.seen.insert(loaded)
     }
 
     /// Save the rows if they changed since last saved.
@@ -1362,5 +1370,36 @@ mod unlisted_tests {
         let listed = cells(table_row(&table, "Farmed market"));
         assert_eq!(listed[2], "<b>2.50%</b>", "{listed:?}");
         assert_eq!(listed[4], "$25", "{listed:?}");
+    }
+
+    /// What the sampler sees while the rows file can't be read is kept: when
+    /// the file reads again, its rows and those seen since are merged (the
+    /// ones seen since win), so a market seen only meanwhile, then dropped
+    /// from the list, still counts, and is saved.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn rows_seen_while_the_file_is_unreadable_are_kept() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir();
+        let farmed = || row(FARMED, "Farmed market", "10.00");
+        let before = Script::new([Ok(vec![farmed()])]);
+        let sampler = start(&dir, &Arc::new(Caches::default()), &before, at("2026-12-17T11:00:00Z"));
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        sampler.stop().await;
+        let file = rows_file(&dir, day("2026-12-17"));
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&file).is_ok() {
+            return; // Root reads it anyway: nothing to test here.
+        }
+
+        let after = Script::new([Ok(vec![farmed(), putin("3.71")]), Ok(vec![farmed()])]);
+        let sampler = start(&dir, &Arc::new(Caches::default()), &after, at("2026-12-17T13:00:00Z"));
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        sampler.stop().await;
+        assert_eq!(totals(&dir, day("2026-12-17")).await, [dec!(10.00), dec!(13.71), dec!(13.71)]);
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert!(saved.contains("Putin and Zelenskyy meet in 2026?") && saved.contains("Farmed market"), "{saved}");
     }
 }
