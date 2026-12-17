@@ -91,6 +91,7 @@ pub fn router(state: WebState) -> Router {
         .route("/rewards/kpis", get(rewards::kpis))
         .route("/rewards/table", get(rewards::table))
         .route("/rewards/history", get(rewards::history))
+        .route("/rewards/calendar", get(rewards::calendar))
         .route("/rewards/share/{file}", get(share_card::card))
         .route("/setup", get(setup::page))
         .route("/setup/password", get(back_to("/setup")).post(setup::set_password))

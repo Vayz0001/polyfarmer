@@ -6897,3 +6897,46 @@ async fn older_alerts_end_cleanly_and_refuse_a_bad_cursor() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
     }
 }
+
+#[tokio::test]
+async fn the_rewards_page_puts_the_calendar_beside_the_chart_and_the_table_under_them() {
+    let (app, pw) = test_app_with_market();
+    let cookie = login(&app, &pw).await;
+    let (status, page, _) = get_authed(&app, &cookie, "/rewards").await;
+    assert_eq!(status, StatusCode::OK);
+    let at = |needle: &str| page.find(needle).unwrap_or_else(|| panic!("no {needle}"));
+    let (kpis, row, calendar, chart, table) = (
+        at("id=\"rewards-kpis\""),
+        at("<div class=\"rw-row\">"),
+        at("id=\"rewards-calendar\""),
+        at("class=\"rw-history\""),
+        at("id=\"rewards-today\""),
+    );
+    assert!(kpis < row && row < calendar && calendar < chart && chart < table, "{page}");
+    // The row holds the calendar and the chart, and ends before the table.
+    let inside = &page[row..table];
+    assert_eq!(inside.matches("<section class=\"panel").count(), 3, "two panels, then the table's: {inside}");
+    assert!(page[row..].split("id=\"rewards-today\"").next().unwrap().contains("</section>\n  </div>"));
+    // The calendar asks once the chart has (the payouts are cached by then).
+    let tag = tag_with_id(&page, "rewards-calendar");
+    assert!(tag.contains("hx-get=\"/rewards/calendar\"") && tag.contains("from:.rw-history once"), "{tag}");
+}
+
+#[tokio::test]
+async fn the_payout_calendar_needs_a_login_a_date_and_a_wallet() {
+    let (app, pw) = test_app_with_market();
+    let res =
+        app.clone().oneshot(Request::builder().uri("/rewards/calendar").body(Body::empty()).unwrap()).await.unwrap();
+    assert!(res.status().is_redirection(), "got {}", res.status());
+    let cookie = login(&app, &pw).await;
+    for bad in ["", "2026-13-01", "yesterday", "%3Cscript%3E"] {
+        let (status, body, _) = get_authed(&app, &cookie, &format!("/rewards/calendar?end={bad}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+        assert!(!body.contains("<script"), "{body}");
+    }
+    for ok in ["/rewards/calendar", "/rewards/calendar?end=2026-12-01", "/rewards/calendar?end=1999-01-01"] {
+        let (status, body, _) = get_authed(&app, &cookie, ok).await;
+        assert_eq!(status, StatusCode::OK, "{ok}");
+        assert!(body.contains("Payout calendar") && body.contains("Configure your wallet"), "{ok}: {body}");
+    }
+}

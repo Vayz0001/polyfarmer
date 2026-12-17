@@ -9,6 +9,16 @@ anything may change between releases.
 
 ### Added
 
+- **A payout calendar on the Rewards page.** Beside the rewards chart, the last 30 paid days (ending on the latest
+  day Polymarket has paid, UTC) as tiles in Monday-first weeks, each with its day, the amount paid (in full; from $10k
+  in the short form, "$12.3k", with the full amount in its label) and a small bar against the best day shown. Tiles
+  are green in seven shades scaled to the days shown, with the least and the most paid in the legend; a day with no
+  payout is an empty "no payout" tile, and a payout of $0 or less a neutral one with its amount. Above the grid: the
+  30 days' total, the daily average and the best day, which starts selected. Click a day (or reach it with Tab, the
+  arrow keys and Enter) for the weekday lens under the grid: that day against the daily average, and each of that
+  weekday's days in the 30 with their average. ‹ and › step 30 days back and forward, never before the first payout
+  or past the latest; the latest page redraws when a payout lands. It reads the payouts the chart already loads: no
+  extra Polymarket call. A light theme has its own shades with the same contrast.
 - **A "Today" range on the rewards chart.** The Rewards page and the Overview card switch between Today | 7D | 30D |
   All (7D still opens first; the range you pick is remembered). Today draws what has accrued since 00:00 UTC from the
   readings the bot takes once a minute: a green step line ending on the latest reading (Now, provisional), the rest of
@@ -54,6 +64,10 @@ anything may change between releases.
 
 ### Changed
 
+- **Rewards page layout: calendar and chart side by side, today's table under them.** The page used to read KPIs, Today
+  by market, then the chart. Now the payout calendar and the rewards chart share a row (the calendar narrower) at
+  every desktop width from 1024 px, sidebar open or folded, with equal heights; Today, by market follows at full
+  width. Below 1024 px the three stack: calendar, chart, table.
 - **The rank tier shows a tenth of a percent under 10%.** Rank 1,718 of 171,709 now reads "Top 1.1%", not "Top 2%".
   It still rounds up, so it never flatters, drops a ".0" ("Top 3%"), and goes from "Top 0.1%" to "Top 100%". From
   10% up it stays a whole percent ("Top 10%", "Top 37%"), and the top 1,000 still read "Top 1000". On the Rewards

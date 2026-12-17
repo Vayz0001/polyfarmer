@@ -2639,7 +2639,7 @@
       if (rcResize) rcResize.observe(rc);
     });
     var kpis = $("#rewards-kpis");
-    if (kpis) rcSyncNow(kpis);
+    if (kpis) { rcSyncNow(kpis); calSyncPaid(kpis); }
   }
   // The Overview card's own poll names the chart it shows: the server answers
   // 204 (nothing to swap) while it is unchanged, instead of sending it again.
@@ -2673,6 +2673,62 @@
     var rc = d.closest(".rc");
     if (rc) rcTablesOpen[rc.dataset.rc] = d.open;
   }, true);
+
+  // ── payout calendar (Rewards page) ──────────────────────────────────────────
+  // The server draws a page of 30 days (src/web/rewards_calendar.rs) with each
+  // weekday's lens; picking a day (a click, or Enter on it) only shows its
+  // weekday's lens and its own line: no request, no money maths here. Arrow
+  // keys, Home and End move between the days. ‹ and › load another page by
+  // htmx and keep the focus on the button pressed (or on the other one once
+  // the first or latest page is reached). The latest page is drawn again
+  // when the KPI row says a payout landed.
+  function calPick(tile) {
+    var cal = tile.closest(".cal"), d = tile.dataset;
+    if (!cal) return;
+    $$(".cal-t", cal).forEach(function (t) {
+      var on = t === tile;
+      t.setAttribute("aria-pressed", String(on));
+      t.tabIndex = on ? 0 : -1;
+    });
+    $$(".cal-h", cal).forEach(function (h) { h.classList.toggle("on", h.dataset.wd === d.wd); });
+    $$("[data-cal-lens]", cal).forEach(function (l) { l.hidden = l.dataset.calLens !== d.wd; });
+    $$("[data-cal-row]", cal).forEach(function (r) { r.classList.toggle("on", r.dataset.calRow === d.date); });
+    $$("[data-cal-pick]", cal).forEach(function (el) { el.textContent = d[el.dataset.calPick] || ""; });
+  }
+  document.addEventListener("keydown", function (e) {
+    var tile = e.target.closest ? e.target.closest(".cal-t") : null;
+    if (!tile) return;
+    var tiles = $$(".cal-t", tile.parentNode), i = tiles.indexOf(tile);
+    var next = { ArrowLeft: i - 1, ArrowRight: i + 1, ArrowUp: i - 7, ArrowDown: i + 7, Home: 0, End: tiles.length - 1 }[e.key];
+    if (next === undefined) return;
+    e.preventDefault();
+    var to = tiles[next];
+    if (!to) return;
+    tiles.forEach(function (t) { t.tabIndex = t === to ? 0 : -1; });
+    to.focus();
+  });
+  var calStep = null;
+  document.addEventListener("htmx:beforeRequest", function (e) {
+    var el = e.detail && e.detail.elt;
+    if (el && el.dataset && el.dataset.calStep) calStep = el.dataset.calStep;
+  });
+  document.addEventListener("htmx:afterSwap", function (e) {
+    if (e.target.id !== "rewards-calendar" || !calStep) return;
+    var want = calStep, b = $('[data-cal-step="' + want + '"]', e.target);
+    calStep = null;
+    if (b && b.disabled) b = $('[data-cal-step="' + (want === "prev" ? "next" : "prev") + '"]', e.target);
+    if (b && !b.disabled) b.focus();
+  });
+  // Each payout state is asked for once, so a calendar that can't agree never loops.
+  var calAsked = "";
+  function calSyncPaid(kpis) {
+    var mark = $("[data-rc-now]", kpis), box = $("#rewards-calendar"), cal = box && $(".cal[data-cal-latest]", box);
+    if (!mark || !cal || !window.htmx) return;
+    var paid = mark.dataset.paid;
+    if (paid === undefined || paid === cal.dataset.calPaid || paid === calAsked) return;
+    calAsked = paid;
+    htmx.ajax("GET", box.getAttribute("hx-get"), { source: box, target: box, swap: "innerHTML" }).catch(function () {});
+  }
 
   function initBrowse() {
     var form = $("#browse-form");
@@ -2883,6 +2939,7 @@
         if (rc) { rcPick("pf-rc-" + what + "-" + rc.dataset.rc, el.dataset[what]); rcApply(rc); }
         break;
       }
+      case "cal-day": calPick(el); break;
       case "rc-prior": {
         var rcv = el.closest("[data-rc-view]");
         if (rcv) { rcPick("pf-rc-back-" + rcv.dataset.rcView, el.dataset.n); rcSyncPrior(rcv); $$(".rc-plot", rcv).forEach(rcHide); }
