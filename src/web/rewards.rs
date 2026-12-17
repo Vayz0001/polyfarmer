@@ -12,7 +12,6 @@ use axum::extract::State;
 use axum::response::Html;
 use chrono::{DateTime, NaiveDate, Utc};
 use polymarket_client_sdk_v2::clob::types::response::UserRewardsEarningResponse;
-use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::{Decimal, RoundingStrategy};
 use rust_decimal_macros::dec;
 use tower_sessions::Session;
@@ -23,7 +22,8 @@ use crate::rewards::lp_rank::{self, LpRank};
 use crate::rewards::portfolio::{self, Activity, DailyPayout};
 use crate::types::{MarketConfig, OrderStatus};
 
-use super::dashboard::{load_failed, money, slug_of};
+use super::dashboard::{load_failed, money, rewards_read_on, slug_of};
+use super::rewards_chart::{self, Chart, Surface};
 use super::shell::{render, shell, Shell};
 use super::state::WebState;
 
@@ -35,13 +35,9 @@ const MARKETS_CONFIG_TIMEOUT: Duration = Duration::from_secs(20);
 
 // ── History series + chart (shared with Overview) ───────────────────────────
 
-/// The last `days` UTC days (oldest first, ending yesterday — today isn't
-/// paid until after midnight UTC), with 0 for days without a payout.
-pub(super) fn history_series(payouts: &[DailyPayout], days: i64) -> Vec<(NaiveDate, Decimal)> {
-    history_series_to(payouts, days, Utc::now().date_naive() - chrono::Duration::days(1))
-}
-
-/// [`history_series`] ending on `last` rather than on yesterday.
+/// The `days` UTC days ending on `last` (oldest first; the caller passes
+/// yesterday, as today isn't paid until after midnight UTC), with 0 for days
+/// without a payout.
 pub(super) fn history_series_to(payouts: &[DailyPayout], days: i64, last: NaiveDate) -> Vec<(NaiveDate, Decimal)> {
     (0..days)
         .rev()
@@ -55,38 +51,6 @@ pub(super) fn history_series_to(payouts: &[DailyPayout], days: i64, last: NaiveD
 
 pub(super) fn sum_last_days(series: &[(NaiveDate, Decimal)], days: usize) -> Decimal {
     series.iter().rev().take(days).map(|(_, v)| *v).sum()
-}
-
-/// Daily rewards as a bar chart (no JS/chart lib). Bars have native hover
-/// tooltips; the empty message stays outside the scaled SVG.
-pub(super) fn rewards_chart_svg(series: &[(NaiveDate, Decimal)]) -> String {
-    const W: f64 = 600.0;
-    const H: f64 = 120.0;
-    if series.iter().all(|(_, v)| *v <= dec!(0)) {
-        return "<div class=\"payout-empty\" role=\"img\" aria-label=\"Daily reward payouts, last 30 days: none yet\">\
-                No payouts in the last 30 days — each day is paid after midnight UTC</div>"
-            .into();
-    }
-    let max = series.iter().map(|(_, v)| v.to_f64().unwrap_or(0.0)).fold(0.0_f64, f64::max).max(0.0001);
-    let n = series.len() as f64;
-    let slot = W / n;
-    let bar_w = (slot * 0.68).max(1.0);
-    let bars: String = series
-        .iter()
-        .enumerate()
-        .map(|(i, (d, v))| {
-            let f = v.to_f64().unwrap_or(0.0);
-            let h = ((f / max) * (H - 6.0)).max(if f > 0.0 { 2.0 } else { 0.0 });
-            let x = i as f64 * slot + (slot - bar_w) / 2.0;
-            format!(
-                "<rect x=\"{x:.1}\" y=\"{:.1}\" width=\"{bar_w:.1}\" height=\"{h:.1}\" rx=\"1.5\" class=\"bar\"><title>{} · {}</title></rect>",
-                H - h,
-                d.format("%b %-d"),
-                money(*v)
-            )
-        })
-        .collect();
-    format!("<svg viewBox=\"0 0 {W} {H}\" class=\"bars-svg\" preserveAspectRatio=\"none\" role=\"img\" aria-label=\"Daily reward payouts, last 30 days\">{bars}</svg>")
 }
 
 // ── Today's earnings (shared) ───────────────────────────────────────────────
@@ -116,11 +80,17 @@ pub(super) fn today_key() -> String {
 /// Today's per-market reward entries, cached (see `Caches::reward_markets`).
 /// `None` when the engine isn't running and nothing is cached.
 pub(super) async fn today_entries(state: &WebState) -> Option<eyre::Result<Arc<Vec<UserRewardsEarningResponse>>>> {
+    entries_on(state, Utc::now().date_naive()).await
+}
+
+/// [`today_entries`] for the UTC day `day` (its cache key and fetch).
+async fn entries_on(state: &WebState, day: NaiveDate) -> Option<eyre::Result<Arc<Vec<UserRewardsEarningResponse>>>> {
+    let key = day.to_string();
     match state.engine_handle.get().await {
         Some((executor, _)) => {
-            Some(state.caches.reward_markets.get_or_fetch(&today_key(), || fetch_today_entries(executor)).await)
+            Some(state.caches.reward_markets.get_or_fetch(&key, || fetch_entries_on(executor, day)).await)
         }
-        None => state.caches.reward_markets.peek(&today_key()).map(|(v, _)| Ok(v)),
+        None => state.caches.reward_markets.peek(&key).map(|(v, _)| Ok(v)),
     }
 }
 
@@ -351,6 +321,20 @@ pub struct Kpi {
 struct KpisTemplate {
     kpis: Vec<Kpi>,
     rank: RankView,
+    now: NowFigure,
+}
+
+/// Today so far for the history chart's Now point, refreshed with the KPI
+/// row: app.js redraws the chart when it changes and hides the point when
+/// there is none, so the point never outlives the figure.
+struct NowFigure {
+    /// The UTC day ("2026-12-16").
+    day: String,
+    /// The exact amount, as the chart's Now lane carries it; `None` without a figure.
+    amount: Option<String>,
+    value: String,
+    /// [`rewards_chart::paid_key`] of the payouts; `None` when they couldn't be read.
+    paid: Option<String>,
 }
 
 pub struct RankView {
@@ -362,7 +346,23 @@ pub struct RankView {
 
 /// GET /rewards/kpis — today so far, yesterday, last 7 days, all time, rewards rank.
 pub async fn kpis(State(state): State<WebState>) -> Html<String> {
-    let (today, payouts) = tokio::join!(today_entries(&state), load_payouts(&state));
+    Html(kpis_on(&state, Utc::now().date_naive()).await)
+}
+
+/// The KPI row on the UTC day `day`: every window in it ends on that one day.
+async fn kpis_on(state: &WebState, day: NaiveDate) -> String {
+    let yesterday = day - chrono::Duration::days(1);
+    let (today, payouts) = tokio::join!(entries_on(state, day), load_payouts(state));
+    let today_total = match &today {
+        Some(Ok(entries)) => Some(total_earned(entries)),
+        _ => None,
+    };
+    let now = NowFigure {
+        day: day.to_string(),
+        amount: today_total.map(|v| v.normalize().to_string()),
+        value: today_total.map(money).unwrap_or_default(),
+        paid: payouts.as_ref().ok().map(|days| rewards_chart::paid_key(days, yesterday)),
+    };
 
     let today_kpi = match today {
         Some(Ok(entries)) => Kpi {
@@ -387,7 +387,6 @@ pub async fn kpis(State(state): State<WebState>) -> Html<String> {
     let mut kpis = vec![today_kpi];
     match &payouts {
         Ok(days) => {
-            let yesterday = Utc::now().date_naive() - chrono::Duration::days(1);
             kpis.push(match days.iter().find(|d| d.earned_day == yesterday) {
                 Some(d) => Kpi {
                     label: "Yesterday",
@@ -404,7 +403,7 @@ pub async fn kpis(State(state): State<WebState>) -> Html<String> {
                     pos: true,
                 },
             });
-            let series = history_series(days, 30);
+            let series = history_series_to(days, 30, yesterday);
             kpis.push(Kpi {
                 label: "Last 7 days",
                 value: money(sum_last_days(&series, 7)),
@@ -431,7 +430,7 @@ pub async fn kpis(State(state): State<WebState>) -> Html<String> {
         }
     }
 
-    render(&KpisTemplate { kpis, rank: rank_view(&state) })
+    render(&KpisTemplate { kpis, rank: rank_view(state), now }).0
 }
 
 /// `user`'s cached rank, refreshed in the background, so a caller never waits
@@ -492,48 +491,38 @@ pub struct PayoutRow {
     pub amount_exact: String,
 }
 
-struct PayoutDay {
-    date: String,
-    amount: String,
-    scale: f64,
-}
-
-fn payout_chart_days(series: &[(NaiveDate, Decimal)]) -> Vec<PayoutDay> {
-    let Some(first) = series.iter().position(|(_, v)| *v > Decimal::ZERO) else {
-        return Vec::new();
-    };
-    let series = &series[first..];
-    let max = series.iter().map(|(_, v)| v.to_f64().unwrap_or_default()).fold(0.0001_f64, f64::max);
-    series
-        .iter()
-        .map(|(d, v)| PayoutDay {
-            date: d.format("%b %-d").to_string(),
-            amount: money(*v),
-            scale: (v.to_f64().unwrap_or_default() / max).max(0.0),
-        })
-        .collect()
-}
-
 #[derive(Default, Template)]
 #[template(path = "_rewards_history.html")]
 struct HistoryTemplate {
     error: Option<String>,
-    chart: Vec<PayoutDay>,
-    total_30d: String,
+    chart: Chart,
     rows: Vec<PayoutRow>,
 }
 
-/// GET /rewards/history — the 30-day chart, with every payout as a table.
+/// GET /rewards/history — the payouts chart (7D with today so far, 30D, All),
+/// with every payout as a table.
 pub async fn history(State(state): State<WebState>) -> Html<String> {
-    let days = match load_payouts(&state).await {
+    // One read of the clock: across midnight UTC, today's figure and the last
+    // paid day must still be one day apart.
+    let today = Utc::now().date_naive();
+    let executor = state.engine_handle.get().await.map(|(e, _)| e);
+    let (payouts, so_far) = tokio::join!(load_payouts(&state), async {
+        rewards_read_on(&state, &today.to_string(), executor.map(|e| move || fetch_entries_on(e, today))).value()
+    });
+    let days = match payouts {
         Ok(d) => d,
         Err(e) => return render(&HistoryTemplate { error: Some(e), ..HistoryTemplate::default() }),
     };
-    let series = history_series(&days, 30);
-    render(&HistoryTemplate {
+    render(&history_template(days, so_far, today))
+}
+
+/// The history panel for `days` of payouts on the UTC day `today`, with
+/// today's figure so far when it is fresh enough to show.
+fn history_template(days: Vec<DailyPayout>, today_so_far: Option<Decimal>, today: NaiveDate) -> HistoryTemplate {
+    let yesterday = today - chrono::Duration::days(1);
+    HistoryTemplate {
         error: None,
-        chart: payout_chart_days(&series),
-        total_30d: money(sum_last_days(&series, 30)),
+        chart: rewards_chart::chart(&days, yesterday, Surface::Rewards, today_so_far),
         rows: days
             .iter()
             .map(|d| PayoutRow {
@@ -543,7 +532,7 @@ pub async fn history(State(state): State<WebState>) -> Html<String> {
                 amount_exact: money_exact(d.amount),
             })
             .collect(),
-    })
+    }
 }
 
 // ── Today, by market ─────────────────────────────────────────────────────────
@@ -713,26 +702,25 @@ mod tests {
 
     #[test]
     fn steady_layout_empty_rewards_message_is_readable_html() {
-        let day = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
-        let empty = rewards_chart_svg(&[(day, Decimal::ZERO)]);
-        assert!(empty.contains("No payouts in the last 30 days"), "{empty}");
-        assert!(!empty.contains("<svg"), "empty message must not scale with the SVG: {empty}");
+        let today = NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
+        let empty = history_template(Vec::new(), None, today).render().unwrap();
+        assert!(empty.contains("No payouts yet. Each UTC day is paid"), "{empty}");
+        assert!(!empty.contains("<svg class=\"rc-svg"), "empty message must not scale with the SVG: {empty}");
     }
 
     #[test]
     fn series_fills_missing_days_and_sums() {
         let yesterday = Utc::now().date_naive() - chrono::Duration::days(1);
         let days = vec![payout(yesterday, dec!(2)), payout(yesterday - chrono::Duration::days(10), dec!(5))];
-        let s = history_series(&days, 30);
+        let s = history_series_to(&days, 30, yesterday);
         assert_eq!(s.len(), 30);
         assert_eq!(s.last().unwrap(), &(yesterday, dec!(2)));
         assert_eq!(sum_last_days(&s, 7), dec!(2));
         assert_eq!(sum_last_days(&s, 30), dec!(7));
-        assert!(rewards_chart_svg(&s).contains("<rect"));
-        // Screen readers get a name for the chart, with or without bars.
-        assert!(rewards_chart_svg(&s).contains("aria-label=\"Daily reward payouts, last 30 days\""));
-        let none = vec![(NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(), dec!(0))];
-        assert!(rewards_chart_svg(&none).contains("aria-label=\"Daily reward payouts, last 30 days: none yet\""));
+        let html = history_template(days, None, Utc::now().date_naive()).render().unwrap();
+        assert!(html.contains("<rect class=\"rc-bar"), "{html}");
+        // Screen readers get a name for each plot.
+        assert!(html.contains("role=\"slider\" aria-label=\"Daily payouts in UTC,"), "{html}");
     }
 
     #[test]
@@ -842,43 +830,38 @@ mod tests {
 
     #[test]
     fn chart_tooltip_rounds_the_payout() {
-        let day = NaiveDate::from_ymd_opt(2026, 11, 3).unwrap();
-        let svg = rewards_chart_svg(&[(day, dec!(1.239)), (day, dec!(2.125)), (day, dec!(0))]);
-        assert!(svg.contains("<title>Nov 3 · $1.24</title>"), "not truncated to $1.23: {svg}");
-        assert!(svg.contains("<title>Nov 3 · $2.13</title>"), "half away from zero: {svg}");
-        assert!(svg.contains("<title>Nov 3 · $0.00</title>"), "{svg}");
+        let nov = |d| NaiveDate::from_ymd_opt(2026, 11, d).unwrap();
+        let days = vec![payout(nov(1), dec!(1.239)), payout(nov(2), dec!(2.125)), payout(nov(3), dec!(0))];
+        let html = payout_history_markup(days, nov(3));
+        assert!(html.contains("data-name=\"Sun, Nov 1\" data-value=\"$1.24\""), "not truncated to $1.23: {html}");
+        assert!(html.contains("data-name=\"Mon, Nov 2\" data-value=\"$2.13\""), "half away from zero: {html}");
+        assert!(html.contains("data-name=\"Tue, Nov 3\" data-value=\"$0.00\""), "{html}");
     }
 
-    fn payout_history_markup(series: &[(NaiveDate, Decimal)]) -> String {
-        HistoryTemplate {
-            chart: payout_chart_days(series),
-            total_30d: money(sum_last_days(series, 30)),
-            ..HistoryTemplate::default()
-        }
-        .render()
-        .unwrap()
+    /// The history panel for `days`, the chart ending on `last`.
+    fn payout_history_markup(days: Vec<DailyPayout>, last: NaiveDate) -> String {
+        history_template(days, None, last.succ_opt().unwrap()).render().unwrap()
     }
 
     #[test]
     fn payout_history_shows_rounded_amounts_and_dates() {
         let day = NaiveDate::from_ymd_opt(2026, 11, 29).unwrap();
-        let html = payout_history_markup(&[(day, dec!(68.405)), (day.succ_opt().unwrap(), dec!(1.239))]);
-        assert!(html.contains(">$68.41</"), "amount above the Nov 29 bar is missing or not rounded");
-        assert!(html.contains(">$1.24</"), "amount above the Nov 30 bar is missing or not rounded");
+        let next = day.succ_opt().unwrap();
+        let html = payout_history_markup(vec![payout(day, dec!(68.405)), payout(next, dec!(1.239))], next);
+        assert!(html.contains(">$68.41</"), "the Nov 29 amount is missing or not rounded");
+        assert!(html.contains("data-value=\"$1.24\""), "the Nov 30 amount is missing or not rounded");
         assert!(html.contains(">Nov 29</") && html.contains(">Nov 30</"), "missing day labels");
-        assert!(html.contains("title=\"Nov 29 · $68.41\""), "missing hover details");
+        assert!(html.contains("data-name=\"Sun, Nov 29\" data-value=\"$68.41\""), "missing hover details");
     }
 
     #[test]
     fn payout_history_trims_only_leading_zero_days() {
         let nov = |d| NaiveDate::from_ymd_opt(2026, 11, d).unwrap();
-        let zero = Decimal::ZERO;
-        let series = [(nov(26), zero), (nov(27), dec!(2)), (nov(28), zero), (nov(29), dec!(3)), (nov(30), zero)];
-        let html = payout_history_markup(&series);
-        assert!(!html.contains("Nov 26"), "leading zero day still occupies a slot");
-        for day in ["Nov 28", "Nov 30"] {
-            assert!(html.contains(&format!(">{day}</")), "missing zero-day date {day}");
-            assert!(html.contains(&format!("title=\"{day} · $0.00\"")), "missing zero-day tooltip {day}");
+        let days = vec![payout(nov(27), dec!(2)), payout(nov(29), dec!(3))];
+        let html = payout_history_markup(days, nov(30));
+        assert!(!html.contains("data-name=\"Thu, Nov 26\""), "a day before the first payout has no point");
+        for day in ["Sat, Nov 28", "Mon, Nov 30"] {
+            assert!(html.contains(&format!("data-name=\"{day}\" data-value=\"$0.00\"")), "missing zero day {day}");
         }
         assert!(!html.contains(">$0.00</"), "zero days should not have a visible amount");
     }
@@ -886,9 +869,10 @@ mod tests {
     #[test]
     fn payout_history_keeps_the_empty_state_and_escapes_errors() {
         let day = NaiveDate::from_ymd_opt(2026, 11, 29).unwrap();
-        for series in [&[][..], &[(day, dec!(0))][..]] {
-            let html = payout_history_markup(series);
-            assert!(html.contains("No payouts in the last 30 days — each day is paid after midnight UTC"));
+        // No payout yet, or only one for after the last day shown (today).
+        for days in [vec![], vec![payout(day.succ_opt().unwrap(), dec!(1))]] {
+            let html = payout_history_markup(days, day);
+            assert!(html.contains("No payouts yet. Each UTC day is paid shortly after the following midnight UTC."));
             assert!(!html.contains("Nov 29"), "an empty history should have no date labels or bars");
         }
 
@@ -896,6 +880,167 @@ mod tests {
         let html = HistoryTemplate { error: Some(message.into()), ..HistoryTemplate::default() }.render().unwrap();
         assert!(html.contains("Unavailable"));
         assert!(!html.contains("<em") && !html.contains("Unavailable & retrying"), "error rendered as raw HTML");
+    }
+
+    /// One payout a day for the `n` days before `today`, each `amount`.
+    fn paid_days(today: NaiveDate, n: i64, amount: Decimal) -> Vec<DailyPayout> {
+        (1..=n).map(|i| payout(today - chrono::Duration::days(i), amount)).collect()
+    }
+
+    #[test]
+    fn history_opens_on_7d_with_the_switch_the_prior_weeks_and_the_table() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+        let html = history_template(paid_days(today, 40, dec!(1)), None, today).render().unwrap();
+        assert!(html.contains("<div class=\"seg rc-switch\" role=\"group\" aria-label=\"Paid period\">"), "{html}");
+        for (range, label, pressed) in [("7", "7D", true), ("30", "30D", false), ("all", "All", false)] {
+            let button = format!("data-range=\"{range}\" aria-pressed=\"{pressed}\">{label}</button>");
+            assert!(html.contains(&button), "{button}");
+        }
+        assert!(html.contains("<div class=\"rc-view\" data-rc-view=\"7\">"), "7D shows first");
+        assert!(html.contains("data-rc-view=\"30\" hidden>"));
+        assert!(html.contains("data-rc-view=\"all\" hidden>"));
+        // Per day first, then the running total (and 30D bars), each readable by key.
+        assert_eq!(html.matches("tabindex=\"0\" role=\"slider\"").count(), 7, "each plot can be read by key");
+        assert!(html.contains("data-rc-mode=\"per\" data-rc-title=\"Daily payouts\" tabindex"), "{html}");
+        assert!(html.contains("data-rc-mode=\"total\" data-rc-title=\"Running total\" hidden"), "{html}");
+        assert!(html.contains("data-action=\"rc-mode\" data-mode=\"per\" aria-pressed=\"true\">Per day</button>"));
+        assert!(html.contains("data-action=\"rc-style\" data-style=\"bars\" aria-pressed=\"false\">Bars</button>"));
+        assert!(html.contains(
+            "aria-label=\"Daily payouts in UTC, Dec 9 – 15. Use the left and right arrow keys to read each amount.\""
+        ));
+        assert!(html.contains("aria-valuetext=\"Tue, Dec 15, $1.00, Paid · UTC\""), "{html}");
+        // The prior week is compared by default; up to four can be.
+        assert!(html.contains("<input type=\"checkbox\" data-rc-compare checked"));
+        assert!(html.contains("class=\"rc-prior p1\" data-prior-n=\"1\""));
+        assert!(html.contains("class=\"rc-prior p2 rc-off\" data-prior-n=\"2\""));
+        assert!(html.contains("data-action=\"rc-prior\" data-n=\"4\" aria-pressed=\"false\""));
+        assert!(!html.contains("data-n=\"5\""));
+        assert!(html.contains("Show as table (40 days)"), "the receipts table stays");
+    }
+
+    #[test]
+    fn today_so_far_is_a_provisional_now_point_outside_every_paid_total() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+        let with = history_template(paid_days(today, 10, dec!(1)), Some(dec!(31.84)), today).render().unwrap();
+        assert!(with.contains("data-name=\"Today so far · Dec 16\" data-value=\"$31.84\""), "{with}");
+        assert!(with.contains("data-kind=\"now\""));
+        assert!(with.contains("Now <span class=\"rc-prov\">· provisional</span>"));
+        let without = history_template(paid_days(today, 10, dec!(1)), None, today).render().unwrap();
+        assert!(!without.contains("data-kind=\"now\"") && !without.contains("rc-lane"), "hidden when unavailable");
+        assert!(!without.contains("provisional"));
+        for html in [&with, &without] {
+            assert!(html.contains("<strong class=\"rc-total\">$7.00</strong>"), "7D: paid days only");
+            assert!(html.contains("<strong class=\"rc-total\">$10.00</strong>"), "30D and All: paid days only");
+            assert!(
+                !html.contains("rc-total\">$41.84") && !html.contains("rc-total\">$38.84"),
+                "today never enters a total"
+            );
+        }
+        // On the running total, Now is the paid total plus today, still provisional.
+        assert!(with.contains("data-name=\"Today so far · Dec 16\" data-value=\"$38.84\""), "{with}");
+    }
+
+    /// Payouts of `amount` paid on each of `days` (for the day before each).
+    fn payouts_paid_on(days: &[NaiveDate], amount: Decimal) -> Vec<portfolio::Activity> {
+        days.iter()
+            .map(|day| {
+                serde_json::from_value(serde_json::json!({
+                    "timestamp": day.and_hms_opt(0, 0, 10).unwrap().and_utc().timestamp(),
+                    "type": "REWARD",
+                    "usdc_size": amount,
+                }))
+                .unwrap()
+            })
+            .collect()
+    }
+
+    /// Every window of the KPI row ends on the day the request read, once.
+    #[tokio::test]
+    async fn the_kpi_row_counts_its_windows_from_the_one_day_it_read() {
+        let (_env, state) = position_reward_state();
+        let wallet = "0x0000000000000000000000000000000000000000";
+        state.set_wallet_address(Some(wallet.into()));
+        let day = NaiveDate::from_ymd_opt(2026, 6, 10).unwrap();
+        state.caches.reward_payouts.put(wallet, payouts_paid_on(&[day, day - chrono::Duration::days(3)], dec!(2)));
+        let html = kpis_on(&state, day).await;
+        let tile = |label: &str| {
+            let (_, rest) = html.split_once(&format!("<div class=\"k\">{label}</div>")).unwrap();
+            rest.split("</div>").next().unwrap().rsplit('>').next().unwrap().to_string()
+        };
+        assert_eq!(tile("Yesterday"), "$2.00", "{html}");
+        assert_eq!(tile("Last 7 days"), "$4.00", "{html}");
+        assert!(html.contains(&format!("data-day=\"{day}\"")), "{html}");
+    }
+
+    /// The KPI row and the history chart name the same paid state, so a
+    /// payout landing (with today's figure unchanged) redraws the chart.
+    #[tokio::test]
+    async fn the_kpi_marker_and_the_chart_name_the_same_paid_state() {
+        let (_env, state) = position_reward_state();
+        let wallet = "0x0000000000000000000000000000000000000000";
+        state.set_wallet_address(Some(wallet.into()));
+        state.caches.reward_payouts.put(wallet, payouts_of(dec!(1.5)));
+        let paid = |html: &str, at: &str| {
+            let (_, rest) = html.split_once(at).unwrap();
+            let (_, rest) = rest.split_once("data-paid=\"").unwrap();
+            rest.split('"').next().unwrap().to_string()
+        };
+        let Html(kpi) = kpis(State(state.clone())).await;
+        let Html(history) = history(State(state.clone())).await;
+        let marker = paid(&kpi, "data-rc-now");
+        assert!(!marker.is_empty(), "{kpi}");
+        assert_eq!(marker, paid(&history, "<div class=\"rc\""), "{history}");
+    }
+
+    /// Today's entries paying `amount` in all, cached for today (and tomorrow,
+    /// for a test that crosses midnight UTC).
+    fn cache_today(state: &WebState, amount: &str) {
+        let entries = Arc::new(vec![entry(1, &[amount])]);
+        let today = Utc::now().date_naive();
+        for day in [today, today.succ_opt().unwrap()] {
+            state.caches.reward_markets.put(&day.to_string(), Arc::clone(&entries));
+        }
+    }
+
+    /// The KPI row refreshes every 30 s: it carries today's figure for the
+    /// chart's Now point, so the point never outlives the figure.
+    #[tokio::test]
+    async fn the_kpi_refresh_carries_todays_figure_for_the_now_point() {
+        let (_env, state) = position_reward_state();
+        cache_today(&state, "3.519");
+        let Html(html) = kpis(State(state.clone())).await;
+        let today = Utc::now().date_naive();
+        let marker = html.split("data-rc-now").nth(1).unwrap_or_default();
+        assert!(
+            marker.contains(&format!("data-day=\"{today}\""))
+                || marker.contains(&format!("data-day=\"{}\"", today.succ_opt().unwrap())),
+            "{html}"
+        );
+        assert!(marker.contains("data-amount=\"3.519\"") && marker.contains("data-value=\"$3.52\""), "{html}");
+        // No figure (Polymarket didn't answer, or the engine isn't running): the point goes.
+        let (_env, idle) = position_reward_state();
+        let Html(html) = kpis(State(idle)).await;
+        let marker = html.split("data-rc-now").nth(1).unwrap_or_default();
+        assert!(!html.is_empty() && html.contains("data-rc-now") && !marker.contains("data-amount"), "{html}");
+    }
+
+    /// The Overview card shows today so far as a Now point too, and keeps the
+    /// short form ("$1.2k") for figures of $1,000 or more.
+    #[tokio::test]
+    async fn the_overview_card_has_a_now_point_and_short_large_figures() {
+        let (_env, state) = position_reward_state();
+        let wallet = "0x0000000000000000000000000000000000000000";
+        state.set_wallet_address(Some(wallet.into()));
+        state.caches.reward_payouts.put(wallet, payouts_of(dec!(1234.5)));
+        cache_today(&state, "2.25");
+        let response =
+            super::super::dashboard::overview_rewards(State(state.clone()), axum::extract::Query(Default::default()))
+                .await;
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let html = String::from_utf8(body.to_vec()).unwrap();
+        assert!(html.contains("data-kind=\"now\"") && html.contains("data-value=\"$2.25\""), "{html}");
+        assert!(html.contains("<span class=\"k\">Yesterday</span><span class=\"v\">$1.2k</span>"), "{html}");
+        assert!(!html.contains(">$1,234.50</span>"), "the short form on the card: {html}");
     }
 
     #[test]

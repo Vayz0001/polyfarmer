@@ -13,13 +13,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use askama::Template;
-use axum::extract::State;
-use axum::http::HeaderValue;
+use axum::extract::{Query, State};
+use axum::http::{HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use polymarket_client_sdk_v2::clob::types::response::UserRewardsEarningResponse;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
+use serde::Deserialize;
 use tower_sessions::Session;
 
 use crate::cache::{Capped, TtlCache};
@@ -35,9 +36,10 @@ use super::activity::{recent_views, AlertView};
 use super::auth::csrf_token;
 use super::defaults::FormDefaults;
 use super::rewards::{
-    earned, fetch_payouts, fetch_today_entries, history_series, payouts_read, rewards_chart_svg, sum_last_days,
-    today_entries_cached, today_key, total_earned, yesterday_amount, yesterday_payout_swr, NO_WALLET_PAYOUTS,
+    earned, fetch_entries_on, fetch_payouts, fetch_today_entries, payouts_read, today_entries_cached, today_key,
+    total_earned, yesterday_payout_swr, NO_WALLET_PAYOUTS,
 };
+use super::rewards_chart::{self, Chart};
 use super::shell::{balance_read, engine_status, render, shell, EngineStatus, Shell};
 use super::state::WebState;
 
@@ -935,7 +937,9 @@ pub async fn overview(State(state): State<WebState>, session: Session) -> Html<S
 #[template(path = "_overview_rewards.html")]
 struct OverviewRewardsTemplate {
     error: Option<String>,
-    chart_svg: String,
+    /// The 7D / 30D / All chart once the payouts are in.
+    chart: Option<Chart>,
+    /// While the payouts are on their way: "—" for each figure.
     rewards_yesterday: String,
     rewards_7d: String,
     rewards_30d: String,
@@ -944,25 +948,48 @@ struct OverviewRewardsTemplate {
     repoll: bool,
 }
 
-/// GET /overview/rewards — last 7 / 30 days of payouts and the daily chart.
+/// GET /overview/rewards — the payouts chart (7D, 30D, All) with yesterday and
+/// the last 7 / 30 days.
 /// Polled every 30 s, as the Yesterday tile is (it costs no extra request:
 /// both read the same cache, which asks Polymarket at most once a TTL), so a
 /// stale value it showed is replaced once its refresh lands, and the poll
 /// (re-fired on return to a hidden tab) recovers a missed quick re-look.
-pub async fn overview_rewards(State(state): State<WebState>) -> Html<String> {
+pub async fn overview_rewards(State(state): State<WebState>, Query(q): Query<CardQuery>) -> Response {
     let payouts = state.wallet_address().map(|user| {
         let owner = user.clone();
         (user, move || fetch_payouts(owner))
     });
-    overview_rewards_from(&state.caches.reward_payouts, payouts).await
+    // One read of the clock, so today's figure and the last paid day stay a
+    // day apart across midnight UTC. The card polls every 30 s, which keeps
+    // its Now point as fresh as the figure.
+    let today = Utc::now().date_naive();
+    let executor = state.engine_handle.get().await.map(|(e, _)| e);
+    let so_far =
+        rewards_read_on(&state, &today.to_string(), executor.map(|e| move || fetch_entries_on(e, today))).value();
+    match overview_rewards_from(&state.caches.reward_payouts, payouts, today, so_far, q.have.as_deref()).await {
+        Some(html) => html.into_response(),
+        // htmx swaps nothing on a 204: the card stays as it is.
+        None => StatusCode::NO_CONTENT.into_response(),
+    }
+}
+
+/// The Overview card's poll names the chart it shows (its `data-key`).
+#[derive(Default, Deserialize)]
+pub struct CardQuery {
+    have: Option<String>,
 }
 
 /// [`overview_rewards`] from `cache`, reading the payouts of the wallet
-/// `payouts` names with its fetch: `None` without a wallet.
+/// `payouts` names with its fetch (`None` without a wallet), on the UTC day
+/// `today` with today's figure so far. `None` when the card already shows
+/// that chart (`have` is its key), so a 30 s poll sends nothing new.
 async fn overview_rewards_from<F, Fut>(
     cache: &Arc<TtlCache<Vec<portfolio::Activity>>>,
     payouts: Option<(String, F)>,
-) -> Html<String>
+    today: NaiveDate,
+    so_far: Option<Decimal>,
+    have: Option<&str>,
+) -> Option<Html<String>>
 where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: Future<Output = eyre::Result<Vec<portfolio::Activity>>> + Send + 'static,
@@ -972,24 +999,32 @@ where
     // waiting for them.
     let read = match payouts {
         Some((user, fetch)) => payouts_read(cache, &user, fetch),
-        None => return render(&OverviewRewardsTemplate::failed(NO_WALLET_PAYOUTS.to_string())),
+        None => return Some(render(&OverviewRewardsTemplate::failed(NO_WALLET_PAYOUTS.to_string()))),
     };
     let dash = || "—".to_string();
-    render(&match read {
+    Some(render(&match read {
         Capped::Value(days) => {
-            let series = history_series(&days, 30);
+            let chart = rewards_chart::chart(
+                &days,
+                today - chrono::Duration::days(1),
+                rewards_chart::Surface::Overview,
+                so_far,
+            );
+            if have == Some(chart.key.as_str()) {
+                return None;
+            }
             OverviewRewardsTemplate {
                 error: None,
-                chart_svg: rewards_chart_svg(&series),
-                rewards_yesterday: usd(yesterday_amount(&days)),
-                rewards_7d: usd(sum_last_days(&series, 7)),
-                rewards_30d: usd(sum_last_days(&series, 30)),
+                chart: Some(chart),
+                rewards_yesterday: String::new(),
+                rewards_7d: String::new(),
+                rewards_30d: String::new(),
                 repoll: false,
             }
         }
         Capped::Pending => OverviewRewardsTemplate {
             error: None,
-            chart_svg: String::new(),
+            chart: None,
             rewards_yesterday: dash(),
             rewards_7d: dash(),
             rewards_30d: dash(),
@@ -998,14 +1033,14 @@ where
         Capped::Unavailable => {
             OverviewRewardsTemplate::failed("Couldn't load payouts: Polymarket didn't answer.".to_string())
         }
-    })
+    }))
 }
 
 impl OverviewRewardsTemplate {
     fn failed(error: String) -> Self {
         OverviewRewardsTemplate {
             error: Some(error),
-            chart_svg: String::new(),
+            chart: None,
             rewards_yesterday: String::new(),
             rewards_7d: String::new(),
             rewards_30d: String::new(),
@@ -3126,7 +3161,10 @@ mod tests {
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = eyre::Result<Vec<portfolio::Activity>>> + Send + 'static,
     {
-        let Html(html) = overview_rewards_from(cache, Some(("0xabc".to_string(), fetch))).await;
+        let Html(html) =
+            overview_rewards_from(cache, Some(("0xabc".to_string(), fetch)), Utc::now().date_naive(), None, None)
+                .await
+                .expect("no key sent: the card is drawn");
         html.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
@@ -3194,6 +3232,44 @@ mod tests {
         settle().await;
         let html = payouts_panel(&cache, || async { Err(eyre::eyre!("fresh: not asked")) }).await;
         assert!(html.contains("<span class=\"k\">Yesterday</span><span class=\"v\">$3.50</span>"), "{html}");
+    }
+
+    #[tokio::test]
+    async fn the_payouts_panel_draws_the_range_chart_opening_on_7d() {
+        let cache = Arc::new(TtlCache::new(REWARDS_TTL));
+        cache.put("0xabc", payouts_paying(dec!(3.5)));
+        let html = payouts_panel(&cache, || async { Err(eyre::eyre!("fresh: not asked")) }).await;
+        assert!(html.contains("<div class=\"rc mini\" data-rc=\"overview\" data-today="), "{html}");
+        assert!(html.contains("data-range=\"7\" aria-pressed=\"true\">7D</button>"), "{html}");
+        assert!(html.contains("<div class=\"rc-view\" data-rc-view=\"7\">"), "7D first: {html}");
+        assert_eq!(html.matches("role=\"slider\"").count(), 7, "per day and running total, and 30D bars: {html}");
+        assert!(html.contains("Show as table"), "{html}");
+        assert!(!html.contains("data-kind=\"now\""), "no figure for today, no Now point: {html}");
+    }
+
+    /// The card polls every 30 s: when it already shows the chart the server
+    /// would draw (same day, payouts and today's figure), nothing is sent.
+    #[tokio::test]
+    async fn an_unchanged_card_is_not_sent_again() {
+        let cache = Arc::new(TtlCache::new(REWARDS_TTL));
+        cache.put("0xabc", payouts_paying(dec!(3.5)));
+        let today = Utc::now().date_naive();
+        let card = |have: Option<String>, so_far: Option<Decimal>| {
+            let cache = Arc::clone(&cache);
+            async move {
+                let fetch = || async { Err::<Vec<portfolio::Activity>, _>(eyre::eyre!("fresh: not asked")) };
+                overview_rewards_from(&cache, Some(("0xabc".to_string(), fetch)), today, so_far, have.as_deref()).await
+            }
+        };
+        let Some(Html(first)) = card(None, Some(dec!(1.25))).await else { panic!("the first poll draws the card") };
+        let (_, rest) = first.split_once("data-key=\"").unwrap();
+        let key = rest.split('"').next().unwrap().to_string();
+        assert!(card(Some(key.clone()), Some(dec!(1.25))).await.is_none(), "same key: nothing to swap");
+        assert!(card(Some(key.clone()), Some(dec!(1.5))).await.is_some(), "today's figure moved");
+        assert!(card(Some(key.clone()), None).await.is_some(), "today's figure went");
+        assert!(card(Some("stale".into()), Some(dec!(1.25))).await.is_some());
+        cache.put("0xabc", payouts_paying(dec!(4)));
+        assert!(card(Some(key), Some(dec!(1.25))).await.is_some(), "a payout changed");
     }
 
     fn depth_label(depth: Decimal, needs: Decimal, resting: Option<Decimal>) -> Option<String> {

@@ -1,0 +1,1945 @@
+//! The rewards charts (7D, 30D and All) on the Rewards page and the Overview
+//! card. Days are UTC earned days ending yesterday: today is not paid until
+//! after midnight UTC, so it never enters a paid total. Money stays `Decimal`
+//! (checked: a total too large to add up is not shown); `f64` is only for
+//! drawing coordinates.
+
+use std::collections::BTreeMap;
+
+use chrono::{Datelike, Days, Duration, NaiveDate};
+use rust_decimal::prelude::ToPrimitive;
+use rust_decimal::Decimal;
+
+use crate::rewards::portfolio::DailyPayout;
+
+/// Up to this many days of history the All view plots each day; past it, it
+/// plots seven-day totals.
+const DAILY_UP_TO: i64 = 90;
+/// Past this many weeks the All view's points each hold several weeks, so a
+/// receipt dated long ago never costs a point per day.
+const MAX_ALL_POINTS: i64 = 520;
+/// How many prior periods (weeks for 7D, 30 days for 30D) a line can compare with.
+pub(super) const MAX_PRIOR: usize = 4;
+
+/// One UTC earned day. `amount` is `None` before the first payout ever (no
+/// data) and `Some(0)` for a later day that paid nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Day {
+    pub date: NaiveDate,
+    pub amount: Option<Decimal>,
+}
+
+/// A day and what it paid (a best day).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Paid {
+    pub date: NaiveDate,
+    pub amount: Decimal,
+}
+
+/// Every paid day up to `last`, the day the charts end on.
+pub(super) struct History {
+    by_day: BTreeMap<NaiveDate, Decimal>,
+    first: Option<NaiveDate>,
+    last: NaiveDate,
+    /// Two receipts for one day were too large to add up: no total is shown.
+    unsummable: bool,
+}
+
+impl History {
+    /// The payouts earned on or before `last`; later ones (today, before it is
+    /// over) are left out of every total.
+    pub fn new(payouts: &[DailyPayout], last: NaiveDate) -> Self {
+        let mut by_day: BTreeMap<NaiveDate, Decimal> = BTreeMap::new();
+        let mut unsummable = false;
+        for p in payouts.iter().filter(|p| p.earned_day <= last) {
+            let day = by_day.entry(p.earned_day).or_insert(Decimal::ZERO);
+            match day.checked_add(p.amount) {
+                Some(sum) => *day = sum,
+                None => unsummable = true,
+            }
+        }
+        let first = by_day.keys().next().copied();
+        History { by_day, first, last, unsummable }
+    }
+
+    fn on(&self, date: NaiveDate) -> Day {
+        let amount = match self.first {
+            Some(first) if date >= first && date <= self.last => {
+                Some(self.by_day.get(&date).copied().unwrap_or_default())
+            }
+            _ => None,
+        };
+        Day { date, amount }
+    }
+
+    /// The `days` days ending on `end`, oldest first.
+    fn window(&self, days: i64, end: NaiveDate) -> Vec<Day> {
+        (0..days).rev().map(|i| self.on(end - Duration::days(i))).collect()
+    }
+
+    /// The paid total of `days` (no data counts as nothing); `None` when it
+    /// is too large to add up.
+    fn sum(&self, days: &[Day]) -> Option<Decimal> {
+        if self.unsummable {
+            return None;
+        }
+        days.iter().filter_map(|d| d.amount).try_fold(Decimal::ZERO, |a, v| a.checked_add(v))
+    }
+
+    /// The first day since the first payout with no receipt (a $0 day).
+    fn first_gap(&self) -> Option<NaiveDate> {
+        let mut expected = self.first?;
+        for &date in self.by_day.keys() {
+            if date != expected {
+                return Some(expected);
+            }
+            expected = date.succ_opt()?;
+        }
+        (expected <= self.last).then_some(expected)
+    }
+}
+
+/// The earliest day that paid the most among the days with data ($0 days
+/// count: with only $0 days, the best day is the first at $0).
+fn best(days: &[Day]) -> Option<Paid> {
+    let mut top: Option<Paid> = None;
+    for d in days {
+        if let Some(amount) = d.amount {
+            if top.is_none_or(|t| amount > t.amount) {
+                top = Some(Paid { date: d.date, amount });
+            }
+        }
+    }
+    top
+}
+
+/// What `days` paid on average, over the days with data.
+fn average(total: Option<Decimal>, days: &[Day]) -> Option<Decimal> {
+    let covered = days.iter().filter(|d| d.amount.is_some()).count();
+    if covered == 0 {
+        return None;
+    }
+    total?.checked_div(Decimal::from(covered))
+}
+
+/// Running totals of `values` from $0: `None` where a value has no data, and
+/// from the first sum too large to add up on.
+pub(super) fn running(values: impl IntoIterator<Item = Option<Decimal>>) -> Vec<Option<Decimal>> {
+    let mut acc = Some(Decimal::ZERO);
+    values
+        .into_iter()
+        .map(|v| {
+            let v = v?;
+            acc = acc.and_then(|a| a.checked_add(v));
+            acc
+        })
+        .collect()
+}
+
+/// A line view (7D or 30D): the last `len` days and up to [`MAX_PRIOR`]
+/// periods of `len` days before them, each aligned day by day (day 1 with day
+/// 1) with the current one.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Span {
+    pub days: Vec<Day>,
+    /// Prior periods, newest first; only as far back as there is data.
+    pub prior: Vec<Vec<Day>>,
+    pub total: Option<Decimal>,
+    pub average: Option<Decimal>,
+    pub best: Option<Paid>,
+    /// Percent change against the period just before, when that one is fully
+    /// covered and paid more than $0.
+    pub change: Option<Decimal>,
+    /// The running total from $0 at day 1, day by day; the last is `total`.
+    pub running: Vec<Option<Decimal>>,
+    /// Each prior period's running total from $0 at its own day 1.
+    pub prior_running: Vec<Vec<Option<Decimal>>>,
+}
+
+pub(super) fn span(h: &History, len: i64) -> Span {
+    let days = h.window(len, h.last);
+    let prior: Vec<Vec<Day>> = (1..=MAX_PRIOR as i64)
+        .map(|k| h.window(len, h.last - Duration::days(len * k)))
+        .take_while(|w| w.iter().any(|d| d.amount.is_some()))
+        .collect();
+    let total = h.sum(&days);
+    let change = prior.first().filter(|w| w.iter().all(|d| d.amount.is_some())).and_then(|w| {
+        let before = h.sum(w).filter(|b| *b > Decimal::ZERO)?;
+        total?.checked_sub(before)?.checked_div(before)?.checked_mul(Decimal::ONE_HUNDRED)
+    });
+    // No running total where the total itself can't be added up.
+    let run = |w: &[Day]| match h.sum(w) {
+        Some(_) => running(w.iter().map(|d| d.amount)),
+        None => vec![None; w.len()],
+    };
+    let prior_running = prior.iter().map(|w| run(w)).collect();
+    Span {
+        average: average(total, &days),
+        best: best(&days),
+        running: run(&days),
+        days,
+        prior,
+        total,
+        change,
+        prior_running,
+    }
+}
+
+pub(super) fn week(h: &History) -> Span {
+    span(h, 7)
+}
+
+pub(super) fn month(h: &History) -> Span {
+    span(h, 30)
+}
+
+/// One point of the All view: a day, or the days from `start` to `end`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Period {
+    pub start: NaiveDate,
+    pub end: NaiveDate,
+    /// `None` when too large to add up.
+    pub amount: Option<Decimal>,
+    /// The period's best receipt (its first day at $0 when it has none).
+    pub top: Paid,
+}
+
+/// The All view: every day since the first payout, by day up to
+/// [`DAILY_UP_TO`] days, then as seven-day totals (or totals of several weeks
+/// past [`MAX_ALL_POINTS`] weeks), ending on the last day.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct AllTime {
+    pub periods: Vec<Period>,
+    /// Days per point: 1, 7, or a multiple of 7.
+    pub bucket_days: i64,
+    pub first: NaiveDate,
+    pub last: NaiveDate,
+    /// Days from the first payout to the last day, both included.
+    pub days: i64,
+    pub total: Option<Decimal>,
+    pub best_day: Option<Paid>,
+    /// The best full seven days, aligned like the weekly totals.
+    pub best_week: Option<Period>,
+    /// The running total at each period; the last is `total`.
+    pub running: Vec<Option<Decimal>>,
+}
+
+/// Sums and best receipts of `bucket_days`-day buckets ending on `last`
+/// (index 0 the newest), from the receipts alone.
+struct Buckets {
+    sums: BTreeMap<i64, Option<Decimal>>,
+    tops: BTreeMap<i64, Paid>,
+}
+
+fn buckets(h: &History, bucket_days: i64) -> Buckets {
+    let mut b = Buckets { sums: BTreeMap::new(), tops: BTreeMap::new() };
+    // Oldest first, so the earliest of equal days stays the best.
+    for (&date, &amount) in &h.by_day {
+        let k = (h.last - date).num_days() / bucket_days;
+        let sum = b.sums.entry(k).or_insert(Some(Decimal::ZERO));
+        *sum = sum.and_then(|s| s.checked_add(amount)).filter(|_| !h.unsummable);
+        if b.tops.get(&k).is_none_or(|t| amount > t.amount) {
+            b.tops.insert(k, Paid { date, amount });
+        }
+    }
+    b
+}
+
+/// `None` before the first payout.
+pub(super) fn all_time(h: &History) -> Option<AllTime> {
+    let first = h.first?;
+    let days = (h.last - first).num_days() + 1;
+    let bucket_days = if days <= DAILY_UP_TO {
+        1
+    } else {
+        let weeks = (days + 6) / 7;
+        7 * ((weeks + MAX_ALL_POINTS - 1) / MAX_ALL_POINTS).max(1)
+    };
+    let count = (days + bucket_days - 1) / bucket_days;
+    let b = buckets(h, bucket_days);
+    let periods: Vec<Period> = (0..count)
+        .rev()
+        .map(|k| {
+            let end = h.last - Duration::days(k * bucket_days);
+            // The oldest bucket is cut at the first payout, which can be
+            // the first representable day: clamp before subtracting.
+            let start = end.checked_sub_days(Days::new(bucket_days.unsigned_abs() - 1)).map_or(first, |s| s.max(first));
+            let amount = b.sums.get(&k).copied().unwrap_or(Some(Decimal::ZERO)).filter(|_| !h.unsummable);
+            let top = b.tops.get(&k).copied().unwrap_or(Paid { date: start, amount: Decimal::ZERO });
+            Period { start, end, amount, top }
+        })
+        .collect();
+
+    // Best day: the best receipt, or the first $0 day when that is better.
+    let mut best_day: Option<Paid> = None;
+    for (&date, &amount) in &h.by_day {
+        if best_day.is_none_or(|t| amount > t.amount) {
+            best_day = Some(Paid { date, amount });
+        }
+    }
+    if let Some(gap) = h.first_gap() {
+        if best_day.is_none_or(|t| t.amount < Decimal::ZERO || (t.amount == Decimal::ZERO && gap < t.date)) {
+            best_day = Some(Paid { date: gap, amount: Decimal::ZERO });
+        }
+    }
+
+    // Best week: full weeks only (the oldest may be short); the earliest of equals.
+    let full_weeks = days / 7;
+    let w = buckets(h, 7);
+    let week_at = |k: i64| {
+        let end = h.last - Duration::days(7 * k);
+        let start = end - Duration::days(6);
+        let amount = w.sums.get(&k).copied().unwrap_or(Some(Decimal::ZERO)).filter(|_| !h.unsummable);
+        let top = w.tops.get(&k).copied().unwrap_or(Paid { date: start, amount: Decimal::ZERO });
+        Period { start, end, amount, top }
+    };
+    let mut best_week: Option<Period> = None;
+    let mut consider = |p: Period| {
+        let Some(a) = p.amount else { return };
+        let better = match best_week.and_then(|b| b.amount.map(|v| (v, b.start))) {
+            None => best_week.is_none(),
+            Some((b, start)) => a > b || (a == b && p.start < start),
+        };
+        if better {
+            best_week = Some(p);
+        }
+    };
+    for k in w.sums.keys().copied().filter(|k| *k < full_weeks) {
+        consider(week_at(k));
+    }
+    // The oldest full week without a receipt paid $0.
+    if let Some(k) = (0..full_weeks).rev().find(|k| !w.sums.contains_key(k)) {
+        consider(week_at(k));
+    }
+    let total = if h.unsummable { None } else { h.by_day.values().try_fold(Decimal::ZERO, |a, v| a.checked_add(*v)) };
+    let running = if total.is_some() { running(periods.iter().map(|p| p.amount)) } else { vec![None; periods.len()] };
+    Some(AllTime { periods, bucket_days, first, last: h.last, days, total, best_day, best_week, running })
+}
+
+/// What has been paid for the days up to `last`: the latest paid day, how
+/// many days were paid and a hash of every day and amount. It changes when a
+/// payout lands or is corrected, so the KPI row (which refreshes every 30 s)
+/// can tell that the history chart is out of date even when today's figure
+/// isn't, and the Overview card's poll can skip an unchanged chart.
+pub(super) fn paid_key(payouts: &[DailyPayout], last: NaiveDate) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut paid: Vec<(NaiveDate, Decimal)> =
+        payouts.iter().filter(|p| p.earned_day <= last).map(|p| (p.earned_day, p.amount)).collect();
+    paid.sort_unstable();
+    let Some(&(latest, _)) = paid.last() else { return "none".into() };
+    let mut h = DefaultHasher::new();
+    paid.hash(&mut h);
+    format!("{latest}/{}/{:016x}", paid.len(), h.finish())
+}
+
+/// "Dec 9 – 15", "Nov 16 – Dec 15", "Dec 28, 2026 – Jan 3, 2027"; one day is "Dec 9".
+pub(super) fn span_label(a: NaiveDate, b: NaiveDate) -> String {
+    if a == b {
+        a.format("%b %-d").to_string()
+    } else if a.year() != b.year() {
+        format!("{} – {}", a.format("%b %-d, %Y"), b.format("%b %-d, %Y"))
+    } else if a.month() != b.month() {
+        format!("{} – {}", a.format("%b %-d"), b.format("%b %-d"))
+    } else {
+        format!("{} – {}", a.format("%b %-d"), b.format("%-d"))
+    }
+}
+
+/// [`span_label`] with the year, also within one year: "Mar 4 – 10, 2025".
+fn span_label_year(a: NaiveDate, b: NaiveDate) -> String {
+    if a.year() != b.year() {
+        span_label(a, b)
+    } else {
+        format!("{}, {}", span_label(a, b), b.year())
+    }
+}
+
+// ── Drawing ─────────────────────────────────────────────────────────────────
+//
+// Each plot is an SVG whose marks sit at percentages of the plot box, so it
+// fits any width without a script: circles and text keep their size, and the
+// curves live in a nested 1000×1000 box stretched to fit, with strokes that
+// don't scale. Each view carries a plot per mode (per day, running total, and
+// for 30D bars); app.js shows the one picked and reads the points (`.rc-pt`)
+// for the scrub readout.
+
+/// Space above the top gridline, in percent of the plot height.
+const TOP_PAD: f64 = 4.0;
+
+/// Where the chart is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Surface {
+    /// The Rewards page: axis labels, prior periods and their controls.
+    Rewards,
+    /// The Overview card: compact, stats under the plot, its own table.
+    Overview,
+}
+
+/// What a line plots: each day's (or period's) amount, or the running total.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Per,
+    Running,
+}
+
+/// The rewards chart: one view per range, 7D first (the default).
+#[derive(Default)]
+pub(super) struct Chart {
+    /// The browser keeps the choices made here per surface under this name.
+    pub surface: &'static str,
+    pub mini: bool,
+    /// No payout yet: one message instead of the views.
+    pub empty: bool,
+    /// The UTC day of the Now point ("2026-12-16"): the day after the last one.
+    pub today: String,
+    /// What has been paid ([`paid_key`]), for app.js to compare with the KPI row.
+    pub paid: String,
+    /// Everything the chart is drawn from (day, payouts, today's figure): the
+    /// Overview card's poll sends it back and gets nothing when it's unchanged.
+    pub key: String,
+    pub views: Vec<View>,
+}
+
+/// One range: its headline, plots, legend and (Overview) table.
+pub(super) struct View {
+    /// "7", "30" or "all", as the switch names it.
+    pub key: &'static str,
+    pub kicker: String,
+    pub total: String,
+    pub chip: Option<Chip>,
+    pub total_note: String,
+    pub stats: Vec<Stat>,
+    /// One plot per mode; the first (per day or per week) shows by default.
+    pub plots: Vec<ModePlot>,
+    /// "Per day", "Per week"…: the per-period mode's name on the switch.
+    pub per_label: &'static str,
+    pub legend: Legend,
+    pub table: Table,
+}
+
+/// A plot and the mode it is for.
+pub(super) struct ModePlot {
+    /// "per", "total" or "bars".
+    pub mode: &'static str,
+    /// The panel heading while it shows.
+    pub title: &'static str,
+    pub plot: Plot,
+}
+
+pub(super) struct Chip {
+    pub text: String,
+    pub up: bool,
+}
+
+pub(super) struct Stat {
+    pub label: String,
+    pub value: String,
+}
+
+pub(super) struct Plot {
+    /// The plot's SVG markup (built here from dates and amounts only).
+    pub svg: String,
+    /// The Now lane's SVG markup, when today's figure is shown.
+    pub lane: Option<String>,
+    pub bars: bool,
+    pub aria_label: String,
+    /// `aria_label` without the Now sentence, for when app.js hides Now.
+    pub label_without_now: Option<String>,
+    pub points: usize,
+    /// What a screen reader hears before any key is pressed: the last point.
+    pub valuetext: String,
+}
+
+/// The legend under the plot.
+#[derive(Default)]
+pub(super) struct Legend {
+    /// The solid line's label.
+    pub main: String,
+    /// Each prior period's dates, newest first (Rewards page).
+    pub prior: Vec<String>,
+    /// "Weeks back" or "Months back".
+    pub prior_control: &'static str,
+    /// "week" or "30-day period", for the controls' names.
+    pub prior_unit: &'static str,
+    pub now: bool,
+    /// 30D bars: the earlier days' label (the latest 7 are "Last 7 days").
+    pub bars_main: Option<String>,
+}
+
+/// The Overview's "Show as table" for one range.
+#[derive(Default)]
+pub(super) struct Table {
+    /// The first column's heading; the second is "Paid".
+    pub first: &'static str,
+    pub extra: Option<&'static str>,
+    pub rows: Vec<TableRow>,
+}
+
+pub(super) struct TableRow {
+    pub name: String,
+    pub value: String,
+    pub extra: String,
+}
+
+/// "$1,234.57", rounded half away from zero; a positive amount under half a
+/// cent is "<$0.01", never "$0.00".
+pub(super) fn dollars(v: Decimal) -> String {
+    if v > Decimal::ZERO && v < Decimal::new(5, 3) {
+        return "<$0.01".into();
+    }
+    let s = crate::rewards::market_data::fmt_shares(v);
+    match s.strip_prefix('-') {
+        Some(abs) => format!("-${abs}"),
+        None => format!("${s}"),
+    }
+}
+
+/// An axis label: "$20", "$2.50", "$1,000".
+fn axis_label(v: Decimal) -> String {
+    let s = dollars(v);
+    if v.fract().is_zero() {
+        s.trim_end_matches(".00").to_string()
+    } else {
+        s
+    }
+}
+
+/// The gridline step: four steps of 1, 2, 2.5 or 5 × a power of ten reach `range`.
+fn grid_step(range: Decimal) -> Decimal {
+    let raw = range / Decimal::from(4);
+    if raw <= Decimal::ZERO {
+        return Decimal::ONE;
+    }
+    let mut magnitude = Decimal::new(1, 2);
+    for _ in 0..30 {
+        for c in [Decimal::ONE, Decimal::TWO, Decimal::new(25, 1), Decimal::from(5)] {
+            match c.checked_mul(magnitude) {
+                Some(step) if step >= raw => return step,
+                Some(_) => {}
+                None => return raw,
+            }
+        }
+        match magnitude.checked_mul(Decimal::TEN) {
+            Some(m) => magnitude = m,
+            None => return raw,
+        }
+    }
+    raw
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Grid {
+    Labelled,
+    Lines,
+    Mini,
+}
+
+impl Grid {
+    fn of(mini: bool) -> Self {
+        if mini {
+            Grid::Mini
+        } else {
+            Grid::Labelled
+        }
+    }
+}
+
+/// Vertical scale: gridlines `step` apart from `-lo_steps` to `hi_steps`
+/// steps, $0 among them, so a negative amount is drawn below zero.
+struct Scale {
+    step: Decimal,
+    lo_steps: i64,
+    hi_steps: i64,
+}
+
+impl Scale {
+    fn new(values: impl IntoIterator<Item = Decimal>) -> Self {
+        let (mut min, mut max) = (Decimal::ZERO, Decimal::ZERO);
+        for v in values {
+            min = min.min(v);
+            max = max.max(v);
+        }
+        let step = grid_step(max.checked_sub(min).unwrap_or(Decimal::MAX));
+        let steps = |v: Decimal| v.checked_div(step).map_or(4, |n| n.ceil().to_i64().unwrap_or(4));
+        // Up to the first step at or above the largest amount (at most four).
+        let (lo_steps, hi_steps) = (steps(-min), steps(max).max(1));
+        Scale { step, lo_steps, hi_steps }
+    }
+
+    fn lo(&self) -> f64 {
+        -(self.lo_steps as f64) * self.step.to_f64().unwrap_or(1.0)
+    }
+
+    fn top(&self) -> f64 {
+        self.hi_steps as f64 * self.step.to_f64().unwrap_or(1.0)
+    }
+
+    fn y_of(&self, v: f64) -> f64 {
+        let (lo, top) = (self.lo(), self.top());
+        let f = if top > lo { (top - v) / (top - lo) } else { 1.0 };
+        TOP_PAD + f.clamp(0.0, 1.0) * (100.0 - TOP_PAD)
+    }
+
+    fn y(&self, v: Decimal) -> f64 {
+        self.y_of(v.to_f64().unwrap_or(0.0))
+    }
+
+    fn zero(&self) -> f64 {
+        self.y_of(0.0)
+    }
+
+    /// Gridlines: labelled in dollars, unlabelled (`Grid::Lines`), or just
+    /// zero, the middle and the lowest (`Grid::Mini`). The $0 line is solid.
+    fn grid(&self, grid: Grid) -> String {
+        let mut s = String::from("<g class=\"rc-grid\">");
+        let sf = self.step.to_f64().unwrap_or(1.0);
+        for k in -self.lo_steps..=self.hi_steps {
+            let shown = k == 0 || k == -self.lo_steps || (self.hi_steps >= 2 && k == self.hi_steps / 2);
+            if grid == Grid::Mini && !shown {
+                continue;
+            }
+            let y = self.y_of(k as f64 * sf);
+            let class = if k == 0 { "rc-base" } else { "rc-gl" };
+            s += &format!("<line class=\"{class}\" x1=\"0\" x2=\"100%\" y1=\"{y:.2}%\" y2=\"{y:.2}%\"/>");
+            if let (Grid::Labelled, Some(v)) = (grid, self.step.checked_mul(Decimal::from(k))) {
+                s += &format!(
+                    "<text class=\"rc-axis\" x=\"-10\" y=\"{y:.2}%\" dy=\"4\" text-anchor=\"end\">{}</text>",
+                    esc(&axis_label(v))
+                );
+            }
+        }
+        s + "</g>"
+    }
+}
+
+/// Text for SVG markup built here: `<`, `>`, `&` and `"` escaped ("<$0.01").
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// A scrub point: where it is (percent of its SVG) and what the readout says.
+struct Point {
+    x: f64,
+    y: f64,
+    name: String,
+    value: String,
+    note: String,
+    /// One readout line per prior period ("" where that day has no data).
+    prior: Vec<String>,
+    /// "paid", "bar", "recent" or "now": the cursor's colour.
+    kind: &'static str,
+}
+
+impl Point {
+    fn text(&self) -> String {
+        format!("{}, {}, {}", self.name, self.value, self.note)
+    }
+
+    /// The point as a circle of radius `r` (0: invisible) carrying its readout.
+    fn circle(&self, r: f64, class: &str) -> String {
+        let prior = if self.prior.is_empty() {
+            String::new()
+        } else {
+            format!(" data-prior=\"{}\"", esc(&self.prior.join("|")))
+        };
+        format!(
+            "<circle class=\"rc-pt {class}\" cx=\"{x:.3}%\" cy=\"{y:.3}%\" r=\"{r}\" data-x=\"{x:.3}\" data-y=\"{y:.3}\" \
+             data-name=\"{}\" data-value=\"{}\" data-note=\"{}\" data-kind=\"{}\"{prior}/>",
+            esc(&self.name),
+            esc(&self.value),
+            esc(&self.note),
+            self.kind,
+            x = self.x,
+            y = self.y,
+        )
+    }
+}
+
+/// A smooth curve through `pts` (x, y in percent) in the nested 1000-unit box:
+/// cubic segments with slopes that never overshoot a local peak or dip.
+fn curve(pts: &[(f64, f64)]) -> String {
+    let p: Vec<(f64, f64)> = pts.iter().map(|(x, y)| (x * 10.0, y * 10.0)).collect();
+    let Some(&(x0, y0)) = p.first() else { return String::new() };
+    let n = p.len();
+    let slope = |i: usize| -> f64 {
+        if n < 2 {
+            0.0
+        } else if i == 0 {
+            p[1].1 - p[0].1
+        } else if i == n - 1 {
+            p[i].1 - p[i - 1].1
+        } else {
+            let a = p[i].1 - p[i - 1].1;
+            let b = p[i + 1].1 - p[i].1;
+            if a * b > 0.0 {
+                2.0 * a * b / (a + b)
+            } else {
+                0.0
+            }
+        }
+    };
+    let mut d = format!("M{x0:.1} {y0:.1}");
+    for i in 1..n {
+        let (ax, ay) = p[i - 1];
+        let (bx, by) = p[i];
+        let dx = (bx - ax) / 3.0;
+        d += &format!(
+            "C{:.1} {:.1},{:.1} {:.1},{bx:.1} {by:.1}",
+            ax + dx,
+            ay + slope(i - 1) / 3.0,
+            bx - dx,
+            by - slope(i) / 3.0
+        );
+    }
+    d
+}
+
+/// The paid line with its fading fill down to $0 (`zero`), plus the dashed
+/// `prior` lines behind it (the first shown, the rest off until asked for).
+fn line_marks(id: &str, pts: &[(f64, f64)], prior: &[Vec<(f64, f64)>], zero: f64) -> String {
+    let mut s = format!(
+        "<svg class=\"rc-curves\" viewBox=\"0 0 1000 1000\" preserveAspectRatio=\"none\" width=\"100%\" height=\"100%\">\
+         <defs><linearGradient id=\"{id}\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\">\
+         <stop offset=\"0\" class=\"rc-shade-top\"/><stop offset=\"1\" class=\"rc-shade-end\"/></linearGradient></defs>"
+    );
+    for (k, w) in prior.iter().enumerate().filter(|(_, w)| w.len() > 1) {
+        let off = if k == 0 { "" } else { " rc-off" };
+        s += &format!(
+            "<path class=\"rc-prior p{n}{off}\" data-prior-n=\"{n}\" d=\"{}\" vector-effect=\"non-scaling-stroke\"/>",
+            curve(w),
+            n = k + 1,
+        );
+    }
+    if let (Some(first), Some(last), true) = (pts.first(), pts.last(), pts.len() > 1) {
+        let d = curve(pts);
+        s += &format!(
+            "<path class=\"rc-fill\" fill=\"url(#{id})\" d=\"{d}L{:.1} {z:.1}L{:.1} {z:.1}Z\"/>",
+            last.0 * 10.0,
+            first.0 * 10.0,
+            z = zero * 10.0,
+        );
+        s += &format!("<path class=\"rc-line\" d=\"{d}\" vector-effect=\"non-scaling-stroke\"/>");
+    }
+    s + "</svg>"
+}
+
+/// A value label above the point at `x`, `y`, kept inside the plot at the ends.
+fn value_label(x: f64, y: f64, text: &str, class: &str, dy: i32) -> String {
+    let anchor = if x < 6.0 {
+        "start"
+    } else if x > 94.0 {
+        "end"
+    } else {
+        "middle"
+    };
+    format!(
+        "<text class=\"rc-value{class}\" x=\"{x:.3}%\" y=\"{y:.3}%\" dy=\"{dy}\" text-anchor=\"{anchor}\">{}</text>",
+        esc(text)
+    )
+}
+
+/// A date under the plot. `fit`: "" for every width, "w" wide only, "n" narrow only.
+fn tick(x: f64, text: &str, anchor: &str, fit: &str) -> String {
+    let class = if fit.is_empty() { "rc-tick".to_string() } else { format!("rc-tick {fit}") };
+    format!("<text class=\"{class}\" x=\"{x:.3}%\" y=\"100%\" dy=\"21\" text-anchor=\"{anchor}\">{}</text>", esc(text))
+}
+
+fn day_name(d: NaiveDate) -> String {
+    d.format("%a, %b %-d").to_string()
+}
+
+fn svg(class: &str, attrs: &str, body: &str) -> String {
+    format!("<svg class=\"{class}\"{attrs} aria-hidden=\"true\" focusable=\"false\">{body}</svg>")
+}
+
+fn keyboard_hint(what: &str, span: &str) -> String {
+    format!("{what} in UTC, {span}. Use the left and right arrow keys to read each amount.")
+}
+
+/// The anchor of tick `i` of `n`: the ends stay inside the plot.
+fn anchor(i: usize, n: usize) -> &'static str {
+    if n < 2 {
+        "middle"
+    } else if i == 0 {
+        "start"
+    } else if i == n - 1 {
+        "end"
+    } else {
+        "middle"
+    }
+}
+
+/// Whether tick `i` shows on wide ("w") or narrow ("n") plots, or both ("").
+fn tick_fit(i: usize, wide: &[usize], narrow: &[usize], mini: bool) -> Option<&'static str> {
+    match (wide.contains(&i), narrow.contains(&i), mini) {
+        (_, true, true) | (true, true, false) => Some(""),
+        (true, false, false) => Some("w"),
+        (false, true, false) => Some("n"),
+        _ => None,
+    }
+}
+
+/// `intervals + 1` tick indexes spread over `n` points.
+fn spread(n: usize, intervals: usize) -> Vec<usize> {
+    let k = intervals.min(n.saturating_sub(1));
+    if k == 0 {
+        return vec![0];
+    }
+    (0..=k).map(|j| ((j * (n - 1)) as f64 / k as f64).round() as usize).collect()
+}
+
+/// Today so far in its own lane right of the plot, never joined to the paid
+/// line but joined to the last paid point (`from`, its height) by a dotted
+/// connector: at `base` (the running total through yesterday, or $0) plus
+/// `amount`. app.js redraws the chart when the KPI row brings a new figure
+/// and hides the point when there is none.
+fn now_lane(
+    scale: &Scale,
+    today: NaiveDate,
+    base: Decimal,
+    amount: Decimal,
+    running: bool,
+    from: Option<f64>,
+) -> Option<(Point, String)> {
+    let value = base.checked_add(amount)?;
+    let point = Point {
+        x: 62.0,
+        y: scale.y(value),
+        name: format!("Today so far · {}", today.format("%b %-d")),
+        value: dollars(value),
+        note: if running {
+            format!("Running total with today's {} · provisional, not paid yet", dollars(amount))
+        } else {
+            "Accrued, not paid yet · provisional".into()
+        },
+        prior: Vec::new(),
+        kind: "now",
+    };
+    let body = format!(
+        "{grid}<rect class=\"rc-lane-bg\" x=\"24%\" y=\"0\" width=\"76%\" height=\"100%\"/>\
+         <line class=\"rc-split\" x1=\"24%\" x2=\"24%\" y1=\"0\" y2=\"100%\"/>\
+         {link}<circle class=\"rc-ring\" cx=\"62%\" cy=\"{y:.3}%\" r=\"10\"/>{dot}{label}\
+         <text class=\"rc-tick rc-mint\" x=\"62%\" y=\"100%\" dy=\"21\" text-anchor=\"middle\">Now</text>",
+        grid = scale.grid(Grid::Lines),
+        // From the last paid point, at the lane's left edge (the plot's right
+        // edge), to Now: dotted, so it never reads as a paid day.
+        link = from.map_or(String::new(), |y0| {
+            format!("<line class=\"rc-link\" x1=\"0\" y1=\"{y0:.3}%\" x2=\"62%\" y2=\"{:.3}%\"/>", point.y)
+        }),
+        y = point.y,
+        dot = point.circle(6.0, "rc-now"),
+        label = value_label(62.0, point.y, &point.value, " rc-mint", -17),
+    );
+    // app.js compares this with the KPI row's figure to know when to redraw.
+    let attrs = format!(" data-rc-lane data-day=\"{today}\" data-amount=\"{}\"", amount.normalize());
+    Some((point, svg("rc-lane", &attrs, &body)))
+}
+
+/// A line plot (7D or 30D): each day's amount or the running total, prior
+/// periods dashed behind it (Rewards page), and today so far in its own lane.
+fn line_plot(s: &Span, key: &str, surface: Surface, mode: Mode, now: Option<(NaiveDate, Decimal)>) -> Plot {
+    let mini = surface == Surface::Overview;
+    let len = s.days.len();
+    let values: Vec<Option<Decimal>> = match mode {
+        Mode::Per => s.days.iter().map(|d| d.amount).collect(),
+        Mode::Running => s.running.clone(),
+    };
+    let prior_values: Vec<Vec<Option<Decimal>>> = match mode {
+        Mode::Per => s.prior.iter().map(|w| w.iter().map(|d| d.amount).collect()).collect(),
+        Mode::Running => s.prior_running.clone(),
+    };
+    let base = match mode {
+        Mode::Per => Some(Decimal::ZERO),
+        // The running total through yesterday is the window's paid total.
+        Mode::Running => s.total,
+    };
+    let now = now.and_then(|(day, v)| Some((day, base?, v)));
+    let now_value = now.and_then(|(_, b, v)| b.checked_add(v));
+    let drawn_prior: &[Vec<Option<Decimal>>] = if mini { &[] } else { &prior_values };
+    let scale = Scale::new(values.iter().chain(drawn_prior.iter().flatten()).flatten().copied().chain(now_value));
+    let x = |i: usize| if len < 2 { 50.0 } else { i as f64 / (len - 1) as f64 * 100.0 };
+    let prior_labels: Vec<String> = s.prior.iter().map(|w| span_label(w[0].date, w[len - 1].date)).collect();
+    let points: Vec<Point> = s
+        .days
+        .iter()
+        .enumerate()
+        .filter_map(|(i, d)| {
+            let value = values[i]?;
+            let own = d.amount?;
+            let prior = s
+                .prior
+                .iter()
+                .zip(&prior_values)
+                .zip(&prior_labels)
+                .map(|((w, vals), label)| {
+                    vals[i]
+                        .map(|v| {
+                            let what = if mode == Mode::Running { " so far" } else { "" };
+                            format!("{label} · {}{what} · {}", w[i].date.format("%b %-d"), dollars(v))
+                        })
+                        .unwrap_or_default()
+                })
+                .collect();
+            Some(Point {
+                x: x(i),
+                y: scale.y(value),
+                name: day_name(d.date),
+                value: dollars(value),
+                note: match mode {
+                    Mode::Per => "Paid · UTC".into(),
+                    Mode::Running => format!("Running total · that day {}", dollars(own)),
+                },
+                prior,
+                kind: "paid",
+            })
+        })
+        .collect();
+    let line: Vec<(f64, f64)> = points.iter().map(|p| (p.x, p.y)).collect();
+    let prior_lines: Vec<Vec<(f64, f64)>> = drawn_prior
+        .iter()
+        .map(|vals| vals.iter().enumerate().filter_map(|(i, v)| v.map(|v| (x(i), scale.y(v)))).collect())
+        .collect();
+    let mode_key = if mode == Mode::Per { "per" } else { "total" };
+    let id = format!("rc-shade-{}-{key}-{mode_key}", surface_key(surface));
+    let mut body = scale.grid(Grid::of(mini)) + &line_marks(&id, &line, &prior_lines, scale.zero());
+    let labelled = match mode {
+        Mode::Per => s.best.and_then(|b| points.iter().find(|p| p.name == day_name(b.date))),
+        Mode::Running => points.last(),
+    };
+    if let Some(p) = labelled {
+        body += &value_label(p.x, p.y, &p.value, "", -12);
+    }
+    let r = match (len > 7, mini) {
+        (false, false) => 4.0,
+        (true, true) => 2.0,
+        _ => 3.0,
+    };
+    for p in &points {
+        body += &p.circle(r, "rc-dot");
+    }
+    if let (true, Some(p)) = (mini, points.last()) {
+        body += &format!(
+            "<circle class=\"rc-end-ring\" cx=\"{x:.3}%\" cy=\"{y:.3}%\" r=\"7\"/><circle class=\"rc-end\" cx=\"{x:.3}%\" cy=\"{y:.3}%\" r=\"3.8\"/>",
+            x = p.x,
+            y = p.y
+        );
+    }
+    if len <= 7 {
+        for (i, d) in s.days.iter().enumerate() {
+            let wide = d.date.format("%b %-d").to_string();
+            if mini {
+                body += &tick(x(i), &wide, "middle", "");
+            } else {
+                body += &tick(x(i), &wide, "middle", "w");
+                body += &tick(x(i), &d.date.format("%-d").to_string(), "middle", "n");
+            }
+        }
+    } else {
+        // Narrow plots lose room to the Now lane: four dates.
+        let (wide, narrow) = (spread(len, 7), spread(len, 3));
+        for (i, d) in s.days.iter().enumerate() {
+            if let Some(fit) = tick_fit(i, &wide, &narrow, mini) {
+                body += &tick(x(i), &d.date.format("%b %-d").to_string(), anchor(i, len), fit);
+            }
+        }
+    }
+
+    let range = span_label(s.days[0].date, s.days[len - 1].date);
+    let what = if mode == Mode::Per { "Daily payouts" } else { "Running total of payouts" };
+    let mut aria_label = keyboard_hint(what, &range);
+    let mut lane = None;
+    let mut last_text = points.last().map(Point::text);
+    let from = points.last().filter(|p| p.x >= 100.0).map(|p| p.y);
+    let mut label_without_now = None;
+    if let Some((point, markup)) = now.and_then(|(day, b, v)| now_lane(&scale, day, b, v, mode == Mode::Running, from))
+    {
+        label_without_now = Some(aria_label.clone());
+        aria_label += " The last point, Now, is today so far: provisional, not paid yet.";
+        last_text = Some(point.text());
+        lane = Some(markup);
+    }
+    Plot {
+        svg: svg("rc-svg", "", &body),
+        points: points.len() + usize::from(lane.is_some()),
+        lane,
+        bars: false,
+        label_without_now,
+        aria_label,
+        valuetext: last_text.unwrap_or_default(),
+    }
+}
+
+/// The 30D bars: quiet bars, the latest seven wider and lighter after a divider.
+fn bars_plot(m: &Span, surface: Surface) -> Plot {
+    let mini = surface == Surface::Overview;
+    let scale = Scale::new(m.days.iter().filter_map(|d| d.amount));
+    let n = m.days.len();
+    let slot = 100.0 / n as f64;
+    let split = n.saturating_sub(7);
+    let zero = scale.zero();
+    let mut body = scale.grid(Grid::of(mini));
+    if m.days[..split].iter().any(|d| d.amount.is_some()) {
+        let x = split as f64 * slot;
+        body += &format!("<line class=\"rc-split\" x1=\"{x:.3}%\" x2=\"{x:.3}%\" y1=\"{TOP_PAD}%\" y2=\"100%\"/>");
+    }
+    let mut points = Vec::new();
+    for (i, d) in m.days.iter().enumerate() {
+        let Some(amount) = d.amount else { continue };
+        let recent = i >= split;
+        let x = slot * (i as f64 + 0.5);
+        let y = scale.y(amount);
+        if !amount.is_zero() {
+            let w = slot * if recent { 0.74 } else { 0.56 };
+            body += &format!(
+                "<rect class=\"rc-bar{}\" x=\"{:.3}%\" y=\"{:.3}%\" width=\"{w:.3}%\" height=\"{:.3}%\" rx=\"2\"/>",
+                if recent { " recent" } else { "" },
+                x - w / 2.0,
+                y.min(zero),
+                (y - zero).abs()
+            );
+        }
+        points.push(Point {
+            x,
+            y,
+            name: day_name(d.date),
+            value: dollars(amount),
+            note: if recent { "Paid · last 7 days" } else { "Paid · UTC" }.into(),
+            prior: Vec::new(),
+            kind: if recent { "recent" } else { "bar" },
+        });
+    }
+    for p in &points {
+        body += &p.circle(0.0, "");
+    }
+    const WIDE: [usize; 9] = [0, 4, 8, 12, 15, 19, 23, 26, 29];
+    const NARROW: [usize; 5] = [0, 7, 15, 22, 29];
+    for (i, d) in m.days.iter().enumerate() {
+        if let Some(fit) = tick_fit(i, &WIDE, &NARROW, mini) {
+            body += &tick(slot * (i as f64 + 0.5), &d.date.format("%b %-d").to_string(), anchor(i, n), fit);
+        }
+    }
+    let range = span_label(m.days[0].date, m.days[n - 1].date);
+    Plot {
+        svg: svg("rc-svg", "", &body),
+        lane: None,
+        bars: true,
+        label_without_now: None,
+        aria_label: keyboard_hint("Daily payouts", &range),
+        points: points.len(),
+        valuetext: points.last().map(Point::text).unwrap_or_default(),
+    }
+}
+
+/// What a point of the All view is called: a day, or its days, with the year
+/// when the history spans years.
+fn period_name(a: &AllTime, p: &Period) -> String {
+    let years = a.first.year() != a.last.year();
+    match (a.bucket_days, years) {
+        (1, false) => day_name(p.start),
+        (1, true) => p.start.format("%a, %b %-d, %Y").to_string(),
+        (_, false) => span_label(p.start, p.end),
+        (_, true) => span_label_year(p.start, p.end),
+    }
+}
+
+/// The All plot: every day, or totals of seven days or more; or the running
+/// total over the same points. No Now point: today is not paid.
+fn all_plot(a: &AllTime, surface: Surface, mode: Mode) -> Plot {
+    let mini = surface == Surface::Overview;
+    let values: Vec<Option<Decimal>> = match mode {
+        Mode::Per => a.periods.iter().map(|p| p.amount).collect(),
+        Mode::Running => a.running.clone(),
+    };
+    let drawn: Vec<(usize, Decimal)> = values.iter().enumerate().filter_map(|(i, v)| v.map(|v| (i, v))).collect();
+    let peak = drawn.iter().fold(None::<(usize, Decimal)>, |top, &(i, v)| match top {
+        Some((_, t)) if t >= v => top,
+        _ => Some((i, v)),
+    });
+    let scale = Scale::new(drawn.iter().map(|(_, v)| *v));
+    let n = a.periods.len();
+    let x = |i: usize| if n < 2 { 50.0 } else { i as f64 / (n - 1) as f64 * 100.0 };
+    let years = a.first.year() != a.last.year();
+    let points: Vec<Point> = drawn
+        .iter()
+        .map(|&(i, v)| {
+            let p = &a.periods[i];
+            let own = p.amount.map_or("—".into(), dollars);
+            let best = if years { p.top.date.format("%b %-d, %Y") } else { p.top.date.format("%b %-d") };
+            Point {
+                x: x(i),
+                y: scale.y(v),
+                name: period_name(a, p),
+                value: dollars(v),
+                note: match (mode, a.bucket_days > 1) {
+                    (Mode::Per, true) => format!("Best: {best} · {}", dollars(p.top.amount)),
+                    (Mode::Per, false) => "Paid · UTC".into(),
+                    (Mode::Running, _) => format!(
+                        "Total paid so far · that {} {own}",
+                        match a.bucket_days {
+                            1 => "day",
+                            7 => "week",
+                            _ => "period",
+                        }
+                    ),
+                },
+                prior: Vec::new(),
+                kind: "paid",
+            }
+        })
+        .collect();
+    let line: Vec<(f64, f64)> = points.iter().map(|p| (p.x, p.y)).collect();
+    let mode_key = if mode == Mode::Per { "per" } else { "total" };
+    let id = format!("rc-shade-{}-all-{mode_key}", surface_key(surface));
+    let mut body = scale.grid(Grid::of(mini)) + &line_marks(&id, &line, &[], scale.zero());
+    for p in &points {
+        body += &p.circle(0.0, "");
+    }
+    let labelled = match mode {
+        Mode::Per => peak.and_then(|(i, _)| drawn.iter().position(|(j, _)| *j == i)).map(|k| &points[k]),
+        Mode::Running => points.last(),
+    };
+    if let Some(p) = labelled {
+        if mode == Mode::Per {
+            body += &format!("<circle class=\"rc-peak\" cx=\"{:.3}%\" cy=\"{:.3}%\" r=\"4\"/>", p.x, p.y);
+        }
+        body += &value_label(p.x, p.y, &p.value, "", -12);
+    }
+    if let Some(p) = points.last() {
+        body += &format!("<circle class=\"rc-end\" cx=\"{:.3}%\" cy=\"{:.3}%\" r=\"5\"/>", p.x, p.y);
+    }
+    let long = a.days >= 365;
+    let (wide, narrow) = (spread(n, 9), spread(n, if long { 3 } else { 4 }));
+    for (i, p) in a.periods.iter().enumerate() {
+        if let Some(fit) = tick_fit(i, &wide, &narrow, mini) {
+            let label = if a.bucket_days > 1 && long { p.end.format("%b %Y") } else { p.end.format("%b %-d") };
+            body += &tick(x(i), &label.to_string(), anchor(i, n), fit);
+        }
+    }
+    let what = match (mode, a.bucket_days) {
+        (Mode::Running, _) => "Total paid over time",
+        (Mode::Per, 1) => "Daily payouts",
+        (Mode::Per, 7) => "Weekly payouts",
+        (Mode::Per, _) => "Multi-week payouts",
+    };
+    Plot {
+        svg: svg("rc-svg", "", &body),
+        lane: None,
+        bars: false,
+        label_without_now: None,
+        aria_label: keyboard_hint(what, &span_label(a.first, a.last)),
+        points: points.len(),
+        valuetext: points.last().map(Point::text).unwrap_or_default(),
+    }
+}
+
+fn surface_key(surface: Surface) -> &'static str {
+    match surface {
+        Surface::Rewards => "rewards",
+        Surface::Overview => "overview",
+    }
+}
+
+fn stat(label: impl Into<String>, value: String) -> Stat {
+    Stat { label: label.into(), value }
+}
+
+/// Newest first, days with data only.
+fn day_rows(days: &[Day], extra: impl Fn(usize) -> String) -> Vec<TableRow> {
+    days.iter()
+        .enumerate()
+        .rev()
+        .filter_map(|(i, d)| d.amount.map(|v| TableRow { name: day_name(d.date), value: dollars(v), extra: extra(i) }))
+        .collect()
+}
+
+/// "+151.9%" or "−12.5%" against the prior period.
+fn chip(change: Decimal) -> Chip {
+    let pct = change.round_dp_with_strategy(1, rust_decimal::RoundingStrategy::MidpointAwayFromZero);
+    let up = pct >= Decimal::ZERO;
+    let abs = format!("{:.1}", pct.abs());
+    Chip { text: if up { format!("+{abs}%") } else { format!("−{abs}%") }, up }
+}
+
+/// How a view states a figure: in full on the Rewards page, and in the
+/// Overview's short form ("$1.2k") on the card; "—" when too large to add up.
+struct Figures {
+    mini: bool,
+}
+
+impl Figures {
+    fn of(&self, v: Decimal) -> String {
+        if self.mini {
+            super::dashboard::usd(v)
+        } else {
+            dollars(v)
+        }
+    }
+
+    fn opt(&self, v: Option<Decimal>) -> String {
+        v.map_or("—".into(), |v| self.of(v))
+    }
+
+    fn best(&self, label: &str, best: Option<Paid>) -> Stat {
+        match best {
+            Some(b) => stat(format!("{label} · {}", b.date.format("%b %-d")), self.of(b.amount)),
+            None => stat(label, "—".into()),
+        }
+    }
+}
+
+/// A line view (7D or 30D) with its stats, plots, legend and table. `other`
+/// is the other line view, for the Overview's stats.
+fn line_view(s: &Span, key: &'static str, surface: Surface, now: Option<(NaiveDate, Decimal)>, other: &Span) -> View {
+    let mini = surface == Surface::Overview;
+    let fig = Figures { mini };
+    let len = s.days.len();
+    let range = span_label(s.days[0].date, s.days[len - 1].date);
+    let week = len <= 7;
+    let yesterday = fig.of(s.days[len - 1].amount.unwrap_or_default());
+    let stats = match (mini, week) {
+        (true, true) => vec![
+            stat("Yesterday", yesterday),
+            stat("Daily avg.", fig.opt(s.average)),
+            stat("Last 30 days", fig.opt(other.total)),
+        ],
+        (true, false) => vec![
+            stat("Yesterday", yesterday),
+            stat("Daily avg.", fig.opt(s.average)),
+            stat("Last 7 days", fig.opt(other.total)),
+        ],
+        (false, _) => vec![stat("Daily average", fig.opt(s.average)), fig.best("Best day", s.best)],
+    };
+    let chip = s.change.map(chip);
+    let mut plots = vec![
+        ModePlot { mode: "per", title: "Daily payouts", plot: line_plot(s, key, surface, Mode::Per, now) },
+        ModePlot { mode: "total", title: "Running total", plot: line_plot(s, key, surface, Mode::Running, now) },
+    ];
+    if !week {
+        plots.push(ModePlot { mode: "bars", title: "Daily payouts", plot: bars_plot(s, surface) });
+    }
+    View {
+        key,
+        kicker: format!("Paid · {range} · UTC"),
+        total: fig.opt(s.total),
+        total_note: match (chip.is_some(), week) {
+            (true, true) => "vs prior 7d".into(),
+            (true, false) => "vs prior 30d".into(),
+            (false, _) => format!("in {len} days"),
+        },
+        chip,
+        stats,
+        plots,
+        per_label: "Per day",
+        legend: Legend {
+            main: range,
+            prior: if mini {
+                Vec::new()
+            } else {
+                s.prior.iter().map(|w| span_label(w[0].date, w[len - 1].date)).collect()
+            },
+            prior_control: if week { "Weeks back" } else { "Months back" },
+            prior_unit: if week { "week" } else { "30-day period" },
+            now: now.is_some(),
+            bars_main: (!week).then(|| span_label(s.days[0].date, s.days[len.saturating_sub(8)].date)),
+        },
+        table: Table {
+            first: "Earned (UTC)",
+            extra: Some(if week { "Prior week" } else { "Prior 30 days" }),
+            rows: day_rows(&s.days, |i| s.prior.first().and_then(|w| w[i].amount).map_or("—".into(), dollars)),
+        },
+    }
+}
+
+/// The chart for `payouts` up to `last` (yesterday). `now`, today so far, is
+/// drawn on the 7D and 30D lines in its own lane, apart from every paid total.
+pub(super) fn chart(payouts: &[DailyPayout], last: NaiveDate, surface: Surface, now: Option<Decimal>) -> Chart {
+    let paid = paid_key(payouts, last);
+    let key = format!("{last}|{paid}|{}", now.map_or("-".into(), |v| v.normalize().to_string()));
+    let h = History::new(payouts, last);
+    let mini = surface == Surface::Overview;
+    let today = last.succ_opt().unwrap_or(last);
+    let Some(all) = all_time(&h) else {
+        return Chart {
+            surface: surface_key(surface),
+            mini,
+            empty: true,
+            today: today.to_string(),
+            paid,
+            key,
+            views: Vec::new(),
+        };
+    };
+    let fig = Figures { mini };
+    let w = week(&h);
+    let m = month(&h);
+    let now = now.map(|v| (today, v));
+    let week_view = line_view(&w, "7", surface, now, &m);
+    let month_view = line_view(&m, "30", surface, now, &w);
+
+    let all_span = if all.first.year() == all.last.year() {
+        span_label_year(all.first, all.last)
+    } else {
+        span_label(all.first, all.last)
+    };
+    let duration = match all.bucket_days {
+        7 if all.days % 7 == 0 => format!("paid · {} weeks", all.periods.len()),
+        _ => format!(
+            "paid · {} day{}",
+            super::rewards::thousands(all.days.unsigned_abs()),
+            if all.days == 1 { "" } else { "s" }
+        ),
+    };
+    let mut all_stats = vec![fig.best("Best day", all.best_day)];
+    if let Some(bw) = all.best_week {
+        all_stats.push(stat(format!("Best week · {}", span_label(bw.start, bw.end)), fig.opt(bw.amount)));
+    }
+    let weekly = all.bucket_days > 1;
+    let all_view = View {
+        key: "all",
+        kicker: format!("All time · {all_span}"),
+        total: fig.opt(all.total),
+        chip: None,
+        total_note: duration,
+        stats: all_stats,
+        plots: vec![
+            ModePlot {
+                mode: "per",
+                title: match all.bucket_days {
+                    1 => "Daily payouts",
+                    7 => "Weekly payouts",
+                    _ => "Payouts",
+                },
+                plot: all_plot(&all, surface, Mode::Per),
+            },
+            ModePlot { mode: "total", title: "Total paid over time", plot: all_plot(&all, surface, Mode::Running) },
+        ],
+        per_label: match all.bucket_days {
+            1 => "Per day",
+            7 => "Per week",
+            _ => "Per period",
+        },
+        legend: Legend {
+            main: match all.bucket_days {
+                1 => "Daily totals · UTC".into(),
+                7 => format!(
+                    "Weekly totals · {} – {} · UTC",
+                    (all.last - Duration::days(6)).format("%a"),
+                    all.last.format("%a")
+                ),
+                n => format!("{}-week totals · UTC", n / 7),
+            },
+            ..Legend::default()
+        },
+        table: Table {
+            first: if weekly { "Period (UTC)" } else { "Earned (UTC)" },
+            extra: weekly.then_some("Best day"),
+            rows: all
+                .periods
+                .iter()
+                .rev()
+                .map(|p| TableRow {
+                    name: period_name(&all, p),
+                    value: p.amount.map_or("—".into(), dollars),
+                    extra: if weekly {
+                        format!("{} · {}", p.top.date.format("%b %-d"), dollars(p.top.amount))
+                    } else {
+                        String::new()
+                    },
+                })
+                .collect(),
+        },
+    };
+
+    Chart {
+        surface: surface_key(surface),
+        mini,
+        empty: false,
+        today: today.to_string(),
+        paid,
+        key,
+        views: vec![week_view, month_view, all_view],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    fn payout(day: NaiveDate, amount: Decimal) -> DailyPayout {
+        let paid_at = (day + Duration::days(1)).and_hms_opt(0, 0, 10).unwrap().and_utc();
+        DailyPayout { earned_day: day, paid_at, amount }
+    }
+
+    /// One payout a day from `first` to `last`, each `amount`.
+    fn every_day(first: NaiveDate, last: NaiveDate, amount: Decimal) -> Vec<DailyPayout> {
+        first.iter_days().take_while(|day| *day <= last).map(|day| payout(day, amount)).collect()
+    }
+
+    const LAST: fn() -> NaiveDate = || d(2026, 12, 15);
+
+    /// The view's plot for `mode` ("per", "total" or "bars").
+    fn plot<'a>(v: &'a View, mode: &str) -> &'a Plot {
+        &v.plots.iter().find(|p| p.mode == mode).unwrap().plot
+    }
+
+    /// The `data-<key>` of the point named `name`.
+    fn point_attr(svg: &str, name: &str, key: &str) -> String {
+        let (_, rest) = svg.split_once(&format!("data-name=\"{name}\"")).unwrap();
+        let (_, rest) = rest.split_once(&format!("data-{key}=\"")).unwrap();
+        rest.split('"').next().unwrap().to_string()
+    }
+
+    #[test]
+    fn empty_history_has_no_data_and_no_all_time() {
+        let h = History::new(&[], LAST());
+        let w = week(&h);
+        assert_eq!(w.days.len(), 7);
+        assert!(w.days.iter().all(|day| day.amount.is_none()), "no data, not $0");
+        assert!(w.prior.is_empty());
+        assert_eq!((w.total, w.average, w.best, w.change), (Some(Decimal::ZERO), None, None, None));
+        assert!(w.running.iter().all(Option::is_none));
+        let m = month(&h);
+        assert_eq!(m.days.len(), 30);
+        assert_eq!((m.total, m.average, m.best), (Some(Decimal::ZERO), None, None));
+        assert_eq!(all_time(&h), None);
+        assert!(chart(&[], LAST(), Surface::Rewards, Some(dec!(5))).empty);
+    }
+
+    #[test]
+    fn a_single_day() {
+        let h = History::new(&[payout(LAST(), dec!(3.25))], LAST());
+        let w = week(&h);
+        assert_eq!(w.days.last(), Some(&Day { date: LAST(), amount: Some(dec!(3.25)) }));
+        assert_eq!(w.days.iter().filter(|day| day.amount.is_some()).count(), 1);
+        assert_eq!((w.total, w.average), (Some(dec!(3.25)), Some(dec!(3.25))));
+        assert_eq!(w.best, Some(Paid { date: LAST(), amount: dec!(3.25) }));
+        assert!(w.prior.is_empty() && w.change.is_none());
+        assert_eq!(w.running, vec![None, None, None, None, None, None, Some(dec!(3.25))]);
+        let a = all_time(&h).unwrap();
+        assert_eq!((a.days, a.bucket_days, a.total, a.first, a.last), (1, 1, Some(dec!(3.25)), LAST(), LAST()));
+        assert_eq!(a.periods.len(), 1);
+        assert_eq!(a.running, vec![Some(dec!(3.25))]);
+        assert_eq!(a.best_week, None, "no full week yet");
+        assert_eq!(a.best_day, Some(Paid { date: LAST(), amount: dec!(3.25) }));
+    }
+
+    #[test]
+    fn missing_days_after_the_first_payout_are_zero_and_before_it_no_data() {
+        let first = LAST() - Duration::days(3);
+        let h = History::new(&[payout(first, dec!(2)), payout(LAST(), dec!(5))], LAST());
+        let amounts: Vec<Option<Decimal>> = week(&h).days.iter().map(|day| day.amount).collect();
+        assert_eq!(amounts, vec![None, None, None, Some(dec!(2)), Some(dec!(0)), Some(dec!(0)), Some(dec!(5))]);
+        assert_eq!(week(&h).average, Some(dec!(1.75)), "averaged over the four days with data");
+    }
+
+    #[test]
+    fn days_after_the_last_day_never_enter_a_total() {
+        let today = LAST() + Duration::days(1);
+        let h = History::new(&[payout(LAST(), dec!(1)), payout(today, dec!(100))], LAST());
+        assert_eq!(week(&h).total, Some(dec!(1)));
+        assert_eq!(month(&h).total, Some(dec!(1)));
+        assert_eq!(all_time(&h).unwrap().total, Some(dec!(1)));
+        assert_eq!(week(&h).days.last().unwrap().date, LAST());
+    }
+
+    #[test]
+    fn week_totals_best_day_and_change_against_the_prior_week() {
+        let mut payouts = every_day(LAST() - Duration::days(13), LAST() - Duration::days(7), dec!(1));
+        payouts.extend(every_day(LAST() - Duration::days(6), LAST(), dec!(2)));
+        payouts.push(payout(LAST() - Duration::days(4), dec!(3)));
+        let w = week(&History::new(&payouts, LAST()));
+        assert_eq!(w.total, Some(dec!(17)));
+        assert_eq!(w.best, Some(Paid { date: LAST() - Duration::days(4), amount: dec!(5) }));
+        assert_eq!(w.prior.len(), 1, "only weeks with data");
+        assert_eq!(w.change, Some((dec!(17) - dec!(7)) / dec!(7) * dec!(100)));
+    }
+
+    #[test]
+    fn best_day_ties_go_to_the_earliest_and_a_zero_day_counts() {
+        let a = LAST() - Duration::days(5);
+        let b = LAST() - Duration::days(2);
+        let w = week(&History::new(&[payout(a, dec!(4)), payout(b, dec!(4))], LAST()));
+        assert_eq!(w.best, Some(Paid { date: a, amount: dec!(4) }));
+        // Only $0 days: the best day is the first of them, at $0.00.
+        let zero = week(&History::new(&[payout(a, dec!(0))], LAST()));
+        assert_eq!(zero.best, Some(Paid { date: a, amount: dec!(0) }));
+    }
+
+    #[test]
+    fn an_all_zero_history_has_a_zero_best_day_and_best_week() {
+        let payouts = every_day(LAST() - Duration::days(99), LAST(), dec!(0));
+        let a = all_time(&History::new(&payouts, LAST())).unwrap();
+        assert_eq!(a.best_day, Some(Paid { date: LAST() - Duration::days(99), amount: dec!(0) }));
+        let c = chart(&payouts, LAST(), Surface::Rewards, None);
+        let stats: Vec<(&str, &str)> = c.views[2].stats.iter().map(|s| (s.label.as_str(), s.value.as_str())).collect();
+        assert_eq!(stats, vec![("Best day · Sep 7", "$0.00"), ("Best week · Sep 9 – 15", "$0.00")]);
+    }
+
+    #[test]
+    fn amounts_too_large_to_add_up_show_no_total_rather_than_panic() {
+        let huge = vec![payout(LAST(), Decimal::MAX), payout(LAST() - Duration::days(1), Decimal::MAX)];
+        for surface in [Surface::Rewards, Surface::Overview] {
+            let c = chart(&huge, LAST(), surface, Some(Decimal::MAX));
+            assert_eq!(c.views[0].total, "—", "7D");
+            assert_eq!(c.views[1].total, "—", "30D");
+            assert_eq!(c.views[2].total, "—", "All");
+        }
+        // The same day twice can't be added either.
+        let twice = vec![payout(LAST(), Decimal::MAX), payout(LAST(), Decimal::MAX)];
+        let _ = chart(&twice, LAST(), Surface::Rewards, None);
+        // A change against a tiny prior week overflows: no chip.
+        let mut payouts = every_day(LAST() - Duration::days(13), LAST() - Duration::days(7), Decimal::new(1, 28));
+        payouts.extend(every_day(LAST() - Duration::days(6), LAST(), Decimal::from(10_000_000_000_i64)));
+        let c = chart(&payouts, LAST(), Surface::Rewards, None);
+        assert!(c.views[0].chip.is_none());
+        assert_eq!(c.views[0].total, "$70,000,000,000.00");
+    }
+
+    #[test]
+    fn running_totals_stop_rather_than_overflow() {
+        assert_eq!(running([Some(Decimal::MAX), Some(dec!(1)), None]), vec![Some(Decimal::MAX), None, None]);
+        assert_eq!(running([None, Some(dec!(1)), Some(dec!(-3))]), vec![None, Some(dec!(1)), Some(dec!(-2))]);
+        assert_eq!(running(std::iter::empty()), Vec::<Option<Decimal>>::new());
+        // Today on top of a running total too large to add: no Now point.
+        let huge = vec![payout(LAST(), Decimal::MAX)];
+        let c = chart(&huge, LAST(), Surface::Rewards, Some(dec!(1)));
+        assert!(plot(&c.views[0], "total").lane.is_none());
+    }
+
+    #[test]
+    fn a_receipt_dated_far_in_the_past_does_not_cost_a_point_per_day() {
+        for first in [d(1, 1, 1), NaiveDate::from_ymd_opt(-200_000, 1, 1).unwrap()] {
+            let payouts = vec![payout(first, dec!(2)), payout(LAST(), dec!(3))];
+            let c = chart(&payouts, LAST(), Surface::Rewards, None);
+            let all = &c.views[2];
+            let points = plot(all, "per").points;
+            assert!(points <= 600, "{first}: {points} points");
+            assert_eq!(all.total, "$5.00");
+            assert!(all.kicker.starts_with(&format!("All time · {}", first.format("%b %-d, %Y"))), "{}", all.kicker);
+            assert!(all.kicker.ends_with("Dec 15, 2026"), "{}", all.kicker);
+            // Each receipt is in one point, and the points add up to the total.
+            let values: Vec<&str> = all.table.rows.iter().map(|r| r.value.as_str()).filter(|v| *v != "$0.00").collect();
+            assert_eq!(values, vec!["$3.00", "$2.00"], "{first}");
+            let a = all_time(&History::new(&payouts, LAST())).unwrap();
+            assert_eq!(a.running.last(), Some(&Some(dec!(5))));
+        }
+    }
+
+    /// The `y` of the `circle` whose readout is named `name`, and of the $0 gridline.
+    fn point_and_zero_y(svg: &str, name: &str) -> (f64, f64) {
+        let attr = |from: &str, key: &str| -> f64 {
+            let (_, rest) = from.split_once(&format!("{key}=\"")).unwrap();
+            rest.split(['"', '%']).next().unwrap().parse().unwrap()
+        };
+        let (before, _) = svg.split_once(&format!("data-name=\"{name}\"")).unwrap();
+        let point = &before[before.rfind("<circle").unwrap()..];
+        let zero = &svg[svg.find("class=\"rc-base\"").unwrap()..];
+        (attr(point, "data-y"), attr(zero, "y1"))
+    }
+
+    #[test]
+    fn a_negative_amount_is_drawn_below_zero_as_its_readout_says() {
+        let payouts = vec![payout(LAST() - Duration::days(1), dec!(5)), payout(LAST(), dec!(-1))];
+        let c = chart(&payouts, LAST(), Surface::Rewards, None);
+        let per = &plot(&c.views[0], "per").svg;
+        let (y, zero) = point_and_zero_y(per, "Tue, Dec 15");
+        assert!(y > zero + 1.0, "-$1.00 sits below the $0 line: {y} vs {zero}");
+        let (y5, _) = point_and_zero_y(per, "Mon, Dec 14");
+        assert!(y5 < zero, "$5 sits above it");
+        assert!(per.contains("data-value=\"-$1.00\""));
+        let (bar, zero) = point_and_zero_y(&plot(&c.views[1], "bars").svg, "Tue, Dec 15");
+        assert!(bar > zero + 1.0, "30D bars: {bar} vs {zero}");
+        // The running total dips with it: $5 then $4.
+        let total = &plot(&c.views[0], "total").svg;
+        assert_eq!(point_attr(total, "Tue, Dec 15", "value"), "$4.00");
+    }
+
+    #[test]
+    fn no_change_when_the_prior_week_is_partly_without_data_or_paid_nothing() {
+        let partial = every_day(LAST() - Duration::days(9), LAST(), dec!(1));
+        assert_eq!(week(&History::new(&partial, LAST())).change, None);
+        let mut nothing = every_day(LAST() - Duration::days(6), LAST(), dec!(1));
+        nothing.push(payout(LAST() - Duration::days(13), dec!(0)));
+        let w = week(&History::new(&nothing, LAST()));
+        assert_eq!(w.prior.len(), 1);
+        assert_eq!(w.change, None, "no percentage against $0");
+    }
+
+    #[test]
+    fn prior_weeks_align_by_day_and_stop_at_four() {
+        let payouts = every_day(LAST() - Duration::days(69), LAST(), dec!(1));
+        let w = week(&History::new(&payouts, LAST()));
+        assert_eq!(w.prior.len(), MAX_PRIOR);
+        for (k, prior) in w.prior.iter().enumerate() {
+            let back = Duration::days(7 * (k as i64 + 1));
+            let dates: Vec<NaiveDate> = prior.iter().map(|day| day.date).collect();
+            let expected: Vec<NaiveDate> = w.days.iter().map(|day| day.date - back).collect();
+            assert_eq!(dates, expected, "week {k} lines up with the current week");
+        }
+        // Two and a half prior weeks of data: the third is partial, the fourth absent.
+        let short = every_day(LAST() - Duration::days(24), LAST(), dec!(1));
+        let w = week(&History::new(&short, LAST()));
+        assert_eq!(w.prior.len(), 3);
+        let third: Vec<bool> = w.prior[2].iter().map(|day| day.amount.is_some()).collect();
+        assert_eq!(third, vec![false, false, false, true, true, true, true]);
+    }
+
+    #[test]
+    fn prior_months_align_by_day_of_the_window_with_partial_coverage() {
+        // 100 days: two full prior 30-day periods and 10 days of a third.
+        let payouts = every_day(LAST() - Duration::days(99), LAST(), dec!(1));
+        let m = month(&History::new(&payouts, LAST()));
+        assert_eq!(m.days.first().unwrap().date, LAST() - Duration::days(29));
+        assert_eq!(m.prior.len(), 3, "only as far back as there is data");
+        for (k, prior) in m.prior.iter().enumerate() {
+            let back = Duration::days(30 * (k as i64 + 1));
+            assert_eq!(prior.len(), 30);
+            assert!(prior.iter().zip(&m.days).all(|(p, c)| p.date == c.date - back), "period {k}: day 1 with day 1");
+        }
+        let covered: Vec<usize> = m.prior.iter().map(|w| w.iter().filter(|d| d.amount.is_some()).count()).collect();
+        assert_eq!(covered, vec![30, 30, 10], "the oldest only from the first payout on");
+        let partial = every_day(LAST() - Duration::days(44), LAST(), dec!(1));
+        let m = month(&History::new(&partial, LAST()));
+        assert_eq!(m.prior.len(), 1);
+        assert_eq!(m.prior[0].iter().filter(|d| d.amount.is_some()).count(), 15);
+        assert_eq!(m.change, None, "the prior 30 days aren't fully covered");
+        assert_eq!(m.prior_running[0][14], None);
+        assert_eq!(m.prior_running[0][15], Some(dec!(1)), "a partial period runs from its first day with data");
+        assert_eq!(m.prior_running[0][29], Some(dec!(15)));
+    }
+
+    #[test]
+    fn the_30_day_change_needs_a_fully_covered_prior_period_that_paid() {
+        let mut payouts = every_day(LAST() - Duration::days(59), LAST() - Duration::days(30), dec!(1));
+        payouts.extend(every_day(LAST() - Duration::days(29), LAST(), dec!(2)));
+        let m = month(&History::new(&payouts, LAST()));
+        assert_eq!(m.change, Some(dec!(100)));
+        let c = chart(&payouts, LAST(), Surface::Rewards, None);
+        assert_eq!(c.views[1].chip.as_ref().map(|c| c.text.as_str()), Some("+100.0%"));
+        assert_eq!(c.views[1].total_note, "vs prior 30d");
+        let zero = every_day(LAST() - Duration::days(59), LAST() - Duration::days(30), dec!(0));
+        let m = month(&History::new(&[zero, every_day(LAST() - Duration::days(29), LAST(), dec!(2))].concat(), LAST()));
+        assert_eq!(m.change, None, "no percentage against $0");
+    }
+
+    #[test]
+    fn running_totals_rise_from_zero_and_end_on_the_range_total() {
+        let payouts: Vec<DailyPayout> =
+            (0..7).map(|i| payout(LAST() - Duration::days(6 - i), Decimal::from(i + 1))).collect();
+        let h = History::new(&payouts, LAST());
+        let w = week(&h);
+        let expected: Vec<Option<Decimal>> =
+            [1, 3, 6, 10, 15, 21, 28].iter().map(|v| Some(Decimal::from(*v))).collect();
+        assert_eq!(w.running, expected);
+        assert_eq!(w.running.last().copied().flatten(), w.total);
+        let m = month(&h);
+        assert_eq!(m.running.last().copied().flatten(), m.total);
+        let a = all_time(&h).unwrap();
+        assert_eq!(a.running.last().copied().flatten(), a.total, "the last point is the all-time total");
+        // Over weekly points too.
+        let long = every_day(LAST() - Duration::days(120), LAST(), dec!(1.5));
+        let a = all_time(&History::new(&long, LAST())).unwrap();
+        assert_eq!(a.bucket_days, 7);
+        assert_eq!(a.running.last().copied().flatten(), Some(dec!(181.5)));
+        assert!(a.running.windows(2).all(|p| p[0] <= p[1]), "it only rises");
+    }
+
+    #[test]
+    fn prior_periods_run_from_zero_at_their_own_day_one() {
+        let mut payouts = every_day(LAST() - Duration::days(13), LAST() - Duration::days(7), dec!(2));
+        payouts.extend(every_day(LAST() - Duration::days(6), LAST(), dec!(1)));
+        let w = week(&History::new(&payouts, LAST()));
+        let prior: Vec<Option<Decimal>> = (1..=7).map(|i| Some(Decimal::from(2 * i))).collect();
+        assert_eq!(w.prior_running, vec![prior]);
+        let c = chart(&payouts, LAST(), Surface::Rewards, None);
+        let total = &plot(&c.views[0], "total").svg;
+        assert_eq!(point_attr(total, "Thu, Dec 10", "value"), "$2.00");
+        assert_eq!(point_attr(total, "Thu, Dec 10", "prior"), "Dec 2 – 8 · Dec 3 so far · $4.00");
+        assert_eq!(point_attr(total, "Thu, Dec 10", "note"), "Running total · that day $1.00");
+    }
+
+    #[test]
+    fn now_is_todays_figure_on_its_own_or_on_top_of_the_running_total() {
+        let payouts = every_day(LAST() - Duration::days(40), LAST(), dec!(1));
+        for surface in [Surface::Rewards, Surface::Overview] {
+            let c = chart(&payouts, LAST(), surface, Some(dec!(2.5)));
+            let today = "Today so far · Dec 16";
+            for (view, per, total) in [(0, "$2.50", "$9.50"), (1, "$2.50", "$32.50")] {
+                let v = &c.views[view];
+                assert_eq!(point_attr(plot(v, "per").lane.as_ref().unwrap(), today, "value"), per);
+                assert_eq!(point_attr(plot(v, "total").lane.as_ref().unwrap(), today, "value"), total);
+                assert!(plot(v, "total").lane.as_ref().unwrap().contains("provisional"));
+            }
+            assert!(plot(&c.views[1], "bars").lane.is_none(), "bars stay per day, without Now");
+            assert!(c.views[2].plots.iter().all(|p| p.plot.lane.is_none()), "All: today is not paid");
+            assert_eq!(c.views[0].total, "$7.00", "Now never enters the paid total");
+            assert_eq!(c.today, "2026-12-16");
+        }
+        let without = chart(&payouts, LAST(), Surface::Rewards, None);
+        assert!(without.views.iter().flat_map(|v| &v.plots).all(|p| p.plot.lane.is_none()));
+    }
+
+    #[test]
+    fn month_is_thirty_days_ending_on_the_last_day() {
+        let payouts = every_day(LAST() - Duration::days(40), LAST(), dec!(0.5));
+        let m = month(&History::new(&payouts, LAST()));
+        assert_eq!(m.days.len(), 30);
+        assert_eq!(m.days.first().unwrap().date, LAST() - Duration::days(29));
+        assert_eq!(m.days.last().unwrap().date, LAST());
+        assert_eq!((m.total, m.average), (Some(dec!(15)), Some(dec!(0.5))));
+    }
+
+    #[test]
+    fn all_time_is_daily_up_to_ninety_days() {
+        let payouts = every_day(LAST() - Duration::days(89), LAST(), dec!(1));
+        let a = all_time(&History::new(&payouts, LAST())).unwrap();
+        assert_eq!(a.bucket_days, 1);
+        assert_eq!((a.days, a.periods.len(), a.total), (90, 90, Some(dec!(90))));
+        assert!(a.periods.iter().all(|p| p.start == p.end));
+        assert_eq!(a.best_week.map(|w| w.amount), Some(Some(dec!(7))));
+    }
+
+    #[test]
+    fn all_time_past_ninety_days_is_weekly_ending_on_the_last_day() {
+        // 100 days: a 2-day first bucket, then 14 full weeks.
+        let first = LAST() - Duration::days(99);
+        let mut payouts = every_day(first, LAST(), dec!(1));
+        payouts.push(payout(LAST() - Duration::days(50), dec!(10)));
+        let h = History::new(&payouts, LAST());
+        let a = all_time(&h).unwrap();
+        assert_eq!(a.bucket_days, 7);
+        assert_eq!((a.days, a.periods.len()), (100, 15));
+        assert_eq!((a.periods[0].start, a.periods[0].end), (first, first + Duration::days(1)));
+        assert_eq!(a.periods[0].amount, Some(dec!(2)));
+        let latest = a.periods.last().unwrap();
+        assert_eq!((latest.start, latest.end), (LAST() - Duration::days(6), LAST()));
+        assert_eq!(latest.amount, week(&h).total, "the last point is the 7D total");
+        assert_eq!(a.total, Some(dec!(110)));
+        assert_eq!(a.periods.iter().filter_map(|p| p.amount).sum::<Decimal>(), dec!(110));
+        assert_eq!(a.best_day, Some(Paid { date: LAST() - Duration::days(50), amount: dec!(11) }));
+        let bw = a.best_week.unwrap();
+        assert_eq!(bw.amount, Some(dec!(17)));
+        assert!(bw.start <= LAST() - Duration::days(50) && LAST() - Duration::days(50) <= bw.end);
+        assert_eq!(bw.top, Paid { date: LAST() - Duration::days(50), amount: dec!(11) });
+    }
+
+    #[test]
+    fn a_short_first_bucket_is_never_the_best_week() {
+        // 92 days: the first bucket has one day, which paid the most.
+        let first = LAST() - Duration::days(91);
+        let mut payouts = every_day(first, LAST(), dec!(1));
+        payouts.push(payout(first, dec!(50)));
+        let a = all_time(&History::new(&payouts, LAST())).unwrap();
+        assert_eq!(a.bucket_days, 7);
+        assert_eq!(a.periods[0].amount, Some(dec!(51)));
+        assert_eq!(a.best_week.map(|w| w.amount), Some(Some(dec!(7))));
+    }
+
+    #[test]
+    fn dollars_round_to_cents_with_separators_and_never_hide_dust() {
+        assert_eq!(dollars(dec!(6221.705)), "$6,221.71");
+        assert_eq!(dollars(dec!(1.235)), "$1.24", "half away from zero");
+        assert_eq!(dollars(dec!(0)), "$0.00");
+        assert_eq!(dollars(dec!(0.004)), "<$0.01");
+        assert_eq!(dollars(dec!(-2.5)), "-$2.50");
+    }
+
+    #[test]
+    fn gridlines_step_in_round_amounts() {
+        assert_eq!(grid_step(dec!(64.01)), dec!(20), "$0 – $80, as drawn in the design");
+        assert_eq!(grid_step(dec!(358.41)), dec!(100));
+        assert_eq!(grid_step(dec!(9)), dec!(2.5));
+        assert_eq!(grid_step(dec!(0.3)), dec!(0.1));
+        assert_eq!(grid_step(dec!(0)), dec!(1), "an all-zero range still has a scale");
+        assert_eq!(axis_label(dec!(20)), "$20");
+        assert_eq!(axis_label(dec!(2.5)), "$2.50");
+        assert_eq!(axis_label(dec!(1000)), "$1,000");
+    }
+
+    #[test]
+    fn readout_text_is_escaped() {
+        let h = History::new(&[payout(LAST(), dec!(0.001))], LAST());
+        let p = line_plot(&week(&h), "7", Surface::Rewards, Mode::Per, None);
+        assert!(p.svg.contains("data-value=\"&lt;$0.01\""), "{}", p.svg);
+        assert!(!p.svg.contains("\"<$0.01"));
+    }
+
+    #[test]
+    fn each_range_has_its_modes() {
+        let payouts = every_day(LAST() - Duration::days(120), LAST(), dec!(1));
+        let c = chart(&payouts, LAST(), Surface::Rewards, Some(dec!(5)));
+        let modes = |v: &View| v.plots.iter().map(|p| (p.mode, p.title)).collect::<Vec<_>>();
+        assert_eq!(modes(&c.views[0]), vec![("per", "Daily payouts"), ("total", "Running total")]);
+        assert_eq!(
+            modes(&c.views[1]),
+            vec![("per", "Daily payouts"), ("total", "Running total"), ("bars", "Daily payouts")]
+        );
+        assert_eq!(modes(&c.views[2]), vec![("per", "Weekly payouts"), ("total", "Total paid over time")]);
+        assert_eq!((c.views[0].per_label, c.views[2].per_label), ("Per day", "Per week"));
+    }
+
+    #[test]
+    fn the_overview_has_no_prior_lines_and_its_own_stats() {
+        let payouts = every_day(LAST() - Duration::days(40), LAST(), dec!(1));
+        let c = chart(&payouts, LAST(), Surface::Overview, Some(dec!(5)));
+        assert!(c.mini && !c.empty);
+        let keys: Vec<&str> = c.views.iter().map(|v| v.key).collect();
+        assert_eq!(keys, vec!["7", "30", "all"]);
+        let w = &c.views[0];
+        assert!(plot(w, "per").lane.is_some(), "today so far on the card too");
+        assert!(!plot(w, "per").svg.contains("rc-prior"));
+        let labels: Vec<&str> = w.stats.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(labels, vec!["Yesterday", "Daily avg.", "Last 30 days"]);
+        assert_eq!(c.views[1].stats[2].label, "Last 7 days");
+        assert_eq!(w.table.rows.len(), 7);
+        assert_eq!(w.table.rows[0].name, "Tue, Dec 15", "newest first");
+    }
+
+    #[test]
+    fn the_overview_keeps_the_short_form_for_large_figures() {
+        let payouts = every_day(LAST() - Duration::days(40), LAST(), dec!(1234.5));
+        let c = chart(&payouts, LAST(), Surface::Overview, None);
+        assert_eq!(c.views[0].total, "$8.6k");
+        assert_eq!(c.views[0].stats[0].value, "$1.2k");
+        let full = chart(&payouts, LAST(), Surface::Rewards, None);
+        assert_eq!(full.views[0].total, "$8,641.50");
+    }
+
+    #[test]
+    fn the_rewards_page_shows_prior_periods_and_weekly_all() {
+        let payouts = every_day(LAST() - Duration::days(120), LAST(), dec!(1));
+        let c = chart(&payouts, LAST(), Surface::Rewards, Some(dec!(5)));
+        assert_eq!(plot(&c.views[0], "per").points, 8, "seven days and Now");
+        assert_eq!(c.views[0].total, "$7.00");
+        assert_eq!(c.views[0].legend.prior.len(), 4);
+        assert_eq!(c.views[0].legend.prior[0], "Dec 2 – 8");
+        assert_eq!(c.views[1].legend.prior.len(), 4, "the fourth holds the first payout only");
+        assert_eq!(c.views[1].legend.prior[0], "Oct 17 – Nov 15");
+        assert_eq!(c.views[1].legend.prior_control, "Months back");
+        assert_eq!(c.views[2].total, "$121.00");
+        assert_eq!(c.views[2].kicker, "All time · Aug 17 – Dec 15, 2026");
+        assert_eq!(c.views[2].legend.main, "Weekly totals · Wed – Tue · UTC");
+    }
+
+    #[test]
+    fn all_time_names_carry_the_year_across_years() {
+        let payouts = every_day(d(2025, 10, 1), LAST(), dec!(1));
+        let c = chart(&payouts, LAST(), Surface::Rewards, None);
+        let all = &c.views[2];
+        assert!(all.table.rows.last().unwrap().name.contains("2025"), "{}", all.table.rows.last().unwrap().name);
+        assert!(all.table.rows[0].name.ends_with("2026"), "{}", all.table.rows[0].name);
+    }
+
+    #[test]
+    fn the_change_chip_is_signed() {
+        let up = chip(dec!(151.875));
+        assert_eq!((up.text.as_str(), up.up), ("+151.9%", true));
+        let down = chip(dec!(-12.34));
+        assert_eq!((down.text.as_str(), down.up), ("−12.3%", false));
+    }
+
+    #[test]
+    fn a_receipt_on_the_first_representable_day_does_not_panic() {
+        let first = NaiveDate::MIN.succ_opt().unwrap();
+        for day in [NaiveDate::MIN, first] {
+            let payouts = vec![
+                DailyPayout { earned_day: day, paid_at: payout(LAST(), dec!(0)).paid_at, amount: dec!(1) },
+                payout(LAST(), dec!(2)),
+            ];
+            for surface in [Surface::Rewards, Surface::Overview] {
+                let c = chart(&payouts, LAST(), surface, Some(dec!(1)));
+                assert_eq!(c.views[2].total, "$3.00", "{day}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_paid_key_moves_when_a_payout_lands_and_only_then() {
+        let mut payouts = every_day(LAST() - Duration::days(9), LAST() - Duration::days(1), dec!(1));
+        let before = chart(&payouts, LAST(), Surface::Rewards, None).paid;
+        assert_eq!(before, paid_key(&payouts, LAST()));
+        assert!(!before.is_empty());
+        // Today's receipt (after the last day) changes nothing paid.
+        payouts.push(payout(LAST() + Duration::days(1), dec!(5)));
+        assert_eq!(paid_key(&payouts, LAST()), before);
+        // Yesterday's lands: a $0 day becomes paid.
+        payouts.push(payout(LAST(), dec!(0.5)));
+        let after = paid_key(&payouts, LAST());
+        assert_ne!(after, before);
+        assert_eq!(chart(&payouts, LAST(), Surface::Overview, None).paid, after);
+        // A correction to an earlier day too, even one that keeps the total.
+        payouts.push(payout(LAST() - Duration::days(4), dec!(0.25)));
+        let corrected = paid_key(&payouts, LAST());
+        assert_ne!(corrected, after);
+        let mut moved = payouts.clone();
+        moved.retain(|p| p.earned_day != LAST() - Duration::days(4) || p.amount != dec!(0.25));
+        moved.push(payout(LAST() - Duration::days(5), dec!(0.25)));
+        assert_ne!(paid_key(&moved, LAST()), corrected, "same days and total, other amounts");
+        assert_eq!(paid_key(&[], LAST()), paid_key(&[], LAST()));
+    }
+
+    /// `attr` of the first element with class `class` in `svg`.
+    fn class_attr(svg: &str, class: &str, attr: &str) -> Option<String> {
+        let (_, rest) = svg.split_once(&format!("class=\"{class}\""))?;
+        let tag = rest.split('>').next()?;
+        let (_, v) = tag.split_once(&format!(" {attr}=\""))?;
+        v.split('"').next().map(str::to_string)
+    }
+
+    #[test]
+    fn the_now_point_is_joined_to_the_last_paid_point_by_a_dotted_line() {
+        let payouts = every_day(LAST() - Duration::days(40), LAST(), dec!(1));
+        for surface in [Surface::Rewards, Surface::Overview] {
+            let c = chart(&payouts, LAST(), surface, Some(dec!(2.5)));
+            for view in &c.views[..2] {
+                for mode in ["per", "total"] {
+                    let p = plot(view, mode);
+                    let lane = p.lane.as_ref().unwrap();
+                    let last_y = format!("{:.3}", point_and_zero_y(&p.svg, "Tue, Dec 15").0);
+                    let now_y = format!("{:.3}", point_and_zero_y(lane, "Today so far · Dec 16").0);
+                    assert_eq!(class_attr(lane, "rc-link", "x1").as_deref(), Some("0"), "{} {mode}", view.key);
+                    assert_eq!(
+                        class_attr(lane, "rc-link", "y1"),
+                        Some(format!("{last_y}%")),
+                        "from the last paid point"
+                    );
+                    assert_eq!(class_attr(lane, "rc-link", "y2"), Some(format!("{now_y}%")), "to Now");
+                    assert_eq!(class_attr(lane, "rc-link", "x2").as_deref(), Some("62%"));
+                }
+            }
+            assert!(!plot(&c.views[1], "bars").svg.contains("rc-link"), "none on the bars");
+            assert!(
+                c.views[2].plots.iter().all(|p| !p.plot.svg.contains("rc-link") && p.plot.lane.is_none()),
+                "none on All"
+            );
+        }
+        let without = chart(&payouts, LAST(), Surface::Rewards, None);
+        assert!(without.views.iter().flat_map(|v| &v.plots).all(|p| !p.plot.svg.contains("rc-link")));
+    }
+
+    #[test]
+    fn a_plot_with_now_says_how_it_reads_without_it() {
+        let payouts = every_day(LAST() - Duration::days(10), LAST(), dec!(1));
+        let c = chart(&payouts, LAST(), Surface::Rewards, Some(dec!(2)));
+        let p = plot(&c.views[0], "per");
+        assert!(p.aria_label.ends_with("provisional, not paid yet."), "{}", p.aria_label);
+        assert_eq!(
+            p.label_without_now.as_deref(),
+            Some("Daily payouts in UTC, Dec 9 – 15. Use the left and right arrow keys to read each amount.")
+        );
+        assert!(plot(&chart(&payouts, LAST(), Surface::Rewards, None).views[0], "per").label_without_now.is_none());
+    }
+
+    #[test]
+    fn span_labels() {
+        assert_eq!(span_label(d(2026, 12, 9), d(2026, 12, 15)), "Dec 9 – 15");
+        assert_eq!(span_label(d(2026, 11, 16), d(2026, 12, 15)), "Nov 16 – Dec 15");
+        assert_eq!(span_label(d(2026, 12, 28), d(2027, 1, 3)), "Dec 28, 2026 – Jan 3, 2027");
+        assert_eq!(span_label(d(2026, 12, 9), d(2026, 12, 9)), "Dec 9");
+    }
+}

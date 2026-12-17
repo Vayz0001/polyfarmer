@@ -461,15 +461,17 @@ impl SampleLegs {
 
 const DEMO_ADDRESS: &str = "0x00000000000000000000000000000000000000de";
 
-/// 30 days of payouts, today's per-market earnings for the demo farms (plus one
-/// removed market that paid), and a leaderboard rank.
+/// About 41 weeks of payouts (growing, with a day that paid nothing), so the
+/// All chart draws weekly totals; today's per-market earnings for the demo
+/// farms (plus one removed market that paid), and a leaderboard rank.
 async fn seed_sample_rewards(state: &WebState) -> eyre::Result<()> {
     let today = Utc::now().date_naive();
-    let payouts = (1..=30)
+    let payouts = (1..=287)
+        .filter(|d| d % 61 != 0)
         .map(|d: i64| {
             let paid =
                 (today - Duration::days(d - 1)).and_hms_opt(0, 0, 10).ok_or_eyre("sample payout time")?.and_utc();
-            let usd = Decimal::from((d * 37) % 23 + 4) / dec!(3) + dec!(1.25);
+            let usd = Decimal::from((d * 37) % 23 + 4) / dec!(3) + Decimal::from(287 - d) / dec!(12) + dec!(1.25);
             serde_json::from_value(serde_json::json!({
                 "timestamp": paid.timestamp(), "type": "REWARD", "usdc_size": usd.round_dp(4).to_string(),
             }))

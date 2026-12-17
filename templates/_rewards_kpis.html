@@ -12,3 +12,5 @@
     <div class="s rank-sub"><span title="{{ rank.sub }}">{{ rank.sub }} ·</span><a href="{{ rank.link }}" target="_blank" rel="noopener noreferrer" title="PolyRewards ranks every wallet that has earned Polymarket liquidity rewards by rewards earned. Your address is never sent to it.">PolyRewards ↗</a></div>
   </div>
 </div>
+{#- Today so far for the history chart's Now point (app.js). #}
+<span hidden data-rc-now data-day="{{ now.day }}"{% if let Some(p) = now.paid %} data-paid="{{ p }}"{% endif %}{% if let Some(a) = now.amount %} data-amount="{{ a }}" data-value="{{ now.value }}"{% endif %}></span>
