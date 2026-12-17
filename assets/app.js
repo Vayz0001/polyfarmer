@@ -2386,9 +2386,10 @@
     });
   }
 
-  // ── rewards charts (7D / 30D / All) ─────────────────────────────────────────
+  // ── rewards charts (Today / 7D / 30D / All) ─────────────────────────────────
   // The server draws every range, and in each a plot per mode: per day (per
-  // week), running total and, on 30D, bars (src/web/rewards_chart.rs). This
+  // week), running total and, on 30D, bars; Today has one plot, accrued so far
+  // (src/web/rewards_chart.rs). This
   // shows the ones picked, remembers every pick in this browser, shows the
   // prior periods asked for, keeps the Now point with the KPI row's figure,
   // and reads the points (`.rc-pt`, placed at percentages of their SVG) under
@@ -2404,7 +2405,11 @@
     var v = Object.prototype.hasOwnProperty.call(rcPicks, key) ? rcPicks[key] : pref(key, d);
     return allowed.indexOf(v) < 0 ? d : v;
   }
-  function rcRange(rc) { return rcPref("pf-rc-range-" + rc.dataset.rc, ["7", "30", "all"], "7"); }
+  // 7D unless another range was picked (and is drawn: Today needs a wallet).
+  function rcRange(rc) {
+    var v = rcPref("pf-rc-range-" + rc.dataset.rc, ["today", "7", "30", "all"], "7");
+    return $('[data-rc-view="' + v + '"]', rc) ? v : "7";
+  }
   // Per day or running total: one pick for every range of a surface.
   function rcMode(rc) { return rcPref("pf-rc-mode-" + rc.dataset.rc, ["per", "total"], "per"); }
   function rcStyle(rc) { return rcPref("pf-rc-style-" + rc.dataset.rc, ["line", "bars"], "line"); }
@@ -2424,8 +2429,10 @@
     rcPressed($$('[data-action="rc-range"]', rc), function (b) { return b.dataset.range === range; });
     $$("[data-rc-view]", rc).forEach(function (v) {
       var bars = style === "bars" && !!$('[data-rc-mode="bars"]', v), want = bars ? "bars" : mode, shown = null;
+      var plots = $$("[data-rc-mode]", v);
       v.hidden = v.dataset.rcView !== range;
-      $$("[data-rc-mode]", v).forEach(function (p) { p.hidden = p.dataset.rcMode !== want; if (!p.hidden) shown = p; });
+      // A range with one plot (Today) shows it whatever the mode.
+      plots.forEach(function (p) { p.hidden = plots.length > 1 && p.dataset.rcMode !== want; if (!p.hidden) shown = p; });
       rcPressed($$('[data-action="rc-mode"]', v), function (b) { return b.dataset.mode === mode; });
       rcPressed($$('[data-action="rc-style"]', v), function (b) { return b.dataset.style === (bars ? "bars" : "line"); });
       // The bars are per day only.
@@ -2472,11 +2479,12 @@
     });
   }
   // The Rewards page's KPI row refreshes every 30 s with today's figure, the
-  // UTC day and what has been paid. When the history chart disagrees (a new
-  // day, figure or payout), its Now point hides at once and the chart is
-  // drawn again; it shows again only once the two agree, so a slow or failed
-  // redraw never shows an old figure as Now. Each state is asked for once, so
-  // a chart that can't agree never loops.
+  // UTC day, what has been paid and today's latest reading. When the history
+  // chart disagrees (a new day, figure or payout), its Now point hides at
+  // once and the chart is drawn again; it shows again only once the two
+  // agree, so a slow or failed redraw never shows an old figure as Now. A new
+  // reading alone redraws the chart (Today's line) without hiding Now. Each
+  // state is asked for once, so a chart that can't agree never loops.
   var rcAsked = "";
   function rcSyncNow(kpis) {
     var mark = $("[data-rc-now]", kpis), box = $(".rw-history"), rc = box && $(".rc", box);
@@ -2484,9 +2492,10 @@
     var m = mark.dataset, lane = $("[data-rc-lane]", rc);
     var stale = rc.dataset.today !== m.day || (m.amount !== undefined && (!lane || lane.dataset.amount !== m.amount)) ||
       (m.paid !== undefined && m.paid !== rc.dataset.paid);
+    var behind = m.samples !== undefined && m.samples !== rc.dataset.samples;
     rcNowShown(rc, !stale && m.amount !== undefined && !!lane);
-    var ask = [m.day, m.amount || "", m.paid || ""].join(" ");
-    if (stale && ask !== rcAsked && box.isConnected) {
+    var ask = [m.day, m.amount || "", m.paid || "", m.samples || ""].join(" ");
+    if ((stale || behind) && ask !== rcAsked && box.isConnected) {
       rcAsked = ask;
       htmx.ajax("GET", box.getAttribute("hx-get"), { source: box, target: box, swap: "innerHTML" }).catch(function () {});
     }
@@ -2525,6 +2534,7 @@
     var tip = $(".rc-tip", plot), guide = $(".rc-guide", plot), cursor = $(".rc-cursor", plot);
     tip.innerHTML = esc(d.name) + "<b>" + esc(d.value) + "</b>" + notes.map(function (n) { return "<small" + (n.c ? ' class="' + n.c + '"' : "") + ">" + esc(n.t) + "</small>"; }).join("");
     tip.classList.toggle("now", d.kind === "now");
+    tip.classList.toggle("gap", d.kind === "gap");
     var at = rcPlace(plot, [pts[st.idx]])[0];
     guide.hidden = cursor.hidden = tip.hidden = false;
     // The readout says it all: the fixed labels would only sit under it.

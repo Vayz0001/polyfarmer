@@ -963,10 +963,20 @@ pub async fn overview_rewards(State(state): State<WebState>, Query(q): Query<Car
     // day apart across midnight UTC. The card polls every 30 s, which keeps
     // its Now point as fresh as the figure.
     let today = Utc::now().date_naive();
-    let executor = state.engine_handle.get().await.map(|(e, _)| e);
+    // The card names only the day before in its readout (no days-back lines).
+    let (executor, readings) = tokio::join!(state.engine_handle.get(), super::rewards::today_input(&state, today, 1));
+    let executor = executor.map(|(e, _)| e);
     let so_far =
         rewards_read_on(&state, &today.to_string(), executor.map(|e| move || fetch_entries_on(e, today))).value();
-    match overview_rewards_from(&state.caches.reward_payouts, payouts, today, so_far, q.have.as_deref()).await {
+    let card = overview_rewards_with(
+        &state.caches.reward_payouts,
+        payouts,
+        today,
+        so_far,
+        readings.as_ref(),
+        q.have.as_deref(),
+    );
+    match card.await {
         Some(html) => html.into_response(),
         // htmx swaps nothing on a 204: the card stays as it is.
         None => StatusCode::NO_CONTENT.into_response(),
@@ -979,15 +989,33 @@ pub struct CardQuery {
     have: Option<String>,
 }
 
-/// [`overview_rewards`] from `cache`, reading the payouts of the wallet
-/// `payouts` names with its fetch (`None` without a wallet), on the UTC day
-/// `today` with today's figure so far. `None` when the card already shows
-/// that chart (`have` is its key), so a 30 s poll sends nothing new.
+/// [`overview_rewards_with`] without the Today range.
+#[cfg(test)]
 async fn overview_rewards_from<F, Fut>(
     cache: &Arc<TtlCache<Vec<portfolio::Activity>>>,
     payouts: Option<(String, F)>,
     today: NaiveDate,
     so_far: Option<Decimal>,
+    have: Option<&str>,
+) -> Option<Html<String>>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = eyre::Result<Vec<portfolio::Activity>>> + Send + 'static,
+{
+    overview_rewards_with(cache, payouts, today, so_far, None, have).await
+}
+
+/// [`overview_rewards`] from `cache`, reading the payouts of the wallet
+/// `payouts` names with its fetch (`None` without a wallet), on the UTC day
+/// `today` with today's figure so far and its readings (the Today range,
+/// when given). `None` when the card already shows that chart (`have` is its
+/// key), so a 30 s poll sends nothing new.
+async fn overview_rewards_with<F, Fut>(
+    cache: &Arc<TtlCache<Vec<portfolio::Activity>>>,
+    payouts: Option<(String, F)>,
+    today: NaiveDate,
+    so_far: Option<Decimal>,
+    readings: Option<&rewards_chart::TodayInput>,
     have: Option<&str>,
 ) -> Option<Html<String>>
 where
@@ -1004,11 +1032,12 @@ where
     let dash = || "—".to_string();
     Some(render(&match read {
         Capped::Value(days) => {
-            let chart = rewards_chart::chart(
+            let chart = rewards_chart::chart_with_today(
                 &days,
                 today - chrono::Duration::days(1),
                 rewards_chart::Surface::Overview,
                 so_far,
+                readings,
             );
             if have == Some(chart.key.as_str()) {
                 return None;
@@ -3246,6 +3275,41 @@ mod tests {
         assert_eq!(html.matches("role=\"slider\"").count(), 7, "per day and running total, and 30D bars: {html}");
         assert!(html.contains("Show as table"), "{html}");
         assert!(!html.contains("data-kind=\"now\""), "no figure for today, no Now point: {html}");
+    }
+
+    /// The card's 30 s poll redraws once a new reading lands (once a minute
+    /// while the sampler runs) and gets nothing otherwise; Today is on its
+    /// switch, first, and 7D still opens.
+    #[tokio::test]
+    async fn the_card_is_sent_again_when_a_reading_lands_and_only_then() {
+        use super::super::rewards_chart::{Readings, TodayInput};
+        use super::super::today_samples::Sample;
+        let cache = Arc::new(TtlCache::new(REWARDS_TTL));
+        cache.put("0xabc", payouts_paying(dec!(3.5)));
+        let today = Utc::now().date_naive();
+        let at = |m: i64| today.and_hms_opt(8, 0, 0).unwrap().and_utc() + chrono::Duration::minutes(m);
+        let input = |n: i64| TodayInput {
+            readings: Readings::Read((0..n).map(|m| Sample { at: at(m), total: dec!(0.5) }).collect()),
+            prior: Vec::new(),
+        };
+        let card = |have: Option<String>, readings: TodayInput| {
+            let cache = Arc::clone(&cache);
+            async move {
+                let fetch = || async { Err::<Vec<portfolio::Activity>, _>(eyre::eyre!("fresh: not asked")) };
+                let payouts = Some(("0xabc".to_string(), fetch));
+                overview_rewards_with(&cache, payouts, today, Some(dec!(0.5)), Some(&readings), have.as_deref()).await
+            }
+        };
+        let Some(Html(first)) = card(None, input(3)).await else { panic!("the first poll draws the card") };
+        let (_, rest) = first.split_once("data-key=\"").unwrap();
+        let key = rest.split('"').next().unwrap().to_string();
+        assert!(card(Some(key.clone()), input(3)).await.is_none(), "no new reading: nothing to swap");
+        assert!(card(Some(key.clone()), input(4)).await.is_some(), "a reading landed (same total)");
+        let html = first.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(html.contains("data-range=\"today\" aria-pressed=\"false\">Today</button><button"), "{html}");
+        assert!(html.contains("<div class=\"rc-view\" data-rc-view=\"7\">"), "7D first: {html}");
+        assert!(html.contains("<div class=\"rc-view\" data-rc-view=\"today\" hidden>"), "{html}");
+        assert!(html.contains("<th class=\"num\">Accrued</th>"), "Today's table: {html}");
     }
 
     /// The card polls every 30 s: when it already shows the chart the server

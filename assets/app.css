@@ -492,6 +492,19 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
 .rc-prior.p2 { stroke: var(--prior-2); stroke-dasharray: 2 3; }
 .rc-prior.p3 { stroke: var(--prior-3); stroke-dasharray: 10 3 2 3; }
 .rc-prior.p4 { stroke: var(--prior-4); stroke-dasharray: 4 2 1 2 1 2; }
+/* Today: accrued so far is green (money, not paid), the even pace a neutral
+   dash, a stretch without readings dotted, the rest of the day hatched. */
+.rc-line.rc-accrued { stroke: var(--bid); stroke-width: 2.4; }
+.rc-shade-top.rc-accrued { stop-color: var(--bid); }
+.rc-shade-end.rc-accrued { stop-color: var(--bid); }
+.rc-pace { fill: none; stroke: var(--fg-2); stroke-width: 1.7; stroke-dasharray: 5 5; }
+.rc-gap { fill: none; stroke: var(--bid); stroke-width: 1.8; stroke-dasharray: 1 4; stroke-linecap: round; }
+.rc-prior.rc-gap { stroke-dasharray: 1 4; stroke-linecap: round; }
+.rc-hatch { stroke: var(--muted); stroke-opacity: .2; }
+.rc-now-line { stroke: var(--bid); stroke-dasharray: 3 5; }
+.rc-plot .rc-ref { fill: var(--fg-2); }
+.rc-plot .rc-note-text { fill: var(--muted); paint-order: stroke; stroke: var(--panel); stroke-width: 4px; stroke-linejoin: round; }
+.rc-key .rc-sub { color: var(--muted); }
 .rc-off { display: none !important; }
 .rc-dot, .rc-peak { fill: var(--panel); stroke: var(--accent); stroke-width: 2; }
 .rc-end { fill: var(--accent-2); stroke: var(--panel); stroke-width: 2; }
@@ -507,7 +520,9 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
 .rc-cursor { width: 12px; height: 12px; transform: translate(-50%, -50%); border: 2px solid var(--fg); border-radius: 50%; box-shadow: 0 0 0 2px var(--bg); background: var(--accent); }
 .rc-cursor[data-kind="bar"] { background: var(--bar); }
 .rc-cursor[data-kind="recent"] { background: var(--accent-2); }
-.rc-cursor[data-kind="now"] { background: var(--bid); }
+.rc-cursor[data-kind="now"], .rc-cursor[data-kind="accrued"] { background: var(--bid); }
+.rc-cursor[data-kind="gap"] { background: var(--muted); }
+.rc-tip.gap b { color: var(--muted); }
 .rc-tip { z-index: 2; min-width: 135px; padding: 9px 12px; border-radius: var(--r-sm); background: var(--panel-2); box-shadow: var(--pop); color: var(--fg-2); font-size: 11.5px; line-height: 1.65; white-space: nowrap; max-width: 100%; }
 .rc-tip b { display: block; font: 600 17px/1.5 var(--mono); color: var(--bid); }
 .rc-tip small { display: block; font-size: 11.5px; color: var(--fg-2); white-space: normal; }
@@ -592,6 +607,11 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
   .rc.mini .rc-stats .k { font-size: 11.5px; }
   .rc.mini .rc-stats .v { font-size: 16px; }
   .rc-switch button { min-height: 36px; }
+}
+/* Four ranges don't fit beside the headline on a phone: the switch goes under it. */
+@container rc (width < 340px) {
+  .rc.mini > .rc-switch { grid-column: 1 / -1; grid-row: 2; justify-self: start; margin-top: 10px; }
+  .rc.mini .rc-hero { grid-column: 1 / -1; }
 }
 .chart-svg { width: 100%; height: 170px; display: block; }
 .chart-line { stroke: var(--accent); stroke-width: 1.75; stroke-linejoin: round; stroke-linecap: round; }

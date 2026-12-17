@@ -1,15 +1,17 @@
-//! The rewards charts (7D, 30D and All) on the Rewards page and the Overview
-//! card. Days are UTC earned days ending yesterday: today is not paid until
-//! after midnight UTC, so it never enters a paid total. Money stays `Decimal`
-//! (checked: a total too large to add up is not shown); `f64` is only for
-//! drawing coordinates.
+//! The rewards charts (Today, 7D, 30D and All) on the Rewards page and the
+//! Overview card. Days are UTC earned days ending yesterday: today is not
+//! paid until after midnight UTC, so it never enters a paid total; the Today
+//! range draws it apart, from the today sampler's readings. Money stays
+//! `Decimal` (checked: a total too large to add up is not shown); `f64` is
+//! only for drawing coordinates.
 
 use std::collections::BTreeMap;
 
-use chrono::{Datelike, Days, Duration, NaiveDate};
+use chrono::{DateTime, Datelike, Days, Duration, NaiveDate, NaiveTime, Timelike, Utc};
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 
+use super::today_samples::{Sample, GAP_AFTER};
 use crate::rewards::portfolio::DailyPayout;
 
 /// Up to this many days of history the All view plots each day; past it, it
@@ -632,7 +634,8 @@ enum Mode {
     Running,
 }
 
-/// The rewards chart: one view per range, 7D first (the default).
+/// The rewards chart: one view per range, Today (when drawn) then 7D (the
+/// default), 30D and All.
 #[derive(Default)]
 pub(super) struct Chart {
     /// The browser keeps the choices made here per surface under this name.
@@ -644,15 +647,21 @@ pub(super) struct Chart {
     pub today: String,
     /// What has been paid ([`paid_key`]), for app.js to compare with the KPI row.
     pub paid: String,
-    /// Everything the chart is drawn from (day, payouts, today's figure): the
-    /// Overview card's poll sends it back and gets nothing when it's unchanged.
+    /// Everything the chart is drawn from (day, payouts, today's figure and
+    /// readings): the Overview card's poll sends it back and gets nothing
+    /// when it's unchanged.
     pub key: String,
+    /// Today's readings ([`samples_key`]), for app.js to compare with the
+    /// KPI row: a new reading redraws the Today range.
+    pub samples: String,
+    /// The Today range is drawn (first on the switch).
+    pub has_today: bool,
     pub views: Vec<View>,
 }
 
 /// One range: its headline, plots, legend and (Overview) table.
 pub(super) struct View {
-    /// "7", "30" or "all", as the switch names it.
+    /// "today", "7", "30" or "all", as the switch names it.
     pub key: &'static str,
     pub kicker: String,
     pub total: String,
@@ -663,13 +672,17 @@ pub(super) struct View {
     pub plots: Vec<ModePlot>,
     /// "Per day", "Per week"…: the per-period mode's name on the switch.
     pub per_label: &'static str,
+    /// The Per day / Running total switch (not on Today, a running total by nature).
+    pub modes: bool,
+    /// Shown instead of the plots: what couldn't be read.
+    pub error: Option<String>,
     pub legend: Legend,
     pub table: Table,
 }
 
 /// A plot and the mode it is for.
 pub(super) struct ModePlot {
-    /// "per", "total" or "bars".
+    /// "per", "total" or "bars"; "today" for Today's one plot.
     pub mode: &'static str,
     /// The panel heading while it shows.
     pub title: &'static str,
@@ -710,20 +723,30 @@ pub(super) struct Legend {
     pub main: String,
     /// Each prior period's dates, newest first (Rewards page).
     pub prior: Vec<String>,
-    /// "Weeks back" or "Months back".
+    /// "Weeks back", "Months back" or "Days back".
     pub prior_control: &'static str,
-    /// "week" or "30-day period", for the controls' names.
+    /// "week", "30-day period" or "day", for the controls' names.
     pub prior_unit: &'static str,
     pub now: bool,
     /// 30D bars: the earlier days' label (the latest 7 are "Last 7 days").
     pub bars_main: Option<String>,
+    /// Today: the main line is green (accrued, not paid).
+    pub accrued: bool,
+    /// Today: the dashed even-pace line.
+    pub pace: bool,
+    /// Today: some stretch had no readings (dotted).
+    pub gaps: bool,
+    /// Today: its line ends on the latest reading, provisional.
+    pub latest: bool,
 }
 
 /// The Overview's "Show as table" for one range.
 #[derive(Default)]
 pub(super) struct Table {
-    /// The first column's heading; the second is "Paid".
+    /// The first column's heading.
     pub first: &'static str,
+    /// The second's: "Paid", or "Accrued" for Today.
+    pub value_head: &'static str,
     pub extra: Option<&'static str>,
     pub rows: Vec<TableRow>,
 }
@@ -1114,12 +1137,14 @@ fn tick_sizes(frame: &Frame) -> Vec<TickSize> {
 
 /// A plot's row of dates: `n` points at `x(i)` percent, at most `most`
 /// intervals between dates (narrow, wide), in `frame` (with the Now lane, and
-/// its own "Now", to the right when it has one).
+/// its own "Now", to the right when it has one). `even`: only as many
+/// intervals as divide the points evenly (Today's hours: every 3, 4, 6 h…).
 struct TickRow<'a> {
     frame: Frame,
     n: usize,
     x: &'a dyn Fn(usize) -> f64,
     most: [usize; 2],
+    even: bool,
 }
 
 /// A date placed at one size: point, text, anchor, left and right in px.
@@ -1169,7 +1194,7 @@ impl TickRow<'_> {
             (i, text, anchor, left, left + w)
         };
         let most = if s.narrow { self.most[0] } else { self.most[1] };
-        for k in (1..=most.max(1)).rev() {
+        for k in (1..=most.max(1)).rev().filter(|k| !self.even || self.n.saturating_sub(1).is_multiple_of(*k)) {
             let picked: Vec<PlacedTick> = spread(self.n, k).into_iter().map(place).collect();
             let apart = picked.windows(2).all(|p| p[0].4 + TICK_GAP <= p[1].3);
             if apart && picked.iter().all(|t| t.3 >= -s.left && t.4 <= s.width + right) {
@@ -1327,7 +1352,7 @@ fn line_plot(s: &Span, key: &str, surface: Surface, mode: Mode, now: Option<(Nai
     }
     // A week's narrow Rewards plot names each day by its number.
     let most = if len <= 7 { [len - 1; 2] } else { [3, 7] };
-    let row = TickRow { frame, n: len, x: &x, most };
+    let row = TickRow { frame, n: len, x: &x, most, even: false };
     body += &row.marks(&|i, narrow| {
         let format = if narrow && len <= 7 && !mini { "%-d" } else { "%b %-d" };
         s.days[i].date.format(format).to_string()
@@ -1403,7 +1428,7 @@ fn bars_plot(m: &Span, surface: Surface) -> Plot {
     }
     let x = |i: usize| slot * (i as f64 + 0.5);
     let frame = Frame { surface, gutter, lane: false, bars: true };
-    let row = TickRow { frame, n, x: &x, most: [4, 8] };
+    let row = TickRow { frame, n, x: &x, most: [4, 8], even: false };
     body += &row.marks(&|i, _| m.days[i].date.format("%b %-d").to_string());
     let range = span_label(m.days[0].date, m.days[n - 1].date);
     Plot {
@@ -1499,7 +1524,7 @@ fn all_plot(a: &AllTime, surface: Surface, mode: Mode) -> Plot {
         body += &format!("<circle class=\"rc-end\" cx=\"{:.3}%\" cy=\"{:.3}%\" r=\"5\"/>", p.x, p.y);
     }
     let format = if a.bucket_days > 1 && a.days >= 365 { "%b %Y" } else { "%b %-d" };
-    let row = TickRow { frame, n, x: &x, most: [4, 9] };
+    let row = TickRow { frame, n, x: &x, most: [4, 9], even: false };
     body += &row.marks(&|i, _| a.periods[i].end.format(format).to_string());
     let what = match (mode, a.bucket_days) {
         (Mode::Running, _) => "Total paid over time",
@@ -1516,6 +1541,569 @@ fn all_plot(a: &AllTime, surface: Surface, mode: Mode) -> Plot {
         points: points.len(),
         valuetext: points.last().map(Point::text).unwrap_or_default(),
         gutter: gutter_style(gutter),
+    }
+}
+
+// ── Today ───────────────────────────────────────────────────────────────────
+//
+// Today's accrued rewards through the UTC day, from the readings the today
+// sampler keeps (`today_samples`). Each reading is the day's running total,
+// so the line holds it until the next one (a step line), from $0 at 00:00 to
+// the latest reading (Now). Where no reading was made for longer than
+// `GAP_AFTER` a dotted join stands in: nothing is drawn as if it had been
+// read. Every mark is placed from the readings and the payouts alone, never
+// from the clock, so the Overview card's key changes when a reading lands
+// and only then.
+
+/// Today's readings as read from its sample file.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Readings {
+    /// The day's samples, oldest first: none yet is an empty list.
+    Read(Vec<Sample>),
+    /// The file couldn't be read: an error, never an empty day.
+    Failed,
+}
+
+/// What the Today range is drawn from.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct TodayInput {
+    pub readings: Readings,
+    /// Earlier days and their samples, newest first ("Days back"); days
+    /// without samples are left out.
+    pub prior: Vec<(NaiveDate, Vec<Sample>)>,
+}
+
+const DAY_SECS: i64 = 86_400;
+/// The readout reads the last reading of each quarter hour, the latest and
+/// those beside a gap: a day of readings a minute would be 1,440 points.
+const SLOT_SECS: i64 = 15 * 60;
+
+fn day_secs(at: DateTime<Utc>) -> i64 {
+    i64::from(at.time().num_seconds_from_midnight())
+}
+
+/// Where `at` is across its day, in percent from 00:00 to 24:00.
+fn x_at(at: DateTime<Utc>) -> f64 {
+    day_secs(at) as f64 / DAY_SECS as f64 * 100.0
+}
+
+/// "15:04".
+fn hhmm(at: DateTime<Utc>) -> String {
+    at.format("%H:%M").to_string()
+}
+
+/// `day`'s own samples, as read back (oldest first).
+fn readings_on(samples: &[Sample], day: NaiveDate) -> Vec<Sample> {
+    samples.iter().filter(|s| s.at.date_naive() == day).copied().collect()
+}
+
+/// What today's readings are: their count, the latest's time and total. It
+/// changes when a reading lands and only then ("none" before the first,
+/// "failed" when they couldn't be read).
+pub(super) fn samples_key(readings: &Readings, day: NaiveDate) -> String {
+    match readings {
+        Readings::Failed => "failed".into(),
+        Readings::Read(samples) => {
+            let mut on = samples.iter().filter(|s| s.at.date_naive() == day);
+            let count = on.clone().count();
+            match on.next_back() {
+                Some(last) => format!("{count}/{}/{}", last.at.timestamp(), last.total.normalize()),
+                None => "none".into(),
+            }
+        }
+    }
+}
+
+/// A day's line: readings held from one to the next, or a stretch with none.
+#[derive(Debug, Clone, PartialEq)]
+enum Piece {
+    /// A step line through these readings.
+    Steps(Vec<Sample>),
+    /// No reading between these two: a dotted join.
+    Gap(Sample, Sample),
+}
+
+/// `day`'s readings (oldest first) as step runs and the gaps between them,
+/// from $0 at 00:00, where every day's running total starts: a reading more
+/// than [`GAP_AFTER`] after the one before (or after midnight) follows a gap.
+fn pieces(day: NaiveDate, readings: &[Sample]) -> Vec<Piece> {
+    if readings.is_empty() {
+        return Vec::new();
+    }
+    let start = Sample { at: day.and_time(NaiveTime::MIN).and_utc(), total: Decimal::ZERO };
+    let mut out = Vec::new();
+    let mut run = vec![start];
+    let mut prev = start;
+    for &r in readings {
+        if r.at - prev.at > GAP_AFTER {
+            if run != [start] {
+                out.push(Piece::Steps(std::mem::take(&mut run)));
+            }
+            out.push(Piece::Gap(prev, r));
+            run = vec![r];
+        } else {
+            run.push(r);
+        }
+        prev = r;
+    }
+    out.push(Piece::Steps(run));
+    out
+}
+
+/// The total held at `secs` into a day with `samples`: the last reading at
+/// or before then, for up to [`GAP_AFTER`]; `None` before the first and in a gap.
+fn held_at(samples: &[Sample], secs: i64) -> Option<Decimal> {
+    let i = samples.partition_point(|s| day_secs(s.at) <= secs);
+    let s = samples.get(i.checked_sub(1)?)?;
+    (secs - day_secs(s.at) <= GAP_AFTER.num_seconds()).then_some(s.total)
+}
+
+/// The even pace `secs` into the day: `average` spread evenly from $0 at 00:00.
+fn pace_at(average: Decimal, secs: i64) -> Option<Decimal> {
+    average.checked_mul(Decimal::from(secs))?.checked_div(Decimal::from(DAY_SECS))
+}
+
+/// The Today range's data: today's readings, the days back and the pace.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct TodaySeries {
+    pub day: NaiveDate,
+    /// Today's readings, oldest first.
+    pub readings: Vec<Sample>,
+    pieces: Vec<Piece>,
+    /// The latest reading: Now.
+    pub latest: Option<Sample>,
+    /// The 7D daily average: the even pace reaches it at 24:00.
+    pub average: Option<Decimal>,
+    /// The even pace at the latest reading.
+    pub pace_now: Option<Decimal>,
+    /// How far the latest reading is ahead of the pace (behind: negative).
+    pub vs_pace: Option<Decimal>,
+    /// Up to [`MAX_PRIOR`] earlier days with readings, newest first.
+    pub prior: Vec<(NaiveDate, Vec<Sample>)>,
+}
+
+pub(super) fn today_series(
+    day: NaiveDate,
+    samples: &[Sample],
+    prior: &[(NaiveDate, Vec<Sample>)],
+    average: Option<Decimal>,
+) -> TodaySeries {
+    let readings = readings_on(samples, day);
+    let latest = readings.last().copied();
+    let pace_now = latest.zip(average).and_then(|(l, a)| pace_at(a, day_secs(l.at)));
+    let vs_pace = latest.zip(pace_now).and_then(|(l, p)| l.total.checked_sub(p));
+    let prior = prior
+        .iter()
+        .filter(|(d, _)| *d < day)
+        .map(|(d, s)| (*d, readings_on(s, *d)))
+        .filter(|(_, s)| !s.is_empty())
+        .take(MAX_PRIOR)
+        .collect();
+    TodaySeries { pieces: pieces(day, &readings), day, readings, latest, average, pace_now, vs_pace, prior }
+}
+
+/// A step line through `run` in the nested 1000-unit box: across at each
+/// reading's total until the next, up or down to it (a lower reading is
+/// drawn as it is).
+fn step_path(run: &[Sample], scale: &Scale) -> String {
+    let mut d = String::new();
+    let mut held: Option<(f64, Decimal)> = None;
+    for s in run {
+        let x = x_at(s.at) * 10.0;
+        match held {
+            None => d += &format!("M{x:.1} {:.1}", scale.y(s.total) * 10.0),
+            Some((_, total)) if total == s.total => {}
+            Some(_) => d += &format!("H{x:.1}V{:.1}", scale.y(s.total) * 10.0),
+        }
+        held = Some((x, s.total));
+    }
+    match held {
+        Some((x, _)) => d + &format!("H{x:.1}"),
+        None => d,
+    }
+}
+
+fn gap_path(a: &Sample, b: &Sample, scale: &Scale) -> String {
+    format!(
+        "M{:.1} {:.1}L{:.1} {:.1}",
+        x_at(a.at) * 10.0,
+        scale.y(a.total) * 10.0,
+        x_at(b.at) * 10.0,
+        scale.y(b.total) * 10.0
+    )
+}
+
+/// A day's pieces as one path of steps and one of gaps.
+fn piece_paths(pieces: &[Piece], scale: &Scale) -> (String, String) {
+    let (mut steps, mut gaps) = (String::new(), String::new());
+    for p in pieces {
+        match p {
+            Piece::Steps(run) => steps += &step_path(run, scale),
+            Piece::Gap(a, b) => gaps += &gap_path(a, b, scale),
+        }
+    }
+    (steps, gaps)
+}
+
+/// Today's curves: the days back dashed (the first shown, the rest off
+/// until asked for), the even pace dashed, and the accrued steps green over
+/// their fading fill, gaps dotted.
+fn today_marks(id: &str, t: &TodaySeries, prior: &[(NaiveDate, Vec<Sample>)], scale: &Scale) -> String {
+    let mut s = format!(
+        "<svg class=\"rc-curves\" viewBox=\"0 0 1000 1000\" preserveAspectRatio=\"none\" width=\"100%\" height=\"100%\">\
+         <defs><linearGradient id=\"{id}\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\">\
+         <stop offset=\"0\" class=\"rc-shade-top rc-accrued\"/><stop offset=\"1\" class=\"rc-shade-end rc-accrued\"/>\
+         </linearGradient></defs>"
+    );
+    for (k, (day, samples)) in prior.iter().enumerate() {
+        let off = if k == 0 { "" } else { " rc-off" };
+        let n = k + 1;
+        let (steps, gaps) = piece_paths(&pieces(*day, samples), scale);
+        for (d, gap) in [(steps, ""), (gaps, " rc-gap")] {
+            if !d.is_empty() {
+                s += &format!(
+                    "<path class=\"rc-prior p{n}{gap}{off}\" data-prior-n=\"{n}\" d=\"{d}\" vector-effect=\"non-scaling-stroke\"/>"
+                );
+            }
+        }
+    }
+    if let Some(avg) = t.average {
+        s += &format!(
+            "<path class=\"rc-pace\" d=\"M0 {:.1}L1000 {:.1}\" vector-effect=\"non-scaling-stroke\"/>",
+            scale.zero() * 10.0,
+            scale.y(avg) * 10.0
+        );
+    }
+    let zero = scale.zero() * 10.0;
+    for p in &t.pieces {
+        if let Piece::Steps(run) = p {
+            if let (Some(a), true) = (run.first(), run.len() > 1) {
+                s += &format!(
+                    "<path class=\"rc-fill\" fill=\"url(#{id})\" d=\"{}V{zero:.1}H{:.1}Z\"/>",
+                    step_path(run, scale),
+                    x_at(a.at) * 10.0
+                );
+            }
+        }
+    }
+    let (steps, gaps) = piece_paths(&t.pieces, scale);
+    if !gaps.is_empty() {
+        s += &format!("<path class=\"rc-gap\" d=\"{gaps}\" vector-effect=\"non-scaling-stroke\"/>");
+    }
+    if !steps.is_empty() {
+        s += &format!("<path class=\"rc-line rc-accrued\" d=\"{steps}\" vector-effect=\"non-scaling-stroke\"/>");
+    }
+    s + "</svg>"
+}
+
+/// The readout's line for each day back at `secs` into the day.
+fn prior_notes(prior: &[(NaiveDate, Vec<Sample>)], secs: i64) -> Vec<String> {
+    prior
+        .iter()
+        .map(|(day, samples)| {
+            let name = day.format("%a, %b %-d");
+            match held_at(samples, secs) {
+                Some(v) => format!("{name} · {}", dollars(v)),
+                None => format!("{name} · no samples"),
+            }
+        })
+        .collect()
+}
+
+/// Today's scrub points (and each one's even pace, for the table): the
+/// readings the readout reads, a point in the middle of each gap saying no
+/// samples, and the latest reading as Now.
+fn today_points(t: &TodaySeries, scale: &Scale) -> Vec<(Point, String)> {
+    let midnight = Sample { at: t.day.and_time(NaiveTime::MIN).and_utc(), total: Decimal::ZERO };
+    let pace = |at: DateTime<Utc>| t.average.and_then(|a| pace_at(a, day_secs(at)));
+    let n = t.readings.len();
+    let mut out = Vec::new();
+    for (i, r) in t.readings.iter().enumerate() {
+        let before = if i == 0 { midnight } else { t.readings[i - 1] };
+        let gap_before = r.at - before.at > GAP_AFTER;
+        if gap_before {
+            let x = (x_at(before.at) + x_at(r.at)) / 2.0;
+            let mid = before.at + (r.at - before.at) / 2;
+            out.push((
+                Point {
+                    x,
+                    y: (scale.y(before.total) + scale.y(r.total)) / 2.0,
+                    name: format!("{} – {} UTC", hhmm(before.at), hhmm(r.at)),
+                    value: "No samples".into(),
+                    note: "No readings: the bot was off or Polymarket didn't answer".into(),
+                    prior: prior_notes(&t.prior, day_secs(mid)),
+                    kind: "gap",
+                },
+                String::new(),
+            ));
+        }
+        let next = t.readings.get(i + 1);
+        let gap_after = next.is_some_and(|nx| nx.at - r.at > GAP_AFTER);
+        let slot_end = next.is_none_or(|nx| day_secs(nx.at) / SLOT_SECS != day_secs(r.at) / SLOT_SECS);
+        if !(gap_before || gap_after || slot_end) {
+            continue;
+        }
+        let now = i + 1 == n;
+        let pace_text = pace(r.at).map(dollars).unwrap_or_default();
+        let even = if pace_text.is_empty() { String::new() } else { format!(" · even pace {pace_text}") };
+        out.push((
+            Point {
+                x: x_at(r.at),
+                y: scale.y(r.total),
+                name: if now { format!("Today so far · {} UTC", hhmm(r.at)) } else { format!("{} UTC", hhmm(r.at)) },
+                value: dollars(r.total),
+                note: if now { format!("Provisional, not paid yet{even}") } else { format!("Accrued{even}") },
+                prior: prior_notes(&t.prior, day_secs(r.at)),
+                kind: if now { "now" } else { "accrued" },
+            },
+            pace_text,
+        ));
+    }
+    out
+}
+
+/// A label placed with the others in its plot: what it says, where, its
+/// baseline offsets above and below its point, and its class.
+struct Free<'a> {
+    tag: Tag<'a>,
+    above: f64,
+    below: f64,
+    class: &'static str,
+}
+
+/// Where `labels` go at the size `f`, the first having priority: each above
+/// its point or below it, inside the plot box and clear of the others at
+/// every width and height of `f`. The placing that shows the most labels
+/// wins, then the first's preference; a later label with no room is left
+/// out, the first never is.
+fn place_free(f: &Fit, labels: &[Free]) -> Vec<Option<Spot>> {
+    let options = |l: &Free| -> Vec<Spot> {
+        let anchor = anchor_within(l.tag.x, text_width(l.tag.text), f.widths[0]);
+        let above = f.heights.iter().all(|h| l.tag.y / 100.0 * h + l.above - LABEL_ASCENT >= -LABEL_ROOM);
+        let below = f.heights.iter().all(|h| l.tag.y / 100.0 * h + l.below + LABEL_DESCENT <= *h);
+        let mut spots: Vec<Spot> = [(above, l.above), (below, l.below)]
+            .into_iter()
+            .filter(|(fits, _)| *fits)
+            .map(|(_, dy)| Spot { anchor, dy })
+            .collect();
+        if spots.is_empty() {
+            spots.push(Spot { anchor, dy: l.above });
+        }
+        spots
+    };
+    let clear = |a: (&Free, Spot), b: (&Free, Spot)| {
+        let widths = [f.widths[0], (f.widths[0] + f.widths[1]) / 2.0, f.widths[1]];
+        widths.iter().all(|w| {
+            f.heights
+                .iter()
+                .all(|h| !rects_meet(label_rect(&a.0.tag, a.1, 0.0, *w, *h), label_rect(&b.0.tag, b.1, 0.0, *w, *h)))
+        })
+    };
+    // Every placing, best first: each label's options in order, then none
+    // (not for the first).
+    let mut placings: Vec<Vec<Option<Spot>>> = vec![Vec::new()];
+    for (i, l) in labels.iter().enumerate() {
+        let mut choices: Vec<Option<Spot>> = options(l).into_iter().map(Some).collect();
+        if i > 0 {
+            choices.push(None);
+        }
+        placings = placings
+            .into_iter()
+            .flat_map(|p| choices.iter().map(move |c| p.iter().copied().chain([*c]).collect()))
+            .collect();
+    }
+    placings.sort_by_key(|p| std::cmp::Reverse(p.iter().flatten().count()));
+    let fine = |p: &Vec<Option<Spot>>| {
+        let shown: Vec<(&Free, Spot)> = labels.iter().zip(p).filter_map(|(l, s)| s.map(|s| (l, s))).collect();
+        shown.iter().enumerate().all(|(i, a)| shown[i + 1..].iter().all(|b| clear(*a, *b)))
+    };
+    let first_alone = || labels.iter().enumerate().map(|(i, l)| (i == 0).then(|| options(l)[0])).collect();
+    placings.into_iter().find(fine).unwrap_or_else(first_alone)
+}
+
+/// `labels` at both sizes ([`place_free`]): one label when both sizes place
+/// it alike, else one per size, shown by its class.
+fn placed_free_labels(frame: &Frame, labels: &[Free]) -> String {
+    let [narrow, wide] = fits(frame);
+    let (ns, ws) = (place_free(&narrow, labels), place_free(&wide, labels));
+    let mut out = String::new();
+    for ((l, a), b) in labels.iter().zip(ns).zip(ws) {
+        let one = |s: Spot, fit: &str| {
+            value_label(l.tag.x, l.tag.y, l.tag.text, &format!("{}{fit}", l.class), s.dy, s.anchor)
+        };
+        match (a, b) {
+            (Some(a), Some(b)) if a == b => out += &one(a, ""),
+            (a, b) => {
+                out += &a.map(|a| one(a, &format!(" {}", narrow.fit))).unwrap_or_default();
+                out += &b.map(|b| one(b, &format!(" {}", wide.fit))).unwrap_or_default();
+            }
+        }
+    }
+    out
+}
+
+/// The Today plot: the accrued steps to Now, the even pace, the days back
+/// (Rewards page) and the rest of the day hatched.
+fn today_plot(t: &TodaySeries, surface: Surface) -> (Plot, Vec<(Point, String)>) {
+    let mini = surface == Surface::Overview;
+    let drawn_prior: &[(NaiveDate, Vec<Sample>)] = if mini { &[] } else { &t.prior };
+    let scale =
+        Scale::new(t.readings.iter().chain(drawn_prior.iter().flat_map(|(_, s)| s)).map(|s| s.total).chain(t.average));
+    let points = today_points(t, &scale);
+    let id = format!("rc-shade-{}-today", surface_key(surface));
+    let gutter = scale.gutter_px(Grid::of(mini));
+    let mut body = scale.grid(Grid::of(mini));
+    if let Some(latest) = t.latest {
+        let x = x_at(latest.at);
+        let hatch = format!("rc-future-{}", surface_key(surface));
+        body += &format!(
+            "<defs><pattern id=\"{hatch}\" width=\"7\" height=\"7\" patternUnits=\"userSpaceOnUse\">\
+             <path class=\"rc-hatch\" d=\"M0 7L7 0\"/></pattern></defs>\
+             <rect class=\"rc-future\" fill=\"url(#{hatch})\" x=\"{x:.3}%\" y=\"{TOP_PAD}%\" width=\"{:.3}%\" height=\"{:.3}%\"/>",
+            100.0 - x,
+            100.0 - TOP_PAD
+        );
+    }
+    body += &today_marks(&id, t, drawn_prior, &scale);
+    if t.readings.is_empty() {
+        body += "<text class=\"rc-note-text\" x=\"50%\" y=\"50%\" text-anchor=\"middle\">No readings yet today</text>";
+    }
+    let frame = Frame { surface, gutter, lane: false, bars: false };
+    let now_point = points.last().map(|(p, _)| p).filter(|p| p.kind == "now");
+    let now_text = t.latest.map(|l| hhmm(l.at)).unwrap_or_default();
+    let pace_text = t.average.map(dollars).unwrap_or_default();
+    let mut labels = Vec::new();
+    if let Some(p) = now_point {
+        labels.push(Free {
+            tag: Tag { x: p.x, y: p.y, text: &now_text },
+            above: DY_NOW_ABOVE,
+            below: DY_NOW_BELOW,
+            class: " rc-mint",
+        });
+    }
+    if let Some(avg) = t.average {
+        labels.push(Free {
+            tag: Tag { x: 100.0, y: scale.y(avg), text: &pace_text },
+            above: DY_ABOVE,
+            below: DY_BELOW,
+            class: " rc-ref",
+        });
+    }
+    body += &placed_free_labels(&frame, &labels);
+    if let Some(p) = now_point {
+        body += &format!(
+            "<line class=\"rc-now-line\" x1=\"{x:.3}%\" x2=\"{x:.3}%\" y1=\"{TOP_PAD}%\" y2=\"100%\"/>\
+             <circle class=\"rc-ring\" cx=\"{x:.3}%\" cy=\"{y:.3}%\" r=\"10\"/>",
+            x = p.x,
+            y = p.y
+        );
+    }
+    for (p, _) in &points {
+        body += &if p.kind == "now" { p.circle(6.0, "rc-now") } else { p.circle(0.0, "") };
+    }
+    let x = |i: usize| i as f64 / 24.0 * 100.0;
+    let row = TickRow { frame, n: 25, x: &x, most: [8, 8], even: true };
+    body += &row.marks(&|i, _| format!("{i:02}:00"));
+    let day = t.day.format("%b %-d").to_string();
+    // Nothing to read by key before the first reading: the plot is a picture.
+    let mut aria_label = if points.is_empty() {
+        format!("Accrued today in UTC, {day}: no readings yet today.")
+    } else {
+        keyboard_hint("Accrued today", &day)
+    };
+    if now_point.is_some() {
+        aria_label += " The last point, Now, is the latest reading: provisional, not paid yet.";
+    }
+    let plot = Plot {
+        svg: svg("rc-svg", "", &body),
+        lane: None,
+        bars: false,
+        label_without_now: None,
+        aria_label,
+        points: points.len(),
+        valuetext: points.last().map(|(p, _)| p.text()).unwrap_or_default(),
+        gutter: gutter_style(gutter),
+    };
+    (plot, points)
+}
+
+/// The Today range: accrued so far against the even pace of the 7D daily
+/// average (`week`), or what couldn't be read.
+fn today_view(input: &TodayInput, day: NaiveDate, surface: Surface, week: &Span) -> View {
+    let mini = surface == Surface::Overview;
+    let fig = Figures { mini };
+    let Readings::Read(samples) = &input.readings else {
+        return View {
+            key: "today",
+            kicker: format!("Today · {} · UTC", day.format("%b %-d")),
+            total: "—".into(),
+            chip: None,
+            total_note: String::new(),
+            stats: Vec::new(),
+            plots: Vec::new(),
+            per_label: "",
+            modes: false,
+            error: Some("Couldn't read today's samples.".into()),
+            legend: Legend::default(),
+            table: Table::default(),
+        };
+    };
+    let t = today_series(day, samples, &input.prior, week.average);
+    let (plot, points) = today_plot(&t, surface);
+    let chip = t.vs_pace.map(|v| {
+        let up = v >= Decimal::ZERO;
+        Chip { text: format!("{}{}", if up { "+" } else { "−" }, fig.of(v.abs())), up }
+    });
+    let yesterday = fig.of(week.days.last().and_then(|d| d.amount).unwrap_or_default());
+    let stats = if mini {
+        vec![
+            stat("Pace so far", fig.opt(t.pace_now)),
+            stat("7D daily avg.", fig.opt(t.average)),
+            stat("Yesterday", yesterday),
+        ]
+    } else {
+        vec![stat("Even pace so far", fig.opt(t.pace_now)), stat("7D daily average", fig.opt(t.average))]
+    };
+    View {
+        key: "today",
+        kicker: match t.latest {
+            Some(l) => format!("Accrued · {} UTC", hhmm(l.at)),
+            None => format!("Today · {} · UTC", day.format("%b %-d")),
+        },
+        total: t.latest.map_or("—".into(), |l| fig.of(l.total)),
+        total_note: match (&chip, t.latest) {
+            (Some(c), _) if c.up => "ahead of pace".into(),
+            (Some(_), _) => "behind pace".into(),
+            (None, Some(_)) => "so far today".into(),
+            (None, None) => "No readings yet today".into(),
+        },
+        chip,
+        stats,
+        plots: vec![ModePlot { mode: "today", title: "Today so far", plot }],
+        per_label: "",
+        modes: false,
+        error: None,
+        legend: Legend {
+            main: "Accrued so far".into(),
+            prior: if mini { Vec::new() } else { t.prior.iter().map(|(d, _)| span_label(*d, *d)).collect() },
+            prior_control: "Days back",
+            prior_unit: "day",
+            accrued: true,
+            pace: t.average.is_some(),
+            gaps: t.pieces.iter().any(|p| matches!(p, Piece::Gap(..))),
+            latest: t.latest.is_some(),
+            ..Legend::default()
+        },
+        table: Table {
+            first: "Time (UTC)",
+            value_head: "Accrued",
+            extra: t.average.map(|_| "Even pace"),
+            rows: points
+                .into_iter()
+                .rev()
+                .map(|(p, pace)| TableRow { name: p.name, value: p.value, extra: pace })
+                .collect(),
+        },
     }
 }
 
@@ -1617,6 +2205,8 @@ fn line_view(s: &Span, key: &'static str, surface: Surface, now: Option<(NaiveDa
         stats,
         plots,
         per_label: "Per day",
+        modes: true,
+        error: None,
         legend: Legend {
             main: range,
             prior: if mini {
@@ -1628,23 +2218,39 @@ fn line_view(s: &Span, key: &'static str, surface: Surface, now: Option<(NaiveDa
             prior_unit: if week { "week" } else { "30-day period" },
             now: now.is_some(),
             bars_main: (!week).then(|| span_label(s.days[0].date, s.days[len.saturating_sub(8)].date)),
+            ..Legend::default()
         },
         table: Table {
             first: "Earned (UTC)",
+            value_head: "Paid",
             extra: Some(if week { "Prior week" } else { "Prior 30 days" }),
             rows: day_rows(&s.days, |i| s.prior.first().and_then(|w| w[i].amount).map_or("—".into(), dollars)),
         },
     }
 }
 
-/// The chart for `payouts` up to `last` (yesterday). `now`, today so far, is
-/// drawn on the 7D and 30D lines in its own lane, apart from every paid total.
+/// The paid ranges alone (7D, 30D, All): [`chart_with_today`] without Today.
+#[cfg(test)]
 pub(super) fn chart(payouts: &[DailyPayout], last: NaiveDate, surface: Surface, now: Option<Decimal>) -> Chart {
+    chart_with_today(payouts, last, surface, now, None)
+}
+
+/// The chart for `payouts` up to `last` (yesterday). `now`, today so far, is
+/// drawn on the 7D and 30D lines in its own lane, apart from every paid total;
+/// `today`'s readings, when given, make the Today range, first on the switch.
+pub(super) fn chart_with_today(
+    payouts: &[DailyPayout],
+    last: NaiveDate,
+    surface: Surface,
+    now: Option<Decimal>,
+    today_input: Option<&TodayInput>,
+) -> Chart {
     let paid = paid_key(payouts, last);
-    let key = format!("{last}|{paid}|{}", now.map_or("-".into(), |v| v.normalize().to_string()));
+    let today = last.succ_opt().unwrap_or(last);
+    let samples = today_input.map_or_else(|| "-".to_string(), |t| samples_key(&t.readings, today));
+    let key = format!("{last}|{paid}|{}|{samples}", now.map_or("-".into(), |v| v.normalize().to_string()));
     let h = History::new(payouts, last);
     let mini = surface == Surface::Overview;
-    let today = last.succ_opt().unwrap_or(last);
     let Some(all) = all_time(&h) else {
         return Chart {
             surface: surface_key(surface),
@@ -1653,6 +2259,8 @@ pub(super) fn chart(payouts: &[DailyPayout], last: NaiveDate, surface: Surface, 
             today: today.to_string(),
             paid,
             key,
+            samples,
+            has_today: false,
             views: Vec::new(),
         };
     };
@@ -1705,6 +2313,8 @@ pub(super) fn chart(payouts: &[DailyPayout], last: NaiveDate, surface: Surface, 
             7 => "Per week",
             _ => "Per period",
         },
+        modes: true,
+        error: None,
         legend: Legend {
             main: match all.bucket_days {
                 1 => "Daily totals · UTC".into(),
@@ -1719,6 +2329,7 @@ pub(super) fn chart(payouts: &[DailyPayout], last: NaiveDate, surface: Surface, 
         },
         table: Table {
             first: if weekly { "Period (UTC)" } else { "Earned (UTC)" },
+            value_head: "Paid",
             extra: weekly.then_some("Best day"),
             rows: all
                 .periods
@@ -1737,6 +2348,7 @@ pub(super) fn chart(payouts: &[DailyPayout], last: NaiveDate, surface: Surface, 
         },
     };
 
+    let today_view = today_input.map(|t| today_view(t, today, surface, &w));
     Chart {
         surface: surface_key(surface),
         mini,
@@ -1744,7 +2356,9 @@ pub(super) fn chart(payouts: &[DailyPayout], last: NaiveDate, surface: Surface, 
         today: today.to_string(),
         paid,
         key,
-        views: vec![week_view, month_view, all_view],
+        samples,
+        has_today: today_view.is_some(),
+        views: today_view.into_iter().chain([week_view, month_view, all_view]).collect(),
     }
 }
 
@@ -2901,5 +3515,448 @@ mod tests {
         assert_eq!(span_label(d(2026, 11, 16), d(2026, 12, 15)), "Nov 16 – Dec 15");
         assert_eq!(span_label(d(2026, 12, 28), d(2027, 1, 3)), "Dec 28, 2026 – Jan 3, 2027");
         assert_eq!(span_label(d(2026, 12, 9), d(2026, 12, 9)), "Dec 9");
+    }
+
+    // ── Today ─────────────────────────────────────────────────────────────
+
+    /// The day after [`LAST`]: today for the Today range.
+    const TODAY: fn() -> NaiveDate = || d(2026, 12, 16);
+
+    fn at_on(day: NaiveDate, h: u32, m: u32) -> DateTime<Utc> {
+        day.and_hms_opt(h, m, 0).unwrap().and_utc()
+    }
+
+    fn reading(day: NaiveDate, h: u32, m: u32, total: Decimal) -> Sample {
+        Sample { at: at_on(day, h, m), total }
+    }
+
+    /// A reading a minute on `day` from minute `from` to `to` of the day
+    /// (both included), totals from `f(minute)`.
+    fn minutes(day: NaiveDate, from: u32, to: u32, f: &dyn Fn(u32) -> Decimal) -> Vec<Sample> {
+        (from..=to).map(|m| reading(day, m / 60, m % 60, f(m))).collect()
+    }
+
+    /// A week paying `avg` a day: the even pace reaches `avg` at 24:00.
+    fn week_paying(avg: Decimal) -> Vec<DailyPayout> {
+        every_day(LAST() - Duration::days(29), LAST(), avg)
+    }
+
+    fn today_chart(
+        payouts: &[DailyPayout],
+        readings: Readings,
+        prior: Vec<(NaiveDate, Vec<Sample>)>,
+        surface: Surface,
+    ) -> Chart {
+        chart_with_today(payouts, LAST(), surface, None, Some(&TodayInput { readings, prior }))
+    }
+
+    fn today_of(c: &Chart) -> &View {
+        c.views.iter().find(|v| v.key == "today").unwrap()
+    }
+
+    fn today_svg(c: &Chart) -> &str {
+        &today_of(c).plots[0].plot.svg
+    }
+
+    /// Every `data-<key>` of the scrub points, in order.
+    fn point_attrs(svg: &str, key: &str) -> Vec<String> {
+        svg.split("<circle class=\"rc-pt")
+            .skip(1)
+            .map(|t| t.split_once(&format!(" data-{key}=\"")).unwrap().1.split('"').next().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn today_is_first_and_holds_each_reading_until_the_next() {
+        let samples = minutes(TODAY(), 0, 600, &|m| Decimal::from(m / 7) * dec!(0.05));
+        let c = today_chart(&week_paying(dec!(40)), Readings::Read(samples), Vec::new(), Surface::Rewards);
+        let keys: Vec<&str> = c.views.iter().map(|v| v.key).collect();
+        assert_eq!(keys, vec!["today", "7", "30", "all"]);
+        assert!(c.has_today);
+        let t = today_of(&c);
+        assert_eq!((t.plots.len(), t.plots[0].mode, t.modes), (1, "today", false), "one plot, no mode switch");
+        let line = class_attr(today_svg(&c), "rc-line rc-accrued", "d").unwrap();
+        assert!(line.starts_with("M0.0 "), "from $0 at 00:00: {line}");
+        assert!(!line.contains('L') && !line.contains('C'), "only steps across and up: {line}");
+        // A step up wherever the total changes (every 7 minutes), not at each reading.
+        assert_eq!(line.matches('V').count(), 600 / 7, "{line}");
+        assert!(!today_svg(&c).contains("class=\"rc-gap\""), "readings a minute apart have no gap");
+        // The readout reads the last reading of each quarter hour and the latest.
+        let names = point_attrs(today_svg(&c), "name");
+        assert_eq!(names.first().map(String::as_str), Some("00:14 UTC"));
+        assert_eq!(names.last().map(String::as_str), Some("Today so far · 10:00 UTC"));
+        assert_eq!(names.len(), 41);
+    }
+
+    #[test]
+    fn now_is_the_latest_reading_and_the_headline() {
+        let samples = vec![reading(TODAY(), 9, 0, dec!(1)), reading(TODAY(), 9, 1, dec!(1.5))];
+        for surface in [Surface::Rewards, Surface::Overview] {
+            let c = today_chart(&week_paying(dec!(24)), Readings::Read(samples.clone()), Vec::new(), surface);
+            let svg = today_svg(&c);
+            assert_eq!(svg.matches("data-kind=\"now\"").count(), 1, "{surface:?}");
+            assert_eq!(point_attr(svg, "Today so far · 09:01 UTC", "value"), "$1.50");
+            assert_eq!(point_attr(svg, "Today so far · 09:01 UTC", "kind"), "now");
+            let t = today_of(&c);
+            assert_eq!((t.kicker.as_str(), t.total.as_str()), ("Accrued · 09:01 UTC", "$1.50"));
+            assert!(t.plots[0].plot.valuetext.starts_with("Today so far · 09:01 UTC, $1.50, Provisional"));
+            // The rest of the day is hatched from Now, where a dashed line marks it.
+            assert_eq!(
+                class_attr(svg, "rc-future", "x").as_deref(),
+                Some(format!("{:.3}%", 541.0 / 1440.0 * 100.0).as_str())
+            );
+            assert!(svg.contains("class=\"rc-now-line\""));
+        }
+    }
+
+    #[test]
+    fn before_the_first_reading_no_line_but_the_pace() {
+        for surface in [Surface::Rewards, Surface::Overview] {
+            let c = today_chart(&week_paying(dec!(24)), Readings::Read(Vec::new()), Vec::new(), surface);
+            let t = today_of(&c);
+            let svg = today_svg(&c);
+            assert!(!svg.contains("rc-line rc-accrued") && !svg.contains("rc-fill"), "{svg}");
+            assert!(svg.contains(">No readings yet today</text>"));
+            assert!(svg.contains("class=\"rc-pace\""), "the even pace still shows");
+            assert!(!svg.contains("data-kind=\"now\"") && !svg.contains("rc-future") && !svg.contains("rc-now-line"));
+            assert_eq!((t.total.as_str(), t.chip.is_none()), ("—", true));
+            assert_eq!(t.total_note, "No readings yet today");
+            assert!(!t.legend.latest && t.legend.pace);
+            let p = &t.plots[0].plot;
+            assert_eq!((p.points, p.aria_label.as_str()), (0, "Accrued today in UTC, Dec 16: no readings yet today."));
+        }
+    }
+
+    #[test]
+    fn readings_of_another_day_are_never_today_and_have_no_now() {
+        let yesterday = minutes(LAST(), 600, 700, &|m| Decimal::from(m));
+        let c = today_chart(&week_paying(dec!(24)), Readings::Read(yesterday.clone()), Vec::new(), Surface::Rewards);
+        let svg = today_svg(&c);
+        assert!(svg.contains(">No readings yet today</text>") && !svg.contains("data-kind=\"now\""), "{svg}");
+        assert_eq!(samples_key(&Readings::Read(yesterday.clone()), TODAY()), "none");
+        // A day back is drawn whole, without a Now point of its own.
+        let today = vec![reading(TODAY(), 10, 0, dec!(2))];
+        let c = today_chart(&week_paying(dec!(24)), Readings::Read(today), vec![(LAST(), yesterday)], Surface::Rewards);
+        let svg = today_svg(&c);
+        assert_eq!(svg.matches("data-kind=\"now\"").count(), 1);
+        assert_eq!(svg.matches("class=\"rc-ring\"").count(), 1, "one live point");
+        assert!(svg.contains("class=\"rc-prior p1\" data-prior-n=\"1\""));
+    }
+
+    #[test]
+    fn a_stretch_without_readings_is_a_dotted_join_never_a_value() {
+        let mut samples = minutes(TODAY(), 8 * 60, 10 * 60, &|m| Decimal::from(m - 480) * dec!(0.01));
+        samples.extend(minutes(TODAY(), 12 * 60 + 5, 13 * 60, &|m| Decimal::from(m - 480) * dec!(0.01)));
+        let c = today_chart(&week_paying(dec!(24)), Readings::Read(samples), Vec::new(), Surface::Rewards);
+        let svg = today_svg(&c);
+        let gaps = class_attr(svg, "rc-gap", "d").unwrap();
+        // From 00:00 ($0) to the first reading, and over the bot's two hours off.
+        assert_eq!(gaps.matches('M').count(), 2, "{gaps}");
+        assert_eq!(gaps.matches('L').count(), 2, "straight joins, not steps: {gaps}");
+        let line = class_attr(svg, "rc-line rc-accrued", "d").unwrap();
+        assert_eq!(line.matches('M').count(), 2, "two runs of steps: {line}");
+        assert!(
+            line.starts_with(&format!("M{:.1} ", 480.0 / 1440.0 * 1000.0)),
+            "no step drawn before the first reading"
+        );
+        // The readout names each gap and reads nothing inside it.
+        assert_eq!(point_attr(svg, "10:00 – 12:05 UTC", "value"), "No samples");
+        assert_eq!(point_attr(svg, "10:00 – 12:05 UTC", "kind"), "gap");
+        assert_eq!(point_attr(svg, "00:00 – 08:00 UTC", "value"), "No samples");
+        let names = point_attrs(svg, "name");
+        let inside = |n: &String| !n.contains('–') && n.as_str() > "10:00 UTC" && n.as_str() < "12:05 UTC";
+        assert!(!names.iter().any(inside), "{names:?}");
+        assert!(names.contains(&"12:05 UTC".to_string()), "the first reading after the gap");
+        assert!(today_of(&c).legend.gaps);
+        // Exactly three minutes apart is no gap (as `today_samples::gaps` has it).
+        let close = vec![reading(TODAY(), 0, 2, dec!(0)), reading(TODAY(), 0, 5, dec!(1))];
+        let c = today_chart(&week_paying(dec!(24)), Readings::Read(close), Vec::new(), Surface::Rewards);
+        assert!(!today_svg(&c).contains("class=\"rc-gap\"") && !today_of(&c).legend.gaps);
+    }
+
+    #[test]
+    fn a_reading_revised_down_is_drawn_as_it_is() {
+        let samples =
+            vec![reading(TODAY(), 6, 0, dec!(1)), reading(TODAY(), 6, 1, dec!(2)), reading(TODAY(), 6, 2, dec!(1.5))];
+        let t = today_series(TODAY(), &samples, &[], Some(dec!(24)));
+        assert_eq!(t.latest.map(|l| l.total), Some(dec!(1.5)));
+        let scale = Scale::new([dec!(0), dec!(2)]);
+        let path = step_path(&samples, &scale);
+        let ys: Vec<f64> = path.split('V').skip(1).map(|v| v.split('H').next().unwrap().parse().unwrap()).collect();
+        let tenths = |v: Decimal| (scale.y(v) * 100.0).round() / 10.0;
+        assert_eq!(ys, [tenths(dec!(2)), tenths(dec!(1.5))]);
+        assert!(ys[1] > ys[0], "down, not clamped at $2: {path}");
+        let c = today_chart(&week_paying(dec!(24)), Readings::Read(samples), Vec::new(), Surface::Rewards);
+        assert_eq!(today_of(&c).total, "$1.50");
+    }
+
+    #[test]
+    fn the_even_pace_runs_from_zero_to_the_7d_average_and_says_ahead_or_behind() {
+        let at6 = |total| vec![reading(TODAY(), 6, 0, total)];
+        let c = today_chart(&week_paying(dec!(24)), Readings::Read(at6(dec!(8))), Vec::new(), Surface::Rewards);
+        let svg = today_svg(&c);
+        let pace = class_attr(svg, "rc-pace", "d").unwrap();
+        let scale_zero = point_and_zero_y(svg, "Today so far · 06:00 UTC").1;
+        assert!(pace.starts_with(&format!("M0 {:.1}L1000 ", scale_zero * 10.0)), "{pace}");
+        let t = today_of(&c);
+        let chip = t.chip.as_ref().unwrap();
+        assert_eq!((chip.text.as_str(), chip.up, t.total_note.as_str()), ("+$2.00", true, "ahead of pace"));
+        let stats: Vec<(&str, &str)> = t.stats.iter().map(|s| (s.label.as_str(), s.value.as_str())).collect();
+        assert_eq!(stats, vec![("Even pace so far", "$6.00"), ("7D daily average", "$24.00")]);
+        assert!(svg.contains(">$24.00</text>"), "the pace's end is labelled");
+        let c = today_chart(&week_paying(dec!(24)), Readings::Read(at6(dec!(5))), Vec::new(), Surface::Rewards);
+        let chip = today_of(&c).chip.as_ref().unwrap();
+        assert_eq!((chip.text.as_str(), chip.up, today_of(&c).total_note.as_str()), ("−$1.00", false, "behind pace"));
+        let t = today_series(TODAY(), &at6(dec!(5)), &[], Some(dec!(24)));
+        assert_eq!((t.pace_now, t.vs_pace), (Some(dec!(6)), Some(dec!(-1))));
+        assert_eq!(today_series(TODAY(), &at6(dec!(5)), &[], None).vs_pace, None, "no average, no pace");
+        // The card: its own short stats.
+        let c = today_chart(&week_paying(dec!(24)), Readings::Read(at6(dec!(8))), Vec::new(), Surface::Overview);
+        let labels: Vec<&str> = today_of(&c).stats.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(labels, vec!["Pace so far", "7D daily avg.", "Yesterday"]);
+    }
+
+    #[test]
+    fn days_back_line_up_by_time_of_day_and_only_days_with_readings() {
+        let today = vec![reading(TODAY(), 10, 0, dec!(2))];
+        let back = |k: i64| TODAY() - Duration::days(k);
+        let prior = vec![
+            (back(1), vec![reading(back(1), 10, 0, dec!(3)), reading(back(1), 10, 1, dec!(3.5))]),
+            (back(2), Vec::new()),
+            (back(3), vec![reading(back(3), 9, 59, dec!(5)), reading(back(2), 10, 0, dec!(99))]),
+            (back(4), vec![reading(back(4), 1, 0, dec!(1))]),
+            (back(5), vec![reading(back(5), 1, 0, dec!(1))]),
+            (back(6), vec![reading(back(6), 1, 0, dec!(1))]),
+        ];
+        let c = today_chart(&week_paying(dec!(24)), Readings::Read(today), prior, Surface::Rewards);
+        let t = today_of(&c);
+        assert_eq!(t.legend.prior, vec!["Dec 15", "Dec 13", "Dec 12", "Dec 11"], "days with readings, four at most");
+        assert_eq!((t.legend.prior_control, t.legend.prior_unit), ("Days back", "day"));
+        let svg = today_svg(&c);
+        assert_eq!(
+            point_attr(svg, "Today so far · 10:00 UTC", "prior"),
+            "Tue, Dec 15 · $3.00|Sun, Dec 13 · $5.00|Sat, Dec 12 · no samples|Fri, Dec 11 · no samples"
+        );
+        // Dec 15's 10:00 is at today's 10:00.
+        let p1 = class_attr(svg, "rc-prior p1", "d").unwrap();
+        assert!(p1.starts_with(&format!("M{:.1} ", 600.0 / 1440.0 * 1000.0)), "{p1}");
+        assert!(svg.contains("class=\"rc-prior p2 rc-gap rc-off\" data-prior-n=\"2\""), "{svg}");
+        assert!(!svg.contains("data-prior-n=\"5\""));
+        // The card draws none, but its readout names the day before.
+        let today = vec![reading(TODAY(), 10, 0, dec!(2))];
+        let prior = vec![(back(1), vec![reading(back(1), 10, 0, dec!(3))])];
+        let c = today_chart(&week_paying(dec!(24)), Readings::Read(today), prior, Surface::Overview);
+        assert!(!today_svg(&c).contains("rc-prior") && today_of(&c).legend.prior.is_empty());
+        assert_eq!(point_attr(today_svg(&c), "Today so far · 10:00 UTC", "prior"), "Tue, Dec 15 · $3.00");
+    }
+
+    #[test]
+    fn a_held_total_lasts_until_the_next_reading_or_a_gap() {
+        let day = TODAY();
+        let s = [reading(day, 1, 0, dec!(1)), reading(day, 1, 2, dec!(2)), reading(day, 2, 0, dec!(3))];
+        let secs = |h: i64, m: i64| h * 3600 + m * 60;
+        assert_eq!(held_at(&s, secs(0, 59)), None, "before the first reading");
+        assert_eq!(held_at(&s, secs(1, 1)), Some(dec!(1)));
+        assert_eq!(held_at(&s, secs(1, 5)), Some(dec!(2)), "three minutes on, still held");
+        assert_eq!(held_at(&s, secs(1, 6)), None, "in the gap");
+        assert_eq!(held_at(&s, secs(23, 0)), None, "long after the last");
+    }
+
+    #[test]
+    fn a_read_error_is_an_error_not_an_empty_chart() {
+        for surface in [Surface::Rewards, Surface::Overview] {
+            let c = today_chart(&week_paying(dec!(24)), Readings::Failed, Vec::new(), surface);
+            let t = today_of(&c);
+            assert_eq!(t.error.as_deref(), Some("Couldn't read today's samples."));
+            assert!(t.plots.is_empty() && t.total == "—" && t.chip.is_none());
+            assert!(c.key.ends_with("|failed"), "{}", c.key);
+        }
+    }
+
+    #[test]
+    fn the_key_moves_with_each_new_reading_and_only_then() {
+        let mut samples = minutes(TODAY(), 60, 70, &|_| dec!(1));
+        let key = |s: &[Sample]| {
+            today_chart(&week_paying(dec!(24)), Readings::Read(s.to_vec()), Vec::new(), Surface::Overview).key
+        };
+        let before = key(&samples);
+        assert_eq!(key(&samples), before, "the same readings, the same chart");
+        samples.push(reading(TODAY(), 1, 11, dec!(1)));
+        let after = key(&samples);
+        assert_ne!(after, before, "a new reading of the same total still moves Now");
+        samples.push(reading(TODAY(), 1, 12, dec!(1.25)));
+        assert_ne!(key(&samples), after);
+        assert_ne!(key(&[]), before);
+        assert_eq!(samples_key(&Readings::Read(Vec::new()), TODAY()), "none");
+        assert_eq!(samples_key(&Readings::Failed, TODAY()), "failed");
+        assert_eq!(
+            samples_key(&Readings::Read(samples.clone()), TODAY()),
+            format!("13/{}/1.25", at_on(TODAY(), 1, 12).timestamp())
+        );
+        // The paid ranges alone carry no readings.
+        assert!(chart(&week_paying(dec!(24)), LAST(), Surface::Overview, None).key.ends_with("|-"));
+    }
+
+    #[test]
+    fn todays_hours_are_ticked_evenly_by_fit() {
+        let c = today_chart(&week_paying(dec!(24)), Readings::Read(Vec::new()), Vec::new(), Surface::Rewards);
+        let ticks: Vec<String> = today_svg(&c)
+            .split("<text class=\"rc-tick")
+            .skip(1)
+            .map(|t| t.split_once('>').unwrap().1.split("</text>").next().unwrap().to_string())
+            .collect();
+        for t in &ticks {
+            let h: u32 = t[..2].parse().unwrap();
+            assert!(t.ends_with(":00") && h <= 24, "a whole hour of the day: {t}");
+        }
+        assert!(ticks.contains(&"00:00".to_string()) && ticks.contains(&"24:00".to_string()), "{ticks:?}");
+        assert!(ticks.contains(&"03:00".to_string()), "every 3 h where it fits: {ticks:?}");
+        // On a phone, every 8 h (the most whole-hour steps that fit).
+        let narrow: Vec<&str> = today_svg(&c)
+            .split("<text class=\"rc-tick")
+            .skip(1)
+            .filter(|t| t.split('"').next().unwrap().split_whitespace().any(|c| c == "n") || !t.starts_with(' '))
+            .map(|t| t.split_once('>').unwrap().1.split("</text>").next().unwrap())
+            .collect();
+        assert_eq!(narrow, vec!["00:00", "08:00", "16:00", "24:00"]);
+    }
+
+    /// Readings shapes for the layout checks: Now anywhere, totals tiny to
+    /// huge, a pace far above or below the line.
+    fn today_shapes() -> Vec<(&'static str, Vec<Sample>)> {
+        let day = TODAY();
+        let lin = |k: Decimal| move |m: u32| Decimal::from(m) * k;
+        vec![
+            ("none", Vec::new()),
+            ("first minute", vec![reading(day, 0, 1, dec!(0))]),
+            ("last minute", minutes(day, 1438, 1439, &|_| dec!(30))),
+            ("steady to noon", minutes(day, 0, 720, &lin(dec!(0.03)))),
+            ("steady all day", minutes(day, 0, 1439, &lin(dec!(0.03)))),
+            ("flat zero", minutes(day, 0, 900, &|_| dec!(0))),
+            ("bursty", minutes(day, 0, 1000, &|m| Decimal::from((m / 90) * (m / 90)) * dec!(0.4))),
+            ("huge", minutes(day, 0, 800, &|m| Decimal::from(m) * dec!(1543.21))),
+            ("tiny", minutes(day, 0, 800, &|m| Decimal::from(m / 100) * dec!(0.001))),
+            ("revised down", vec![reading(day, 5, 0, dec!(9)), reading(day, 5, 1, dec!(3))]),
+            ("on the pace's end", minutes(day, 1430, 1439, &|_| dec!(24))),
+            ("gap", [minutes(day, 0, 300, &lin(dec!(0.02))), minutes(day, 420, 600, &lin(dec!(0.02)))].concat()),
+            ("few", vec![reading(day, 3, 0, dec!(1)), reading(day, 9, 0, dec!(4)), reading(day, 14, 0, dec!(9))]),
+        ]
+    }
+
+    /// For every readings shape, average (none paid, small, huge, negative)
+    /// and days back, both surfaces, every size and width: Today's labels
+    /// (Now's time and the pace's end) stay inside the plot and clear of
+    /// each other, and its hours never meet each other or leave the plot box.
+    #[test]
+    fn todays_labels_and_hours_stay_inside_and_clear_at_every_size() {
+        let mut failures = Vec::new();
+        let averages = [dec!(0), dec!(24), dec!(98765.43), dec!(-3)];
+        for (name, samples) in today_shapes() {
+            for avg in averages {
+                let payouts = week_paying(avg);
+                let prior = vec![(LAST(), minutes(LAST(), 0, 1439, &|m| Decimal::from(m) * dec!(0.02)))];
+                for surface in [Surface::Rewards, Surface::Overview] {
+                    let c = today_chart(&payouts, Readings::Read(samples.clone()), prior.clone(), surface);
+                    let p = &today_of(&c).plots[0].plot;
+                    let main = labels(&p.svg);
+                    for (fit, _, heights) in sizes(surface) {
+                        let narrowest = drawing_min(surface, fit, p);
+                        let shown = |l: &&Label| l.fit.is_empty() || l.fit == fit;
+                        for &(h, room) in &heights {
+                            for w in [narrowest, narrowest + 100.0, narrowest + 400.0, narrowest + 1200.0] {
+                                let at = format!("{name} avg={avg} {surface:?} {fit} h={h} w={w}");
+                                let boxes: Vec<_> = main
+                                    .iter()
+                                    .filter(shown)
+                                    .map(|l| (l.text.clone(), label_box(l, 0.0, w, h)))
+                                    .collect();
+                                for (text, b) in &boxes {
+                                    if b.1 < -room || b.3 > h || b.0 < 0.0 || b.2 > w {
+                                        failures.push(format!("{at}: {text} leaves the plot: {b:?}"));
+                                    }
+                                }
+                                for (i, a) in boxes.iter().enumerate() {
+                                    for b in &boxes[i + 1..] {
+                                        if overlap(a.1, b.1) {
+                                            failures.push(format!("{at}: {} and {} overlap", a.0, b.0));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let fits: &[&str] = if surface == Surface::Rewards { &["n", "w", "x"] } else { &["n", "w"] };
+                    for &fit in fits {
+                        let px = if surface == Surface::Rewards && fit != "n" { 12.0 } else { 11.0 };
+                        let (left, right) = plot_sides(surface, fit, p);
+                        let w = drawing_min(surface, fit, p);
+                        let mut boxes: Vec<(f64, f64, String)> = p
+                            .svg
+                            .split("<text class=\"rc-tick")
+                            .skip(1)
+                            .filter(|t| {
+                                let class = t.split('"').next().unwrap();
+                                let sizes: Vec<&str> =
+                                    class.split_whitespace().filter(|c| ["n", "w", "x"].contains(c)).collect();
+                                sizes.is_empty() || sizes.contains(&fit)
+                            })
+                            .map(|t| {
+                                let attr = |k: &str| {
+                                    t.split_once(&format!(" {k}=\"")).unwrap().1.split('"').next().unwrap().to_string()
+                                };
+                                let text = t.split_once('>').unwrap().1.split("</text>").next().unwrap().to_string();
+                                let tw = tick_text_width(&text, px);
+                                let at = attr("x").trim_end_matches('%').parse::<f64>().unwrap() / 100.0 * w;
+                                let l = match attr("text-anchor").as_str() {
+                                    "start" => at,
+                                    "end" => at - tw,
+                                    _ => at - tw / 2.0,
+                                };
+                                (l, l + tw, text)
+                            })
+                            .collect();
+                        boxes.sort_by(|a, b| a.0.total_cmp(&b.0));
+                        let at = format!("{name} avg={avg} {surface:?} {fit} w={w}");
+                        if boxes.len() < 2 {
+                            failures.push(format!("{at}: only {} hour(s)", boxes.len()));
+                        }
+                        for b in &boxes {
+                            if b.0 < -left - 0.01 || b.1 > w + right + 0.01 {
+                                failures.push(format!("{at}: {} leaves the plot ({:.1}..{:.1})", b.2, b.0, b.1));
+                            }
+                        }
+                        for pair in boxes.windows(2) {
+                            if pair[0].1 + 1.0 > pair[1].0 {
+                                failures.push(format!("{at}: {} meets {}", pair[0].2, pair[1].2));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        failures.dedup();
+        assert!(
+            failures.is_empty(),
+            "{} failures, e.g.:\n{}",
+            failures.len(),
+            failures[..failures.len().min(25)].join("\n")
+        );
+    }
+
+    /// The Now time label is kept: where the pace's end would meet it, the
+    /// pace label moves or goes.
+    #[test]
+    fn now_keeps_its_label_beside_the_paces_end() {
+        let samples = minutes(TODAY(), 1430, 1439, &|_| dec!(24));
+        for surface in [Surface::Rewards, Surface::Overview] {
+            let c = today_chart(&week_paying(dec!(24)), Readings::Read(samples.clone()), Vec::new(), surface);
+            let ls = labels(today_svg(&c));
+            for fit in ["n", "w"] {
+                assert!(
+                    ls.iter().any(|l| l.text == "23:59" && (l.fit.is_empty() || l.fit == fit)),
+                    "{surface:?} {fit}: {ls:?}"
+                );
+            }
+        }
     }
 }

@@ -20,6 +20,10 @@
 //!     Optional: DEMO_REWARDS=<shape> swaps the sample reward history (and
 //!     today's figure) for one of the shapes in `reward_shape`, to check the
 //!     rewards charts on awkward data (e.g. DEMO_REWARDS=steady-max-last).
+//!     Optional: DEMO_TODAY=<shape> writes today's readings so far (a minute
+//!     apart, as the today sampler does) and four days back for the Today
+//!     range, from one of the shapes in `today_shape` (default steady; none
+//!     writes nothing). Today's figure is then the latest reading.
 
 #![expect(
     clippy::print_stdout,
@@ -30,7 +34,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
 use eyre::{OptionExt, WrapErr};
 use polyfarmer::cache::TtlCache;
 use polyfarmer::creds::CredentialStore;
@@ -40,6 +44,7 @@ use polyfarmer::rewards::lp_rank::LpRank;
 use polyfarmer::rewards::{gamma_resolve, market_data, markets_browse};
 use polyfarmer::storage::append_alert;
 use polyfarmer::types::{Alert, AlertKind, AlertLevel, EnginePhase, MarketConfig, OrderStatus};
+use polyfarmer::web::today_samples::{self, Sample};
 use polyfarmer::web::{events, router, Caches, WebState};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
@@ -229,7 +234,8 @@ async fn seed_demo(state: &WebState, dir: &str) -> eyre::Result<()> {
     }
 
     if sample_rewards {
-        seed_sample_rewards(state).await?;
+        let latest = seed_today_samples(dir).await?;
+        seed_sample_rewards(state, latest).await?;
     }
 
     // Sample alerts (only once per demo dir).
@@ -515,11 +521,87 @@ fn reward_shape(name: &str) -> Option<RewardShape> {
     })
 }
 
+/// Today's readings for `DEMO_TODAY`: the total at each minute of the day
+/// (`None`: no reading that minute), up to the minute `now`, on the day
+/// `back` days ago (0: today, up to `now`; earlier days are whole).
+fn today_shape(name: &str, back: i64, minute: i64, now: i64) -> Option<Option<Decimal>> {
+    let rate = Decimal::new(3 + back, 2);
+    let steady = Decimal::from(minute) * rate;
+    Some(match name {
+        "steady" => Some(steady),
+        // Accrues in bursts of 20 minutes every two hours.
+        "bursty" => {
+            let bursts = minute / 120;
+            let into = (minute % 120).min(20);
+            Some(Decimal::from(bursts * 20 + into) * dec!(0.18))
+        }
+        // An hour of accrual, then nothing.
+        "flat" => Some(Decimal::from(minute.min(60)) * rate),
+        // Two days back the bot didn't run at all: no file, so no line.
+        "gap" if back == 2 => None,
+        // The bot was off for two hours, ending two hours ago (or early in the day).
+        "gap" => {
+            let end = (now - 120).max(150);
+            (!(end - 120..end).contains(&minute)).then_some(steady)
+        }
+        // Polymarket revised the total down by a third at 60% of the way.
+        "revised-down" if back == 0 && minute >= now * 3 / 5 => Some(steady * dec!(0.66)),
+        "revised-down" => Some(steady),
+        // Three readings today, far apart.
+        "few" if back == 0 => [now / 5, now / 2, now].contains(&minute).then_some(steady),
+        "few" => Some(steady),
+        "none" if back == 0 => None,
+        "none" => Some(steady),
+        _ => return None,
+    })
+}
+
+/// `DEMO_TODAY`'s readings in the demo data dir, for the demo wallet: today
+/// up to now and four days back, replacing what an earlier run wrote. The
+/// latest reading, which is today's figure.
+async fn seed_today_samples(dir: &str) -> eyre::Result<Option<Decimal>> {
+    let name = std::env::var("DEMO_TODAY").unwrap_or_else(|_| "steady".into());
+    today_shape(&name, 0, 0, 0).ok_or_else(|| eyre::eyre!("DEMO_TODAY: no shape {name:?}"))?;
+    let root = today_samples::dir_in(std::path::Path::new(dir));
+    let wallet = DEMO_ADDRESS.parse().wrap_err("demo wallet")?;
+    let now = Utc::now();
+    let today = now.date_naive();
+    let now_minute = (now - start_of(today)).num_minutes();
+    let mut latest = None;
+    for back in 0..=4_i64 {
+        let day = today - Duration::days(back);
+        let file = root.join(DEMO_ADDRESS).join(format!("{day}.jsonl"));
+        match tokio::fs::remove_file(&file).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).wrap_err("clear the demo's earlier readings"),
+        }
+        let last = if back == 0 { now_minute } else { 1439 };
+        for minute in 0..=last {
+            let Some(Some(total)) = today_shape(&name, back, minute, now_minute) else { continue };
+            let at = start_of(day) + Duration::minutes(minute) + Duration::seconds(20);
+            if at > now {
+                break;
+            }
+            today_samples::append(&root, wallet, &Sample { at, total }).await.wrap_err("write a demo reading")?;
+            if back == 0 {
+                latest = Some(total);
+            }
+        }
+    }
+    Ok(latest)
+}
+
+fn start_of(day: NaiveDate) -> DateTime<Utc> {
+    day.and_time(chrono::NaiveTime::MIN).and_utc()
+}
+
 /// About 41 weeks of payouts (growing, with a day that paid nothing), so the
 /// All chart draws weekly totals; today's per-market earnings for the demo
 /// farms (plus one removed market that paid), and a leaderboard rank.
-/// `DEMO_REWARDS` swaps the history and today's figure for a named shape.
-async fn seed_sample_rewards(state: &WebState) -> eyre::Result<()> {
+/// `DEMO_REWARDS` swaps the history and today's figure for a named shape;
+/// `latest`, today's latest demo reading, is today's figure when there is one.
+async fn seed_sample_rewards(state: &WebState, latest: Option<Decimal>) -> eyre::Result<()> {
     let today = Utc::now().date_naive();
     let shape = match std::env::var("DEMO_REWARDS") {
         Ok(name) => Some(reward_shape(&name).ok_or_else(|| eyre::eyre!("DEMO_REWARDS: no shape {name:?}"))?),
@@ -563,10 +645,11 @@ async fn seed_sample_rewards(state: &WebState) -> eyre::Result<()> {
     };
     // A shape's figure for today is all on the removed market; with no figure
     // nothing is cached for today.
-    let today_figure = match &shape {
-        Some((_, None)) => None,
-        Some((_, Some(v))) => Some(Some(v.to_string())),
-        None => Some(None),
+    let today_figure = match (&shape, latest) {
+        (_, Some(v)) => Some(Some(v.to_string())),
+        (Some((_, None)), None) => None,
+        (Some((_, Some(v))), None) => Some(Some(v.to_string())),
+        (None, None) => Some(None),
     };
     let mut seen = Vec::new();
     let mut entries = Vec::new();
