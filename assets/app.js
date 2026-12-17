@@ -2419,8 +2419,16 @@
   // How many prior periods the readout lists: the Overview has no control and
   // names the one just before.
   function rcPriorShown(view) {
-    if (!$("[data-rc-compare]", view)) return 1;
-    return rcCompareOn(view) ? Math.min(rcBack(view), Math.max(1, $$('[data-action="rc-prior"]', view).length)) : 0;
+    var box = $("[data-rc-compare]", view);
+    if (!box) return 1;
+    // Off when picked off, or when no prior period could be read (Today).
+    if (box.disabled || !rcCompareOn(view)) return 0;
+    var buttons = $$('[data-action="rc-prior"]', view), n = Math.min(rcBack(view), Math.max(1, buttons.length));
+    // Never a day back that couldn't be read: the nearest further back that
+    // could, else the nearest nearer.
+    var ok = buttons.filter(function (b) { return !b.hasAttribute("data-unreadable"); }).map(function (b) { return +b.dataset.n; });
+    if (ok.length && ok.indexOf(n) < 0) n = ok.filter(function (k) { return k > n; })[0] || ok[ok.length - 1];
+    return n;
   }
   function rcPressed(buttons, test) { buttons.forEach(function (b) { b.setAttribute("aria-pressed", String(test(b))); }); }
   // Shows the picked range, and in each range the picked plot and its legend.
@@ -2447,7 +2455,7 @@
   function rcSyncPrior(view) {
     var box = $("[data-rc-compare]", view);
     if (!box) return;
-    var on = rcCompareOn(view), n = rcPriorShown(view);
+    var on = rcCompareOn(view) && !box.disabled, n = rcPriorShown(view);
     box.checked = on;
     $$("[data-prior-n], [data-prior-key]", view).forEach(function (el) {
       el.classList.toggle("rc-off", !on || +(el.dataset.priorN || el.dataset.priorKey) > n);
@@ -2473,10 +2481,14 @@
       var plot = lane.parentNode;
       lane.classList.toggle("rc-off", !on);
       plot.classList.toggle("has-lane", on);
-      if (plot._rcFull === undefined) plot._rcFull = plot.getAttribute("aria-label");
-      plot.setAttribute("aria-label", on ? plot._rcFull : plot.dataset.rcLabel || plot._rcFull);
+      rcLabelled(plot, on);
       rcRepoint(plot);
     });
+  }
+  // The plot's label with what hides (`full` false: its `data-rc-label`).
+  function rcLabelled(plot, full) {
+    if (plot._rcFull === undefined) plot._rcFull = plot.getAttribute("aria-label");
+    plot.setAttribute("aria-label", full ? plot._rcFull : plot.dataset.rcLabel || plot._rcFull);
   }
   // Shows or hides Today's latest reading (its point, label, line and ring,
   // the headline and its key) as rcNowShown does today's figure: hidden
@@ -2486,17 +2498,30 @@
     if (!marks.length || (rc._rcToday !== false) === on) return;
     rc._rcToday = on;
     marks.forEach(function (el) { el.classList.toggle("rc-off", !on); });
-    if (plot) rcRepoint(plot);
+    if (!plot) return;
+    rcLabelled(plot, on);
+    rcRepoint(plot);
   }
   // After a plot's points show or hide: its readout closes, the keyboard
   // starts again from the last point, and a screen reader hears that one.
+  // With no point left it is a picture (as Today before its first reading)
+  // until one shows again.
   function rcRepoint(plot) {
     rcHide(plot);
     var pts = rcPoints(plot), last = pts[pts.length - 1];
     if (plot._rc) plot._rc.idx = pts.length - 1;
+    if (!last) {
+      plot.setAttribute("role", "img");
+      ["tabindex", "aria-valuemin", "aria-valuemax", "aria-valuenow", "aria-valuetext"].forEach(function (a) { plot.removeAttribute(a); });
+      return;
+    }
+    plot.setAttribute("role", "slider");
+    plot.setAttribute("tabindex", "0");
+    plot.setAttribute("aria-valuemin", "1");
     plot.setAttribute("aria-valuemax", String(pts.length));
     plot.setAttribute("aria-valuenow", String(pts.length));
-    if (last) { var d = last.el.dataset; plot.setAttribute("aria-valuetext", d.name + ", " + d.value + ", " + d.note); }
+    var d = last.el.dataset;
+    plot.setAttribute("aria-valuetext", d.name + ", " + d.value + ", " + d.note);
   }
   // The Rewards page's KPI row refreshes every 30 s with today's figure, the
   // UTC day, what has been paid and today's latest reading. When the history

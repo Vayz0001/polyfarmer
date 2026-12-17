@@ -554,11 +554,22 @@ fn today_shape(name: &str, back: i64, minute: i64, now: i64) -> Option<Option<De
         // The bot stopped two hours ago: no reading since.
         "stopped" if back == 0 => (minute <= now - 120).then_some(steady),
         "stopped" => Some(steady),
+        // One reading today, at 00:00.
+        "one" if back == 0 => (minute == 0).then_some(steady),
+        "one" => Some(steady),
+        // Yesterday's file holds only a torn line ([`TORN_YESTERDAY`]); the
+        // other days back are whole, or (only-…) have no file.
+        "yesterday-unreadable" | "only-yesterday-unreadable" if back == 1 => None,
+        "only-yesterday-unreadable" if back > 1 => None,
+        "yesterday-unreadable" | "only-yesterday-unreadable" => Some(steady),
         "none" if back == 0 => None,
         "none" => Some(steady),
         _ => return None,
     })
 }
+
+/// The `DEMO_TODAY` shapes whose file for yesterday holds a torn line alone.
+const TORN_YESTERDAY: [&str; 2] = ["yesterday-unreadable", "only-yesterday-unreadable"];
 
 /// `DEMO_TODAY`'s readings in the demo data dir, for the demo wallet: today
 /// up to now and four days back, replacing what an earlier run wrote (unset:
@@ -586,6 +597,11 @@ async fn seed_today_samples(dir: &str) -> eyre::Result<Option<Decimal>> {
             Err(e) => return Err(e).wrap_err("clear the demo's earlier readings"),
         }
         let Some(name) = &name else { continue };
+        if back == 1 && TORN_YESTERDAY.contains(&name.as_str()) {
+            tokio::fs::create_dir_all(root.join(DEMO_ADDRESS)).await.wrap_err("the demo's readings folder")?;
+            tokio::fs::write(&file, "{\"at\":\n").await.wrap_err("write a torn demo reading")?;
+            continue;
+        }
         let last = if back == 0 { now_minute } else { 1439 };
         for minute in 0..=last {
             let Some(Some(total)) = today_shape(name, back, minute, now_minute) else { continue };

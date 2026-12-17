@@ -258,12 +258,13 @@ fn log(line: Option<LogLine>) {
 }
 
 /// A day's samples, or why there are none to trust: its file couldn't be
-/// read, or it holds lines but no usable record.
+/// read, or it holds lines but no usable record (torn, or of another day).
 fn usable(read: eyre::Result<today_samples::DaySamples>) -> Result<Vec<today_samples::Sample>, String> {
     match read {
-        Ok(d) if d.samples.is_empty() && d.bad_lines > 0 => {
-            Err(format!("{} line(s) and none a usable record", d.bad_lines))
-        }
+        Ok(d) if d.samples.is_empty() && d.bad_lines + d.dropped > 0 => Err(format!(
+            "{} unusable line(s) and {} record(s) of another day or out of order, none usable",
+            d.bad_lines, d.dropped
+        )),
         Ok(d) => Ok(d.samples),
         Err(e) => Err(format!("{e:#}")),
     }
@@ -1524,6 +1525,70 @@ mod tests {
         }
         assert_eq!(log.days.len(), 4, "{:?}", log.days);
         assert!(log.days.iter().all(|d| *d >= back(later, 4)), "{:?}", log.days);
+    }
+
+    // ── Today: review round 2 ─────────────────────────────────────────────
+
+    /// A file whose records are all of another UTC day (dropped) holds
+    /// nothing usable: unreadable, for today and for a day back.
+    #[tokio::test]
+    async fn a_file_of_only_another_days_records_is_unreadable() {
+        let (_env, state) = position_reward_state();
+        state.set_wallet_address(Some("0x0000000000000000000000000000000000000000".into()));
+        let wallet_dir = today_samples::dir_in(state.store.dir()).join(format!("{:#x}", Address::ZERO));
+        std::fs::create_dir_all(&wallet_dir).unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 6, 10).unwrap();
+        let yesterday = today.pred_opt().unwrap();
+        let record = |at: &str| format!("{{\"at\":\"{at}\",\"total\":\"1\"}}\n");
+        std::fs::write(wallet_dir.join(format!("{today}.jsonl")), record("2026-06-09T12:00:00Z")).unwrap();
+        std::fs::write(wallet_dir.join(format!("{yesterday}.jsonl")), record("2026-06-08T12:00:00Z")).unwrap();
+        let read = today_read(&state, today, 1).await.unwrap();
+        assert_eq!(read.input.readings, Readings::Failed);
+        assert!(read.input.prior.is_empty() && read.unreadable == vec![yesterday], "{read:?}");
+    }
+
+    /// The Today markup with days back `prior` (readable) and `unreadable`.
+    fn days_back_markup(prior: Vec<NaiveDate>, unreadable: Vec<NaiveDate>) -> String {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+        let prior = prior.into_iter().map(|d| (d, readings_on(d, &[dec!(2)]))).collect();
+        let input = TodayInput { readings: Readings::Read(readings_on(today, &[dec!(1)])), prior };
+        let read = rewards_chart::TodayRead { input, at: today.and_hms_opt(9, 1, 0).unwrap().and_utc(), unreadable };
+        let html = history_template_read(paid_days(today, 40, dec!(1)), None, today, Some(&read)).render().unwrap();
+        view_markup(&html, "today").to_string()
+    }
+
+    /// Day 1 back unreadable: Days back starts on the nearest day that can
+    /// be read; with none, the compare box is off and says why.
+    #[test]
+    fn days_back_start_on_the_nearest_day_that_can_be_read() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+        let back = |k: u64| today.checked_sub_days(Days::new(k)).unwrap();
+        let button = |t: &str, n: usize| {
+            let (_, rest) = t.split_once(&format!("data-action=\"rc-prior\" data-n=\"{n}\"")).unwrap();
+            rest.split("</button>").next().unwrap().to_string()
+        };
+        let compare = |t: &str| {
+            let (before, rest) = t.split_once("<input type=\"checkbox\" data-rc-compare").unwrap();
+            let label = before.rsplit("<label").next().unwrap().to_string();
+            (label, rest.split('>').next().unwrap().to_string())
+        };
+        let t = days_back_markup(vec![back(2), back(3)], vec![back(1)]);
+        assert!(button(&t, 1).contains("aria-pressed=\"false\"") && button(&t, 1).contains(" disabled"), "{t}");
+        assert!(button(&t, 2).contains("aria-pressed=\"true\"") && !button(&t, 2).contains("disabled"), "{t}");
+        let (_, input) = compare(&t);
+        assert!(input.contains(" checked") && !input.contains("disabled"), "{input}");
+        // Only yesterday's file, unreadable: no control, the box off.
+        let t = days_back_markup(Vec::new(), vec![back(1)]);
+        assert!(!t.contains("data-action=\"rc-prior\""), "{t}");
+        let (label, input) = compare(&t);
+        assert!(input.contains(" disabled") && !input.contains("checked"), "{input}");
+        assert!(label.contains("title=\"Couldn&#39;t read Dec 15&#39;s samples\""), "{label}");
+        // No day back readable at all.
+        let t = days_back_markup(Vec::new(), vec![back(1), back(2)]);
+        let (label, input) = compare(&t);
+        assert!(input.contains(" disabled") && !input.contains("checked"), "{input}");
+        assert!(label.contains("title=\"Couldn&#39;t read any day back&#39;s samples\""), "{label}");
+        assert!(button(&t, 1).contains(" disabled") && button(&t, 2).contains(" disabled"), "{t}");
     }
 
     /// Payouts of `amount` paid on each of `days` (for the day before each).

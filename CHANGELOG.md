@@ -14,11 +14,11 @@ anything may change between releases.
   readings the bot takes once a minute: a green step line ending on the latest reading (Now, provisional), the rest of
   the day hatched, and a dashed even pace (the 7D daily average spread across the day) with how far ahead or behind it
   you are (or "on pace"). On the Rewards page "Days back 1–4" compares with earlier days at the same time of day; a day
-  whose readings can't be read stays on the control, unavailable. A stretch with no readings (the bot was off) is a
+  whose readings can't be read stays on the control, unavailable, and the comparison starts on the nearest day that can. A stretch with no readings (the bot was off) is a
   dotted join, marked "No samples", never a made-up value, and the readout says "no samples" there too. When the bot
-  has taken no reading for over 3 minutes, its last one is named "Last reading" instead of Now and the time since is a
-  stretch without samples. A reading Polymarket revised down is drawn as it is. If today's readings can't be read
-  (or the file holds nothing usable), Today says so instead of showing an empty chart. A wallet that earns before its
+  has taken no reading for over 3 minutes, its last one is named "Last reading" (in the headline too) instead of Now
+  and the time since is a stretch without samples. A reading Polymarket revised down is drawn as it is. If today's readings can't be read
+  (or the file holds no usable record of that day), Today says so instead of showing an empty chart. A wallet that earns before its
   first payout gets Today too. The Overview card's 30 s poll redraws it when a new reading lands (or once a minute
   while the readings are stale) and gets nothing otherwise.
 - **The bot records "today so far" through the day.** While the engine runs, it reads today's accrued rewards (the

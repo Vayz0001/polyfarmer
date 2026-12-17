@@ -759,6 +759,23 @@ impl Legend {
     pub fn is_unreadable(&self, n: &usize) -> bool {
         self.unreadable.contains(n)
     }
+
+    /// The prior period Days back starts on: the nearest that can be read.
+    pub fn back_default(&self) -> usize {
+        (1..=self.prior.len()).find(|n| !self.is_unreadable(n)).unwrap_or(1)
+    }
+
+    /// Why the compare box is off: no day back could be read.
+    pub fn compare_off(&self) -> Option<String> {
+        if (1..=self.prior.len()).any(|n| !self.is_unreadable(&n)) {
+            return None;
+        }
+        match self.prior.as_slice() {
+            [] => None,
+            [day] => Some(format!("Couldn't read {day}'s samples")),
+            _ => Some("Couldn't read any day back's samples".into()),
+        }
+    }
 }
 
 /// The Overview's "Show as table" for one range.
@@ -2178,11 +2195,13 @@ fn today_plot(t: &TodaySeries, surface: Surface) -> (Plot, Vec<(Point, String)>)
         body += &format!("<g data-rc-today-now>{marks}</g>");
     }
     body += &placed.collect::<String>();
-    for (p, _) in &points {
-        body += &match p.kind {
-            "now" | "last" => format!("<g data-rc-today-now>{}</g>", p.circle(6.0, "rc-now")),
-            _ => p.circle(0.0, ""),
-        };
+    // The latest reading and, once stale, the stretch since (the last point).
+    let hides =
+        |i: usize, p: &Point| matches!(p.kind, "now" | "last") || (t.stale_until.is_some() && i + 1 == points.len());
+    for (i, (p, _)) in points.iter().enumerate() {
+        let r = if matches!(p.kind, "now" | "last") { 6.0 } else { 0.0 };
+        let circle = p.circle(r, if r > 0.0 { "rc-now" } else { "" });
+        body += &if hides(i, p) { format!("<g data-rc-today-now>{circle}</g>") } else { circle };
     }
     let x = |i: usize| i as f64 / 24.0 * 100.0;
     let row = TickRow { frame, n: 25, x: &x, most: [8, 8], even: true };
@@ -2194,6 +2213,14 @@ fn today_plot(t: &TodaySeries, surface: Surface) -> (Plot, Vec<(Point, String)>)
     } else {
         keyboard_hint("Accrued today", &day)
     };
+    // While app.js hides the latest reading: what is left, a picture when nothing is.
+    let label_without_now = live.map(|_| {
+        if points.iter().enumerate().all(|(i, (p, _))| hides(i, p)) {
+            format!("Accrued today in UTC, {day}.")
+        } else {
+            aria_label.clone()
+        }
+    });
     match live.map(|p| p.kind) {
         Some("now") => aria_label += " The last point, Now, is the latest reading: provisional, not paid yet.",
         Some(_) => aria_label += &format!(" No readings since {live_text} UTC: the last point is the stretch since."),
@@ -2203,7 +2230,7 @@ fn today_plot(t: &TodaySeries, surface: Surface) -> (Plot, Vec<(Point, String)>)
         svg: svg("rc-svg", "", &body),
         lane: None,
         bars: false,
-        label_without_now: None,
+        label_without_now,
         aria_label,
         points: points.len(),
         valuetext: points.last().map(|(p, _)| p.text()).unwrap_or_default(),
@@ -2258,9 +2285,10 @@ fn today_view(read: &TodayRead, day: NaiveDate, surface: Surface, week: Option<&
     let drawn = if mini { &[][..] } else { &t.prior[..] };
     View {
         key: "today",
-        kicker: match t.latest {
-            Some(l) => format!("Accrued · {} UTC", hhmm(l.at)),
-            None => format!("Today · {} · UTC", day.format("%b %-d")),
+        kicker: match (t.latest, t.stale_until) {
+            (Some(l), None) => format!("Accrued · {} UTC", hhmm(l.at)),
+            (Some(l), Some(_)) => format!("Last reading · {} UTC", hhmm(l.at)),
+            (None, _) => format!("Today · {} · UTC", day.format("%b %-d")),
         },
         total: t.latest.map_or("—".into(), |l| fig.of(l.total)),
         total_note: match (t.vs_pace, t.latest) {
@@ -4360,5 +4388,53 @@ mod tests {
         let c = draw(at_on(TODAY() + Duration::days(1), 0, 5), Surface::Rewards);
         assert_eq!(point_attr(today_svg(&c), "09:01 – 24:00 UTC", "value"), "No samples");
         assert!(!today_svg(&c).contains("rc-future"), "{}", today_svg(&c));
+    }
+
+    // ── Today: review round 2 ─────────────────────────────────────────────
+
+    /// While app.js hides Today's latest reading (the page's UTC day is
+    /// ahead of the plot's), the plot's label promises no Now point; with
+    /// nothing else to read it describes a picture.
+    #[test]
+    fn todays_plot_has_a_label_for_while_its_latest_reading_hides() {
+        let several = minutes(TODAY(), 0, 20, &|m| Decimal::from(m));
+        let one = vec![reading(TODAY(), 0, 0, dec!(0.25))];
+        for surface in [Surface::Rewards, Surface::Overview] {
+            let c = today_chart(&week_paying(dec!(24)), Readings::Read(several.clone()), Vec::new(), surface);
+            let p = &today_of(&c).plots[0].plot;
+            assert!(p.aria_label.contains("Now"), "{}", p.aria_label);
+            assert_eq!(p.label_without_now.as_deref(), Some(keyboard_hint("Accrued today", "Dec 16").as_str()));
+            let c = today_chart(&week_paying(dec!(24)), Readings::Read(one.clone()), Vec::new(), surface);
+            let p = &today_of(&c).plots[0].plot;
+            assert_eq!(p.points, 1, "the latest reading alone: {surface:?}");
+            assert_eq!(p.label_without_now.as_deref(), Some("Accrued today in UTC, Dec 16."), "{surface:?}");
+            let c = today_chart(&week_paying(dec!(24)), Readings::Read(Vec::new()), Vec::new(), surface);
+            assert_eq!(today_of(&c).plots[0].plot.label_without_now, None, "nothing hides before the first reading");
+        }
+        // Stale, the last reading and the stretch since hide the same way.
+        let read = read_at(several.clone(), at_on(TODAY(), 9, 0));
+        let c = chart_with_readings(&week_paying(dec!(24)), LAST(), Surface::Rewards, None, Some(&read));
+        let p = &today_of(&c).plots[0].plot;
+        assert!(p.aria_label.contains("No readings since 00:20"), "{}", p.aria_label);
+        assert_eq!(p.label_without_now.as_deref(), Some(keyboard_hint("Accrued today", "Dec 16").as_str()));
+        assert_eq!(today_svg(&c).matches("<g data-rc-today-now><circle").count(), 2, "{}", today_svg(&c));
+        let read = read_at(one.clone(), at_on(TODAY(), 9, 0));
+        let c = chart_with_readings(&week_paying(dec!(24)), LAST(), Surface::Rewards, None, Some(&read));
+        assert_eq!(today_of(&c).plots[0].plot.label_without_now.as_deref(), Some("Accrued today in UTC, Dec 16."));
+    }
+
+    /// Stale, the headline names the last reading on both surfaces (the
+    /// card has no legend to say it).
+    #[test]
+    fn a_stale_headline_names_the_last_reading() {
+        let samples = vec![reading(TODAY(), 9, 0, dec!(1)), reading(TODAY(), 9, 1, dec!(1.5))];
+        for surface in [Surface::Rewards, Surface::Overview] {
+            let draw = |at| {
+                let read = read_at(samples.clone(), at);
+                chart_with_readings(&week_paying(dec!(24)), LAST(), surface, None, Some(&read))
+            };
+            assert_eq!(today_of(&draw(at_on(TODAY(), 9, 2))).kicker, "Accrued · 09:01 UTC", "{surface:?}");
+            assert_eq!(today_of(&draw(at_on(TODAY(), 11, 0))).kicker, "Last reading · 09:01 UTC", "{surface:?}");
+        }
     }
 }
