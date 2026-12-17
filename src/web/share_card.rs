@@ -1389,7 +1389,7 @@ mod tests {
         let card_day = NaiveDate::parse_from_str(stamp.split('<').next().unwrap(), "%b %-d, %Y").unwrap();
         let covered = (card_day - today).num_days() + 1;
         assert!(svg.contains(&format!(">399%</tspan> {covered}-day APR<")), "{svg}");
-        assert!(svg.contains(">1,284</tspan>") && svg.contains(">Top 1%<") && svg.contains(">of 171,709 LPs<"));
+        assert!(svg.contains(">1,284</tspan>") && svg.contains(">Top 0.8%<") && svg.contains(">of 171,709 LPs<"));
         assert!(svg.contains(">—</text>"), "today is unknown: no engine and nothing cached");
     }
 
@@ -1398,7 +1398,7 @@ mod tests {
         for rank in [LpRank::Ranked { rank: 1_284, total: 171_709 }, LpRank::Outdated { rank: 1_284, total: 171_709 }] {
             for svg in svgs(&CardData { rank: Some(rank.clone()), ..sample() }) {
                 assert!(svg.contains(">1,284</tspan>"), "{rank:?}");
-                assert!(svg.contains(">Top 1%<"), "{rank:?}");
+                assert!(svg.contains(">Top 0.8%<"), "{rank:?}");
                 assert!(svg.contains("of 171,709 LPs<"), "{rank:?}");
                 assert!(!svg.contains("Not ranked yet"));
             }

@@ -34,6 +34,10 @@ anything may change between releases.
 
 ### Changed
 
+- **The rank tier shows a tenth of a percent under 10%.** Rank 1,718 of 171,709 now reads "Top 1.1%", not "Top 2%".
+  It still rounds up, so it never flatters, drops a ".0" ("Top 3%"), and goes from "Top 0.1%" to "Top 100%". From
+  10% up it stays a whole percent ("Top 10%", "Top 37%"), and the top 1,000 still read "Top 1000". On the Rewards
+  page, the share card and the daily summary.
 - **Rewards charts: 7D, 30D and All, on the Rewards page and the Overview card.** Both open on 7D, per day. 7D is
   a line of the last seven paid days; 30D a line of the last 30, or the old bars (quieter, the latest 7 days wider
   and lighter) with "Line | Bars". On the Rewards page each is compared with the period before as a coloured dashed
