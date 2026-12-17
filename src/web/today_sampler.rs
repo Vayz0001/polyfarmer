@@ -1,28 +1,32 @@
 //! Samples "Today so far" once a minute while the engine runs, into
 //! `today_samples`, for the rewards chart's Today range.
 //!
-//! The sampler is the one fetcher of today's reward entries: it reads them
-//! into `Caches::reward_markets` under today's key every minute, and while it
-//! feeds a day (`RewardFeed`) pages only read that key. Before its first
-//! value of a day, a fresh value a page just fetched is used instead of a
-//! second fetch.
+//! The sampler is the one fetcher of today's reward entries: from its start
+//! (`FeedState::Running`) pages only read today's key of
+//! `Caches::reward_markets`, and it fills that key once a minute, at once
+//! when the engine starts and at each UTC midnight.
 
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use alloy::primitives::Address;
 use chrono::{DateTime, NaiveDate, Utc};
 use polymarket_client_sdk_v2::clob::types::response::UserRewardsEarningResponse;
 use rust_decimal::Decimal;
 use tokio::task::JoinHandle;
 
 use super::rewards::{fetch_entries_on, total_earned};
-use super::state::{Caches, WebState};
+use super::state::{Caches, FeedState, WebState};
 use super::today_samples::{self, Sample};
 
 /// How often today's total is sampled.
 pub const SAMPLE_EVERY: Duration = Duration::from_secs(60);
+
+/// How often to look for the engine until it runs: its first sample follows
+/// its start within this (a local lock read, no network).
+const ENGINE_POLL: Duration = Duration::from_secs(1);
 
 /// The longest wait between reads while they fail.
 const MAX_BACKOFF: Duration = Duration::from_secs(15 * 60);
@@ -30,9 +34,9 @@ const MAX_BACKOFF: Duration = Duration::from_secs(15 * 60);
 /// Today's reward entries as Polymarket gives them.
 type Entries = Arc<Vec<UserRewardsEarningResponse>>;
 
-/// Start sampling: at once, then every [`SAMPLE_EVERY`] (longer while reads
-/// fail). Ends when `stop` resolves; the caller awaits the handle so no
-/// write is cut short.
+/// Start sampling: as soon as the engine runs, then every [`SAMPLE_EVERY`]
+/// (longer while reads fail). Ends when `stop` resolves; the caller awaits
+/// the handle so no write is cut short.
 pub fn spawn<S>(state: &WebState, stop: S) -> JoinHandle<()>
 where
     S: Future<Output = ()> + Send + 'static,
@@ -41,68 +45,63 @@ where
     let engine = state.engine_handle.clone();
     let entries = move |day: NaiveDate| {
         let engine = engine.clone();
-        async move { engine.get().await.map(|(executor, _)| fetch_entries_on(executor, day)) }
+        async move {
+            engine.get().await.map(|(executor, _)| {
+                let wallet = executor.wallet();
+                (wallet, fetch_entries_on(executor, day))
+            })
+        }
     };
     tokio::spawn(run(dir, Arc::clone(&state.caches), entries, Utc::now, stop))
 }
 
-/// Clears the feed when the sampler ends, however it ends (stopped, aborted
-/// or panicked), so pages go back to fetching for themselves.
+/// Turns the feed off when the sampler ends, however it ends (stopped,
+/// aborted or panicked), so pages go back to fetching for themselves.
 struct FeedRelease(Arc<Caches>);
 
 impl Drop for FeedRelease {
     fn drop(&mut self) {
-        self.0.reward_feed.set(None);
+        self.0.reward_feed.set(FeedState::Off);
     }
 }
 
-/// The sampler: `entries(day)` gives the fetch of `day`'s entries, `None`
-/// while the engine isn't running; `now` is the clock.
+/// The sampler: `entries(day)` gives the wallet and the fetch of its entries
+/// on `day`, `None` while the engine isn't running; `now` is the clock.
 async fn run<E, EFut, F, C, S>(dir: PathBuf, caches: Arc<Caches>, entries: E, now: C, stop: S)
 where
     E: Fn(NaiveDate) -> EFut,
-    EFut: Future<Output = Option<F>>,
+    EFut: Future<Output = Option<(Address, F)>>,
     F: Future<Output = eyre::Result<Entries>>,
     C: Fn() -> DateTime<Utc>,
     S: Future<Output = ()>,
 {
+    caches.reward_feed.set(FeedState::Running { failing: false });
     let _release = FeedRelease(Arc::clone(&caches));
     tokio::pin!(stop);
     let mut backoff = Backoff::default();
     let mut pruned_on: Option<NaiveDate> = None;
+    let mut prunes_failing = false;
     let mut writes_failing = false;
     loop {
         let at = now();
         let day = at.date_naive();
         if pruned_on != Some(day) {
             pruned_on = Some(day);
-            match today_samples::prune(&dir, day).await {
-                Ok(0) => {}
-                Ok(n) => tracing::info!(
-                    "today's rewards samples: {n} day file(s) past {} days deleted",
-                    today_samples::KEEP_DAYS
-                ),
-                Err(e) => tracing::warn!("today's rewards samples: old day files not deleted: {e}"),
-            }
+            prunes_failing = prune(&dir, day, prunes_failing).await;
         }
         let read = tokio::select! {
             read = read_total(&caches, day, &entries) => read,
             () = &mut stop => break,
         };
-        if let Read::Total(total) = &read {
-            // Not raced with `stop`: a write once begun is finished.
-            match today_samples::append(&dir, &Sample { at, total: *total }).await {
-                Ok(()) if writes_failing => {
-                    writes_failing = false;
-                    tracing::info!("today's rewards samples are saved again");
-                }
-                Ok(()) => {}
-                Err(e) if !writes_failing => {
-                    writes_failing = true;
-                    tracing::warn!("today's rewards sample not saved: {e} (no more warnings until one is saved)");
-                }
-                Err(_) => {}
+        match &read {
+            Read::NoEngine => {}
+            Read::Total { wallet, total } => {
+                caches.reward_feed.set(FeedState::Running { failing: false });
+                // Not raced with `stop`: a write once begun is finished.
+                let written = today_samples::append(&dir, *wallet, &Sample { at, total: *total }).await;
+                writes_failing = log_write(written, writes_failing);
             }
+            Read::Failed(_) => caches.reward_feed.set(FeedState::Running { failing: true }),
         }
         let (wait, change) = backoff.after(&read);
         match (change, &read) {
@@ -116,10 +115,68 @@ where
             _ => {}
         }
         tokio::select! {
-            () = tokio::time::sleep(wait) => {}
+            () = tokio::time::sleep(next_wait(day, now(), wait, backoff.failing())) => {}
             () = &mut stop => break,
         }
     }
+}
+
+/// Delete old day files, logging the first failure of a streak and its end.
+/// Whether it failed.
+async fn prune(dir: &std::path::Path, today: NaiveDate, was_failing: bool) -> bool {
+    let (deleted, failed) = match today_samples::prune(dir, today).await {
+        Ok(pruned) => {
+            (pruned.deleted, pruned.failed.into_iter().map(|(path, e)| format!("{}: {e}", path.display())).collect())
+        }
+        Err(e) => (0, vec![format!("{}: {e}", dir.display())]),
+    };
+    if deleted > 0 {
+        tracing::info!("today's rewards samples: {deleted} day file(s) past {} days deleted", today_samples::KEEP_DAYS);
+    }
+    match failed.first() {
+        Some(first) if !was_failing => tracing::warn!(
+            "today's rewards samples: {} old file(s) not deleted, the rest were (first: {first}); retried daily, no \
+             more warnings until it succeeds",
+            failed.len()
+        ),
+        None if was_failing => tracing::info!("today's rewards samples: old files deleted again"),
+        _ => {}
+    }
+    !failed.is_empty()
+}
+
+/// Log a sample write's outcome: the first failure of a streak and its end.
+/// Whether it failed.
+fn log_write(written: std::io::Result<()>, was_failing: bool) -> bool {
+    match written {
+        Ok(()) => {
+            if was_failing {
+                tracing::info!("today's rewards samples are saved again");
+            }
+            false
+        }
+        Err(e) => {
+            if !was_failing {
+                tracing::warn!("today's rewards sample not saved: {e} (no more warnings until one is saved)");
+            }
+            true
+        }
+    }
+}
+
+/// The wait before the next read: `wait`, but a read that would fall after
+/// the next UTC midnight is made at midnight, so the new day is sampled from
+/// its start; at once if the day rolled during this read. While reads fail
+/// the backoff holds.
+fn next_wait(day: NaiveDate, now: DateTime<Utc>, wait: Duration, failing: bool) -> Duration {
+    if failing {
+        return wait;
+    }
+    if now.date_naive() != day {
+        return Duration::ZERO;
+    }
+    let Some(midnight) = day.succ_opt().and_then(|next| next.and_hms_opt(0, 0, 0)) else { return wait };
+    (midnight.and_utc() - now).to_std().map_or(wait, |until| wait.min(until))
 }
 
 /// What one read of today's total gave.
@@ -127,32 +184,28 @@ where
 enum Read {
     /// The engine isn't running: nothing to read with.
     NoEngine,
-    Total(Decimal),
+    /// `wallet`'s total.
+    Total {
+        wallet: Address,
+        total: Decimal,
+    },
     Failed(eyre::Report),
 }
 
-/// `day`'s total: a fresh value a page fetched while the sampler didn't feed
-/// the day yet, or a fetch whose entries go into the cache for the pages.
-/// A failed fetch is a failure, never the last value.
+/// `day`'s total, fetched, its entries cached for the pages. A failed fetch
+/// is a failure, never the last value.
 async fn read_total<E, EFut, F>(caches: &Caches, day: NaiveDate, entries: &E) -> Read
 where
     E: Fn(NaiveDate) -> EFut,
-    EFut: Future<Output = Option<F>>,
+    EFut: Future<Output = Option<(Address, F)>>,
     F: Future<Output = eyre::Result<Entries>>,
 {
-    let Some(fetch) = entries(day).await else { return Read::NoEngine };
-    let key = day.to_string();
-    if !caches.reward_feed.feeds(&key) {
-        if let Some((cached, true)) = caches.reward_markets.peek(&key) {
-            caches.reward_feed.set(Some(day));
-            return Read::Total(total_earned(&cached));
-        }
-    }
+    let Some((wallet, fetch)) = entries(day).await else { return Read::NoEngine };
+    let asked = std::time::Instant::now();
     match fetch.await {
         Ok(fetched) => {
-            caches.reward_markets.put(&key, Arc::clone(&fetched));
-            caches.reward_feed.set(Some(day));
-            Read::Total(total_earned(&fetched))
+            caches.reward_markets.put_answer(&day.to_string(), Arc::clone(&fetched), asked);
+            Read::Total { wallet, total: total_earned(&fetched) }
         }
         Err(e) => Read::Failed(e),
     }
@@ -170,7 +223,7 @@ enum Change {
 /// How long to wait before the next read. A minute, as long as reads succeed
 /// and after a single failure; on a 429 or a second failure in a row the wait
 /// doubles, up to [`MAX_BACKOFF`], and the next success brings it back to a
-/// minute.
+/// minute. Without the engine, [`ENGINE_POLL`].
 #[derive(Debug)]
 struct Backoff {
     wait: Duration,
@@ -185,13 +238,13 @@ impl Default for Backoff {
 
 impl Backoff {
     fn after(&mut self, read: &Read) -> (Duration, Option<Change>) {
-        let change = match read {
-            // Nothing was asked: the wait and the streak stay as they are.
-            Read::NoEngine => None,
-            Read::Total(_) => {
+        match read {
+            // Nothing was asked: the backoff stays as it is.
+            Read::NoEngine => (ENGINE_POLL, None),
+            Read::Total { .. } => {
                 let change = (self.failed > 0).then_some(Change::Recovered { failed: self.failed });
                 *self = Backoff::default();
-                change
+                (self.wait, change)
             }
             Read::Failed(e) => {
                 self.failed = self.failed.saturating_add(1);
@@ -200,10 +253,14 @@ impl Backoff {
                 } else {
                     SAMPLE_EVERY
                 };
-                (self.failed == 1).then_some(Change::Failing)
+                (self.wait, (self.failed == 1).then_some(Change::Failing))
             }
-        };
-        (self.wait, change)
+        }
+    }
+
+    /// The last read failed.
+    fn failing(&self) -> bool {
+        self.failed > 0
     }
 }
 
@@ -220,6 +277,7 @@ fn is_rate_limited(e: &eyre::Report) -> bool {
 mod tests {
     use std::collections::VecDeque;
     use std::path::Path;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
     use std::sync::Mutex;
 
     use chrono::TimeDelta;
@@ -228,6 +286,9 @@ mod tests {
     use super::*;
     use crate::cache::{Capped, TtlCache};
     use crate::web::today_samples::{samples_on, DaySamples};
+
+    /// The wallet the fake engine trades from.
+    const WALLET: Address = Address::repeat_byte(0x5A);
 
     fn at(rfc3339: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(rfc3339).unwrap().with_timezone(&Utc)
@@ -260,6 +321,8 @@ mod tests {
     /// What a fake fetch answers.
     enum Answer {
         Total(Decimal),
+        /// A total, after a while.
+        Slow(Duration, Decimal),
         Fail(&'static str),
         /// Never answers.
         Hang,
@@ -267,43 +330,61 @@ mod tests {
 
     type Fetch = std::pin::Pin<Box<dyn Future<Output = eyre::Result<Entries>> + Send>>;
 
-    /// A fake Polymarket: answers fetches from a script (a total of 1 once it
-    /// runs out) and records the day of each.
+    /// A fake engine: answers fetches from a script (a total of 1 once it
+    /// runs out) and records the day and the moment of each.
     #[derive(Clone)]
     struct Fake {
-        engine: bool,
+        engine: Arc<AtomicBool>,
         script: Arc<Mutex<VecDeque<Answer>>>,
         calls: Arc<Mutex<Vec<NaiveDate>>>,
+        times: Arc<Mutex<Vec<tokio::time::Instant>>>,
     }
 
     impl Fake {
         fn new(script: impl IntoIterator<Item = Answer>) -> Self {
-            Fake { engine: true, script: Arc::new(Mutex::new(script.into_iter().collect())), calls: Arc::default() }
+            Fake {
+                engine: Arc::new(AtomicBool::new(true)),
+                script: Arc::new(Mutex::new(script.into_iter().collect())),
+                calls: Arc::default(),
+                times: Arc::default(),
+            }
         }
 
         fn without_engine() -> Self {
-            Fake { engine: false, ..Fake::new([]) }
+            let fake = Fake::new([]);
+            fake.engine.store(false, SeqCst);
+            fake
         }
 
         fn calls(&self) -> Vec<NaiveDate> {
             self.calls.lock().unwrap().clone()
         }
 
-        fn entries(&self) -> impl Fn(NaiveDate) -> std::future::Ready<Option<Fetch>> + Send + 'static {
+        /// When each fetch was made, in whole seconds from `t0`.
+        fn seconds_since(&self, t0: tokio::time::Instant) -> Vec<u64> {
+            self.times.lock().unwrap().iter().map(|t| (*t - t0).as_secs()).collect()
+        }
+
+        fn entries(&self) -> impl Fn(NaiveDate) -> std::future::Ready<Option<(Address, Fetch)>> + Send + 'static {
             let fake = self.clone();
             move |day| {
                 let fake = fake.clone();
-                std::future::ready(fake.engine.then(move || {
+                std::future::ready(fake.engine.load(SeqCst).then(move || {
                     let fetch: Fetch = Box::pin(async move {
                         fake.calls.lock().unwrap().push(day);
+                        fake.times.lock().unwrap().push(tokio::time::Instant::now());
                         let answer = fake.script.lock().unwrap().pop_front().unwrap_or(Answer::Total(dec!(1)));
                         match answer {
                             Answer::Total(total) => Ok(entries_of(total)),
+                            Answer::Slow(after, total) => {
+                                tokio::time::sleep(after).await;
+                                Ok(entries_of(total))
+                            }
                             Answer::Fail(why) => Err(eyre::eyre!(why)),
                             Answer::Hang => std::future::pending().await,
                         }
                     });
-                    fetch
+                    (WALLET, fetch)
                 }))
             }
         }
@@ -315,7 +396,7 @@ mod tests {
         move || start + TimeDelta::from_std(t0.elapsed()).unwrap()
     }
 
-    /// A running sampler over `fake`, from `start`, with its stop switch.
+    /// A running sampler, with its stop switch.
     struct Running {
         task: JoinHandle<()>,
         stop: tokio::sync::oneshot::Sender<()>,
@@ -342,8 +423,10 @@ mod tests {
     }
 
     async fn totals(dir: &Path, d: NaiveDate) -> Vec<Decimal> {
-        samples_on(dir, d).await.unwrap().samples.iter().map(|s| s.total).collect()
+        samples_on(dir, WALLET, d).await.unwrap().samples.iter().map(|s| s.total).collect()
     }
+
+    const RUNNING: FeedState = FeedState::Running { failing: false };
 
     #[tokio::test(start_paused = true)]
     async fn without_the_engine_nothing_is_fetched_or_sampled() {
@@ -352,13 +435,15 @@ mod tests {
         let fake = Fake::without_engine();
         let sampler = start(&dir, &caches, &fake, at("2026-12-17T10:00:00Z"));
         run_for(Duration::from_secs(300)).await;
+        assert_eq!(caches.reward_feed.state(), RUNNING);
         sampler.stop().await;
         assert!(fake.calls().is_empty());
-        assert_eq!(samples_on(&dir, day("2026-12-17")).await.unwrap(), DaySamples::default());
-        assert!(!caches.reward_feed.feeds("2026-12-17"));
+        assert_eq!(samples_on(&dir, WALLET, day("2026-12-17")).await.unwrap(), DaySamples::default());
+        assert_eq!(caches.reward_feed.state(), FeedState::Off);
     }
 
-    /// One sample a minute, each the day's total at that moment.
+    /// One sample a minute, each the day's total at that moment, in the
+    /// engine wallet's series.
     #[tokio::test(start_paused = true)]
     async fn it_samples_today_every_minute_and_feeds_the_pages() {
         let dir = temp_dir();
@@ -367,27 +452,30 @@ mod tests {
         let sampler = start(&dir, &caches, &fake, at("2026-12-17T10:00:00Z"));
         run_for(Duration::from_secs(150)).await;
         sampler.stop().await;
-        let read = samples_on(&dir, day("2026-12-17")).await.unwrap();
+        let read = samples_on(&dir, WALLET, day("2026-12-17")).await.unwrap();
         let times: Vec<_> = read.samples.iter().map(|s| s.at).collect();
         assert_eq!(times, [at("2026-12-17T10:00:00Z"), at("2026-12-17T10:01:00Z"), at("2026-12-17T10:02:00Z")]);
         assert_eq!(totals(&dir, day("2026-12-17")).await, [dec!(0), dec!(0.5), dec!(1.25)]);
         let cached = caches.reward_markets.peek("2026-12-17").unwrap().0;
         assert_eq!(total_earned(&cached), dec!(1.25), "the pages read the sampler's last fetch");
-        assert!(!caches.reward_feed.feeds("2026-12-17"), "a stopped sampler feeds nothing");
+        assert_eq!(caches.reward_feed.state(), FeedState::Off, "a stopped sampler feeds nothing");
     }
 
     /// A failed read records nothing: not a 0, and not the cached value of
-    /// the minute before.
+    /// the minute before. The pages are told it is failing until a read works.
     #[tokio::test(start_paused = true)]
     async fn a_failed_read_records_nothing() {
         let dir = temp_dir();
         let caches = Arc::new(Caches::default());
         let fake = Fake::new([Answer::Total(dec!(1)), Answer::Fail("502 Bad Gateway"), Answer::Total(dec!(2))]);
         let sampler = start(&dir, &caches, &fake, at("2026-12-17T10:00:00Z"));
-        run_for(Duration::from_secs(150)).await;
+        run_for(Duration::from_secs(90)).await;
+        assert_eq!(caches.reward_feed.state(), FeedState::Running { failing: true });
+        run_for(Duration::from_secs(60)).await;
+        assert_eq!(caches.reward_feed.state(), RUNNING);
         sampler.stop().await;
         assert_eq!(fake.calls().len(), 3);
-        let read = samples_on(&dir, day("2026-12-17")).await.unwrap();
+        let read = samples_on(&dir, WALLET, day("2026-12-17")).await.unwrap();
         let times: Vec<_> = read.samples.iter().map(|s| (s.at, s.total)).collect();
         assert_eq!(times, [(at("2026-12-17T10:00:00Z"), dec!(1)), (at("2026-12-17T10:02:00Z"), dec!(2))]);
     }
@@ -399,29 +487,56 @@ mod tests {
         let caches = Arc::new(Caches::default());
         let fake = Fake::new([5, 6, 0, 1].map(|n| Answer::Total(Decimal::from(n))));
         let sampler = start(&dir, &caches, &fake, at("2026-12-16T23:58:30Z"));
-        run_for(Duration::from_secs(200)).await;
+        run_for(Duration::from_secs(155)).await;
         sampler.stop().await;
         assert_eq!(fake.calls(), [day("2026-12-16"), day("2026-12-16"), day("2026-12-17"), day("2026-12-17")]);
         assert_eq!(totals(&dir, day("2026-12-16")).await, [dec!(5), dec!(6)]);
         assert_eq!(totals(&dir, day("2026-12-17")).await, [dec!(0), dec!(1)], "the new day starts at 0");
     }
 
-    /// Before the sampler feeds the day, a value a page just fetched is
-    /// sampled without a second fetch; from then on the sampler fetches.
+    /// The sampler reads the new day at midnight, not up to a minute later;
+    /// one read a minute from there.
     #[tokio::test(start_paused = true)]
-    async fn a_fresh_value_a_page_fetched_is_shared() {
+    async fn at_midnight_the_new_day_is_read_at_once() {
         let dir = temp_dir();
         let caches = Arc::new(Caches::default());
-        caches.reward_markets.put("2026-12-17", entries_of(dec!(3)));
-        let fake = Fake::new([Answer::Total(dec!(4))]);
-        let sampler = start(&dir, &caches, &fake, at("2026-12-17T10:00:00Z"));
-        run_for(Duration::from_secs(1)).await;
-        assert!(fake.calls().is_empty(), "no second fetch");
-        assert!(caches.reward_feed.feeds("2026-12-17"));
-        run_for(Duration::from_secs(60)).await;
+        let fake = Fake::new([]);
+        let t0 = tokio::time::Instant::now();
+        let sampler = start(&dir, &caches, &fake, at("2026-12-16T23:59:30Z"));
+        run_for(Duration::from_secs(100)).await;
         sampler.stop().await;
-        assert_eq!(fake.calls().len(), 1, "feeding the day, it fetches every minute");
-        assert_eq!(totals(&dir, day("2026-12-17")).await, [dec!(3), dec!(4)]);
+        assert_eq!(fake.seconds_since(t0), [0, 30, 90]);
+        assert_eq!(fake.calls(), [day("2026-12-16"), day("2026-12-17"), day("2026-12-17")]);
+    }
+
+    /// A read that ends after midnight is followed at once by the new day's.
+    #[test]
+    fn a_read_that_crosses_midnight_is_followed_at_once() {
+        let minute = SAMPLE_EVERY;
+        assert_eq!(next_wait(day("2026-12-16"), at("2026-12-17T00:00:02Z"), minute, false), Duration::ZERO);
+        assert_eq!(next_wait(day("2026-12-16"), at("2026-12-16T23:59:45Z"), minute, false), Duration::from_secs(15));
+        assert_eq!(next_wait(day("2026-12-16"), at("2026-12-16T12:00:00Z"), minute, false), minute);
+        let backoff = Duration::from_secs(240);
+        assert_eq!(
+            next_wait(day("2026-12-16"), at("2026-12-16T23:59:45Z"), backoff, true),
+            backoff,
+            "the backoff holds"
+        );
+    }
+
+    /// The engine starting is noticed within a second, and read at once.
+    #[tokio::test(start_paused = true)]
+    async fn the_first_sample_follows_the_engine_start() {
+        let dir = temp_dir();
+        let caches = Arc::new(Caches::default());
+        let fake = Fake::without_engine();
+        let t0 = tokio::time::Instant::now();
+        let sampler = start(&dir, &caches, &fake, at("2026-12-17T10:00:00Z"));
+        run_for(Duration::from_millis(10_500)).await;
+        fake.engine.store(true, SeqCst);
+        run_for(Duration::from_secs(70)).await;
+        sampler.stop().await;
+        assert_eq!(fake.seconds_since(t0), [11, 71]);
     }
 
     /// Stop ends the task at once, even with a read on its way, and leaves
@@ -434,26 +549,145 @@ mod tests {
         let sampler = start(&dir, &caches, &fake, at("2026-12-17T10:00:00Z"));
         run_for(Duration::from_secs(61)).await;
         assert_eq!(fake.calls().len(), 2, "the second read hangs");
-        assert!(caches.reward_feed.feeds("2026-12-17"));
         sampler.stop().await;
-        assert!(!caches.reward_feed.feeds("2026-12-17"));
+        assert_eq!(caches.reward_feed.state(), FeedState::Off);
     }
 
     /// Old day files go at startup.
     #[tokio::test(start_paused = true)]
     async fn old_days_are_pruned_at_start() {
         let dir = temp_dir();
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("2026-11-01.jsonl"), b"").unwrap();
+        let old = dir.join(format!("{WALLET:#x}")).join("2026-11-01.jsonl");
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, b"").unwrap();
         let caches = Arc::new(Caches::default());
         let sampler = start(&dir, &caches, &Fake::without_engine(), at("2026-12-17T10:00:00Z"));
         run_for(Duration::from_secs(1)).await;
         sampler.stop().await;
-        assert!(!dir.join("2026-11-01.jsonl").exists());
+        assert!(!old.exists());
+    }
+
+    /// A web state over caches with `ttl`, and today's date in it.
+    fn web_state(ttl: Duration) -> (crate::engine::test_support::Env, WebState, NaiveDate) {
+        let e = crate::engine::test_support::env(Vec::new());
+        let store = crate::creds::CredentialStore::open(e.dir.join("data")).unwrap();
+        let mut state = WebState::new(Arc::new(store), Arc::clone(&e.state));
+        state.caches = Arc::new(Caches { reward_markets: Arc::new(TtlCache::new(ttl)), ..Default::default() });
+        (e, state, Utc::now().date_naive())
+    }
+
+    /// A page fetch that counts its calls.
+    fn counting(
+        n: &Arc<AtomicUsize>,
+        total: Decimal,
+    ) -> impl FnOnce() -> std::future::Ready<eyre::Result<Entries>> + Send + 'static {
+        let n = Arc::clone(n);
+        move || {
+            n.fetch_add(1, SeqCst);
+            std::future::ready(Ok(entries_of(total)))
+        }
+    }
+
+    /// While the sampler runs, every page reads today's total from the cache,
+    /// waiting for its first value, then the latest within 4 TTLs, and
+    /// fetches nothing of its own.
+    #[tokio::test(start_paused = true)]
+    async fn pages_fetch_nothing_while_the_sampler_runs() {
+        let (_e, state, today) = web_state(SAMPLE_EVERY);
+        let key = today.to_string();
+        let fake = Fake::new([Answer::Slow(Duration::from_secs(5), dec!(2))]);
+        let t0 = tokio::time::Instant::now();
+        let sampler = start(&temp_dir(), &state.caches, &fake, today.and_hms_opt(12, 0, 0).unwrap().and_utc());
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let read =
+            |state: &WebState| super::super::dashboard::rewards_read_on(state, &key, Some(counting(&fetches, dec!(9))));
+        run_for(Duration::from_secs(1)).await;
+        assert_eq!(read(&state), Capped::Pending, "the first read is on its way");
+        assert!(super::super::rewards::entries_cached_with(&state, &key, Some(counting(&fetches, dec!(9)))).is_none());
+        let rewards_page = super::super::rewards::entries_with(&state, &key, Some(counting(&fetches, dec!(9)))).await;
+        assert!(matches!(rewards_page, Some(Err(_))), "the Rewards page waits too");
+        for _ in 0..180 {
+            run_for(Duration::from_secs(1)).await;
+            if tokio::time::Instant::now() - t0 > Duration::from_secs(6) {
+                assert_eq!(read(&state).value().map(|t| t >= dec!(1)), Some(true));
+            }
+        }
+        sampler.stop().await;
+        assert_eq!(fetches.load(SeqCst), 0, "no page fetched");
+        assert_eq!(fake.seconds_since(t0), [0, 65, 125], "one fetch a minute, all the sampler's");
+    }
+
+    /// While the sampler runs, a value too old to show, or none while its
+    /// reads fail, is unavailable on every page (and kept apart from "engine
+    /// not running"), and still nothing is fetched. Another day's key, or no
+    /// sampler, is fetched by the page as before.
+    #[tokio::test]
+    async fn the_fed_reads_on_every_page() {
+        let ttl = Duration::from_secs(10);
+        let (_e, state, today) = web_state(ttl);
+        let key = today.to_string();
+        let caches = &state.caches;
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let overview =
+            |state: &WebState| super::super::dashboard::rewards_read_on(state, &key, Some(counting(&fetches, dec!(9))));
+        let market = |state: &WebState| {
+            super::super::rewards::entries_cached_with(state, &key, Some(counting(&fetches, dec!(9))))
+        };
+        let ago = |age: Duration| std::time::Instant::now().checked_sub(age).unwrap();
+
+        caches.reward_feed.set(RUNNING);
+        caches.reward_markets.put_at(&key, entries_of(dec!(7)), ago(ttl * 2));
+        for _ in 0..20 {
+            assert_eq!(overview(&state), Capped::Value(dec!(7)), "stale, but young enough to show");
+            assert!(market(&state).is_some());
+        }
+        let rewards = super::super::rewards::entries_with(&state, &key, Some(counting(&fetches, dec!(9)))).await;
+        assert!(matches!(rewards, Some(Ok(_))));
+
+        caches.reward_markets.put_at(&key, entries_of(dec!(7)), ago(ttl * 5));
+        assert_eq!(overview(&state), Capped::Unavailable);
+        assert!(market(&state).is_none(), "market view");
+        let rewards = super::super::rewards::entries_with(&state, &key, Some(counting(&fetches, dec!(9)))).await;
+        assert!(matches!(rewards, Some(Err(_))), "Rewards KPIs, table and Now: unavailable");
+        let no_engine = super::super::rewards::entries_with(
+            &state,
+            &key,
+            None::<fn() -> std::future::Ready<eyre::Result<Entries>>>,
+        )
+        .await;
+        assert!(matches!(no_engine, Some(Ok(_))), "without the engine nothing is fed: as before");
+
+        let empty = web_state(ttl);
+        empty.1.caches.reward_feed.set(FeedState::Running { failing: true });
+        assert_eq!(
+            super::super::dashboard::rewards_read_on(&empty.1, &key, Some(counting(&fetches, dec!(9)))),
+            Capped::Unavailable
+        );
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(fetches.load(SeqCst), 0, "the sampler is the only fetcher");
+
+        let yesterday = (today - chrono::Days::new(1)).to_string();
+        assert_eq!(
+            super::super::dashboard::rewards_read_on(&state, &yesterday, Some(counting(&fetches, dec!(3)))),
+            Capped::Pending
+        );
+        caches.reward_feed.set(FeedState::Off);
+        assert_eq!(overview(&state), Capped::Pending, "too old to show: the page refreshes it");
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(fetches.load(SeqCst), 2, "another day's key and no sampler: the page fetches as before");
+        assert_eq!(overview(&state), Capped::Value(dec!(9)));
     }
 
     fn failed(why: &str) -> Read {
         Read::Failed(eyre::eyre!("{why}"))
+    }
+
+    fn total(n: Decimal) -> Read {
+        Read::Total { wallet: WALLET, total: n }
     }
 
     fn rate_limited() -> Read {
@@ -486,82 +720,29 @@ mod tests {
 
     /// A single failure keeps the minute; a second in a row or a 429 doubles
     /// the wait up to 15 minutes; a success brings back the minute. One
-    /// change is reported when failing starts and one when it ends.
+    /// change is reported when failing starts and one when it ends. Without
+    /// the engine it looks again every second and the backoff is kept.
     #[test]
     fn the_wait_doubles_while_reads_fail_and_resets_on_success() {
         let m = |n: u64| Duration::from_secs(60 * n);
         let mut b = Backoff::default();
         let steps = [
-            (Read::Total(dec!(1)), m(1), None),
+            (total(dec!(1)), m(1), None),
             (failed("timed out"), m(1), Some(Change::Failing)),
             (failed("timed out"), m(2), None),
             (failed("timed out"), m(4), None),
+            (Read::NoEngine, ENGINE_POLL, None),
             (failed("timed out"), m(8), None),
             (failed("timed out"), m(15), None),
             (failed("timed out"), m(15), None),
-            (Read::NoEngine, m(15), None),
-            (Read::Total(dec!(2)), m(1), Some(Change::Recovered { failed: 6 })),
+            (total(dec!(2)), m(1), Some(Change::Recovered { failed: 6 })),
             (rate_limited(), m(2), Some(Change::Failing)),
             (rate_limited(), m(4), None),
-            (Read::Total(dec!(3)), m(1), Some(Change::Recovered { failed: 2 })),
-            (Read::NoEngine, m(1), None),
+            (total(dec!(3)), m(1), Some(Change::Recovered { failed: 2 })),
+            (Read::NoEngine, ENGINE_POLL, None),
         ];
         for (i, (read, wait, change)) in steps.into_iter().enumerate() {
             assert_eq!(b.after(&read), (wait, change), "step {i}: {read:?}");
         }
-    }
-
-    /// While the sampler feeds today, any number of page reads fetch nothing,
-    /// even of a value past its freshness; without it, a stale value is
-    /// refreshed by the page as before.
-    #[tokio::test]
-    async fn pages_never_fetch_while_the_sampler_feeds_today() {
-        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-        let e = crate::engine::test_support::env(Vec::new());
-        let store = crate::creds::CredentialStore::open(e.dir.join("data")).unwrap();
-        let mut state = WebState::new(Arc::new(store), Arc::clone(&e.state));
-        let ttl = Duration::from_secs(10);
-        state.caches = Arc::new(Caches { reward_markets: Arc::new(TtlCache::new(ttl)), ..Default::default() });
-        let today = Utc::now().date_naive();
-        let key = today.to_string();
-        let stale_at = std::time::Instant::now().checked_sub(ttl * 2).unwrap();
-        state.caches.reward_markets.put_at(&key, entries_of(dec!(7)), stale_at);
-        let fetches = Arc::new(AtomicUsize::new(0));
-        let read = |state: &WebState| {
-            let n = Arc::clone(&fetches);
-            super::super::dashboard::rewards_read_on(
-                state,
-                &key,
-                Some(move || async move {
-                    n.fetch_add(1, SeqCst);
-                    Ok(entries_of(dec!(8)))
-                }),
-            )
-        };
-
-        state.caches.reward_feed.set(Some(today));
-        for _ in 0..20 {
-            assert_eq!(read(&state), Capped::Value(dec!(7)));
-        }
-        tokio::task::yield_now().await;
-        assert_eq!(fetches.load(SeqCst), 0, "the sampler is the only fetcher");
-        // Too old to show: nothing, and still no fetch of the page's own.
-        state.caches.reward_markets.put_at(
-            &key,
-            entries_of(dec!(7)),
-            std::time::Instant::now().checked_sub(ttl * 5).unwrap(),
-        );
-        assert_eq!(read(&state), Capped::Unavailable);
-        tokio::task::yield_now().await;
-        assert_eq!(fetches.load(SeqCst), 0);
-
-        state.caches.reward_markets.put_at(&key, entries_of(dec!(7)), stale_at);
-        state.caches.reward_feed.set(None);
-        assert_eq!(read(&state), Capped::Value(dec!(7)));
-        for _ in 0..20 {
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(fetches.load(SeqCst), 1, "without the sampler the page refreshes as before");
-        assert_eq!(read(&state), Capped::Value(dec!(8)));
     }
 }

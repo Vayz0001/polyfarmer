@@ -1143,21 +1143,16 @@ where
 }
 
 /// [`rewards_today_read`] for the UTC day whose cache key is `key` (the
-/// date), reading its entries with `fetch`, unless the today sampler feeds
-/// that day (`RewardFeed`).
+/// date), reading its entries with `fetch`, unless the today sampler fetches
+/// them (`Caches::fed_entries`).
 pub(super) fn rewards_read_on<F, Fut>(state: &WebState, key: &str, fetch: Option<F>) -> Capped<Decimal>
 where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: Future<Output = eyre::Result<Arc<Vec<UserRewardsEarningResponse>>>> + Send + 'static,
 {
     let cache = &state.caches.reward_markets;
-    if state.caches.reward_feed.feeds(key) {
-        // The today sampler fetches this key every minute: pages only read it.
-        // A value too old to show means its reads are failing.
-        return cache.peek_capped(key).map_or(Capped::Unavailable, Capped::Value).map(|entries| total_earned(&entries));
-    }
     match fetch {
-        Some(fetch) => cache.get_swr_capped(key, fetch),
+        Some(fetch) => state.caches.fed_entries(key).unwrap_or_else(|| cache.get_swr_capped(key, fetch)),
         // The engine has never run in this process, so nothing old is cached.
         None => cache.peek(key).map_or(Capped::Unavailable, |(v, _)| Capped::Value(v)),
     }

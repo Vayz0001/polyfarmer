@@ -83,19 +83,33 @@ pub(super) async fn today_entries(state: &WebState) -> Option<eyre::Result<Arc<V
     entries_on(state, Utc::now().date_naive()).await
 }
 
-/// [`today_entries`] for the UTC day `day` (its cache key and fetch). A day
-/// the today sampler feeds (`RewardFeed`) is only read, never fetched.
+/// [`today_entries`] for the UTC day `day` (its cache key and fetch).
 async fn entries_on(state: &WebState, day: NaiveDate) -> Option<eyre::Result<Arc<Vec<UserRewardsEarningResponse>>>> {
-    let key = day.to_string();
-    if state.caches.reward_feed.feeds(&key) {
-        return state.caches.reward_markets.peek(&key).map(|(v, _)| Ok(v));
-    }
-    match state.engine_handle.get().await {
-        Some((executor, _)) => {
-            Some(state.caches.reward_markets.get_or_fetch(&key, || fetch_entries_on(executor, day)).await)
-        }
-        None => state.caches.reward_markets.peek(&key).map(|(v, _)| Ok(v)),
-    }
+    let fetch = state.engine_handle.get().await.map(|(executor, _)| move || fetch_entries_on(executor, day));
+    entries_with(state, &day.to_string(), fetch).await
+}
+
+/// The entries cached under `key`, fetched with `fetch` when stale (`None`:
+/// the engine isn't running, so only what is cached). While the today
+/// sampler fetches them (`Caches::fed_entries`) they are only read: one not
+/// there yet, or too old to show, is an error to show.
+pub(super) async fn entries_with<F, Fut>(
+    state: &WebState,
+    key: &str,
+    fetch: Option<F>,
+) -> Option<eyre::Result<Arc<Vec<UserRewardsEarningResponse>>>>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = eyre::Result<Arc<Vec<UserRewardsEarningResponse>>>>,
+{
+    let cache = &state.caches.reward_markets;
+    let Some(fetch) = fetch else { return cache.peek(key).map(|(v, _)| Ok(v)) };
+    Some(match state.caches.fed_entries(key) {
+        Some(Capped::Value(entries)) => Ok(entries),
+        Some(Capped::Pending) => Err(eyre::eyre!("Today's rewards are being read: they show in a moment.")),
+        Some(Capped::Unavailable) => Err(eyre::eyre!("Polymarket hasn't answered for a few minutes; retrying.")),
+        None => cache.get_or_fetch(key, fetch).await,
+    })
 }
 
 /// Today's per-market entries without waiting: the cached list, refreshed in
@@ -105,18 +119,32 @@ pub(super) async fn today_entries_cached(state: &WebState) -> Option<Arc<Vec<Use
 }
 
 /// [`today_entries_cached`] for the UTC day `day` (its cache key and fetch).
-/// A day the today sampler feeds (`RewardFeed`) is only read, never fetched.
 pub(super) async fn entries_cached_on(
     state: &WebState,
     day: NaiveDate,
 ) -> Option<Arc<Vec<UserRewardsEarningResponse>>> {
-    let key = day.to_string();
-    if state.caches.reward_feed.feeds(&key) {
-        return state.caches.reward_markets.peek(&key).map(|(v, _)| v);
-    }
-    match state.engine_handle.get().await {
-        Some((executor, _)) => state.caches.reward_markets.get_swr(&key, move || fetch_entries_on(executor, day)),
-        None => state.caches.reward_markets.peek(&key).map(|(v, _)| v),
+    let fetch = state.engine_handle.get().await.map(|(executor, _)| move || fetch_entries_on(executor, day));
+    entries_cached_with(state, &day.to_string(), fetch)
+}
+
+/// The entries cached under `key` without waiting, refreshed with `fetch` in
+/// the background when stale (`None`: the engine isn't running). While the
+/// today sampler fetches them (`Caches::fed_entries`) they are only read, and
+/// none shows when they aren't there yet or are too old to show.
+pub(super) fn entries_cached_with<F, Fut>(
+    state: &WebState,
+    key: &str,
+    fetch: Option<F>,
+) -> Option<Arc<Vec<UserRewardsEarningResponse>>>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = eyre::Result<Arc<Vec<UserRewardsEarningResponse>>>> + Send + 'static,
+{
+    let cache = &state.caches.reward_markets;
+    let Some(fetch) = fetch else { return cache.peek(key).map(|(v, _)| v) };
+    match state.caches.fed_entries(key) {
+        Some(fed) => fed.value(),
+        None => cache.get_swr(key, fetch),
     }
 }
 
