@@ -2751,14 +2751,16 @@
   // Each payout state is asked for once it has loaded, so a calendar that
   // can't agree never loops; a failed load is asked for again at most once a
   // KPI poll (each poll brings a new [data-rc-now], marked once tried or
-  // failed), never on its own swap or another panel's.
+  // failed), never on its own swap or another panel's, and only by a poll
+  // whose payouts loaded (data-paid; "none" before the first): the retry
+  // then reads the warm cache, never one more call to a failing Polymarket.
   function calSyncPaid(kpis) {
     var mark = $("[data-rc-now]", kpis), box = $("#rewards-calendar");
     if (!mark || !box || !window.htmx || calBusy || mark._calTried) return;
     var cal = $(".cal", box), paid = mark.dataset.paid;
+    if (paid === undefined) return;
     var failed = cal ? cal.hasAttribute("data-cal-retry") : box.dataset.calFailed !== undefined;
-    var stale = !!cal && cal.hasAttribute("data-cal-latest") && paid !== undefined &&
-      paid !== cal.dataset.calPaid && paid !== calAsked;
+    var stale = !!cal && cal.hasAttribute("data-cal-latest") && paid !== cal.dataset.calPaid && paid !== calAsked;
     if (!failed && !stale) return;
     mark._calTried = true;
     calWant = stale ? paid : "";
