@@ -6916,7 +6916,13 @@ async fn the_rewards_page_puts_the_calendar_beside_the_chart_and_the_table_under
     // The row holds the calendar and the chart, and ends before the table.
     let inside = &page[row..table];
     assert_eq!(inside.matches("<section class=\"panel").count(), 3, "two panels, then the table's: {inside}");
-    assert!(page[row..].split("id=\"rewards-today\"").next().unwrap().contains("</section>\n  </div>"));
+    // The row closes right after the chart's panel, before the table's, by
+    // structure (no line endings: Windows checks templates out with CRLF).
+    let table_panel = row + inside.rfind("<section class=\"panel").unwrap();
+    let the_row = &page[row..table_panel];
+    assert_eq!(the_row.matches("<div").count(), the_row.matches("</div>").count(), "the row is closed: {the_row}");
+    let after_chart = &the_row[the_row.rfind("</section>").unwrap() + "</section>".len()..];
+    assert_eq!(after_chart.trim(), "</div>", "only the row's end between the chart and the table: {the_row}");
     // The calendar asks once the chart has (the payouts are cached by then).
     let tag = tag_with_id(&page, "rewards-calendar");
     assert!(tag.contains("hx-get=\"/rewards/calendar\"") && tag.contains("from:.rw-history once"), "{tag}");
