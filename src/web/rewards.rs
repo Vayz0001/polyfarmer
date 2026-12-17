@@ -2,15 +2,16 @@
 //! call, cached), daily payouts from Polymarket's public activity feed, and
 //! your rewards rank from PolyRewards. Every panel is a lazy fragment.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use alloy::primitives::Address;
 use askama::Template;
 use axum::extract::State;
 use axum::response::Html;
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Days, NaiveDate, Utc};
 use polymarket_client_sdk_v2::clob::types::response::UserRewardsEarningResponse;
 use rust_decimal::{Decimal, RoundingStrategy};
 use rust_decimal_macros::dec;
@@ -23,9 +24,10 @@ use crate::rewards::portfolio::{self, Activity, DailyPayout};
 use crate::types::{MarketConfig, OrderStatus};
 
 use super::dashboard::{load_failed, money, rewards_read_on, slug_of};
-use super::rewards_chart::{self, Chart, Surface};
+use super::rewards_chart::{self, Chart, Readings, Surface, TodayInput};
 use super::shell::{render, shell, Shell};
 use super::state::WebState;
+use super::today_samples;
 
 /// `user_earnings_and_markets_config` is the heaviest call here — it sorts/
 /// scores across every reward-eligible market server-side (the SDK's request
@@ -194,6 +196,122 @@ pub(super) async fn load_payouts(state: &WebState) -> Result<Vec<DailyPayout>, S
     };
     let owner = user.clone();
     payouts_awaited(&state.caches.reward_payouts, &user, move || fetch_payouts(owner)).await
+}
+
+/// What has been logged about reading the today sampler's files, so each
+/// state is said once: today's file failing (and reading again), and each
+/// day back that couldn't be read.
+#[derive(Debug, Default)]
+struct ReadLog {
+    today_failing: bool,
+    /// Days back already logged, within the days back drawn
+    /// ([`rewards_chart::MAX_PRIOR`]): older ones are let go.
+    days: BTreeSet<NaiveDate>,
+}
+
+#[derive(Debug, PartialEq)]
+enum LogLine {
+    Warn(String),
+    Info(String),
+}
+
+impl ReadLog {
+    /// Today's file read (`None`) or failed (`Some`, why): what to log, once
+    /// a state.
+    fn today(&mut self, error: Option<&str>) -> Option<LogLine> {
+        match error {
+            Some(e) if !self.today_failing => {
+                self.today_failing = true;
+                Some(LogLine::Warn(format!(
+                    "today's rewards samples couldn't be read: {e}. The Today chart says so until they can"
+                )))
+            }
+            None if self.today_failing => {
+                self.today_failing = false;
+                Some(LogLine::Info("today's rewards samples read again".into()))
+            }
+            _ => None,
+        }
+    }
+
+    /// The file of `day`, a day back from `today`, failed: what to log, once
+    /// a day.
+    fn day_back(&mut self, today: NaiveDate, day: NaiveDate, error: &str) -> Option<LogLine> {
+        let oldest = today.checked_sub_days(Days::new(rewards_chart::MAX_PRIOR as u64));
+        self.days.retain(|d| oldest.is_none_or(|o| *d >= o));
+        self.days.insert(day).then(|| {
+            LogLine::Warn(format!(
+                "rewards samples of {day} couldn't be read: {error}. Days back shows the day as unavailable"
+            ))
+        })
+    }
+}
+
+static READ_LOG: Mutex<ReadLog> = Mutex::new(ReadLog { today_failing: false, days: BTreeSet::new() });
+
+fn log(line: Option<LogLine>) {
+    match line {
+        Some(LogLine::Warn(m)) => tracing::warn!("{m}"),
+        Some(LogLine::Info(m)) => tracing::info!("{m}"),
+        None => {}
+    }
+}
+
+/// A day's samples, or why there are none to trust: its file couldn't be
+/// read, or it holds lines but no usable record (torn, or of another day).
+fn usable(read: eyre::Result<today_samples::DaySamples>) -> Result<Vec<today_samples::Sample>, String> {
+    match read {
+        Ok(d) if d.samples.is_empty() && d.bad_lines + d.dropped > 0 => Err(format!(
+            "{} unusable line(s) and {} record(s) of another day or out of order, none usable",
+            d.bad_lines, d.dropped
+        )),
+        Ok(d) => Ok(d.samples),
+        Err(e) => Err(format!("{e:#}")),
+    }
+}
+
+/// Today's readings and those of the `back` days before it, for the
+/// chart's Today range, from the today sampler's files: `None` without a
+/// wallet. Today's file failing to read is an error, never an empty day; a
+/// day back's leaves it unavailable. Days back without readings are left out.
+pub(super) async fn today_read(state: &WebState, today: NaiveDate, back: usize) -> Option<rewards_chart::TodayRead> {
+    let wallet = state.wallet_address()?;
+    let at = Utc::now();
+    let Ok(wallet) = wallet.parse::<Address>() else {
+        log(READ_LOG.lock().unwrap_or_else(PoisonError::into_inner).today(Some("the wallet address isn't one")));
+        let input = TodayInput { readings: Readings::Failed, prior: Vec::new() };
+        return Some(rewards_chart::TodayRead { input, at, unreadable: Vec::new() });
+    };
+    let root = today_samples::dir_in(state.store.dir());
+    let root = &root;
+    let days: Vec<NaiveDate> = (1..=back as u64).filter_map(|k| today.checked_sub_days(Days::new(k))).collect();
+    let backs = futures_util::future::join_all(
+        days.iter().map(|d| async move { (*d, usable(today_samples::samples_on(root, wallet, *d).await)) }),
+    );
+    let (read, backs) = tokio::join!(today_samples::samples_on(root, wallet, today), backs);
+    let mut logged = READ_LOG.lock().unwrap_or_else(PoisonError::into_inner);
+    let readings = match usable(read) {
+        Ok(samples) => {
+            log(logged.today(None));
+            Readings::Read(samples)
+        }
+        Err(e) => {
+            log(logged.today(Some(&e)));
+            Readings::Failed
+        }
+    };
+    let (mut prior, mut unreadable) = (Vec::new(), Vec::new());
+    for (day, read) in backs {
+        match read {
+            Ok(samples) if samples.is_empty() => {}
+            Ok(samples) => prior.push((day, samples)),
+            Err(e) => {
+                log(logged.day_back(today, day, &e));
+                unreadable.push(day);
+            }
+        }
+    }
+    Some(rewards_chart::TodayRead { input: TodayInput { readings, prior }, at, unreadable })
 }
 
 /// [`load_payouts`] from `cache`, reading `user`'s payouts with `fetch`.
@@ -385,6 +503,8 @@ struct NowFigure {
     value: String,
     /// [`rewards_chart::paid_key`] of the payouts; `None` when they couldn't be read.
     paid: Option<String>,
+    /// [`rewards_chart::samples_key`] of today's readings; `None` without a wallet.
+    samples: Option<String>,
 }
 
 pub struct RankView {
@@ -401,31 +521,64 @@ pub async fn kpis(State(state): State<WebState>) -> Html<String> {
 
 /// The KPI row on the UTC day `day`: every window in it ends on that one day.
 async fn kpis_on(state: &WebState, day: NaiveDate) -> String {
-    kpis_with(state, day, || entries_on(state, day), load_payouts(state)).await
+    let samples = async { today_read(state, day, 0).await.map(|t| t.key(day)) };
+    kpis_with_samples(state, day, || entries_on(state, day), load_payouts(state), samples).await
 }
 
 /// [`kpis_on`], reading today's entries with `read_today` while `payouts` load.
+#[cfg(test)]
 pub(super) async fn kpis_with<R, RFut, P>(state: &WebState, day: NaiveDate, read_today: R, payouts: P) -> String
 where
     R: Fn() -> RFut,
     RFut: Future<Output = TodayRead>,
     P: Future<Output = Result<Vec<DailyPayout>, String>>,
 {
-    let (today, payouts) = tokio::join!(read_today(), payouts);
+    kpis_with_samples(state, day, read_today, payouts, async { None }).await
+}
+
+/// [`kpis_on`], reading today's entries with `read_today` while `payouts`
+/// and what today's readings are (`samples`) load.
+async fn kpis_with_samples<R, RFut, P, S>(
+    state: &WebState,
+    day: NaiveDate,
+    read_today: R,
+    payouts: P,
+    samples: S,
+) -> String
+where
+    R: Fn() -> RFut,
+    RFut: Future<Output = TodayRead>,
+    P: Future<Output = Result<Vec<DailyPayout>, String>>,
+    S: Future<Output = Option<String>>,
+{
+    let (today, payouts, samples) = tokio::join!(read_today(), payouts, samples);
     // The sampler's first value of the day may have landed while the payouts loaded.
     let today = match today {
         TodayRead::Pending => read_today().await,
         read => read,
     };
-    kpis_from(state, day, today, payouts)
+    kpis_page(state, day, today, payouts, samples)
 }
 
 /// [`kpis_on`] from today's entries as read and the payouts as loaded.
+#[cfg(test)]
 pub(super) fn kpis_from(
     state: &WebState,
     day: NaiveDate,
     today: TodayRead,
     payouts: Result<Vec<DailyPayout>, String>,
+) -> String {
+    kpis_page(state, day, today, payouts, None)
+}
+
+/// [`kpis_on`] from today's entries as read, the payouts as loaded and what
+/// today's readings are ([`rewards_chart::samples_key`]).
+fn kpis_page(
+    state: &WebState,
+    day: NaiveDate,
+    today: TodayRead,
+    payouts: Result<Vec<DailyPayout>, String>,
+    samples: Option<String>,
 ) -> String {
     let yesterday = day - chrono::Duration::days(1);
     let repoll = matches!(today, TodayRead::Pending);
@@ -438,6 +591,7 @@ pub(super) fn kpis_from(
         amount: today_total.map(|v| v.normalize().to_string()),
         value: today_total.map(money).unwrap_or_default(),
         paid: payouts.as_ref().ok().map(|days| rewards_chart::paid_key(days, yesterday)),
+        samples,
     };
 
     let today_kpi = match today {
@@ -578,30 +732,46 @@ struct HistoryTemplate {
     rows: Vec<PayoutRow>,
 }
 
-/// GET /rewards/history — the payouts chart (7D with today so far, 30D, All),
-/// with every payout as a table.
+/// GET /rewards/history — the payouts chart (Today, 7D with today so far,
+/// 30D, All), with every payout as a table.
 pub async fn history(State(state): State<WebState>) -> Html<String> {
     // One read of the clock: across midnight UTC, today's figure and the last
     // paid day must still be one day apart.
     let today = Utc::now().date_naive();
     let executor = state.engine_handle.get().await.map(|(e, _)| e);
-    let (payouts, so_far) = tokio::join!(load_payouts(&state), async {
-        rewards_read_on(&state, &today.to_string(), executor.map(|e| move || fetch_entries_on(e, today))).value()
-    });
+    let (payouts, so_far, readings) = tokio::join!(
+        load_payouts(&state),
+        async {
+            rewards_read_on(&state, &today.to_string(), executor.map(|e| move || fetch_entries_on(e, today))).value()
+        },
+        today_read(&state, today, rewards_chart::MAX_PRIOR)
+    );
     let days = match payouts {
         Ok(d) => d,
         Err(e) => return render(&HistoryTemplate { error: Some(e), ..HistoryTemplate::default() }),
     };
-    render(&history_template(days, so_far, today))
+    render(&history_template_read(days, so_far, today, readings.as_ref()))
+}
+
+/// [`history_template_read`] without the Today range.
+#[cfg(test)]
+fn history_template(days: Vec<DailyPayout>, today_so_far: Option<Decimal>, today: NaiveDate) -> HistoryTemplate {
+    history_template_read(days, today_so_far, today, None)
 }
 
 /// The history panel for `days` of payouts on the UTC day `today`, with
-/// today's figure so far when it is fresh enough to show.
-fn history_template(days: Vec<DailyPayout>, today_so_far: Option<Decimal>, today: NaiveDate) -> HistoryTemplate {
+/// today's figure so far when it is fresh enough to show, and the Today
+/// range when its readings are given.
+fn history_template_read(
+    days: Vec<DailyPayout>,
+    today_so_far: Option<Decimal>,
+    today: NaiveDate,
+    readings: Option<&rewards_chart::TodayRead>,
+) -> HistoryTemplate {
     let yesterday = today - chrono::Duration::days(1);
     HistoryTemplate {
         error: None,
-        chart: rewards_chart::chart(&days, yesterday, Surface::Rewards, today_so_far),
+        chart: rewards_chart::chart_with_readings(&days, yesterday, Surface::Rewards, today_so_far, readings),
         rows: days
             .iter()
             .map(|d| PayoutRow {
@@ -1062,6 +1232,363 @@ mod tests {
         }
         // On the running total, Now is the paid total plus today, still provisional.
         assert!(with.contains("data-name=\"Today so far · Dec 16\" data-value=\"$38.84\""), "{with}");
+    }
+
+    /// Readings a minute apart on `day` from 09:00, the totals given.
+    fn readings_on(day: NaiveDate, totals: &[Decimal]) -> Vec<today_samples::Sample> {
+        totals
+            .iter()
+            .enumerate()
+            .map(|(i, total)| today_samples::Sample {
+                at: day.and_hms_opt(9, 0, 0).unwrap().and_utc() + chrono::Duration::minutes(i as i64),
+                total: *total,
+            })
+            .collect()
+    }
+
+    /// `input` read at `at`, every day back readable.
+    fn read_at(input: TodayInput, at: DateTime<Utc>) -> rewards_chart::TodayRead {
+        rewards_chart::TodayRead { input, at, unreadable: Vec::new() }
+    }
+
+    /// The markup of the view `key`, up to the next view.
+    fn view_markup<'a>(html: &'a str, key: &str) -> &'a str {
+        let (_, rest) = html.split_once(&format!("data-rc-view=\"{key}\"")).unwrap();
+        rest.split("<div class=\"rc-view\"").next().unwrap()
+    }
+
+    #[test]
+    fn today_comes_first_on_the_switch_and_7d_still_opens() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+        let yesterday = today.pred_opt().unwrap();
+        let input = TodayInput {
+            readings: Readings::Read(readings_on(today, &[dec!(1), dec!(1.25)])),
+            prior: vec![(yesterday, readings_on(yesterday, &[dec!(2)]))],
+        };
+        let read = read_at(input, today.and_hms_opt(9, 2, 0).unwrap().and_utc());
+        let html = history_template_read(paid_days(today, 40, dec!(1)), None, today, Some(&read)).render().unwrap();
+        assert!(
+            html.contains(
+                "aria-label=\"Paid period\"><button type=\"button\" data-action=\"rc-range\" data-range=\"today\" \
+                 aria-pressed=\"false\">Today</button><button type=\"button\" data-action=\"rc-range\" \
+                 data-range=\"7\" aria-pressed=\"true\">7D</button>"
+            ),
+            "{html}"
+        );
+        assert!(html.contains("<div class=\"rc-view\" data-rc-view=\"today\" hidden>"), "{html}");
+        assert!(html.contains("<div class=\"rc-view\" data-rc-view=\"7\">"), "7D shows first");
+        let t = view_markup(&html, "today");
+        assert!(!t.contains("data-action=\"rc-mode\"") && !t.contains("data-action=\"rc-style\""), "{t}");
+        assert!(t.contains("data-rc-mode=\"today\" data-rc-title=\"Today so far\""), "{t}");
+        assert!(t.contains("<strong class=\"rc-total\">$1.25</strong>"), "{t}");
+        assert!(t.contains("aria-label=\"Compare with the prior day, Dec 15\""), "{t}");
+        assert!(t.contains("Even pace") && t.contains("Now <span class=\"rc-prov\">· provisional</span>"), "{t}");
+        assert!(!t.contains("data-rc-now-key"), "Today's Now is a reading, not the KPI figure: {t}");
+        assert!(html.contains(&format!(
+            "data-samples=\"2/{}/1.25\"",
+            (today.and_hms_opt(9, 1, 0).unwrap().and_utc()).timestamp()
+        )));
+    }
+
+    #[test]
+    fn todays_samples_failing_to_read_is_an_error_not_an_empty_chart() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+        let input = TodayInput { readings: Readings::Failed, prior: Vec::new() };
+        let read = read_at(input, today.and_hms_opt(9, 0, 0).unwrap().and_utc());
+        let html = history_template_read(paid_days(today, 40, dec!(1)), None, today, Some(&read)).render().unwrap();
+        let t = view_markup(&html, "today");
+        assert!(t.contains("Couldn&#39;t read today&#39;s samples."), "{t}");
+        assert!(!t.contains("rc-svg") && !t.contains("role=\"slider\""), "{t}");
+        assert!(t.contains("data-rc-title=\"Today so far\""), "the heading still names it: {t}");
+    }
+
+    /// Before the first reading there is nothing to read by key: Today's
+    /// plot is a picture with a label, not a slider.
+    #[test]
+    fn before_the_first_reading_todays_plot_is_no_slider() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+        let input = TodayInput { readings: Readings::Read(Vec::new()), prior: Vec::new() };
+        let read = read_at(input, today.and_hms_opt(9, 0, 0).unwrap().and_utc());
+        let html = history_template_read(paid_days(today, 40, dec!(1)), None, today, Some(&read)).render().unwrap();
+        let t = view_markup(&html, "today");
+        assert!(t.contains("role=\"img\" aria-label=\"Accrued today in UTC, Dec 16: no readings yet today.\""), "{t}");
+        assert!(!t.contains("role=\"slider\"") && !t.contains("tabindex"), "{t}");
+    }
+
+    /// The KPI row (every 30 s) and the history chart name today's readings
+    /// alike, so a new reading redraws the chart's Today line.
+    #[tokio::test]
+    async fn the_kpi_marker_and_the_chart_name_the_same_readings() {
+        let (_env, state) = position_reward_state();
+        let wallet = "0x0000000000000000000000000000000000000000";
+        state.set_wallet_address(Some(wallet.into()));
+        state.caches.reward_payouts.put(wallet, payouts_of(dec!(1.5)));
+        let root = today_samples::dir_in(state.store.dir());
+        let sample = today_samples::Sample { at: Utc::now(), total: dec!(0.75) };
+        today_samples::append(&root, Address::ZERO, &sample).await.unwrap();
+        let samples = |html: &str, at: &str| {
+            let (_, rest) = html.split_once(at).unwrap();
+            let (_, rest) = rest.split_once("data-samples=\"").unwrap();
+            rest.split('"').next().unwrap().to_string()
+        };
+        let Html(kpi) = kpis(State(state.clone())).await;
+        let Html(history) = history(State(state.clone())).await;
+        let marker = samples(&kpi, "data-rc-now");
+        assert!(marker.starts_with("1/") && marker.ends_with("/0.75"), "{kpi}");
+        assert_eq!(marker, samples(&history, "<div class=\"rc\""), "{history}");
+        assert!(history.contains("data-range=\"today\""), "{history}");
+        // Without a wallet there is no Today and nothing to compare.
+        let (_env, idle) = position_reward_state();
+        let Html(kpi) = kpis(State(idle)).await;
+        assert!(!kpi.contains("data-samples"), "{kpi}");
+    }
+
+    /// A file that can't be read is an error for today (and logged), and
+    /// only leaves its own day out of the days back.
+    #[tokio::test]
+    async fn an_unreadable_day_file_is_an_error_for_today_and_left_out_of_the_days_back() {
+        let (_env, state) = position_reward_state();
+        state.set_wallet_address(Some("0x0000000000000000000000000000000000000000".into()));
+        let root = today_samples::dir_in(state.store.dir());
+        let today = Utc::now().date_naive();
+        let back = |k: u64| today.checked_sub_days(Days::new(k)).unwrap();
+        for (day, total) in [(back(1), dec!(1)), (back(3), dec!(3))] {
+            let at = day.and_hms_opt(12, 0, 0).unwrap().and_utc();
+            today_samples::append(&root, Address::ZERO, &today_samples::Sample { at, total }).await.unwrap();
+        }
+        // A folder where day 2's file should be cannot be read.
+        let wallet_dir = root.join(format!("{:#x}", Address::ZERO));
+        std::fs::create_dir_all(wallet_dir.join(format!("{}.jsonl", back(2)))).unwrap();
+        let input = today_read(&state, today, 4).await.unwrap().input;
+        assert_eq!(input.readings, Readings::Read(Vec::new()), "no file for today yet: no readings, no error");
+        assert_eq!(input.prior.iter().map(|(d, _)| *d).collect::<Vec<_>>(), vec![back(1), back(3)]);
+        std::fs::create_dir_all(wallet_dir.join(format!("{today}.jsonl"))).unwrap();
+        let input = today_read(&state, today, 0).await.unwrap().input;
+        assert_eq!(input.readings, Readings::Failed);
+        let (_env, idle) = position_reward_state();
+        assert!(today_read(&idle, today, 4).await.is_none(), "no wallet, no Today");
+    }
+
+    // ── Today: review round 1 ─────────────────────────────────────────────
+
+    /// A wallet that earns before its first payout gets the Today range
+    /// (first on the switch) while 7D, 30D and All say no payouts yet.
+    #[test]
+    fn a_wallet_before_its_first_payout_has_today_on_the_rewards_page() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+        let input = TodayInput { readings: Readings::Read(readings_on(today, &[dec!(0.5)])), prior: Vec::new() };
+        let read = read_at(input, today.and_hms_opt(9, 1, 0).unwrap().and_utc());
+        let html = history_template_read(Vec::new(), None, today, Some(&read)).render().unwrap();
+        assert!(html.contains("data-range=\"today\" aria-pressed=\"false\">Today</button>"), "{html}");
+        let t = view_markup(&html, "today");
+        assert!(t.contains("<strong class=\"rc-total\">$0.50</strong>") && t.contains("data-kind=\"now\""), "{t}");
+        for key in ["7", "30", "all"] {
+            assert!(view_markup(&html, key).contains("No payouts yet."), "{key}: {html}");
+        }
+        assert!(html.contains("<div class=\"rc-view\" data-rc-view=\"7\">"), "7D still opens: {html}");
+        // Without a wallet's readings there is nothing to switch between.
+        let html = history_template(Vec::new(), None, today).render().unwrap();
+        assert!(!html.contains("rc-switch") && html.contains("No payouts yet."), "{html}");
+    }
+
+    /// Readings a minute apart on `day` from 00:00, so none follows a gap.
+    fn from_midnight(day: NaiveDate, n: i64) -> Vec<today_samples::Sample> {
+        (0..n)
+            .map(|i| today_samples::Sample {
+                at: day.and_hms_opt(0, 0, 0).unwrap().and_utc() + chrono::Duration::minutes(i),
+                total: Decimal::from(i),
+            })
+            .collect()
+    }
+
+    /// "No samples" is in the legend when any line drawn has a gap: today's,
+    /// or a day back's (shown by app.js while that day is drawn).
+    #[test]
+    fn no_samples_is_in_the_legend_when_any_drawn_day_has_a_gap() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+        let back = |k: i64| today - chrono::Duration::days(k);
+        let gappy = |day: NaiveDate| {
+            let mut s = from_midnight(day, 10);
+            s.push(today_samples::Sample { at: day.and_hms_opt(5, 0, 0).unwrap().and_utc(), total: dec!(20) });
+            s
+        };
+        let markup = |readings: Vec<today_samples::Sample>, prior| {
+            // A minute after today's latest reading: it is Now, no stretch since.
+            let at = readings.last().unwrap().at + chrono::Duration::minutes(1);
+            let read = read_at(TodayInput { readings: Readings::Read(readings), prior }, at);
+            let html = history_template_read(paid_days(today, 40, dec!(1)), None, today, Some(&read)).render().unwrap();
+            view_markup(&html, "today").to_string()
+        };
+        let clean = markup(from_midnight(today, 30), vec![(back(1), from_midnight(back(1), 30))]);
+        assert!(!clean.contains(">No samples</span>"), "{clean}");
+        let t = markup(from_midnight(today, 30), vec![(back(1), gappy(back(1)))]);
+        assert!(t.contains("data-rc-gap-priors=\"1\"") && t.contains(">No samples</span>"), "{t}");
+        let t =
+            markup(from_midnight(today, 30), vec![(back(1), from_midnight(back(1), 30)), (back(2), gappy(back(2)))]);
+        assert!(t.contains("data-rc-gap-priors=\"2\"") && t.contains(">No samples</span>"), "{t}");
+        let t = markup(gappy(today), vec![(back(1), gappy(back(1)))]);
+        assert!(t.contains(">No samples</span>") && !t.contains("data-rc-gap-priors"), "today's own: always: {t}");
+    }
+
+    /// A file holding lines but no usable record is unreadable, not a day
+    /// without readings; unusable lines beside good ones leave the good ones.
+    #[tokio::test]
+    async fn a_file_of_only_unusable_lines_is_unreadable_not_empty() {
+        let (_env, state) = position_reward_state();
+        state.set_wallet_address(Some("0x0000000000000000000000000000000000000000".into()));
+        let root = today_samples::dir_in(state.store.dir());
+        let wallet_dir = root.join(format!("{:#x}", Address::ZERO));
+        let today = NaiveDate::from_ymd_opt(2026, 6, 10).unwrap();
+        std::fs::create_dir_all(&wallet_dir).unwrap();
+        std::fs::write(wallet_dir.join(format!("{today}.jsonl")), "not a record\n{\"at\":\n").unwrap();
+        assert_eq!(today_read(&state, today, 0).await.unwrap().input.readings, Readings::Failed);
+        let sample = today_samples::Sample { at: today.and_hms_opt(9, 0, 0).unwrap().and_utc(), total: dec!(1.5) };
+        today_samples::append(&root, Address::ZERO, &sample).await.unwrap();
+        assert_eq!(today_read(&state, today, 0).await.unwrap().input.readings, Readings::Read(vec![sample]));
+    }
+
+    /// A day back whose file can't be read (or holds nothing usable) stays
+    /// on the Days back control, unavailable, instead of silently going.
+    #[tokio::test]
+    async fn a_day_back_that_cant_be_read_shows_as_unavailable() {
+        let (_env, state) = position_reward_state();
+        let wallet = "0x0000000000000000000000000000000000000000";
+        state.set_wallet_address(Some(wallet.into()));
+        state.caches.reward_payouts.put(wallet, payouts_of(dec!(1.5)));
+        let root = today_samples::dir_in(state.store.dir());
+        let wallet_dir = root.join(format!("{:#x}", Address::ZERO));
+        let today = Utc::now().date_naive();
+        let back = |k: u64| today.checked_sub_days(Days::new(k)).unwrap();
+        for (day, total) in [(back(1), dec!(1)), (back(4), dec!(4))] {
+            let at = day.and_hms_opt(12, 0, 0).unwrap().and_utc();
+            today_samples::append(&root, Address::ZERO, &today_samples::Sample { at, total }).await.unwrap();
+        }
+        std::fs::create_dir_all(wallet_dir.join(format!("{}.jsonl", back(2)))).unwrap();
+        std::fs::write(wallet_dir.join(format!("{}.jsonl", back(3))), "torn\n").unwrap();
+        let Html(html) = history(State(state)).await;
+        let t = view_markup(&html, "today");
+        let button = |n: usize| {
+            let (_, rest) = t.split_once(&format!("data-action=\"rc-prior\" data-n=\"{n}\"")).unwrap();
+            rest.split("</button>").next().unwrap().to_string()
+        };
+        for n in [2, 3] {
+            let b = button(n);
+            assert!(b.contains(" disabled") && b.contains(" data-unreadable"), "{n}: {b}");
+            let day = back(n as u64).format("%b %-d");
+            assert!(b.contains(&format!("title=\"Couldn&#39;t read {day}&#39;s samples\"")), "{n}: {b}");
+            assert!(t.contains(&format!(">{day} · couldn&#39;t read</span>")), "{n}: {t}");
+        }
+        for n in [1, 4] {
+            assert!(!button(n).contains("disabled"), "{n}: {t}");
+        }
+    }
+
+    /// The last reading of a sampler that stopped is named so in the
+    /// legend (not Now, not provisional), and the chart names its state the
+    /// way the KPI row does.
+    #[test]
+    fn a_stale_reading_is_the_last_reading_in_the_legend() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+        let input =
+            TodayInput { readings: Readings::Read(readings_on(today, &[dec!(1), dec!(1.5)])), prior: Vec::new() };
+        let at = today.and_hms_opt(11, 0, 0).unwrap().and_utc();
+        let read = rewards_chart::TodayRead { input, at, unreadable: Vec::new() };
+        let html = history_template_read(paid_days(today, 40, dec!(1)), None, today, Some(&read)).render().unwrap();
+        let t = view_markup(&html, "today");
+        assert!(t.contains("<i class=\"rc-pin\"></i>Last reading 09:01</span>"), "{t}");
+        assert!(!t.contains("rc-prov"), "{t}");
+        assert!(html.contains(&format!("data-samples=\"{}\"", read.key(today))), "{html}");
+        assert!(read.key(today).ends_with("~11:00"), "{}", read.key(today));
+    }
+
+    /// Today's file is logged once when it starts failing and once when it
+    /// reads again; each day back that can't be read, once.
+    #[test]
+    fn sample_read_errors_are_logged_once_a_state_and_each_day_back_once() {
+        let mut log = ReadLog::default();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+        let back = |day: NaiveDate, k: u64| day.checked_sub_days(Days::new(k)).unwrap();
+        assert_eq!(log.today(None), None, "readable from the start: nothing to say");
+        assert!(matches!(log.today(Some("denied")), Some(LogLine::Warn(m)) if m.contains("denied")));
+        assert_eq!(log.today(Some("denied")), None, "still failing: said once");
+        assert!(matches!(log.today(None), Some(LogLine::Info(_))));
+        assert_eq!(log.today(None), None);
+        assert!(matches!(log.today(Some("again")), Some(LogLine::Warn(_))), "failing again is news");
+        let day = back(today, 2);
+        assert!(matches!(log.day_back(today, day, "denied"), Some(LogLine::Warn(m)) if m.contains(&day.to_string())));
+        assert_eq!(log.day_back(today, day, "denied"), None, "once a day");
+        assert!(log.day_back(today, back(today, 3), "denied").is_some());
+        // Days out of the window are forgotten: what is kept stays bounded.
+        let later = today + chrono::Duration::days(30);
+        for k in 1..=4 {
+            assert!(log.day_back(later, back(later, k), "denied").is_some());
+        }
+        assert_eq!(log.days.len(), 4, "{:?}", log.days);
+        assert!(log.days.iter().all(|d| *d >= back(later, 4)), "{:?}", log.days);
+    }
+
+    // ── Today: review round 2 ─────────────────────────────────────────────
+
+    /// A file whose records are all of another UTC day (dropped) holds
+    /// nothing usable: unreadable, for today and for a day back.
+    #[tokio::test]
+    async fn a_file_of_only_another_days_records_is_unreadable() {
+        let (_env, state) = position_reward_state();
+        state.set_wallet_address(Some("0x0000000000000000000000000000000000000000".into()));
+        let wallet_dir = today_samples::dir_in(state.store.dir()).join(format!("{:#x}", Address::ZERO));
+        std::fs::create_dir_all(&wallet_dir).unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 6, 10).unwrap();
+        let yesterday = today.pred_opt().unwrap();
+        let record = |at: &str| format!("{{\"at\":\"{at}\",\"total\":\"1\"}}\n");
+        std::fs::write(wallet_dir.join(format!("{today}.jsonl")), record("2026-06-09T12:00:00Z")).unwrap();
+        std::fs::write(wallet_dir.join(format!("{yesterday}.jsonl")), record("2026-06-08T12:00:00Z")).unwrap();
+        let read = today_read(&state, today, 1).await.unwrap();
+        assert_eq!(read.input.readings, Readings::Failed);
+        assert!(read.input.prior.is_empty() && read.unreadable == vec![yesterday], "{read:?}");
+    }
+
+    /// The Today markup with days back `prior` (readable) and `unreadable`.
+    fn days_back_markup(prior: Vec<NaiveDate>, unreadable: Vec<NaiveDate>) -> String {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+        let prior = prior.into_iter().map(|d| (d, readings_on(d, &[dec!(2)]))).collect();
+        let input = TodayInput { readings: Readings::Read(readings_on(today, &[dec!(1)])), prior };
+        let read = rewards_chart::TodayRead { input, at: today.and_hms_opt(9, 1, 0).unwrap().and_utc(), unreadable };
+        let html = history_template_read(paid_days(today, 40, dec!(1)), None, today, Some(&read)).render().unwrap();
+        view_markup(&html, "today").to_string()
+    }
+
+    /// Day 1 back unreadable: Days back starts on the nearest day that can
+    /// be read; with none, the compare box is off and says why.
+    #[test]
+    fn days_back_start_on_the_nearest_day_that_can_be_read() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+        let back = |k: u64| today.checked_sub_days(Days::new(k)).unwrap();
+        let button = |t: &str, n: usize| {
+            let (_, rest) = t.split_once(&format!("data-action=\"rc-prior\" data-n=\"{n}\"")).unwrap();
+            rest.split("</button>").next().unwrap().to_string()
+        };
+        let compare = |t: &str| {
+            let (before, rest) = t.split_once("<input type=\"checkbox\" data-rc-compare").unwrap();
+            let label = before.rsplit("<label").next().unwrap().to_string();
+            (label, rest.split('>').next().unwrap().to_string())
+        };
+        let t = days_back_markup(vec![back(2), back(3)], vec![back(1)]);
+        assert!(button(&t, 1).contains("aria-pressed=\"false\"") && button(&t, 1).contains(" disabled"), "{t}");
+        assert!(button(&t, 2).contains("aria-pressed=\"true\"") && !button(&t, 2).contains("disabled"), "{t}");
+        let (_, input) = compare(&t);
+        assert!(input.contains(" checked") && !input.contains("disabled"), "{input}");
+        // Only yesterday's file, unreadable: no control, the box off.
+        let t = days_back_markup(Vec::new(), vec![back(1)]);
+        assert!(!t.contains("data-action=\"rc-prior\""), "{t}");
+        let (label, input) = compare(&t);
+        assert!(input.contains(" disabled") && !input.contains("checked"), "{input}");
+        assert!(label.contains("title=\"Couldn&#39;t read Dec 15&#39;s samples\""), "{label}");
+        // No day back readable at all.
+        let t = days_back_markup(Vec::new(), vec![back(1), back(2)]);
+        let (label, input) = compare(&t);
+        assert!(input.contains(" disabled") && !input.contains("checked"), "{input}");
+        assert!(label.contains("title=\"Couldn&#39;t read any day back&#39;s samples\""), "{label}");
+        assert!(button(&t, 1).contains(" disabled") && button(&t, 2).contains(" disabled"), "{t}");
     }
 
     /// Payouts of `amount` paid on each of `days` (for the day before each).

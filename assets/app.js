@@ -2386,9 +2386,10 @@
     });
   }
 
-  // ── rewards charts (7D / 30D / All) ─────────────────────────────────────────
+  // ── rewards charts (Today / 7D / 30D / All) ─────────────────────────────────
   // The server draws every range, and in each a plot per mode: per day (per
-  // week), running total and, on 30D, bars (src/web/rewards_chart.rs). This
+  // week), running total and, on 30D, bars; Today has one plot, accrued so far
+  // (src/web/rewards_chart.rs). This
   // shows the ones picked, remembers every pick in this browser, shows the
   // prior periods asked for, keeps the Now point with the KPI row's figure,
   // and reads the points (`.rc-pt`, placed at percentages of their SVG) under
@@ -2404,7 +2405,11 @@
     var v = Object.prototype.hasOwnProperty.call(rcPicks, key) ? rcPicks[key] : pref(key, d);
     return allowed.indexOf(v) < 0 ? d : v;
   }
-  function rcRange(rc) { return rcPref("pf-rc-range-" + rc.dataset.rc, ["7", "30", "all"], "7"); }
+  // 7D unless another range was picked (and is drawn: Today needs a wallet).
+  function rcRange(rc) {
+    var v = rcPref("pf-rc-range-" + rc.dataset.rc, ["today", "7", "30", "all"], "7");
+    return $('[data-rc-view="' + v + '"]', rc) ? v : "7";
+  }
   // Per day or running total: one pick for every range of a surface.
   function rcMode(rc) { return rcPref("pf-rc-mode-" + rc.dataset.rc, ["per", "total"], "per"); }
   function rcStyle(rc) { return rcPref("pf-rc-style-" + rc.dataset.rc, ["line", "bars"], "line"); }
@@ -2414,8 +2419,16 @@
   // How many prior periods the readout lists: the Overview has no control and
   // names the one just before.
   function rcPriorShown(view) {
-    if (!$("[data-rc-compare]", view)) return 1;
-    return rcCompareOn(view) ? Math.min(rcBack(view), Math.max(1, $$('[data-action="rc-prior"]', view).length)) : 0;
+    var box = $("[data-rc-compare]", view);
+    if (!box) return 1;
+    // Off when picked off, or when no prior period could be read (Today).
+    if (box.disabled || !rcCompareOn(view)) return 0;
+    var buttons = $$('[data-action="rc-prior"]', view), n = Math.min(rcBack(view), Math.max(1, buttons.length));
+    // Never a day back that couldn't be read: the nearest further back that
+    // could, else the nearest nearer.
+    var ok = buttons.filter(function (b) { return !b.hasAttribute("data-unreadable"); }).map(function (b) { return +b.dataset.n; });
+    if (ok.length && ok.indexOf(n) < 0) n = ok.filter(function (k) { return k > n; })[0] || ok[ok.length - 1];
+    return n;
   }
   function rcPressed(buttons, test) { buttons.forEach(function (b) { b.setAttribute("aria-pressed", String(test(b))); }); }
   // Shows the picked range, and in each range the picked plot and its legend.
@@ -2424,8 +2437,10 @@
     rcPressed($$('[data-action="rc-range"]', rc), function (b) { return b.dataset.range === range; });
     $$("[data-rc-view]", rc).forEach(function (v) {
       var bars = style === "bars" && !!$('[data-rc-mode="bars"]', v), want = bars ? "bars" : mode, shown = null;
+      var plots = $$("[data-rc-mode]", v);
       v.hidden = v.dataset.rcView !== range;
-      $$("[data-rc-mode]", v).forEach(function (p) { p.hidden = p.dataset.rcMode !== want; if (!p.hidden) shown = p; });
+      // A range with one plot (Today) shows it whatever the mode.
+      plots.forEach(function (p) { p.hidden = plots.length > 1 && p.dataset.rcMode !== want; if (!p.hidden) shown = p; });
       rcPressed($$('[data-action="rc-mode"]', v), function (b) { return b.dataset.mode === mode; });
       rcPressed($$('[data-action="rc-style"]', v), function (b) { return b.dataset.style === (bars ? "bars" : "line"); });
       // The bars are per day only.
@@ -2440,14 +2455,19 @@
   function rcSyncPrior(view) {
     var box = $("[data-rc-compare]", view);
     if (!box) return;
-    var on = rcCompareOn(view), n = rcPriorShown(view);
+    var on = rcCompareOn(view) && !box.disabled, n = rcPriorShown(view);
     box.checked = on;
     $$("[data-prior-n], [data-prior-key]", view).forEach(function (el) {
       el.classList.toggle("rc-off", !on || +(el.dataset.priorN || el.dataset.priorKey) > n);
     });
     $$('[data-action="rc-prior"]', view).forEach(function (b) {
       b.setAttribute("aria-pressed", String(on && +b.dataset.n === n));
-      b.disabled = !on;
+      // A day back whose samples couldn't be read stays unavailable.
+      b.disabled = !on || b.hasAttribute("data-unreadable");
+    });
+    // Today: "No samples" for a gap that only days back have, while one is drawn.
+    $$("[data-rc-gap-priors]", view).forEach(function (k) {
+      k.classList.toggle("rc-off", !on || !k.dataset.rcGapPriors.split(" ").some(function (p) { return +p <= n; }));
     });
   }
   // Shows or hides today so far (its lanes, its points, its key and what a
@@ -2461,22 +2481,55 @@
       var plot = lane.parentNode;
       lane.classList.toggle("rc-off", !on);
       plot.classList.toggle("has-lane", on);
-      if (plot._rcFull === undefined) plot._rcFull = plot.getAttribute("aria-label");
-      plot.setAttribute("aria-label", on ? plot._rcFull : plot.dataset.rcLabel || plot._rcFull);
-      rcHide(plot);
-      var pts = rcPoints(plot), last = pts[pts.length - 1];
-      if (plot._rc) plot._rc.idx = pts.length - 1;
-      plot.setAttribute("aria-valuemax", String(pts.length));
-      plot.setAttribute("aria-valuenow", String(pts.length));
-      if (last) { var d = last.el.dataset; plot.setAttribute("aria-valuetext", d.name + ", " + d.value + ", " + d.note); }
+      rcLabelled(plot, on);
+      rcRepoint(plot);
     });
   }
+  // The plot's label with what hides (`full` false: its `data-rc-label`).
+  function rcLabelled(plot, full) {
+    if (plot._rcFull === undefined) plot._rcFull = plot.getAttribute("aria-label");
+    plot.setAttribute("aria-label", full ? plot._rcFull : plot.dataset.rcLabel || plot._rcFull);
+  }
+  // Shows or hides Today's latest reading (its point, label, line and ring,
+  // the headline and its key) as rcNowShown does today's figure: hidden
+  // while the page's UTC day is ahead of the plot's.
+  function rcTodayShown(rc, on) {
+    var marks = $$("[data-rc-today-now]", rc), plot = $('[data-rc-view="today"] .rc-plot', rc);
+    if (!marks.length || (rc._rcToday !== false) === on) return;
+    rc._rcToday = on;
+    marks.forEach(function (el) { el.classList.toggle("rc-off", !on); });
+    if (!plot) return;
+    rcLabelled(plot, on);
+    rcRepoint(plot);
+  }
+  // After a plot's points show or hide: its readout closes, the keyboard
+  // starts again from the last point, and a screen reader hears that one.
+  // With no point left it is a picture (as Today before its first reading)
+  // until one shows again.
+  function rcRepoint(plot) {
+    rcHide(plot);
+    var pts = rcPoints(plot), last = pts[pts.length - 1];
+    if (plot._rc) plot._rc.idx = pts.length - 1;
+    if (!last) {
+      plot.setAttribute("role", "img");
+      ["tabindex", "aria-valuemin", "aria-valuemax", "aria-valuenow", "aria-valuetext"].forEach(function (a) { plot.removeAttribute(a); });
+      return;
+    }
+    plot.setAttribute("role", "slider");
+    plot.setAttribute("tabindex", "0");
+    plot.setAttribute("aria-valuemin", "1");
+    plot.setAttribute("aria-valuemax", String(pts.length));
+    plot.setAttribute("aria-valuenow", String(pts.length));
+    var d = last.el.dataset;
+    plot.setAttribute("aria-valuetext", d.name + ", " + d.value + ", " + d.note);
+  }
   // The Rewards page's KPI row refreshes every 30 s with today's figure, the
-  // UTC day and what has been paid. When the history chart disagrees (a new
-  // day, figure or payout), its Now point hides at once and the chart is
-  // drawn again; it shows again only once the two agree, so a slow or failed
-  // redraw never shows an old figure as Now. Each state is asked for once, so
-  // a chart that can't agree never loops.
+  // UTC day, what has been paid and today's latest reading. When the history
+  // chart disagrees (a new day, figure or payout), its Now point hides at
+  // once and the chart is drawn again; it shows again only once the two
+  // agree, so a slow or failed redraw never shows an old figure as Now. A new
+  // reading alone redraws the chart (Today's line) without hiding Now. Each
+  // state is asked for once, so a chart that can't agree never loops.
   var rcAsked = "";
   function rcSyncNow(kpis) {
     var mark = $("[data-rc-now]", kpis), box = $(".rw-history"), rc = box && $(".rc", box);
@@ -2484,9 +2537,11 @@
     var m = mark.dataset, lane = $("[data-rc-lane]", rc);
     var stale = rc.dataset.today !== m.day || (m.amount !== undefined && (!lane || lane.dataset.amount !== m.amount)) ||
       (m.paid !== undefined && m.paid !== rc.dataset.paid);
+    var behind = m.samples !== undefined && m.samples !== rc.dataset.samples;
     rcNowShown(rc, !stale && m.amount !== undefined && !!lane);
-    var ask = [m.day, m.amount || "", m.paid || ""].join(" ");
-    if (stale && ask !== rcAsked && box.isConnected) {
+    rcTodayShown(rc, rc.dataset.today === m.day);
+    var ask = [m.day, m.amount || "", m.paid || "", m.samples || ""].join(" ");
+    if ((stale || behind) && ask !== rcAsked && box.isConnected) {
       rcAsked = ask;
       htmx.ajax("GET", box.getAttribute("hx-get"), { source: box, target: box, swap: "innerHTML" }).catch(function () {});
     }
@@ -2525,6 +2580,7 @@
     var tip = $(".rc-tip", plot), guide = $(".rc-guide", plot), cursor = $(".rc-cursor", plot);
     tip.innerHTML = esc(d.name) + "<b>" + esc(d.value) + "</b>" + notes.map(function (n) { return "<small" + (n.c ? ' class="' + n.c + '"' : "") + ">" + esc(n.t) + "</small>"; }).join("");
     tip.classList.toggle("now", d.kind === "now");
+    tip.classList.toggle("gap", d.kind === "gap");
     var at = rcPlace(plot, [pts[st.idx]])[0];
     guide.hidden = cursor.hidden = tip.hidden = false;
     // The readout says it all: the fixed labels would only sit under it.

@@ -9,14 +9,26 @@ anything may change between releases.
 
 ### Added
 
+- **A "Today" range on the rewards chart.** The Rewards page and the Overview card switch between Today | 7D | 30D |
+  All (7D still opens first; the range you pick is remembered). Today draws what has accrued since 00:00 UTC from the
+  readings the bot takes once a minute: a green step line ending on the latest reading (Now, provisional), the rest of
+  the day hatched, and a dashed even pace (the 7D daily average spread across the day) with how far ahead or behind it
+  you are (or "on pace"). On the Rewards page "Days back 1–4" compares with earlier days at the same time of day; a day
+  whose readings can't be read stays on the control, unavailable, and the comparison starts on the nearest day that can. A stretch with no readings (the bot was off) is a
+  dotted join, marked "No samples", never a made-up value, and the readout says "no samples" there too. When the bot
+  has taken no reading for over 3 minutes, its last one is named "Last reading" (in the headline too) instead of Now
+  and the time since is a stretch without samples. A reading Polymarket revised down is drawn as it is. If today's readings can't be read
+  (or the file holds no usable record of that day), Today says so instead of showing an empty chart. A wallet that earns before its
+  first payout gets Today too. The Overview card's 30 s poll redraws it when a new reading lands (or once a minute
+  while the readings are stale) and gets nothing otherwise.
 - **The bot records "today so far" through the day.** While the engine runs, it reads today's accrued rewards (the
   "Today so far" figure) once a minute, from the moment the engine starts and again right at midnight UTC, and appends
   it to `<data dir>/today_samples.v1/<wallet>/YYYY-MM-DD.jsonl`: one file per wallet and UTC day, kept for 35 days. A
   failed read records nothing; on a 429 or repeated failures it waits longer (doubling up to 15 minutes) and goes back
   to every minute after a success. That one read a minute is now the only one: the Overview, Rewards, market and
   share-card figures show its latest value instead of asking Polymarket themselves, however many pages are open. Until
-  its first reading they show "—" for a moment, and a value over 4 minutes old shows as "—" everywhere. For the coming
-  "Today" chart; nothing new shows yet.
+  its first reading they show "—" for a moment, and a value over 4 minutes old shows as "—" everywhere. The chart's
+  Today range draws these readings.
 - **Close out resolved positions from the Positions tab, gasless.** Tick resolved rows (or "Select all resolved"),
   then "Close out". A dialog shows what each one pays, checked on-chain, and the total. Nothing is sent until you
   confirm. The bot then redeems them through Polymarket's relayer in batches of at most 15, so Polymarket pays the gas.
