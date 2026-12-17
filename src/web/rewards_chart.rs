@@ -4410,17 +4410,17 @@ mod tests {
         );
     }
 
-    /// The Now time label is kept: where the pace's end would meet it, the
-    /// pace label moves or goes.
+    /// Now's label (its amount) is kept: where the pace's end would meet it,
+    /// the pace label moves or goes.
     #[test]
     fn now_keeps_its_label_beside_the_paces_end() {
         let samples = minutes(TODAY(), 1430, 1439, &|_| dec!(24));
         for surface in [Surface::Rewards, Surface::Overview] {
             let c = today_chart(&week_paying(dec!(24)), Readings::Read(samples.clone()), Vec::new(), surface);
-            let ls = labels(today_svg(&c));
+            let ls = now_labels(today_svg(&c));
             for fit in ["n", "w"] {
                 assert!(
-                    ls.iter().any(|l| l.text == "23:59" && (l.fit.is_empty() || l.fit == fit)),
+                    ls.iter().any(|(f, t)| t == "$24.00" && (f.is_empty() || f == fit)),
                     "{surface:?} {fit}: {ls:?}"
                 );
             }
@@ -4563,7 +4563,7 @@ mod tests {
             assert_eq!(class_attr(svg, "rc-future", "x").as_deref(), Some(format!("{:.3}%", now_x * 100.0).as_str()));
             let gaps = class_attr(svg, "rc-gap", "d").unwrap();
             assert!(gaps.contains(&format!("L{:.1} ", now_x * 1000.0)), "the dotted stretch runs to now: {gaps}");
-            assert!(svg.contains(">09:01</text>"), "the dot keeps its time: {svg}");
+            assert!(svg.contains(">$1.50</text>"), "the dot keeps its amount: {svg}");
             let t = today_of(&c);
             assert!(!t.legend.latest && t.legend.gaps, "{surface:?}");
             assert_eq!(t.legend.last_reading.as_deref(), Some("09:01"));
