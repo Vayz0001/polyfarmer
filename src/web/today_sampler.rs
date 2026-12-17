@@ -285,6 +285,7 @@ mod tests {
 
     use super::*;
     use crate::cache::{Capped, TtlCache};
+    use crate::web::rewards::TodayRead;
     use crate::web::today_samples::{samples_on, DaySamples};
 
     /// The wallet the fake engine trades from.
@@ -605,7 +606,7 @@ mod tests {
         assert_eq!(read(&state), Capped::Pending, "the first read is on its way");
         assert!(super::super::rewards::entries_cached_with(&state, &key, Some(counting(&fetches, dec!(9)))).is_none());
         let rewards_page = super::super::rewards::entries_with(&state, &key, Some(counting(&fetches, dec!(9)))).await;
-        assert!(matches!(rewards_page, Some(Err(_))), "the Rewards page waits too");
+        assert!(matches!(rewards_page, TodayRead::Pending), "the Rewards page waits too");
         for _ in 0..180 {
             run_for(Duration::from_secs(1)).await;
             if tokio::time::Instant::now() - t0 > Duration::from_secs(6) {
@@ -642,20 +643,20 @@ mod tests {
             assert!(market(&state).is_some());
         }
         let rewards = super::super::rewards::entries_with(&state, &key, Some(counting(&fetches, dec!(9)))).await;
-        assert!(matches!(rewards, Some(Ok(_))));
+        assert!(matches!(rewards, TodayRead::Ready(_)));
 
         caches.reward_markets.put_at(&key, entries_of(dec!(7)), ago(ttl * 5));
         assert_eq!(overview(&state), Capped::Unavailable);
         assert!(market(&state).is_none(), "market view");
         let rewards = super::super::rewards::entries_with(&state, &key, Some(counting(&fetches, dec!(9)))).await;
-        assert!(matches!(rewards, Some(Err(_))), "Rewards KPIs, table and Now: unavailable");
+        assert!(matches!(rewards, TodayRead::Failed(_)), "Rewards KPIs, table and Now: unavailable");
         let no_engine = super::super::rewards::entries_with(
             &state,
             &key,
             None::<fn() -> std::future::Ready<eyre::Result<Entries>>>,
         )
         .await;
-        assert!(matches!(no_engine, Some(Ok(_))), "without the engine nothing is fed: as before");
+        assert!(matches!(no_engine, TodayRead::Ready(_)), "without the engine nothing is fed: as before");
 
         let empty = web_state(ttl);
         empty.1.caches.reward_feed.set(FeedState::Running { failing: true });
@@ -680,6 +681,37 @@ mod tests {
         }
         assert_eq!(fetches.load(SeqCst), 2, "another day's key and no sampler: the page fetches as before");
         assert_eq!(overview(&state), Capped::Value(dec!(9)));
+    }
+
+    /// Before the sampler's first value, the Rewards page shows today as on
+    /// its way, not as a failure, and logs nothing; only a real failure
+    /// (reads failing, or a value too old to show) is one.
+    #[tokio::test]
+    async fn the_rewards_page_shows_the_first_read_as_loading_not_failed() {
+        let (e, state, today) = web_state(SAMPLE_EVERY);
+        let key = today.to_string();
+        e.state.write().await.configs = vec![crate::engine::test_support::leg("a", dec!(0.01))];
+        let logs = crate::engine::test_support::Captured::default();
+        let _logger = logs.install();
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let read = || super::super::rewards::entries_with(&state, &key, Some(counting(&fetches, dec!(9))));
+
+        state.caches.reward_feed.set(RUNNING);
+        let table = super::super::rewards::table_from(&state, read().await).await.0;
+        let kpis = super::super::rewards::kpis_from(&state, today, read().await, Ok(Vec::new()));
+        assert!(!table.contains("Could not load") && !table.contains("alert err"), "{table}");
+        assert!(table.contains("rewards are on their way") && table.contains("<b>—</b>"), "the row waits: {table}");
+        assert!(!kpis.contains("answer, retrying"), "{kpis}");
+        assert!(kpis.contains("on its way"), "{kpis}");
+        assert!(!logs.text().contains("WARN"), "{}", logs.text());
+
+        state.caches.reward_feed.set(FeedState::Running { failing: true });
+        let table = super::super::rewards::table_from(&state, read().await).await.0;
+        let kpis = super::super::rewards::kpis_from(&state, today, read().await, Ok(Vec::new()));
+        assert!(table.contains("Could not load"), "{table}");
+        assert!(kpis.contains("answer, retrying"), "{kpis}");
+        assert!(logs.text().contains("WARN"), "a real failure is logged");
+        assert_eq!(fetches.load(SeqCst), 0);
     }
 
     fn failed(why: &str) -> Read {

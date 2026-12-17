@@ -77,39 +77,51 @@ pub(super) fn today_key() -> String {
     Utc::now().date_naive().to_string()
 }
 
+/// Today's entries as a page reads them.
+pub(super) enum TodayRead {
+    /// The engine isn't running and nothing is cached.
+    NoEngine,
+    /// The today sampler's first value of the day is on its way: not a failure.
+    Pending,
+    Failed(eyre::Report),
+    Ready(Arc<Vec<UserRewardsEarningResponse>>),
+}
+
 /// Today's per-market reward entries, cached (see `Caches::reward_markets`).
-/// `None` when the engine isn't running and nothing is cached.
-pub(super) async fn today_entries(state: &WebState) -> Option<eyre::Result<Arc<Vec<UserRewardsEarningResponse>>>> {
+pub(super) async fn today_entries(state: &WebState) -> TodayRead {
     entries_on(state, Utc::now().date_naive()).await
 }
 
 /// [`today_entries`] for the UTC day `day` (its cache key and fetch).
-async fn entries_on(state: &WebState, day: NaiveDate) -> Option<eyre::Result<Arc<Vec<UserRewardsEarningResponse>>>> {
+async fn entries_on(state: &WebState, day: NaiveDate) -> TodayRead {
     let fetch = state.engine_handle.get().await.map(|(executor, _)| move || fetch_entries_on(executor, day));
     entries_with(state, &day.to_string(), fetch).await
 }
 
 /// The entries cached under `key`, fetched with `fetch` when stale (`None`:
 /// the engine isn't running, so only what is cached). While the today
-/// sampler fetches them (`Caches::fed_entries`) they are only read: one not
-/// there yet, or too old to show, is an error to show.
-pub(super) async fn entries_with<F, Fut>(
-    state: &WebState,
-    key: &str,
-    fetch: Option<F>,
-) -> Option<eyre::Result<Arc<Vec<UserRewardsEarningResponse>>>>
+/// sampler fetches them (`Caches::fed_entries`) they are only read: pending
+/// until its first value, failed when too old to show or its reads fail.
+pub(super) async fn entries_with<F, Fut>(state: &WebState, key: &str, fetch: Option<F>) -> TodayRead
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = eyre::Result<Arc<Vec<UserRewardsEarningResponse>>>>,
 {
     let cache = &state.caches.reward_markets;
-    let Some(fetch) = fetch else { return cache.peek(key).map(|(v, _)| Ok(v)) };
-    Some(match state.caches.fed_entries(key) {
-        Some(Capped::Value(entries)) => Ok(entries),
-        Some(Capped::Pending) => Err(eyre::eyre!("Today's rewards are being read: they show in a moment.")),
-        Some(Capped::Unavailable) => Err(eyre::eyre!("Polymarket hasn't answered for a few minutes; retrying.")),
-        None => cache.get_or_fetch(key, fetch).await,
-    })
+    let Some(fetch) = fetch else {
+        return cache.peek(key).map_or(TodayRead::NoEngine, |(v, _)| TodayRead::Ready(v));
+    };
+    match state.caches.fed_entries(key) {
+        Some(Capped::Value(entries)) => TodayRead::Ready(entries),
+        Some(Capped::Pending) => TodayRead::Pending,
+        Some(Capped::Unavailable) => {
+            TodayRead::Failed(eyre::eyre!("Polymarket hasn't answered for a few minutes; retrying."))
+        }
+        None => match cache.get_or_fetch(key, fetch).await {
+            Ok(entries) => TodayRead::Ready(entries),
+            Err(e) => TodayRead::Failed(e),
+        },
+    }
 }
 
 /// Today's per-market entries without waiting: the cached list, refreshed in
@@ -387,11 +399,21 @@ pub async fn kpis(State(state): State<WebState>) -> Html<String> {
 
 /// The KPI row on the UTC day `day`: every window in it ends on that one day.
 async fn kpis_on(state: &WebState, day: NaiveDate) -> String {
-    let yesterday = day - chrono::Duration::days(1);
     let (today, payouts) = tokio::join!(entries_on(state, day), load_payouts(state));
+    kpis_from(state, day, today, payouts)
+}
+
+/// [`kpis_on`] from today's entries as read and the payouts as loaded.
+pub(super) fn kpis_from(
+    state: &WebState,
+    day: NaiveDate,
+    today: TodayRead,
+    payouts: Result<Vec<DailyPayout>, String>,
+) -> String {
+    let yesterday = day - chrono::Duration::days(1);
     let today_total = match &today {
-        Some(Ok(entries)) => Some(total_earned(entries)),
-        _ => None,
+        TodayRead::Ready(entries) => Some(total_earned(entries)),
+        TodayRead::NoEngine | TodayRead::Pending | TodayRead::Failed(_) => None,
     };
     let now = NowFigure {
         day: day.to_string(),
@@ -401,21 +423,24 @@ async fn kpis_on(state: &WebState, day: NaiveDate) -> String {
     };
 
     let today_kpi = match today {
-        Some(Ok(entries)) => Kpi {
+        TodayRead::Ready(entries) => Kpi {
             label: "Today so far",
             value: money(total_earned(&entries)),
             sub: "since".into(),
             time: Some(LocalTime::utc_midnight()),
             pos: true,
         },
-        Some(Err(_)) => Kpi {
+        TodayRead::Pending => {
+            Kpi { label: "Today so far", value: "—".into(), sub: "on its way".into(), time: None, pos: true }
+        }
+        TodayRead::Failed(_) => Kpi {
             label: "Today so far",
             value: "—".into(),
             sub: "Polymarket didn't answer, retrying".into(),
             time: None,
             pos: true,
         },
-        None => {
+        TodayRead::NoEngine => {
             Kpi { label: "Today so far", value: "—".into(), sub: "engine not running".into(), time: None, pos: true }
         }
     };
@@ -601,9 +626,26 @@ struct RewardsTableTemplate {
 /// GET /rewards/table — every market this bot farms, plus any other market that
 /// paid you today (e.g. one you removed), with your live share and earnings.
 pub async fn table(State(state): State<WebState>) -> Html<String> {
-    let entries = match today_entries(&state).await {
-        Some(Ok(entries)) => entries,
-        Some(Err(e)) => {
+    table_from(&state, today_entries(&state).await).await
+}
+
+/// [`table`] from today's entries as read.
+pub(super) async fn table_from(state: &WebState, today: TodayRead) -> Html<String> {
+    let entries = match today {
+        TodayRead::Ready(entries) => entries,
+        TodayRead::Pending => {
+            let (configs, order_status) = {
+                let s = state.engine.read().await;
+                (s.configs.clone(), s.order_status.clone())
+            };
+            return render(&RewardsTableTemplate {
+                engine_running: true,
+                rows: pending_rows(&configs, &order_status),
+                today_total: "—".into(),
+                error: None,
+            });
+        }
+        TodayRead::Failed(e) => {
             return render(&RewardsTableTemplate {
                 engine_running: true,
                 rows: Vec::new(),
@@ -611,7 +653,7 @@ pub async fn table(State(state): State<WebState>) -> Html<String> {
                 error: Some(load_failed("Could not load reward data", &e)),
             })
         }
-        None => {
+        TodayRead::NoEngine => {
             return render(&RewardsTableTemplate {
                 engine_running: false,
                 rows: Vec::new(),
@@ -631,6 +673,21 @@ pub async fn table(State(state): State<WebState>) -> Html<String> {
         today_total: money(total_earned(&entries)),
         error: None,
     })
+}
+
+/// The farmed markets while today's numbers are on their way: their status,
+/// with "—" for every number.
+fn pending_rows(configs: &[MarketConfig], order_status: &HashMap<String, OrderStatus>) -> Vec<RewardRow> {
+    build_table(&[], configs, order_status)
+        .into_iter()
+        .map(|row| RewardRow {
+            share: "—".into(),
+            earned_today: "—".into(),
+            earned_exact: "Today's rewards are on their way".into(),
+            pool_per_day: "—".into(),
+            ..row
+        })
+        .collect()
 }
 
 /// Farmed markets first (with or without a share yet), then other markets
