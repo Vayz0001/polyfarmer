@@ -138,10 +138,12 @@ anything may change between releases.
   and "Line | Bars" switches, and could run into each other. The chart now keeps room above its highest point for
   them. When the two amounts would meet, Now's goes below its dot, or the last point's goes below that point. Dollar
   labels from $10,000 up are short and exact ("$12.5k", "$1.25M"), and the left margin widens to fit them. The
-  readout wraps its longer lines on phones instead of running out of the chart. Narrow charts show fewer dates where
-  they ran into each other: every other day on the Overview card's 7D, four under 30D bars, and three or four on
-  All. On narrow screens, the Rewards page's figures go onto a second line when they don't fit. This applies to the
-  Rewards page and the Overview card.
+  readout wraps its longer lines on phones instead of running out of the chart, and while it is open the amounts it
+  would cover are hidden. Dates under the chart no longer run into each other ("Dec 15Dec 16" on a two-week All):
+  each chart shows as many as fit its width, so a wide Overview card shows all seven days of 7D and a phone fewer.
+  Small dollar labels show every decimal of their gridline ("$0.075", not "$0.08"). On narrow screens, the
+  Rewards page's figures go onto a second line when they don't fit. This applies to the Rewards page and the
+  Overview card.
 - **The sign-in card fits phone screens.** On screens narrower than 428 px the sign-in, welcome and starting card
   stayed 380 px wide, ran off the right edge and the page scrolled sideways; it now shrinks to fit and stays centred.
   On touch screens the card's fields use 16 px text, so iPhones no longer zoom in when one is tapped. Desktop is

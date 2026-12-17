@@ -464,9 +464,6 @@ impl SampleLegs {
 
 const DEMO_ADDRESS: &str = "0x00000000000000000000000000000000000000de";
 
-/// About 41 weeks of payouts (growing, with a day that paid nothing), so the
-/// All chart draws weekly totals; today's per-market earnings for the demo
-/// farms (plus one removed market that paid), and a leaderboard rank.
 /// A reward history for `DEMO_REWARDS`: `(days before today it was earned,
 /// amount)` pairs, and today's figure so far (`None`: Polymarket gave none).
 type RewardShape = (Vec<(i64, Decimal)>, Option<Decimal>);
@@ -504,6 +501,10 @@ fn reward_shape(name: &str) -> Option<RewardShape> {
             usual,
         ),
         "short" => (days(5, &|ago| Decimal::from(ago + 2)), usual),
+        // Short histories, where All draws every day.
+        "d10" => (days(10, &|ago| Decimal::from(ago % 5 + 3)), usual),
+        "d14" => (days(14, &|ago| Decimal::from(ago % 6 + 2)), usual),
+        "d45" => (days(45, &|ago| Decimal::from(ago % 9 + 2)), usual),
         "d90" => (days(90, &|ago| Decimal::from(ago % 11 + 4)), usual),
         "d91" => (days(91, &|ago| Decimal::from(ago % 11 + 4)), usual),
         "two-years" => (
@@ -514,6 +515,10 @@ fn reward_shape(name: &str) -> Option<RewardShape> {
     })
 }
 
+/// About 41 weeks of payouts (growing, with a day that paid nothing), so the
+/// All chart draws weekly totals; today's per-market earnings for the demo
+/// farms (plus one removed market that paid), and a leaderboard rank.
+/// `DEMO_REWARDS` swaps the history and today's figure for a named shape.
 async fn seed_sample_rewards(state: &WebState) -> eyre::Result<()> {
     let today = Utc::now().date_naive();
     let shape = match std::env::var("DEMO_REWARDS") {

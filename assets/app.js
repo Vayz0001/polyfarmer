@@ -2507,6 +2507,7 @@
   function rcHide(plot) {
     if (plot._rc) { plot._rc.active = false; plot._rc.pin = false; }
     $$(".rc-guide, .rc-cursor, .rc-tip", plot).forEach(function (el) { el.hidden = true; });
+    plot.classList.remove("rc-reading");
   }
   function rcShow(plot, i) {
     var st = plot._rc, pts = rcPoints(plot);
@@ -2526,6 +2527,8 @@
     tip.classList.toggle("now", d.kind === "now");
     var at = rcPlace(plot, [pts[st.idx]])[0];
     guide.hidden = cursor.hidden = tip.hidden = false;
+    // The readout says it all: the fixed labels would only sit under it.
+    plot.classList.add("rc-reading");
     var foot = plot.classList.contains("bars") ? at.y : at.bottom;
     guide.style.left = at.x + "px"; guide.style.top = at.top + "px"; guide.style.height = Math.max(0, foot - at.top) + "px";
     cursor.style.left = at.x + "px"; cursor.style.top = at.y + "px"; cursor.dataset.kind = d.kind;

@@ -679,6 +679,10 @@ fn axis_label(v: Decimal) -> String {
     if v.abs() >= Decimal::from(10_000) {
         return short(thousand, "k");
     }
+    // A 0.025 step's 0.075 would round to "$0.08": show every decimal.
+    if v.normalize().scale() > 2 {
+        return short(Decimal::ONE, "");
+    }
     let s = dollars(v);
     if v.fract().is_zero() {
         s.trim_end_matches(".00").to_string()
@@ -959,26 +963,144 @@ fn keyboard_hint(what: &str, span: &str) -> String {
     format!("{what} in UTC, {span}. Use the left and right arrow keys to read each amount.")
 }
 
-/// The anchor of tick `i` of `n`: the ends stay inside the plot.
-fn anchor(i: usize, n: usize) -> &'static str {
-    if n < 2 {
-        "middle"
-    } else if i == 0 {
-        "start"
-    } else if i == n - 1 {
-        "end"
-    } else {
-        "middle"
+// ── Date ticks ──────────────────────────────────────────────────────────────
+//
+// Like the value labels, the dates under a plot are placed with a px model of
+// each size app.css draws it at: at each, as many evenly spread dates as fit
+// its narrowest width without meeting, each inside the plot box.
+
+/// Room kept between two dates, in px.
+const TICK_GAP: f64 = 6.0;
+
+/// A date tick's width in px at `px`: Geist's advances in em, rounded up
+/// (checked in Chromium against every month, day and year label).
+fn tick_width(text: &str, px: f64) -> f64 {
+    let em: f64 = text
+        .chars()
+        .map(|c| match c {
+            '0'..='9' => 0.67,
+            ' ' => 0.3,
+            c if c.is_uppercase() => 0.78,
+            _ => 0.6,
+        })
+        .sum();
+    em * px
+}
+
+/// A size the dates are drawn at (app.css's `rc` container queries).
+struct TickSize {
+    /// The sizes a date picked here shows at: "n" below 520 px of chart,
+    /// "w" up to 900 px, "x" from there ("w x" on the card, which keeps its
+    /// wide dates however wide it gets).
+    class: &'static str,
+    narrow: bool,
+    /// Font size, narrowest drawing width, Now lane width, and the plot
+    /// box's room left and right of the drawing area (without the lane).
+    px: f64,
+    width: f64,
+    lane: f64,
+    left: f64,
+    right: f64,
+}
+
+fn tick_sizes(surface: Surface, bars: bool) -> Vec<TickSize> {
+    let [gutter, gutter_n] = AXIS_GUTTER;
+    match surface {
+        Surface::Rewards => {
+            // `.rc-plot` right padding: 20 px (12 narrow), 4 px (2) for bars.
+            let (right, right_n) = if bars { (4.0, 2.0) } else { (20.0, 12.0) };
+            vec![
+                TickSize {
+                    class: "n",
+                    narrow: true,
+                    px: 11.0,
+                    width: 160.0,
+                    lane: 54.0,
+                    left: gutter_n,
+                    right: right_n,
+                },
+                TickSize { class: "w", narrow: false, px: 12.0, width: 330.0, lane: 120.0, left: gutter, right },
+                TickSize { class: "x", narrow: false, px: 12.0, width: 710.0, lane: 120.0, left: gutter, right },
+            ]
+        }
+        Surface::Overview => {
+            // `.rc.mini .rc-plot` padding: 22 px, 1 px for bars.
+            let pad = if bars { 1.0 } else { 22.0 };
+            vec![
+                TickSize { class: "n", narrow: true, px: 11.0, width: 160.0, lane: 54.0, left: pad, right: pad },
+                TickSize { class: "w x", narrow: false, px: 11.0, width: 330.0, lane: 120.0, left: pad, right: pad },
+            ]
+        }
     }
 }
 
-/// Whether tick `i` shows on wide ("w") or narrow ("n") plots, or both ("").
-fn tick_fit(i: usize, wide: &[usize], narrow: &[usize], mini: bool) -> Option<&'static str> {
-    match (wide.contains(&i), narrow.contains(&i), mini) {
-        (_, true, true) | (true, true, false) => Some(""),
-        (true, false, false) => Some("w"),
-        (false, true, false) => Some("n"),
-        _ => None,
+/// A plot's row of dates: `n` points at `x(i)` percent, at most `most`
+/// intervals between dates (narrow, wide), and whether the Now lane (with
+/// its own "Now") is to the right.
+struct TickRow<'a> {
+    surface: Surface,
+    n: usize,
+    x: &'a dyn Fn(usize) -> f64,
+    most: [usize; 2],
+    lane: bool,
+    bars: bool,
+}
+
+/// A date placed at one size: point, text, anchor, left and right in px.
+type PlacedTick = (usize, String, &'static str, f64, f64);
+
+impl TickRow<'_> {
+    /// The ticks, `label(i, narrow)` naming point `i`: one per point and
+    /// placement, classed by the sizes it shows at ("" for all).
+    fn marks(&self, label: &dyn Fn(usize, bool) -> String) -> String {
+        let sizes = tick_sizes(self.surface, self.bars);
+        let picks: Vec<Vec<PlacedTick>> = sizes.iter().map(|s| self.pick(s, label)).collect();
+        let mut out = String::new();
+        for i in 0..self.n {
+            let mut shown: Vec<(&str, &str, Vec<&str>)> = Vec::new();
+            for (size, pick) in sizes.iter().zip(&picks) {
+                if let Some(t) = pick.iter().find(|t| t.0 == i) {
+                    match shown.iter_mut().find(|g| g.0 == t.1 && g.1 == t.2) {
+                        Some(g) => g.2.push(size.class),
+                        None => shown.push((&t.1, t.2, vec![size.class])),
+                    }
+                }
+            }
+            for (text, anchor, classes) in shown {
+                let class = if classes.len() == sizes.len() { String::new() } else { classes.join(" ") };
+                out += &tick((self.x)(i), text, anchor, &class);
+            }
+        }
+        out
+    }
+
+    /// The most evenly spread dates that fit `s` (the first and last at
+    /// least, else the last alone), each centred where it fits.
+    fn pick(&self, s: &TickSize, label: &dyn Fn(usize, bool) -> String) -> Vec<PlacedTick> {
+        // With the lane, a date may reach into it up to the "Now" under its dot.
+        let right = if self.lane { s.lane * 0.62 - tick_width("Now", s.px) / 2.0 - TICK_GAP } else { s.right };
+        let place = |i: usize| -> PlacedTick {
+            let text = label(i, s.narrow);
+            let w = tick_width(&text, s.px);
+            let at = (self.x)(i) / 100.0 * s.width;
+            let (anchor, left) = if at - w / 2.0 >= -s.left && at + w / 2.0 <= s.width + right {
+                ("middle", at - w / 2.0)
+            } else if at < s.width / 2.0 {
+                ("start", at)
+            } else {
+                ("end", at - w)
+            };
+            (i, text, anchor, left, left + w)
+        };
+        let most = if s.narrow { self.most[0] } else { self.most[1] };
+        for k in (1..=most.max(1)).rev() {
+            let picked: Vec<PlacedTick> = spread(self.n, k).into_iter().map(place).collect();
+            let apart = picked.windows(2).all(|p| p[0].4 + TICK_GAP <= p[1].3);
+            if apart && picked.iter().all(|t| t.3 >= -s.left && t.4 <= s.width + right) {
+                return picked;
+            }
+        }
+        vec![place(self.n.saturating_sub(1))]
     }
 }
 
@@ -1126,28 +1248,13 @@ fn line_plot(s: &Span, key: &str, surface: Surface, mode: Mode, now: Option<(Nai
             y = p.y
         );
     }
-    if len <= 7 {
-        for (i, d) in s.days.iter().enumerate() {
-            let wide = d.date.format("%b %-d").to_string();
-            if mini {
-                // Every other day: seven dates don't fit a phone-wide card.
-                if spread(len, 3).contains(&i) {
-                    body += &tick(x(i), &wide, "middle", "");
-                }
-            } else {
-                body += &tick(x(i), &wide, "middle", "w");
-                body += &tick(x(i), &d.date.format("%-d").to_string(), "middle", "n");
-            }
-        }
-    } else {
-        // Narrow plots lose room to the Now lane: four dates.
-        let (wide, narrow) = (spread(len, 7), spread(len, 3));
-        for (i, d) in s.days.iter().enumerate() {
-            if let Some(fit) = tick_fit(i, &wide, &narrow, mini) {
-                body += &tick(x(i), &d.date.format("%b %-d").to_string(), anchor(i, len), fit);
-            }
-        }
-    }
+    // A week's narrow Rewards plot names each day by its number.
+    let most = if len <= 7 { [len - 1; 2] } else { [3, 7] };
+    let row = TickRow { surface, n: len, x: &x, most, lane: now_pt.is_some(), bars: false };
+    body += &row.marks(&|i, narrow| {
+        let format = if narrow && len <= 7 && !mini { "%-d" } else { "%b %-d" };
+        s.days[i].date.format(format).to_string()
+    });
 
     let range = span_label(s.days[0].date, s.days[len - 1].date);
     let what = if mode == Mode::Per { "Daily payouts" } else { "Running total of payouts" };
@@ -1217,14 +1324,9 @@ fn bars_plot(m: &Span, surface: Surface) -> Plot {
     for p in &points {
         body += &p.circle(0.0, "");
     }
-    const WIDE: [usize; 9] = [0, 4, 8, 12, 15, 19, 23, 26, 29];
-    // Four dates fit a 200 px plot (a 320 px phone).
-    const NARROW: [usize; 4] = [0, 10, 19, 29];
-    for (i, d) in m.days.iter().enumerate() {
-        if let Some(fit) = tick_fit(i, &WIDE, &NARROW, mini) {
-            body += &tick(slot * (i as f64 + 0.5), &d.date.format("%b %-d").to_string(), anchor(i, n), fit);
-        }
-    }
+    let x = |i: usize| slot * (i as f64 + 0.5);
+    let row = TickRow { surface, n, x: &x, most: [4, 8], lane: false, bars: true };
+    body += &row.marks(&|i, _| m.days[i].date.format("%b %-d").to_string());
     let range = span_label(m.days[0].date, m.days[n - 1].date);
     Plot {
         svg: svg("rc-svg", "", &body),
@@ -1317,16 +1419,9 @@ fn all_plot(a: &AllTime, surface: Surface, mode: Mode) -> Plot {
     if let Some(p) = points.last() {
         body += &format!("<circle class=\"rc-end\" cx=\"{:.3}%\" cy=\"{:.3}%\" r=\"5\"/>", p.x, p.y);
     }
-    let long = a.days >= 365;
-    // Month-and-year dates are wider: seven of them fit a 520 px plot, three
-    // a 200 px one (four day dates do).
-    let (wide, narrow) = (spread(n, if long { 6 } else { 9 }), spread(n, if long { 2 } else { 3 }));
-    for (i, p) in a.periods.iter().enumerate() {
-        if let Some(fit) = tick_fit(i, &wide, &narrow, mini) {
-            let label = if a.bucket_days > 1 && long { p.end.format("%b %Y") } else { p.end.format("%b %-d") };
-            body += &tick(x(i), &label.to_string(), anchor(i, n), fit);
-        }
-    }
+    let format = if a.bucket_days > 1 && a.days >= 365 { "%b %Y" } else { "%b %-d" };
+    let row = TickRow { surface, n, x: &x, most: [4, 9], lane: false, bars: false };
+    body += &row.marks(&|i, _| a.periods[i].end.format(format).to_string());
     let what = match (mode, a.bucket_days) {
         (Mode::Running, _) => "Total paid over time",
         (Mode::Per, 1) => "Daily payouts",
@@ -2330,6 +2425,189 @@ mod tests {
             ("decline", span(60, &|ago| Decimal::from(ago + 1)), nows.clone()),
             ("two years", span(730, &|ago| Decimal::from(ago % 17 + 3)), nows),
         ]
+    }
+
+    /// A date tick's width in px at `px`: Geist's advances in em, rounded
+    /// up (checked against every month and day label in Chromium).
+    fn tick_text_width(text: &str, px: f64) -> f64 {
+        let em: f64 = text
+            .chars()
+            .map(|c| match c {
+                '0'..='9' => 0.67,
+                ' ' => 0.3,
+                c if c.is_uppercase() => 0.78,
+                _ => 0.6,
+            })
+            .sum();
+        em * px
+    }
+
+    /// The horizontal padding (left, right) a `.rc-plot` rule starting with
+    /// `rule` sets in app.css, where it sets them in px.
+    fn css_sides(rule: &str) -> (Option<f64>, Option<f64>) {
+        css_sides_nth(rule, 0)
+    }
+
+    /// [`css_sides`] for the `nth` rule starting with `rule` (0: the first).
+    fn css_sides_nth(rule: &str, nth: usize) -> (Option<f64>, Option<f64>) {
+        let line = CSS
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with(rule))
+            .nth(nth)
+            .unwrap_or_else(|| panic!("no rule {rule}"));
+        let body = line.split_once('{').unwrap().1.trim_end_matches('}');
+        let px = |v: &str| v.trim().strip_suffix("px").and_then(|n| n.parse::<f64>().ok());
+        let (mut l, mut r) = (None, None);
+        for decl in body.split(';').map(str::trim).filter(|d| !d.is_empty()) {
+            let (k, v) = decl.split_once(':').unwrap();
+            match k.trim() {
+                "padding-right" => r = px(v),
+                "padding" => {
+                    let parts: Vec<&str> = v.split_whitespace().collect();
+                    r = px(parts[1]);
+                    l = px(parts.get(3).copied().unwrap_or(parts[1]));
+                }
+                _ => {}
+            }
+        }
+        (l, r)
+    }
+
+    /// For every history length up to 800 days, every view, mode and style,
+    /// both surfaces, at the narrowest width of each size: the date ticks
+    /// shown (anchoring included) never meet each other or the Now tick,
+    /// and stay inside the plot box.
+    #[test]
+    fn date_ticks_never_overlap_at_any_history_length() {
+        let mut failures = Vec::new();
+        for len in 1..=800_i64 {
+            let payouts = every_day(LAST() - Duration::days(len - 1), LAST(), dec!(1.5));
+            for surface in [Surface::Rewards, Surface::Overview] {
+                let c = chart(&payouts, LAST(), surface, Some(dec!(0.75)));
+                for view in &c.views {
+                    for mp in &view.plots {
+                        let p = &mp.plot;
+                        let gutter = |k: &str| {
+                            p.gutter
+                                .split(';')
+                                .find_map(|d| d.strip_prefix(&format!("{k}:")))
+                                .map(|v| v.trim_end_matches("px").parse::<f64>().unwrap())
+                        };
+                        // Narrowest drawing width per size: a 320 px phone; a
+                        // 520 px chart with the Now lane and the widest dollar
+                        // labels; a 900 px one (Rewards only).
+                        let tick_sizes: &[(&str, f64, f64)] = match surface {
+                            Surface::Rewards => &[("n", 54.0, 160.0), ("w", 120.0, 330.0), ("x", 120.0, 710.0)],
+                            Surface::Overview => &[("n", 54.0, 160.0), ("w", 120.0, 330.0)],
+                        };
+                        for &(fit, lane_w, w) in tick_sizes {
+                            let (px, left, right) = match (surface, fit) {
+                                // Bars: their own right padding, wide then narrow.
+                                (Surface::Rewards, "n") if p.bars => (
+                                    11.0,
+                                    gutter("--rc-axis-n").unwrap_or(31.0),
+                                    css_sides_nth(".rc-plot.bars {", 1).1.unwrap(),
+                                ),
+                                (Surface::Rewards, _) if p.bars => (
+                                    12.0,
+                                    gutter("--rc-axis").unwrap_or(43.0),
+                                    css_sides_nth(".rc-plot.bars {", 0).1.unwrap(),
+                                ),
+                                (Surface::Rewards, "n") => (
+                                    11.0,
+                                    gutter("--rc-axis-n").unwrap_or(31.0),
+                                    css_sides(".rc-plot { height").1.unwrap(),
+                                ),
+                                (Surface::Rewards, _) => (
+                                    12.0,
+                                    gutter("--rc-axis").unwrap_or(43.0),
+                                    css_sides(".rc-plot { position").1.unwrap(),
+                                ),
+                                (_, _) if p.bars => {
+                                    let (l, r) = css_sides(".rc.mini .rc-plot.bars {");
+                                    (11.0, l.unwrap(), r.unwrap())
+                                }
+                                _ => {
+                                    let (l, r) = css_sides(".rc.mini .rc-plot, .rc.mini .rc-plot.has-lane {");
+                                    (11.0, l.unwrap(), r.unwrap())
+                                }
+                            };
+                            let mut boxes = Vec::new();
+                            let mut read = |svg: &str, x0: f64, width: f64| {
+                                for t in svg.split("<text class=\"rc-tick").skip(1) {
+                                    let class = t.split('"').next().unwrap();
+                                    let sizes: Vec<&str> =
+                                        class.split_whitespace().filter(|c| ["n", "w", "x"].contains(c)).collect();
+                                    let shown = sizes.is_empty() || sizes.contains(&fit);
+                                    if !shown {
+                                        continue;
+                                    }
+                                    let attr = |k: &str| {
+                                        t.split_once(&format!(" {k}=\""))
+                                            .unwrap()
+                                            .1
+                                            .split('"')
+                                            .next()
+                                            .unwrap()
+                                            .to_string()
+                                    };
+                                    let text =
+                                        t.split_once('>').unwrap().1.split("</text>").next().unwrap().to_string();
+                                    let tw = tick_text_width(&text, px);
+                                    let at =
+                                        x0 + attr("x").trim_end_matches('%').parse::<f64>().unwrap() / 100.0 * width;
+                                    let l = match attr("text-anchor").as_str() {
+                                        "start" => at,
+                                        "end" => at - tw,
+                                        _ => at - tw / 2.0,
+                                    };
+                                    boxes.push((l, l + tw, text));
+                                }
+                            };
+                            read(&p.svg, 0.0, w);
+                            let edge = match &p.lane {
+                                Some(lane) => {
+                                    read(lane, w, lane_w);
+                                    w + lane_w
+                                }
+                                None => w + right,
+                            };
+                            boxes.sort_by(|a, b| a.0.total_cmp(&b.0));
+                            let at = format!("{len}d {surface:?} {} {} {fit} w={w}", view.key, mp.mode);
+                            for b in &boxes {
+                                if b.0 < -left - 0.01 || b.1 > edge + 0.01 {
+                                    failures.push(format!("{at}: {} leaves the plot ({:.1}..{:.1})", b.2, b.0, b.1));
+                                }
+                            }
+                            for pair in boxes.windows(2) {
+                                if pair[0].1 + 1.0 > pair[1].0 {
+                                    failures.push(format!(
+                                        "{at}: {} ({:.1}..{:.1}) meets {} ({:.1}..{:.1})",
+                                        pair[0].2, pair[0].0, pair[0].1, pair[1].2, pair[1].0, pair[1].1
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} failures, e.g.:\n{}",
+            failures.len(),
+            failures[..failures.len().min(30)].join("\n")
+        );
+    }
+
+    #[test]
+    fn axis_labels_below_10k_are_exact() {
+        assert_eq!(axis_label(dec!(0.075)), "$0.075");
+        assert_eq!(axis_label(dec!(0.025)), "$0.025");
+        assert_eq!(axis_label(dec!(-0.075)), "-$0.075");
+        assert_eq!(axis_label(dec!(0.05)), "$0.05");
+        assert_eq!(axis_label(dec!(7.5)), "$7.50");
     }
 
     #[test]
