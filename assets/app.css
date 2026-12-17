@@ -32,7 +32,13 @@
   --side-a: #4fb3ff;
   --side-b: #c38cff;
   --bar: #6179bd;             /* earlier payouts in the 30D bars */
-  --reference: var(--fg-2);   /* comparison: dashed prior weeks */
+  /* Prior periods on the rewards chart, newest first: apart from the blue
+     paid line, the green money and Now and the amber provisional, each with
+     its own dash too. ≥ 7:1 on the dark panels, ≥ 4.2:1 on the light ones. */
+  --prior-1: #c38cff;
+  --prior-2: #3cc8d6;
+  --prior-3: #f27fb2;
+  --prior-4: #ff9468;
   /* Solid fills under white text (buttons, badges): darker than --accent /
      --ask so the white reads at ≥4.5:1. */
   --accent-solid: #4766e6;
@@ -57,6 +63,7 @@
   --bid: #0d7f4c; --bid-bg: rgba(19, 149, 90, .1); --ask: #d63a4f; --ask-bg: rgba(214, 58, 79, .09);
   --warn: #966208; --warn-bg: rgba(183, 120, 15, .1); --warn-line: rgba(150, 98, 8, .5); --side-a: #1a72bd; --side-b: #8a4fd6;
   --bar: #7286c6;
+  --prior-1: #8a4fd6; --prior-2: #0b7f8c; --prior-3: #c2347a; --prior-4: #c2532c;
   --accent-solid: #3d63f0; --accent-solid-hover: #2c4fd6; --ask-solid: #d63a4f;
   --pop: 0 12px 32px rgba(18, 22, 28, .14), 0 0 0 1px var(--line-2);
 }
@@ -433,7 +440,8 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
 /* Rewards chart (7D / 30D / All): see src/web/rewards_chart.rs. Marks sit at
    percentages of the plot; the curves stretch in a nested box with strokes
    that don't scale. Colours: blue is paid, green is money and live (Now),
-   neutral dashes compare, amber says provisional. */
+   the --prior-N hues (each with its own dash) compare, amber says
+   provisional. */
 .rc { container: rc / inline-size; }
 .rc-switch [aria-pressed="true"] { background: var(--accent-bg); color: var(--accent-2); box-shadow: inset 0 0 0 1px var(--accent); font-weight: 700; }
 .rc-switch button { min-width: 44px; }
@@ -451,6 +459,9 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
 .rc-stats .v { display: block; margin-top: 3px; font: 550 19px/1.3 var(--mono); letter-spacing: -.035em; color: var(--fg); }
 .rc-empty { min-height: 120px; display: grid; place-items: center; text-align: center; color: var(--faint); font-size: 12px; }
 
+.rc-tools { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin: 16px 0 -10px; }
+.rc-tools .seg button[aria-pressed="true"], .rc-back .seg button[aria-pressed="true"] { background: var(--panel-2); color: var(--fg); box-shadow: 0 0 0 1px var(--line-2); }
+.rc-tools [hidden], .rc-plot[hidden], .rc-keys[hidden] { display: none; }
 .rc-plot { position: relative; display: flex; height: 310px; margin: 23px 0 12px; padding: 0 20px 30px 43px; cursor: crosshair; touch-action: pan-y; user-select: none; -webkit-user-select: none; border-radius: 4px; }
 .rc-plot.bars { padding-right: 4px; }
 .rc-plot:focus-visible { outline: 2px solid var(--accent-2); outline-offset: 6px; }
@@ -470,11 +481,13 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
 .rc-line { fill: none; stroke: var(--accent); stroke-width: 2.7; stroke-linejoin: round; stroke-linecap: round; }
 .rc-shade-top { stop-color: var(--accent); stop-opacity: .2; }
 .rc-shade-end { stop-color: var(--accent); stop-opacity: 0; }
-.rc-prior { fill: none; stroke: var(--reference); stroke-width: 1.7; }
-.rc-prior.p1 { stroke-dasharray: 5 5; }
-.rc-prior.p2 { stroke-dasharray: 2 4; opacity: .75; }
-.rc-prior.p3 { stroke-dasharray: 9 4 2 4; opacity: .6; }
-.rc-prior.p4 { stroke-dasharray: 1 6; opacity: .5; }
+/* The legend's swatches are lines with these classes, so each matches its
+   line in colour and dash. */
+.rc-prior { fill: none; stroke-width: 1.8; }
+.rc-prior.p1 { stroke: var(--prior-1); stroke-dasharray: 6 4; }
+.rc-prior.p2 { stroke: var(--prior-2); stroke-dasharray: 2 3; }
+.rc-prior.p3 { stroke: var(--prior-3); stroke-dasharray: 10 3 2 3; }
+.rc-prior.p4 { stroke: var(--prior-4); stroke-dasharray: 4 2 1 2 1 2; }
 .rc-off { display: none !important; }
 .rc-dot, .rc-peak { fill: var(--panel); stroke: var(--accent); stroke-width: 2; }
 .rc-end { fill: var(--accent-2); stroke: var(--panel); stroke-width: 2; }
@@ -495,15 +508,16 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
 .rc-tip b { display: block; font: 600 17px/1.5 var(--mono); color: var(--bid); }
 .rc-tip small { display: block; font-size: 11.5px; color: var(--fg-2); }
 .rc-tip.now small:first-of-type { color: var(--warn); }
+.rc-tp::before { content: ""; display: inline-block; width: 10px; margin: 0 6px 0 0; vertical-align: middle; border-top: 2px solid; }
+.rc-tp.p1::before { border-color: var(--prior-1); }
+.rc-tp.p2::before { border-color: var(--prior-2); }
+.rc-tp.p3::before { border-color: var(--prior-3); }
+.rc-tp.p4::before { border-color: var(--prior-4); }
 .rc-guide[hidden], .rc-cursor[hidden], .rc-tip[hidden] { display: none; }
 
 .rc-keys { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 20px; font-size: 12px; color: var(--fg-2); }
 .rc-key { display: inline-flex; align-items: center; gap: 7px; min-height: 32px; }
-.rc-sw { width: 20px; border-top: 2px solid var(--accent); }
-.rc-sw.dash { border-top-color: var(--reference); border-top-style: dashed; }
-.rc-sw.p2 { border-top-style: dotted; opacity: .75; }
-.rc-sw.p3 { opacity: .6; }
-.rc-sw.p4 { border-top-style: dotted; opacity: .5; }
+.rc-sw { flex: none; width: 26px; height: 10px; overflow: visible; }
 .rc-sw-bar { width: 6px; border-top: 8px solid var(--bar); border-radius: 1px; }
 .rc-sw-bar.recent { width: 9px; border-top-color: var(--accent-2); }
 .rc-pin { width: 7px; height: 7px; border-radius: 50%; background: var(--bid); }
@@ -511,10 +525,9 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
 .rc-compare { cursor: pointer; user-select: none; }
 .rc-compare input { width: 15px; height: 15px; margin: 0; accent-color: var(--bar); cursor: pointer; }
 .rc-compare:has(input:not(:checked)) { color: var(--muted); }
-.rc-compare:has(input:not(:checked)) .rc-sw { border-top-color: var(--muted); }
-.rc-weeks { color: var(--muted); }
-.rc-weeks .seg button[aria-pressed="true"] { background: var(--panel-2); color: var(--fg); box-shadow: 0 0 0 1px var(--line-2); }
-.rc-weeks .seg button:disabled { opacity: .4; cursor: default; }
+.rc-compare:has(input:not(:checked)) .rc-sw line { stroke: var(--muted); }
+.rc-back { color: var(--muted); }
+.rc-back .seg button:disabled { opacity: .4; cursor: default; }
 
 @container rc (width < 520px) {
   .rc-plot { height: 250px; margin: 17px 0 5px; padding-left: 31px; padding-right: 12px; }
@@ -530,7 +543,7 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
   .rc-stats .v { font-size: 17px; }
   .rc-keys { gap: 3px 14px; font-size: 11.5px; }
   .rc-key { min-height: 44px; }
-  .rc-sw { width: 15px; }
+  .rc-sw { width: 20px; }
   .rc-tip { min-width: 114px; padding: 7px 9px; }
 }
 @container rc (width >= 520px) {
@@ -538,7 +551,7 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
 }
 @media (max-width: 640px) {
   .rc-switch button { height: 44px; min-width: 44px; }
-  .rc-weeks .seg button { height: 36px; min-width: 36px; }
+  .rc-back .seg button, .rc-tools .seg button { height: 36px; min-width: 36px; }
 }
 
 /* The Overview card: the switch beside the headline, stats under the plot. */
@@ -547,7 +560,8 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
 .rc.mini > .rc-view { display: contents; }
 .rc.mini > .rc-view[hidden] { display: none; }
 .rc.mini .rc-hero { grid-column: 1; grid-row: 1; }
-.rc.mini :is(.rc-plot, .rc-stats, .rc-table, .rc-empty) { grid-column: 1 / -1; }
+.rc.mini :is(.rc-tools, .rc-plot, .rc-stats, .rc-table, .rc-empty) { grid-column: 1 / -1; }
+.rc.mini .rc-tools { margin: 10px 0 4px; }
 .rc.mini .rc-total { font-size: 27px; }
 .rc.mini .rc-statline { gap: 4px 9px; }
 .rc.mini .rc-plot, .rc.mini .rc-plot.has-lane { height: 161px; margin: 6px 0 12px; padding: 0 19px 30px; }

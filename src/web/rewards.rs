@@ -22,7 +22,7 @@ use crate::rewards::lp_rank::{self, LpRank};
 use crate::rewards::portfolio::{self, Activity, DailyPayout};
 use crate::types::{MarketConfig, OrderStatus};
 
-use super::dashboard::{load_failed, money, rewards_today_read, slug_of};
+use super::dashboard::{load_failed, money, rewards_read_on, slug_of};
 use super::rewards_chart::{self, Chart, Surface};
 use super::shell::{render, shell, Shell};
 use super::state::WebState;
@@ -84,11 +84,17 @@ pub(super) fn today_key() -> String {
 /// Today's per-market reward entries, cached (see `Caches::reward_markets`).
 /// `None` when the engine isn't running and nothing is cached.
 pub(super) async fn today_entries(state: &WebState) -> Option<eyre::Result<Arc<Vec<UserRewardsEarningResponse>>>> {
+    entries_on(state, Utc::now().date_naive()).await
+}
+
+/// [`today_entries`] for the UTC day `day` (its cache key and fetch).
+async fn entries_on(state: &WebState, day: NaiveDate) -> Option<eyre::Result<Arc<Vec<UserRewardsEarningResponse>>>> {
+    let key = day.to_string();
     match state.engine_handle.get().await {
         Some((executor, _)) => {
-            Some(state.caches.reward_markets.get_or_fetch(&today_key(), || fetch_today_entries(executor)).await)
+            Some(state.caches.reward_markets.get_or_fetch(&key, || fetch_entries_on(executor, day)).await)
         }
-        None => state.caches.reward_markets.peek(&today_key()).map(|(v, _)| Ok(v)),
+        None => state.caches.reward_markets.peek(&key).map(|(v, _)| Ok(v)),
     }
 }
 
@@ -319,6 +325,18 @@ pub struct Kpi {
 struct KpisTemplate {
     kpis: Vec<Kpi>,
     rank: RankView,
+    now: NowFigure,
+}
+
+/// Today so far for the history chart's Now point, refreshed with the KPI
+/// row: app.js redraws the chart when it changes and hides the point when
+/// there is none, so the point never outlives the figure.
+struct NowFigure {
+    /// The UTC day ("2026-12-16").
+    day: String,
+    /// The exact amount, as the chart's Now lane carries it; `None` without a figure.
+    amount: Option<String>,
+    value: String,
 }
 
 pub struct RankView {
@@ -330,7 +348,17 @@ pub struct RankView {
 
 /// GET /rewards/kpis — today so far, yesterday, last 7 days, all time, rewards rank.
 pub async fn kpis(State(state): State<WebState>) -> Html<String> {
-    let (today, payouts) = tokio::join!(today_entries(&state), load_payouts(&state));
+    let day = Utc::now().date_naive();
+    let (today, payouts) = tokio::join!(entries_on(&state, day), load_payouts(&state));
+    let today_total = match &today {
+        Some(Ok(entries)) => Some(total_earned(entries)),
+        _ => None,
+    };
+    let now = NowFigure {
+        day: day.to_string(),
+        amount: today_total.map(|v| v.normalize().to_string()),
+        value: today_total.map(money).unwrap_or_default(),
+    };
 
     let today_kpi = match today {
         Some(Ok(entries)) => Kpi {
@@ -355,7 +383,7 @@ pub async fn kpis(State(state): State<WebState>) -> Html<String> {
     let mut kpis = vec![today_kpi];
     match &payouts {
         Ok(days) => {
-            let yesterday = Utc::now().date_naive() - chrono::Duration::days(1);
+            let yesterday = day - chrono::Duration::days(1);
             kpis.push(match days.iter().find(|d| d.earned_day == yesterday) {
                 Some(d) => Kpi {
                     label: "Yesterday",
@@ -399,7 +427,7 @@ pub async fn kpis(State(state): State<WebState>) -> Html<String> {
         }
     }
 
-    render(&KpisTemplate { kpis, rank: rank_view(&state) })
+    render(&KpisTemplate { kpis, rank: rank_view(&state), now })
 }
 
 /// `user`'s cached rank, refreshed in the background, so a caller never waits
@@ -471,15 +499,18 @@ struct HistoryTemplate {
 /// GET /rewards/history — the payouts chart (7D with today so far, 30D, All),
 /// with every payout as a table.
 pub async fn history(State(state): State<WebState>) -> Html<String> {
+    // One read of the clock: across midnight UTC, today's figure and the last
+    // paid day must still be one day apart.
+    let today = Utc::now().date_naive();
     let executor = state.engine_handle.get().await.map(|(e, _)| e);
-    let (payouts, today) = tokio::join!(load_payouts(&state), async {
-        rewards_today_read(&state, executor.map(|e| move || fetch_today_entries(e))).value()
+    let (payouts, so_far) = tokio::join!(load_payouts(&state), async {
+        rewards_read_on(&state, &today.to_string(), executor.map(|e| move || fetch_entries_on(e, today))).value()
     });
     let days = match payouts {
         Ok(d) => d,
         Err(e) => return render(&HistoryTemplate { error: Some(e), ..HistoryTemplate::default() }),
     };
-    render(&history_template(days, today, Utc::now().date_naive()))
+    render(&history_template(days, so_far, today))
 }
 
 /// The history panel for `days` of payouts on the UTC day `today`, with
@@ -488,7 +519,7 @@ fn history_template(days: Vec<DailyPayout>, today_so_far: Option<Decimal>, today
     let yesterday = today - chrono::Duration::days(1);
     HistoryTemplate {
         error: None,
-        chart: rewards_chart::chart(&days, yesterday, Surface::Rewards, today_so_far.map(|v| (today, v))),
+        chart: rewards_chart::chart(&days, yesterday, Surface::Rewards, today_so_far),
         rows: days
             .iter()
             .map(|d| PayoutRow {
@@ -862,20 +893,25 @@ mod tests {
             let button = format!("data-range=\"{range}\" aria-pressed=\"{pressed}\">{label}</button>");
             assert!(html.contains(&button), "{button}");
         }
-        assert!(html.contains("data-rc-view=\"7\" data-rc-title=\"Daily payouts\">"), "7D shows first");
-        assert!(html.contains("data-rc-view=\"30\" data-rc-title=\"Daily payouts\" hidden>"));
-        assert!(html.contains("data-rc-view=\"all\" data-rc-title=\"Daily payouts\" hidden>"));
-        assert_eq!(html.matches("tabindex=\"0\" role=\"slider\"").count(), 3, "each plot can be read by key");
+        assert!(html.contains("<div class=\"rc-view\" data-rc-view=\"7\">"), "7D shows first");
+        assert!(html.contains("data-rc-view=\"30\" hidden>"));
+        assert!(html.contains("data-rc-view=\"all\" hidden>"));
+        // Per day first, then the running total (and 30D bars), each readable by key.
+        assert_eq!(html.matches("tabindex=\"0\" role=\"slider\"").count(), 7, "each plot can be read by key");
+        assert!(html.contains("data-rc-mode=\"per\" data-rc-title=\"Daily payouts\" tabindex"), "{html}");
+        assert!(html.contains("data-rc-mode=\"total\" data-rc-title=\"Running total\" hidden"), "{html}");
+        assert!(html.contains("data-action=\"rc-mode\" data-mode=\"per\" aria-pressed=\"true\">Per day</button>"));
+        assert!(html.contains("data-action=\"rc-style\" data-style=\"bars\" aria-pressed=\"false\">Bars</button>"));
         assert!(html.contains(
             "aria-label=\"Daily payouts in UTC, Dec 9 – 15. Use the left and right arrow keys to read each amount.\""
         ));
         assert!(html.contains("aria-valuetext=\"Tue, Dec 15, $1.00, Paid · UTC\""), "{html}");
         // The prior week is compared by default; up to four can be.
         assert!(html.contains("<input type=\"checkbox\" data-rc-compare checked"));
-        assert!(html.contains("class=\"rc-prior p1\" data-week=\"1\""));
-        assert!(html.contains("class=\"rc-prior p2 rc-off\" data-week=\"2\""));
-        assert!(html.contains("data-action=\"rc-weeks\" data-weeks=\"4\" aria-pressed=\"false\""));
-        assert!(!html.contains("data-weeks=\"5\""));
+        assert!(html.contains("class=\"rc-prior p1\" data-prior-n=\"1\""));
+        assert!(html.contains("class=\"rc-prior p2 rc-off\" data-prior-n=\"2\""));
+        assert!(html.contains("data-action=\"rc-prior\" data-n=\"4\" aria-pressed=\"false\""));
+        assert!(!html.contains("data-n=\"5\""));
         assert!(html.contains("Show as table (40 days)"), "the receipts table stays");
     }
 
@@ -892,8 +928,60 @@ mod tests {
         for html in [&with, &without] {
             assert!(html.contains("<strong class=\"rc-total\">$7.00</strong>"), "7D: paid days only");
             assert!(html.contains("<strong class=\"rc-total\">$10.00</strong>"), "30D and All: paid days only");
-            assert!(!html.contains("$41.84") && !html.contains("$38.84"), "today never enters a total");
+            assert!(
+                !html.contains("rc-total\">$41.84") && !html.contains("rc-total\">$38.84"),
+                "today never enters a total"
+            );
         }
+        // On the running total, Now is the paid total plus today, still provisional.
+        assert!(with.contains("data-name=\"Today so far · Dec 16\" data-value=\"$38.84\""), "{with}");
+    }
+
+    /// Today's entries paying `amount` in all, cached for today (and tomorrow,
+    /// for a test that crosses midnight UTC).
+    fn cache_today(state: &WebState, amount: &str) {
+        let entries = Arc::new(vec![entry(1, &[amount])]);
+        let today = Utc::now().date_naive();
+        for day in [today, today.succ_opt().unwrap()] {
+            state.caches.reward_markets.put(&day.to_string(), Arc::clone(&entries));
+        }
+    }
+
+    /// The KPI row refreshes every 30 s: it carries today's figure for the
+    /// chart's Now point, so the point never outlives the figure.
+    #[tokio::test]
+    async fn the_kpi_refresh_carries_todays_figure_for_the_now_point() {
+        let (_env, state) = position_reward_state();
+        cache_today(&state, "3.519");
+        let Html(html) = kpis(State(state.clone())).await;
+        let today = Utc::now().date_naive();
+        let marker = html.split("data-rc-now").nth(1).unwrap_or_default();
+        assert!(
+            marker.contains(&format!("data-day=\"{today}\""))
+                || marker.contains(&format!("data-day=\"{}\"", today.succ_opt().unwrap())),
+            "{html}"
+        );
+        assert!(marker.contains("data-amount=\"3.519\"") && marker.contains("data-value=\"$3.52\""), "{html}");
+        // No figure (Polymarket didn't answer, or the engine isn't running): the point goes.
+        let (_env, idle) = position_reward_state();
+        let Html(html) = kpis(State(idle)).await;
+        let marker = html.split("data-rc-now").nth(1).unwrap_or_default();
+        assert!(!html.is_empty() && html.contains("data-rc-now") && !marker.contains("data-amount"), "{html}");
+    }
+
+    /// The Overview card shows today so far as a Now point too, and keeps the
+    /// short form ("$1.2k") for figures of $1,000 or more.
+    #[tokio::test]
+    async fn the_overview_card_has_a_now_point_and_short_large_figures() {
+        let (_env, state) = position_reward_state();
+        let wallet = "0x0000000000000000000000000000000000000000";
+        state.set_wallet_address(Some(wallet.into()));
+        state.caches.reward_payouts.put(wallet, payouts_of(dec!(1234.5)));
+        cache_today(&state, "2.25");
+        let Html(html) = super::super::dashboard::overview_rewards(State(state.clone())).await;
+        assert!(html.contains("data-kind=\"now\"") && html.contains("data-value=\"$2.25\""), "{html}");
+        assert!(html.contains("<span class=\"k\">Yesterday</span><span class=\"v\">$1.2k</span>"), "{html}");
+        assert!(!html.contains(">$1,234.50</span>"), "the short form on the card: {html}");
     }
 
     #[test]

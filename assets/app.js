@@ -2387,45 +2387,92 @@
   }
 
   // ── rewards charts (7D / 30D / All) ─────────────────────────────────────────
-  // The server draws every range (src/web/rewards_chart.rs). This switches
-  // between them, keeps the last pick per surface ("rewards" / "overview"),
-  // shows the prior weeks asked for, and reads the points (`.rc-pt`, placed at
-  // percentages of their SVG) under the pointer, a finger or the arrow keys.
-  var RC_RANGES = ["7", "30", "all"];
+  // The server draws every range, and in each a plot per mode: per day (per
+  // week), running total and, on 30D, bars (src/web/rewards_chart.rs). This
+  // shows the ones picked, remembers every pick in this browser, shows the
+  // prior periods asked for, keeps the Now point with the KPI row's figure,
+  // and reads the points (`.rc-pt`, placed at percentages of their SVG) under
+  // the pointer, a finger or the arrow keys. The charts arrive by htmx, and
+  // the picks are applied in the same task as the swap: no flash of defaults.
   var rcTablesOpen = {};   // surface → "Show as table" open, kept across the Overview's polls
-  function rcRangeKey(rc) { return "pf-rc-range-" + rc.dataset.rc; }
-  function rcSetRange(rc, range) {
-    if (RC_RANGES.indexOf(range) < 0) range = "7";
-    var shown = null;
-    $$("[data-rc-view]", rc).forEach(function (v) { var on = v.dataset.rcView === range; v.hidden = !on; if (on) shown = v; });
-    if (!shown) return;
-    $$('[data-action="rc-range"]', rc).forEach(function (b) { b.setAttribute("aria-pressed", String(b.dataset.range === range)); });
-    var heading = $("[data-rc-heading]", rc);
-    if (heading) heading.textContent = shown.dataset.rcTitle;
+  // A stored pick, or `d` when there is none or it isn't one of `allowed`.
+  function rcPref(key, allowed, d) { var v = pref(key, d); return allowed.indexOf(v) < 0 ? d : v; }
+  function rcRange(rc) { return rcPref("pf-rc-range-" + rc.dataset.rc, ["7", "30", "all"], "7"); }
+  // Per day or running total: one pick for every range of a surface.
+  function rcMode(rc) { return rcPref("pf-rc-mode-" + rc.dataset.rc, ["per", "total"], "per"); }
+  function rcStyle(rc) { return rcPref("pf-rc-style-" + rc.dataset.rc, ["line", "bars"], "line"); }
+  // Prior weeks (7D) and prior 30-day periods (30D) are picked apart.
+  function rcCompareOn(view) { return rcPref("pf-rc-compare-" + view.dataset.rcView, ["on", "off"], "on") === "on"; }
+  function rcBack(view) { return +rcPref("pf-rc-back-" + view.dataset.rcView, ["1", "2", "3", "4"], "1"); }
+  // How many prior periods the readout lists: the Overview has no control and
+  // names the one just before.
+  function rcPriorShown(view) {
+    if (!$("[data-rc-compare]", view)) return 1;
+    return rcCompareOn(view) ? Math.min(rcBack(view), Math.max(1, $$('[data-action="rc-prior"]', view).length)) : 0;
+  }
+  function rcPressed(buttons, test) { buttons.forEach(function (b) { b.setAttribute("aria-pressed", String(test(b))); }); }
+  // Shows the picked range, and in each range the picked plot and its legend.
+  function rcApply(rc) {
+    var range = rcRange(rc), mode = rcMode(rc), style = rcStyle(rc), heading = $("[data-rc-heading]", rc);
+    rcPressed($$('[data-action="rc-range"]', rc), function (b) { return b.dataset.range === range; });
+    $$("[data-rc-view]", rc).forEach(function (v) {
+      var bars = style === "bars" && !!$('[data-rc-mode="bars"]', v), want = bars ? "bars" : mode, shown = null;
+      v.hidden = v.dataset.rcView !== range;
+      $$("[data-rc-mode]", v).forEach(function (p) { p.hidden = p.dataset.rcMode !== want; if (!p.hidden) shown = p; });
+      rcPressed($$('[data-action="rc-mode"]', v), function (b) { return b.dataset.mode === mode; });
+      rcPressed($$('[data-action="rc-style"]', v), function (b) { return b.dataset.style === (bars ? "bars" : "line"); });
+      // The bars are per day only.
+      $$(".rc-modes", v).forEach(function (s) { s.hidden = bars; });
+      $$("[data-rc-legend]", v).forEach(function (l) { l.hidden = (l.dataset.rcLegend === "bars") !== bars; });
+      rcSyncPrior(v);
+      if (!v.hidden && heading && shown) heading.textContent = shown.dataset.rcTitle;
+    });
     $$("details.rc-table", rc).forEach(function (d) { d.open = !!rcTablesOpen[rc.dataset.rc]; });
     $$(".rc-plot", rc).forEach(rcHide);
   }
-  function rcCompareOn() { return pref("pf-rc-compare", "on") !== "off"; }
-  function rcWeeks() { var n = parseInt(pref("pf-rc-weeks", "1"), 10); return n >= 1 && n <= 4 ? n : 1; }
-  // How many prior weeks the readout lists: the Overview has no control and
-  // names the prior week only.
-  function rcPriorShown(rc) {
-    if (!$("[data-rc-compare]", rc)) return 1;
-    return rcCompareOn() ? Math.min(rcWeeks(), Math.max(1, $$('[data-action="rc-weeks"]', rc).length)) : 0;
-  }
-  function rcSyncPrior(rc) {
-    var box = $("[data-rc-compare]", rc);
+  function rcSyncPrior(view) {
+    var box = $("[data-rc-compare]", view);
     if (!box) return;
-    var on = rcCompareOn(), n = rcPriorShown(rc);
+    var on = rcCompareOn(view), n = rcPriorShown(view);
     box.checked = on;
-    $$("[data-week]", rc).forEach(function (el) { el.classList.toggle("rc-off", !on || +el.dataset.week > n); });
-    $$('[data-action="rc-weeks"]', rc).forEach(function (b) {
-      b.setAttribute("aria-pressed", String(on && +b.dataset.weeks === n));
+    $$("[data-prior-n], [data-prior-key]", view).forEach(function (el) {
+      el.classList.toggle("rc-off", !on || +(el.dataset.priorN || el.dataset.priorKey) > n);
+    });
+    $$('[data-action="rc-prior"]', view).forEach(function (b) {
+      b.setAttribute("aria-pressed", String(on && +b.dataset.n === n));
       b.disabled = !on;
     });
   }
+  // Shows or hides today so far (its lanes, its points and its key).
+  function rcNowShown(rc, on) {
+    $$("[data-rc-lane]", rc).forEach(function (lane) {
+      lane.classList.toggle("rc-off", !on);
+      lane.parentNode.classList.toggle("has-lane", on);
+    });
+    $$("[data-rc-now-key]", rc).forEach(function (k) { k.classList.toggle("rc-off", !on); });
+    $$(".rc-plot", rc).forEach(rcHide);
+  }
+  // The Rewards page's KPI row refreshes every 30 s with today's figure: the
+  // history chart asks for a fresh drawing when the figure or the UTC day
+  // changed, and hides the Now point when there is no figure. Each figure is
+  // asked for once, so a chart that can't agree never loops.
+  var rcAsked = "";
+  function rcSyncNow(kpis) {
+    var mark = $("[data-rc-now]", kpis), box = $(".rw-history"), rc = box && $(".rc", box);
+    if (!mark || !rc || !window.htmx) return;
+    var amount = mark.dataset.amount, lane = $("[data-rc-lane]", rc);
+    var stale = rc.dataset.today !== mark.dataset.day || (amount !== undefined && (!lane || lane.dataset.amount !== amount));
+    var ask = mark.dataset.day + " " + (amount || "");
+    if (stale && ask !== rcAsked && box.isConnected) {
+      rcAsked = ask;
+      htmx.ajax("GET", box.getAttribute("hx-get"), { source: box, target: box, swap: "innerHTML" }).catch(function () {});
+      return;
+    }
+    rcNowShown(rc, rc.dataset.today === mark.dataset.day && amount !== undefined && !!lane && lane.dataset.amount === amount);
+  }
   function rcPoints(plot) {
-    return $$(".rc-pt", plot).map(function (c) { return { el: c, x: num(c.dataset.x), y: num(c.dataset.y), svg: c.ownerSVGElement }; });
+    return $$(".rc-pt", plot).filter(function (c) { return !c.closest(".rc-off"); })
+      .map(function (c) { return { el: c, x: num(c.dataset.x), y: num(c.dataset.y), svg: c.ownerSVGElement }; });
   }
   // Where each point is, in px from the plot's corner.
   function rcPlace(plot, pts) {
@@ -2445,13 +2492,16 @@
     if (!pts.length) return;
     st.idx = Math.max(0, Math.min(pts.length - 1, i));
     st.active = true;
-    var d = pts[st.idx].el.dataset, notes = [d.note];
-    var prior = d.prior ? d.prior.split("|") : [];
-    prior.slice(0, rcPriorShown(plot.closest(".rc") || plot)).forEach(function (t) { if (t) notes.push(t); });
+    var d = pts[st.idx].el.dataset, notes = [{ t: d.note, c: "" }];
+    var prior = d.prior ? d.prior.split("|") : [], view = plot.closest("[data-rc-view]");
+    // Where the prior lines are drawn, each readout line carries its line's colour.
+    var drawn = !!(view && $("[data-rc-compare]", view));
+    prior.slice(0, view ? rcPriorShown(view) : 1).forEach(function (t, k) { if (t) notes.push({ t: t, c: drawn ? "rc-tp p" + (k + 1) : "" }); });
     plot.setAttribute("aria-valuenow", String(st.idx + 1));
-    plot.setAttribute("aria-valuetext", d.name + ", " + d.value + ", " + notes.join(", "));
+    plot.setAttribute("aria-valuemax", String(pts.length));
+    plot.setAttribute("aria-valuetext", d.name + ", " + d.value + ", " + notes.map(function (n) { return n.t; }).join(", "));
     var tip = $(".rc-tip", plot), guide = $(".rc-guide", plot), cursor = $(".rc-cursor", plot);
-    tip.innerHTML = esc(d.name) + "<b>" + esc(d.value) + "</b>" + notes.map(function (n) { return "<small>" + esc(n) + "</small>"; }).join("");
+    tip.innerHTML = esc(d.name) + "<b>" + esc(d.value) + "</b>" + notes.map(function (n) { return "<small" + (n.c ? ' class="' + n.c + '"' : "") + ">" + esc(n.t) + "</small>"; }).join("");
     tip.classList.toggle("now", d.kind === "now");
     var at = rcPlace(plot, [pts[st.idx]])[0];
     guide.hidden = cursor.hidden = tip.hidden = false;
@@ -2482,7 +2532,7 @@
     plot.addEventListener("pointermove", function (e) { if (e.pointerType === "mouse") plot._rc.pin = false; rcSeek(plot, e); });
     plot.addEventListener("pointerleave", function () { if (!plot._rc.pin) rcHide(plot); });
     plot.addEventListener("pointercancel", function () { rcHide(plot); });
-    plot.addEventListener("focus", function () { if (plot.matches(":focus-visible") && !plot._rc.active) rcShow(plot, plot._rc.idx); });
+    plot.addEventListener("focus", function () { if (plot.matches(":focus-visible") && !plot._rc.active) rcShow(plot, rcPoints(plot).length - 1); });
     plot.addEventListener("blur", function () { rcHide(plot); });
     plot.addEventListener("keydown", function (e) {
       if (e.key === "Escape") { rcHide(plot); return; }
@@ -2493,23 +2543,39 @@
       rcShow(plot, next);
     });
   }
+  // A readout open while its chart changes size (a resize, a phone turned)
+  // moves with its point instead of pointing at another one.
+  var rcResize = window.ResizeObserver ? new ResizeObserver(function (entries) {
+    entries.forEach(function (en) {
+      $$(".rc-plot", en.target).forEach(function (p) { if (p._rc && p._rc.active) rcShow(p, p._rc.idx); });
+    });
+  }) : null;
   function initRewardsCharts(root) {
     $$(".rc", root).forEach(function (rc) {
       if (rc._rcInit) return;
       rc._rcInit = true;
-      rcSetRange(rc, pref(rcRangeKey(rc), "7"));
-      rcSyncPrior(rc);
+      rcApply(rc);
       $$(".rc-plot", rc).forEach(rcBind);
+      if (rcResize) rcResize.observe(rc);
     });
+    var kpis = $("#rewards-kpis");
+    if (kpis) rcSyncNow(kpis);
   }
+  // Charts about to be swapped out are no longer watched.
+  document.addEventListener("htmx:beforeSwap", function (e) {
+    var t = e.detail && e.detail.target;
+    if (rcResize && t && t.querySelectorAll) $$(".rc", t).forEach(function (rc) { rcResize.unobserve(rc); });
+  });
   document.addEventListener("pointerdown", function (e) {
     $$(".rc-plot").forEach(function (p) { if (p._rc && p._rc.pin && !p.contains(e.target)) rcHide(p); });
   });
   document.addEventListener("change", function (e) {
     if (!e.target.matches("[data-rc-compare]")) return;
-    setPref("pf-rc-compare", e.target.checked ? "on" : "off");
-    var rc = e.target.closest(".rc");
-    if (rc) rcSyncPrior(rc);
+    var view = e.target.closest("[data-rc-view]");
+    if (!view) return;
+    setPref("pf-rc-compare-" + view.dataset.rcView, e.target.checked ? "on" : "off");
+    rcSyncPrior(view);
+    $$(".rc-plot", view).forEach(rcHide);
   });
   // "toggle" doesn't bubble: listen in the capture phase.
   document.addEventListener("toggle", function (e) {
@@ -2723,14 +2789,14 @@
       case "book-price": if (MV && MV.shown && MV.shown.side === MV.side) { $("#price").value = fmtC(num(el.dataset.price) * 100); mvSyncShares(); mvUpdate(); } break;
       case "group": if (MV) mvSetGroup(el.dataset.group); break;
       case "collapse": setCollapsed(el.dataset.key, el.getAttribute("aria-expanded") === "true"); break;
-      case "rc-range": {
-        var rc = el.closest(".rc");
-        if (rc) { setPref(rcRangeKey(rc), el.dataset.range); rcSetRange(rc, el.dataset.range); }
+      case "rc-range": case "rc-mode": case "rc-style": {
+        var rc = el.closest(".rc"), what = el.dataset.action.slice(3);
+        if (rc) { setPref("pf-rc-" + what + "-" + rc.dataset.rc, el.dataset[what]); rcApply(rc); }
         break;
       }
-      case "rc-weeks": {
-        var rcw = el.closest(".rc");
-        if (rcw) { setPref("pf-rc-weeks", el.dataset.weeks); rcSyncPrior(rcw); }
+      case "rc-prior": {
+        var rcv = el.closest("[data-rc-view]");
+        if (rcv) { setPref("pf-rc-back-" + rcv.dataset.rcView, el.dataset.n); rcSyncPrior(rcv); $$(".rc-plot", rcv).forEach(rcHide); }
         break;
       }
       case "range": if (MV) { MV.range = el.dataset.range; $$("#ranges button").forEach(function (b) { b.classList.toggle("selected", b === el); }); mvLoadChart(); } break;

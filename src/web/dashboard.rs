@@ -16,7 +16,7 @@ use askama::Template;
 use axum::extract::State;
 use axum::http::HeaderValue;
 use axum::response::{Html, IntoResponse, Response};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use polymarket_client_sdk_v2::clob::types::response::UserRewardsEarningResponse;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
@@ -35,8 +35,8 @@ use super::activity::{recent_views, AlertView};
 use super::auth::csrf_token;
 use super::defaults::FormDefaults;
 use super::rewards::{
-    earned, fetch_payouts, fetch_today_entries, payouts_read, today_entries_cached, today_key, total_earned,
-    yesterday_payout_swr, NO_WALLET_PAYOUTS,
+    earned, fetch_entries_on, fetch_payouts, fetch_today_entries, payouts_read, today_entries_cached, today_key,
+    total_earned, yesterday_payout_swr, NO_WALLET_PAYOUTS,
 };
 use super::rewards_chart::{self, Chart};
 use super::shell::{balance_read, engine_status, render, shell, EngineStatus, Shell};
@@ -958,14 +958,24 @@ pub async fn overview_rewards(State(state): State<WebState>) -> Html<String> {
         let owner = user.clone();
         (user, move || fetch_payouts(owner))
     });
-    overview_rewards_from(&state.caches.reward_payouts, payouts).await
+    // One read of the clock, so today's figure and the last paid day stay a
+    // day apart across midnight UTC. The card polls every 30 s, which keeps
+    // its Now point as fresh as the figure.
+    let today = Utc::now().date_naive();
+    let executor = state.engine_handle.get().await.map(|(e, _)| e);
+    let so_far =
+        rewards_read_on(&state, &today.to_string(), executor.map(|e| move || fetch_entries_on(e, today))).value();
+    overview_rewards_from(&state.caches.reward_payouts, payouts, today, so_far).await
 }
 
 /// [`overview_rewards`] from `cache`, reading the payouts of the wallet
-/// `payouts` names with its fetch: `None` without a wallet.
+/// `payouts` names with its fetch (`None` without a wallet), on the UTC day
+/// `today` with today's figure so far.
 async fn overview_rewards_from<F, Fut>(
     cache: &Arc<TtlCache<Vec<portfolio::Activity>>>,
     payouts: Option<(String, F)>,
+    today: NaiveDate,
+    so_far: Option<Decimal>,
 ) -> Html<String>
 where
     F: FnOnce() -> Fut + Send + 'static,
@@ -984,9 +994,9 @@ where
             error: None,
             chart: Some(rewards_chart::chart(
                 &days,
-                Utc::now().date_naive() - chrono::Duration::days(1),
+                today - chrono::Duration::days(1),
                 rewards_chart::Surface::Overview,
-                None,
+                so_far,
             )),
             rewards_yesterday: String::new(),
             rewards_7d: String::new(),
@@ -3132,7 +3142,8 @@ mod tests {
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = eyre::Result<Vec<portfolio::Activity>>> + Send + 'static,
     {
-        let Html(html) = overview_rewards_from(cache, Some(("0xabc".to_string(), fetch))).await;
+        let Html(html) =
+            overview_rewards_from(cache, Some(("0xabc".to_string(), fetch)), Utc::now().date_naive(), None).await;
         html.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
@@ -3207,12 +3218,12 @@ mod tests {
         let cache = Arc::new(TtlCache::new(REWARDS_TTL));
         cache.put("0xabc", payouts_paying(dec!(3.5)));
         let html = payouts_panel(&cache, || async { Err(eyre::eyre!("fresh: not asked")) }).await;
-        assert!(html.contains("<div class=\"rc mini\" data-rc=\"overview\">"), "{html}");
+        assert!(html.contains("<div class=\"rc mini\" data-rc=\"overview\" data-today="), "{html}");
         assert!(html.contains("data-range=\"7\" aria-pressed=\"true\">7D</button>"), "{html}");
-        assert!(html.contains("data-rc-view=\"7\" data-rc-title=\"Daily payouts\">"), "7D first: {html}");
-        assert_eq!(html.matches("role=\"slider\"").count(), 3, "{html}");
+        assert!(html.contains("<div class=\"rc-view\" data-rc-view=\"7\">"), "7D first: {html}");
+        assert_eq!(html.matches("role=\"slider\"").count(), 7, "per day and running total, and 30D bars: {html}");
         assert!(html.contains("Show as table"), "{html}");
-        assert!(!html.contains("data-kind=\"now\""), "today so far is on the Rewards page only: {html}");
+        assert!(!html.contains("data-kind=\"now\""), "no figure for today, no Now point: {html}");
     }
 
     fn depth_label(depth: Decimal, needs: Decimal, resting: Option<Decimal>) -> Option<String> {
