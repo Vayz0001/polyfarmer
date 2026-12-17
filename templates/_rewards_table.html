@@ -19,4 +19,6 @@
   </tbody>
   {% if !rows.is_empty() %}<tfoot><tr><td colspan="3"><b>Total today</b> <span class="faint">· not final until after midnight UTC</span></td><td class="num pos"><b>{{ today_total }}</b></td><td></td></tr></tfoot>{% endif %}
 </table>
+{#- Today's numbers are on their way: look again soon instead of at the next 30 s poll. #}
+{% if self.repoll() %}<div hidden data-pf-repoll hx-get="/rewards/table" hx-trigger="load delay:2s" hx-target="#rewards-today" hx-swap="innerHTML"></div>{% endif %}
 {% endif %}

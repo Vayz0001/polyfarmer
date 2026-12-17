@@ -714,6 +714,33 @@ mod tests {
         assert_eq!(fetches.load(SeqCst), 0);
     }
 
+    /// The Rewards table looks again 2 s after a Pending read, as the
+    /// Overview tile does, and only then: a ready, failed or engine-off table
+    /// waits for its 30 s poll, so the look-again can't loop.
+    #[tokio::test]
+    async fn the_rewards_table_looks_again_soon_only_while_pending() {
+        use super::super::rewards::table_from;
+        const REPOLL: &str = r##"<div hidden data-pf-repoll hx-get="/rewards/table" hx-trigger="load delay:2s" hx-target="#rewards-today" hx-swap="innerHTML"></div>"##;
+        let (e, state, _) = web_state(SAMPLE_EVERY);
+        e.state.write().await.configs = vec![crate::engine::test_support::leg("a", dec!(0.01))];
+        let html = |today| async { table_from(&state, today).await.0 };
+
+        let pending = html(TodayRead::Pending).await;
+        assert_eq!(pending.matches(REPOLL).count(), 1, "{pending}");
+        let empty = web_state(SAMPLE_EVERY);
+        let pending_no_rows = table_from(&empty.1, TodayRead::Pending).await.0;
+        assert_eq!(pending_no_rows.matches(REPOLL).count(), 1, "no farmed market yet: {pending_no_rows}");
+        for (read, what) in [
+            (TodayRead::Ready(entries_of(dec!(1))), "ready"),
+            (TodayRead::Ready(Arc::new(Vec::new())), "ready, nothing earned"),
+            (TodayRead::Failed(eyre::eyre!("down")), "failed"),
+            (TodayRead::NoEngine, "engine not running"),
+        ] {
+            let other = html(read).await;
+            assert!(!other.contains("data-pf-repoll"), "{what}: {other}");
+        }
+    }
+
     fn failed(why: &str) -> Read {
         Read::Failed(eyre::eyre!("{why}"))
     }

@@ -623,6 +623,19 @@ struct RewardsTableTemplate {
     error: Option<String>,
 }
 
+/// The table's total while today's numbers are on their way. No other state
+/// shows it: a read total is money, and the others show none.
+const PENDING_TOTAL: &str = "—";
+
+impl RewardsTableTemplate {
+    /// Today's numbers are on their way: the table looks again in 2 s, as the
+    /// Overview tile does, instead of at its next 30 s poll. Only then, so the
+    /// look-again can't loop.
+    fn repoll(&self) -> bool {
+        self.engine_running && self.error.is_none() && self.today_total == PENDING_TOTAL
+    }
+}
+
 /// GET /rewards/table — every market this bot farms, plus any other market that
 /// paid you today (e.g. one you removed), with your live share and earnings.
 pub async fn table(State(state): State<WebState>) -> Html<String> {
@@ -641,7 +654,7 @@ pub(super) async fn table_from(state: &WebState, today: TodayRead) -> Html<Strin
             return render(&RewardsTableTemplate {
                 engine_running: true,
                 rows: pending_rows(&configs, &order_status),
-                today_total: "—".into(),
+                today_total: PENDING_TOTAL.into(),
                 error: None,
             });
         }
