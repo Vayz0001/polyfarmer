@@ -514,6 +514,20 @@ fn reward_shape(name: &str) -> Option<RewardShape> {
         "d45" => (days(45, &|ago| Decimal::from(ago % 9 + 2)), usual),
         "d90" => (days(90, &|ago| Decimal::from(ago % 11 + 4)), usual),
         "d91" => (days(91, &|ago| Decimal::from(ago % 11 + 4)), usual),
+        // The payout calendar: amounts as wide as a tile shows in full ($9,xxx.xx).
+        "wide" => (days(60, &|ago| Decimal::from(1000 + (ago * 1373) % 8999) + dec!(0.54)), usual),
+        // The payout calendar: days without a payout inside the page, a $0 one and a negative one.
+        "gaps" => (
+            days(60, &|ago| match ago {
+                4 => dec!(0),
+                9 => dec!(-1.25),
+                _ => Decimal::from(ago % 7 + 1) * dec!(3.17),
+            })
+            .into_iter()
+            .filter(|(ago, _)| ago % 6 != 2)
+            .collect(),
+            usual,
+        ),
         "two-years" => (
             days(730, &|ago| Decimal::from((ago * 37) % 23 + 4) / dec!(3) + Decimal::from(730 - ago) / dec!(40)),
             usual,

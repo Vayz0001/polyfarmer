@@ -64,7 +64,7 @@ impl History {
         History { by_day, first, last, unsummable }
     }
 
-    fn on(&self, date: NaiveDate) -> Day {
+    pub(super) fn on(&self, date: NaiveDate) -> Day {
         let amount = match self.first {
             Some(first) if date >= first && date <= self.last => {
                 Some(self.by_day.get(&date).copied().unwrap_or_default())
@@ -75,17 +75,33 @@ impl History {
     }
 
     /// The `days` days ending on `end`, oldest first.
-    fn window(&self, days: i64, end: NaiveDate) -> Vec<Day> {
+    pub(super) fn window(&self, days: i64, end: NaiveDate) -> Vec<Day> {
         (0..days).rev().map(|i| self.on(end - Duration::days(i))).collect()
     }
 
     /// The paid total of `days` (no data counts as nothing); `None` when it
     /// is too large to add up.
-    fn sum(&self, days: &[Day]) -> Option<Decimal> {
+    pub(super) fn sum(&self, days: &[Day]) -> Option<Decimal> {
         if self.unsummable {
             return None;
         }
         days.iter().filter_map(|d| d.amount).try_fold(Decimal::ZERO, |a, v| a.checked_add(v))
+    }
+
+    /// The day of the first payout.
+    pub(super) fn first(&self) -> Option<NaiveDate> {
+        self.first
+    }
+
+    /// The latest day with a payout, up to the last day.
+    pub(super) fn last_paid(&self) -> Option<NaiveDate> {
+        self.by_day.keys().next_back().copied()
+    }
+
+    /// What was paid for `date`: `None` when no payout came for it (which
+    /// [`Self::on`] counts as $0 after the first payout).
+    pub(super) fn paid_on(&self, date: NaiveDate) -> Option<Decimal> {
+        self.by_day.get(&date).copied()
     }
 
     /// The first day since the first payout with no receipt (a $0 day).
@@ -103,7 +119,7 @@ impl History {
 
 /// The earliest day that paid the most among the days with data ($0 days
 /// count: with only $0 days, the best day is the first at $0).
-fn best(days: &[Day]) -> Option<Paid> {
+pub(super) fn best(days: &[Day]) -> Option<Paid> {
     let mut top: Option<Paid> = None;
     for d in days {
         if let Some(amount) = d.amount {
@@ -116,7 +132,7 @@ fn best(days: &[Day]) -> Option<Paid> {
 }
 
 /// What `days` paid on average, over the days with data.
-fn average(total: Option<Decimal>, days: &[Day]) -> Option<Decimal> {
+pub(super) fn average(total: Option<Decimal>, days: &[Day]) -> Option<Decimal> {
     let covered = days.iter().filter(|d| d.amount.is_some()).count();
     if covered == 0 {
         return None;
@@ -348,7 +364,7 @@ pub(super) fn span_label(a: NaiveDate, b: NaiveDate) -> String {
 }
 
 /// [`span_label`] with the year, also within one year: "Mar 4 – 10, 2025".
-fn span_label_year(a: NaiveDate, b: NaiveDate) -> String {
+pub(super) fn span_label_year(a: NaiveDate, b: NaiveDate) -> String {
     if a.year() != b.year() {
         span_label(a, b)
     } else {
@@ -391,7 +407,9 @@ const DY_NOW_BELOW: f64 = 23.0;
 /// The chart's (`.rc`, app.css's `rc` container) narrowest width at each
 /// size: on a 320 px phone (its 288 px card inside the border, and on the
 /// Overview card inside the panel's 14 px padding), then the 520 and 900 px
-/// container breakpoints.
+/// container breakpoints. On the Rewards page the chart shares a row with the
+/// payout calendar from 1024 px up: its column there (about 390 to 800 px) is
+/// never narrower than the phone's (a test lays the row out from app.css).
 fn chart_widths(surface: Surface) -> [f64; 3] {
     match surface {
         Surface::Rewards => [286.0, 520.0, 900.0],
@@ -1656,7 +1674,7 @@ const DAY_SECS: i64 = 86_400;
 /// The readout reads the last reading of each quarter hour, the latest and
 /// those beside a gap: a day of readings a minute would be 1,440 points.
 const SLOT_SECS: i64 = 15 * 60;
-const NO_PAYOUTS: &str = "No payouts yet. Each UTC day is paid shortly after the following midnight UTC.";
+pub(super) const NO_PAYOUTS: &str = "No payouts yet. Each UTC day is paid shortly after the following midnight UTC.";
 
 fn day_secs(at: DateTime<Utc>) -> i64 {
     i64::from(at.time().num_seconds_from_midnight())
@@ -3762,6 +3780,180 @@ mod tests {
             }
         }
         failures.dedup_by(|a, b| a.split(':').next() == b.split(':').next());
+        assert!(
+            failures.is_empty(),
+            "{} failures, e.g.:\n{}",
+            failures.len(),
+            failures[..failures.len().min(25)].join("\n")
+        );
+    }
+
+    /// The px value of `prop` in the app.css line starting with `rule`
+    /// (`nth`: which of the lines starting so; 0 the first).
+    fn css_px(rule: &str, nth: usize, prop: &str) -> f64 {
+        let line = CSS
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with(rule))
+            .nth(nth)
+            .unwrap_or_else(|| panic!("no rule {rule} #{nth}"));
+        let v = line.split(&format!("{prop}:")).nth(1).unwrap_or_else(|| panic!("no {prop} in {line}"));
+        let v = v.split(';').next().unwrap().split_whitespace().next().unwrap();
+        v.trim_end_matches("px").parse().unwrap_or_else(|_| panic!("{prop} in {line}"))
+    }
+
+    /// How app.css lays out the Rewards page's calendar + chart row: the
+    /// chart's width (`.rc`, the panel inside its border) at viewport `vw`
+    /// with the sidebar open or folded and a classic scrollbar of `bar` px.
+    fn rewards_chart_width(vw: f64, folded: bool, bar: f64) -> f64 {
+        let laptop = vw <= 1279.0;
+        assert!(CSS.contains("@media (max-width: 1279px) {") && CSS.contains("@media (max-width: 1023px) {"));
+        let side = match (folded, laptop) {
+            (true, _) => css_px("html[data-collapsed~=\"sidebar\"] .app {", 0, "--side-w"),
+            (false, true) => css_px(":root { --side-w:", 0, "--side-w"),
+            (false, false) => css_px("--side-w:", 0, "--side-w"),
+        };
+        let page_pad = |nth| {
+            let line = CSS.lines().map(str::trim).filter(|l| l.starts_with(".page { padding:")).nth(nth).unwrap();
+            let v: Vec<&str> =
+                line.split("padding:").nth(1).unwrap().split(';').next().unwrap().split_whitespace().collect();
+            v[1].trim_end_matches("px").parse::<f64>().unwrap()
+        };
+        let pad = page_pad(usize::from(laptop));
+        let max = css_px(".page { padding:", 0, "max-width");
+        let ratio = |nth| {
+            let line = CSS.lines().map(str::trim).filter(|l| l.starts_with(".rw-row {")).nth(nth).unwrap();
+            let cols = line.split("grid-template-columns:").nth(1).unwrap().split(';').next().unwrap();
+            let fr: Vec<f64> =
+                cols.split("minmax(0, ").skip(1).map(|c| c.split("fr").next().unwrap().parse().unwrap()).collect();
+            assert_eq!(fr.len(), 2, "{line}");
+            fr[1] / (fr[0] + fr[1])
+        };
+        let share = ratio(usize::from(laptop));
+        let gap = css_px(".rw-row {", 0, "gap");
+        let border = css_px(".panel {", 0, "border");
+        let content = (vw - bar - side).min(max) - 2.0 * pad;
+        (content - gap) * share - 2.0 * border
+    }
+
+    /// The desktop widths the owner checks (side by side at each): the
+    /// chart's column never gets narrower than the narrowest width the label
+    /// and date geometry is modelled for ([`chart_widths`]), and at each real
+    /// width every value label stays inside its plot and clear of the
+    /// others, and the dates never meet.
+    #[test]
+    fn the_chart_column_beside_the_calendar_keeps_its_labels_at_every_desktop_width() {
+        let desktop = [1024.0, 1152.0, 1280.0, 1366.0, 1440.0, 1470.0, 1536.0, 1680.0, 1920.0, 2560.0];
+        let [phone, wide, wider] = chart_widths(Surface::Rewards);
+        let mut widths = Vec::new();
+        for vw in desktop {
+            for folded in [false, true] {
+                for bar in [0.0, 17.0] {
+                    let w = rewards_chart_width(vw, folded, bar);
+                    assert!(
+                        w >= phone,
+                        "{vw} folded={folded} bar={bar}: chart {w} px, narrower than the model's {phone}"
+                    );
+                    widths.push((format!("{vw} folded={folded} bar={bar}"), w));
+                }
+            }
+        }
+        // The narrowest: 1024 px with the sidebar open and a scrollbar; the widest stays under 900.
+        let min = widths.iter().map(|(_, w)| *w).fold(f64::MAX, f64::min);
+        let max = widths.iter().map(|(_, w)| *w).fold(0.0, f64::max);
+        assert!(min < wide && max < wider, "{min}..{max}");
+        let (h_narrow, h_wide) = (plot_boxes(Surface::Rewards)[1], plot_boxes(Surface::Rewards)[0]);
+        let mut failures = Vec::new();
+        for (name, payouts, nows) in shapes() {
+            for now in &nows {
+                let c = chart(&payouts, LAST(), Surface::Rewards, *now);
+                for view in &c.views {
+                    for mp in &view.plots {
+                        let p = &mp.plot;
+                        for (at, w_rc) in &widths {
+                            let fit = if *w_rc < wide {
+                                "n"
+                            } else if *w_rc < wider {
+                                "w"
+                            } else {
+                                "x"
+                            };
+                            let (left, right) = plot_sides(Surface::Rewards, fit, p);
+                            let lane_w = if p.lane.is_some() { css_lane(fit) } else { 0.0 };
+                            let w = w_rc - 2.0 * css_sides(".panel-body {").1.unwrap() - left - right - lane_w;
+                            let (h, room) = if fit == "n" { h_narrow } else { h_wide };
+                            let label_fit = if fit == "n" { "n" } else { "w" };
+                            let shown = |l: &&Label| l.fit.is_empty() || l.fit == label_fit;
+                            let tag = format!("{name} now={now:?} {} {} at {at} ({fit}, w={w:.1})", view.key, mp.mode);
+                            let mut boxes: Vec<(f64, f64, f64, f64)> =
+                                labels(&p.svg).iter().filter(shown).map(|l| label_box(l, 0.0, w, h)).collect();
+                            let lane = p.lane.as_deref().map(labels).unwrap_or_default();
+                            boxes.extend(lane.iter().filter(shown).map(|l| label_box(l, w, lane_w, h)));
+                            for b in &boxes {
+                                if b.1 < -room || b.3 > h || b.0 < 0.0 || b.2 > w + lane_w {
+                                    failures.push(format!("{tag}: a label leaves the plot: {b:?}"));
+                                }
+                            }
+                            for (i, a) in boxes.iter().enumerate() {
+                                if boxes[i + 1..].iter().any(|b| overlap(*a, *b)) {
+                                    failures.push(format!("{tag}: labels overlap"));
+                                }
+                            }
+                            // The dates shown at this size, left to right, apart and inside.
+                            let px = if fit == "n" { 11.0 } else { 12.0 };
+                            let mut ticks = Vec::new();
+                            let mut read = |svg: &str, x0: f64, width: f64| {
+                                for t in svg.split("<text class=\"rc-tick").skip(1) {
+                                    let class = t.split('"').next().unwrap();
+                                    let sizes: Vec<&str> =
+                                        class.split_whitespace().filter(|c| ["n", "w", "x"].contains(c)).collect();
+                                    if !(sizes.is_empty() || sizes.contains(&fit)) {
+                                        continue;
+                                    }
+                                    let attr = |k: &str| {
+                                        t.split_once(&format!(" {k}=\""))
+                                            .unwrap()
+                                            .1
+                                            .split('"')
+                                            .next()
+                                            .unwrap()
+                                            .to_string()
+                                    };
+                                    let text =
+                                        t.split_once('>').unwrap().1.split("</text>").next().unwrap().to_string();
+                                    let tw = tick_text_width(&text, px);
+                                    let x =
+                                        x0 + attr("x").trim_end_matches('%').parse::<f64>().unwrap() / 100.0 * width;
+                                    let l = match attr("text-anchor").as_str() {
+                                        "start" => x,
+                                        "end" => x - tw,
+                                        _ => x - tw / 2.0,
+                                    };
+                                    ticks.push((l, l + tw, text));
+                                }
+                            };
+                            read(&p.svg, 0.0, w);
+                            if let Some(lane) = &p.lane {
+                                read(lane, w, lane_w);
+                            }
+                            ticks.sort_by(|a, b| a.0.total_cmp(&b.0));
+                            let edge = if p.lane.is_some() { w + lane_w } else { w + right };
+                            for t in &ticks {
+                                if t.0 < -left - 0.01 || t.1 > edge + 0.01 {
+                                    failures.push(format!("{tag}: date {} leaves the plot", t.2));
+                                }
+                            }
+                            for pair in ticks.windows(2) {
+                                if pair[0].1 + 1.0 > pair[1].0 {
+                                    failures.push(format!("{tag}: dates {} and {} meet", pair[0].2, pair[1].2));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        failures.dedup();
         assert!(
             failures.is_empty(),
             "{} failures, e.g.:\n{}",

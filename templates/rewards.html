@@ -21,6 +21,23 @@
     </div>
   </div>
 
+  {#- The calendar and the chart side by side (stacked below desktop widths), today's table under them. The calendar asks once the chart has: the payouts are cached by then. #}
+  <div class="rw-row">
+    <section class="panel cal-panel">
+      <div id="rewards-calendar" hx-get="/rewards/calendar" hx-trigger="htmx:afterRequest from:.rw-history once" hx-swap="innerHTML">
+        <div class="panel-head"><h2>Payout calendar</h2></div>
+        <div class="skel-rows"><span class="skel"></span><span class="skel"></span></div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="rw-history" hx-get="/rewards/history" hx-trigger="load" hx-swap="innerHTML">
+        <div class="panel-head"><h2>Daily payouts</h2></div>
+        <div class="skel-rows"><span class="skel"></span><span class="skel"></span></div>
+      </div>
+    </section>
+  </div>
+
   <section class="panel">
     <div class="panel-head"><h2 id="rewards-today-title">Today, by market</h2><span class="meta">your live share of each market's daily rewards · refreshes every 30s</span></div>
     <div id="rewards-today" role="region" aria-labelledby="rewards-today-title" hx-get="/rewards/table" hx-trigger="load, every 30s" hx-swap="innerHTML">
@@ -33,13 +50,6 @@
         </tbody>
         <tfoot><tr><td><span class="skel" style="width: 18%"></span></td></tr></tfoot>
       </table>
-    </div>
-  </section>
-
-  <section class="panel">
-    <div class="rw-history" hx-get="/rewards/history" hx-trigger="load" hx-swap="innerHTML">
-      <div class="panel-head"><h2>Daily payouts</h2></div>
-      <div class="skel-rows"><span class="skel"></span><span class="skel"></span></div>
     </div>
   </section>
 </div>

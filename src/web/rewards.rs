@@ -9,12 +9,14 @@ use std::time::Duration;
 
 use alloy::primitives::Address;
 use askama::Template;
-use axum::extract::State;
-use axum::response::Html;
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
+use axum::response::{Html, IntoResponse, Response};
 use chrono::{DateTime, Days, NaiveDate, Utc};
 use polymarket_client_sdk_v2::clob::types::response::UserRewardsEarningResponse;
 use rust_decimal::{Decimal, RoundingStrategy};
 use rust_decimal_macros::dec;
+use serde::Deserialize;
 use tower_sessions::Session;
 
 use crate::cache::{Capped, TtlCache};
@@ -24,6 +26,7 @@ use crate::rewards::portfolio::{self, Activity, DailyPayout};
 use crate::types::{MarketConfig, OrderStatus};
 
 use super::dashboard::{load_failed, money, rewards_read_on, slug_of};
+use super::rewards_calendar::{self, Calendar};
 use super::rewards_chart::{self, Chart, Readings, Surface, TodayInput};
 use super::shell::{render, shell, Shell};
 use super::state::WebState;
@@ -781,6 +784,61 @@ fn history_template_read(
                 amount_exact: money_exact(d.amount),
             })
             .collect(),
+    }
+}
+
+// ── Payout calendar ──────────────────────────────────────────────────────────
+
+#[derive(Template)]
+#[template(path = "_rewards_calendar.html")]
+struct CalendarTemplate {
+    error: Option<String>,
+    /// `None` before the first payout (or with `error`).
+    cal: Option<Calendar>,
+    /// [`rewards_chart::paid_key`] ("" with `error`): before the first
+    /// payout app.js reloads the calendar once the KPI row's differs.
+    paid: String,
+    empty: &'static str,
+}
+
+/// The page of the payout calendar the ‹ and › buttons ask for.
+#[derive(Default, Deserialize)]
+pub struct CalendarQuery {
+    /// The page's last day, "2026-12-16"; the latest page without it.
+    end: Option<String>,
+}
+
+/// GET /rewards/calendar — the payout calendar's page ending on `end`. An
+/// `end` that isn't a date is a 400; a date outside the payouts gives the
+/// nearest page (the latest or the earliest), so an old link still works.
+pub async fn calendar(State(state): State<WebState>, Query(q): Query<CalendarQuery>) -> Response {
+    let asked = match q.end.as_deref() {
+        None => None,
+        Some(end) => match rewards_calendar::parse_end(end) {
+            Some(day) => Some(day),
+            None => return (StatusCode::BAD_REQUEST, "Not a date.").into_response(),
+        },
+    };
+    let today = Utc::now().date_naive();
+    render(&calendar_template(load_payouts(&state).await, today, asked)).into_response()
+}
+
+/// The calendar's page ending on `asked` for the payouts as loaded on the
+/// UTC day `today` (paid up to yesterday).
+fn calendar_template(
+    payouts: Result<Vec<DailyPayout>, String>,
+    today: NaiveDate,
+    asked: Option<NaiveDate>,
+) -> CalendarTemplate {
+    let yesterday = today.pred_opt().unwrap_or(today);
+    match payouts {
+        Err(e) => CalendarTemplate { error: Some(e), cal: None, paid: String::new(), empty: rewards_chart::NO_PAYOUTS },
+        Ok(days) => CalendarTemplate {
+            error: None,
+            cal: rewards_calendar::calendar(&days, yesterday, asked),
+            paid: rewards_chart::paid_key(&days, yesterday),
+            empty: rewards_chart::NO_PAYOUTS,
+        },
     }
 }
 
@@ -2021,5 +2079,147 @@ mod tests {
         }
         let failing = || async { Err(eyre::eyre!("Polymarket is down")) };
         assert_eq!(yesterday_payout(&cache, wallet, failing), Capped::Unavailable, "a failed read is not $0");
+    }
+
+    // ── Payout calendar ──────────────────────────────────────────────────────
+
+    fn calendar_markup(days: Vec<DailyPayout>, today: NaiveDate, asked: Option<NaiveDate>) -> String {
+        calendar_template(Ok(days), today, asked).render().unwrap()
+    }
+
+    /// The opening tag of the calendar tile for `date`.
+    fn cal_tile<'a>(html: &'a str, date: &str) -> &'a str {
+        html.split("<button type=\"button\" class=\"cal-t")
+            .skip(1)
+            .map(|t| t.split('>').next().unwrap())
+            .find(|t| t.contains(&format!("data-date=\"{date}\"")))
+            .unwrap_or_else(|| panic!("no tile {date}"))
+    }
+
+    /// 60 days paying $28.80, Mondays in the last 30 paying more, Dec 14 the most.
+    fn calendar_days(today: NaiveDate) -> Vec<DailyPayout> {
+        let mut days = paid_days(today, 60, dec!(28.8));
+        for (day, amount) in [(14, dec!(32.58)), (7, dec!(26.33))] {
+            let d = NaiveDate::from_ymd_opt(2026, 12, day).unwrap();
+            days.iter_mut().filter(|p| p.earned_day == d).for_each(|p| p.amount = amount);
+        }
+        days
+    }
+
+    #[test]
+    fn the_calendar_names_each_day_selects_the_best_and_steps_back_but_not_past_the_latest() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let html = calendar_markup(calendar_days(today), today, None);
+        let best = cal_tile(&html, "2026-12-14");
+        assert!(best.contains("aria-label=\"Mon Dec 14, $32.58 paid\""), "{best}");
+        assert!(best.contains("aria-pressed=\"true\" tabindex=\"0\""), "the best day is selected: {best}");
+        assert_eq!(html.matches("aria-pressed=\"true\"").count(), 1);
+        assert!(cal_tile(&html, "2026-12-07").contains("aria-pressed=\"false\" tabindex=\"-1\""));
+        assert!(html.contains("data-action=\"cal-day\""));
+        // › is off on the latest page; ‹ asks for the 30 days before.
+        assert!(html.contains("data-cal-step=\"next\" aria-label=\"Next 30 days\" disabled>"), "{html}");
+        assert!(html.contains(
+            "data-cal-step=\"prev\" aria-label=\"Previous 30 days\" hx-get=\"/rewards/calendar?end=2026-11-16\" hx-target=\"#rewards-calendar\""
+        ));
+        assert!(html.contains("<span class=\"meta\">Last 30 days</span>"));
+        assert!(html.contains("data-cal-latest"));
+        assert!(html.contains("Paid · Nov 17 – Dec 16 · UTC"));
+        assert!(html.contains(">Best day · Dec 14<") && html.contains(">$32.58<"));
+        // Monday's column, lens and line show; the other weekdays' are hidden.
+        assert!(html.contains("<div class=\"cal-h on\" data-wd=\"0\""));
+        assert_eq!(html.matches("class=\"cal-h on\"").count(), 1);
+        assert!(html.contains("<div class=\"cal-rows\" data-cal-lens=\"0\">"));
+        assert!(html.contains("<div class=\"cal-rows\" data-cal-lens=\"1\" hidden>"));
+        assert!(html.contains("data-cal-lens=\"0\">4 Mondays · avg. $29.13</span>"), "{html}");
+        assert!(html.contains("<div class=\"cal-lr on\" data-cal-row=\"2026-12-14\">"));
+        assert!(html.contains("<b data-cal-pick=\"head\">Mon, Dec 14</b>"));
+        assert!(html.contains("<em data-cal-pick=\"vs\">+$3.74 vs daily avg.</em>"), "{html}");
+        // One leading blank: Nov 17 is a Tuesday. The legend has real figures.
+        assert_eq!(html.matches("class=\"cal-blank\"").count(), 1);
+        assert!(html.contains("<span class=\"v\">$26.33</span>") && html.contains("<span class=\"v\">$32.58</span>"));
+        assert!(html.contains("style=\"--cal-chars: 6; --cal-short: 6\">"), "under $1,000 nothing shortens");
+        assert!(html.contains("data-cal-paid=\"2026-12-16/60/"));
+    }
+
+    #[test]
+    fn an_older_calendar_page_steps_forward_to_the_latest() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let end = NaiveDate::from_ymd_opt(2026, 11, 16).unwrap();
+        let html = calendar_markup(calendar_days(today), today, Some(end));
+        assert!(html.contains(
+            "data-cal-step=\"next\" aria-label=\"Next 30 days\" hx-get=\"/rewards/calendar?end=2026-12-16\""
+        ));
+        // The first payout was 60 days ago: this page starts on it, so no step back.
+        assert!(html.contains("data-cal-step=\"prev\" aria-label=\"Previous 30 days\" disabled>"), "{html}");
+        assert!(!html.contains("data-cal-latest"), "only the latest page reloads when a payout lands");
+        assert!(html.contains("<span class=\"meta\">Ending Nov 16</span>"));
+    }
+
+    #[test]
+    fn a_calendar_day_without_a_payout_is_an_empty_tile() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let mut days = paid_days(today, 40, dec!(2));
+        days.retain(|p| p.earned_day != NaiveDate::from_ymd_opt(2026, 12, 2).unwrap());
+        let html = calendar_markup(days, today, None);
+        let tile = cal_tile(&html, "2026-12-02");
+        assert!(tile.starts_with(" none\"") && tile.contains("aria-label=\"Wed Dec 2, no payout\""), "{tile}");
+        let body = html.split("data-date=\"2026-12-02\"").nth(1).unwrap().split("</button>").next().unwrap();
+        assert!(body.contains("<span class=\"cal-v\">no payout</span>") && !body.contains("cal-bar"), "{body}");
+    }
+
+    #[test]
+    fn the_calendar_before_any_payout_says_so_and_waits_for_the_first() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let html = calendar_markup(Vec::new(), today, None);
+        assert!(html.contains("No payouts yet. Each UTC day is paid shortly after the following midnight UTC."));
+        assert!(html.contains("data-cal-latest data-cal-paid=\"none\""), "{html}");
+        assert!(!html.contains("cal-grid"));
+
+        let message = r#"<em title="upstream">Unavailable & retrying</em>"#;
+        let html = calendar_template(Err(message.into()), today, None).render().unwrap();
+        assert!(html.contains("Unavailable") && !html.contains("<em") && !html.contains("Unavailable & retrying"));
+        assert!(!html.contains("data-cal-latest"), "{html}");
+    }
+
+    #[test]
+    fn a_calendar_that_failed_to_load_is_marked_to_be_asked_again() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let html = calendar_template(Err("Polymarket timed out".into()), today, None).render().unwrap();
+        assert!(html.contains("<div class=\"cal\" data-cal-retry>"), "app.js asks again at the next KPI poll: {html}");
+        assert!(html.contains("Polymarket timed out"));
+        for page in [calendar_markup(Vec::new(), today, None), calendar_markup(calendar_days(today), today, None)] {
+            assert!(!page.contains("data-cal-retry"), "only a failed load is asked again: {page}");
+        }
+    }
+
+    #[test]
+    fn a_calendar_tile_from_1000_carries_a_short_amount_for_a_narrow_tile() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let mut days = paid_days(today, 60, dec!(28.8));
+        let dec14 = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        days.iter_mut().filter(|p| p.earned_day == dec14).for_each(|p| p.amount = dec!(6194.54));
+        let html = calendar_markup(days, today, None);
+        assert!(html.contains("style=\"--cal-chars: 9; --cal-short: 6\" data-cal-x=\"9\""), "{html}");
+        let after = html.split("data-date=\"2026-12-14\"").nth(1).unwrap();
+        assert!(
+            after.contains(
+                "<span class=\"cal-v\"><span class=\"x\">$6,194.54</span><span class=\"s\">$6.19k</span></span>"
+            ),
+            "{after}"
+        );
+        assert!(
+            cal_tile(&html, "2026-12-14").contains("aria-label=\"Mon Dec 14, $6,194.54 paid\""),
+            "the label stays exact"
+        );
+        let small = html.split("data-date=\"2026-12-13\"").nth(1).unwrap();
+        assert!(
+            small.contains(
+                "<span class=\"cal-v\"><span class=\"x\">$28.80</span><span class=\"s\">$28.80</span></span>"
+            ),
+            "{small}"
+        );
+        // Under $1,000 a day nothing is shortened.
+        let html = calendar_markup(calendar_days(today), today, None);
+        assert!(html.contains("style=\"--cal-chars: 6; --cal-short: 6\">") && !html.contains("data-cal-x"), "{html}");
     }
 }
