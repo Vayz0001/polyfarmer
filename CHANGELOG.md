@@ -163,11 +163,13 @@ anything may change between releases.
   markets that offer rewards right now, so when one you farmed left the program its row vanished and today's total
   fell by what it had earned, though Polymarket still pays it. The bot now remembers each market's last row of the
   day and keeps counting it: every "today so far" figure (Overview, Rewards, the chart's Today range, the share card)
-  includes it, and the "Today, by market" table shows it with its amount and a "No longer listed" tag. A market
-  listed again shows its new row. The rows are saved beside the day's readings
-  (`<data dir>/today_samples.v1/<wallet>/YYYY-MM-DD.rows.json`, kept 35 days), so a restart during the day keeps
-  them; each UTC day starts fresh. No extra Polymarket call. While the engine is off, pages show the list as
-  Polymarket gives it.
+  includes it, and the "Today, by market" table shows it with its amount and a "No longer listed" tag ("—" for its
+  share and daily rewards, as on the market page: Polymarket no longer gives them). A market listed again shows its
+  new row. The rows are saved beside the day's readings
+  (`<data dir>/today_samples.v1/<wallet>/YYYY-MM-DD.rows.json`, owner-only, kept 35 days), so a restart during the
+  day keeps them; each UTC day starts fresh. No extra Polymarket call. It is the bot's once-a-minute reading that
+  keeps them, so pages show them with the engine on or off; only a dashboard run without that reading (the demo
+  preview) shows the list as Polymarket gives it.
 - **The rewards chart's labels stay inside the chart and clear of each other.** When the highest point was the
   latest (steady growth, say), its amount and Now's were drawn above the chart, over the "Per day | Running total"
   and "Line | Bars" switches, and could run into each other. The chart now keeps room above its highest point for

@@ -25,7 +25,7 @@ use tokio::task::JoinHandle;
 
 use super::rewards::{fetch_entries_on, total_earned};
 use super::state::{Caches, FeedState, WebState};
-use super::today_rows::{self, SeenRows};
+use super::today_rows::{self, LoadError, SeenRows};
 use super::today_samples::{self, Sample};
 
 /// How often today's total is sampled.
@@ -90,8 +90,7 @@ where
     let mut pruned_on: Option<NaiveDate> = None;
     let mut prunes_failing = false;
     let mut writes_failing = false;
-    let mut seen: Option<SeenRows> = None;
-    let mut rows_failing = false;
+    let mut rows = Rows::default();
     loop {
         let at = now();
         let day = at.date_naive();
@@ -101,7 +100,7 @@ where
             prunes_failing = prune(&dir, day, prunes_failing).await;
         }
         let read = tokio::select! {
-            read = read_total(&caches, &dir, day, &entries, &mut seen) => read,
+            read = read_total(&caches, &dir, day, &entries, &mut rows) => read,
             () = &mut stop => break,
         };
         match &read {
@@ -112,9 +111,7 @@ where
                 // Not raced with `stop`: a write once begun is finished.
                 let written = today_samples::append(&dir, *wallet, &Sample { at, total: *total }).await;
                 writes_failing = log_write(written, writes_failing);
-                if let Some(seen) = seen.as_mut().filter(|seen| seen.unsaved()) {
-                    rows_failing = log_rows_saved(today_rows::save(&dir, seen).await, rows_failing);
-                }
+                rows.save(&dir).await;
             }
             Read::Failed(_) => {
                 failing = true;
@@ -233,15 +230,15 @@ enum Read {
 }
 
 /// `day`'s total, fetched, its entries cached for the pages with the markets
-/// Polymarket no longer lists added back from `seen` (read from the samples
-/// folder `dir` for a new wallet or day). A failed fetch is a failure, never
-/// the last value.
+/// Polymarket no longer lists added back from `rows` (read from the samples
+/// folder `dir` for a new wallet or day; none while that file can't be
+/// read). A failed fetch is a failure, never the last value.
 async fn read_total<E, EFut, F>(
     caches: &Caches,
     dir: &std::path::Path,
     day: NaiveDate,
     entries: &E,
-    seen: &mut Option<SeenRows>,
+    rows: &mut Rows,
 ) -> Read
 where
     E: Fn(NaiveDate) -> EFut,
@@ -252,29 +249,75 @@ where
     let asked = std::time::Instant::now();
     match fetch.await {
         Ok(fetched) => {
-            let seen = match seen {
-                Some(seen) if seen.is_for(wallet, day) => seen,
-                _ => seen.insert(seen_rows(dir, wallet, day).await),
+            let (listed, unlisted) = match rows.of(dir, wallet, day).await {
+                Some(seen) => {
+                    let merged = seen.merge(&fetched);
+                    (merged.entries, merged.unlisted)
+                }
+                None => (fetched, Arc::default()),
             };
-            let merged = seen.merge(&fetched);
-            caches.reward_unlisted.set(merged.unlisted);
-            caches.reward_markets.put_answer(&day.to_string(), Arc::clone(&merged.entries), asked);
-            Read::Total { wallet, total: total_earned(&merged.entries) }
+            caches.reward_unlisted.set(unlisted);
+            caches.reward_markets.put_answer(&day.to_string(), Arc::clone(&listed), asked);
+            Read::Total { wallet, total: total_earned(&listed) }
         }
         Err(e) => Read::Failed(e),
     }
 }
 
-/// `wallet`'s rows of `day` as saved: none when there are none, or when
-/// they can't be read (logged; sampling goes on without them).
-async fn seen_rows(dir: &std::path::Path, wallet: Address, day: NaiveDate) -> SeenRows {
-    today_rows::load(dir, wallet, day).await.unwrap_or_else(|e| {
-        tracing::warn!(
-            "today's reward rows couldn't be read: {e:#}. Set aside: markets Polymarket stopped listing earlier \
-             today may be missing from today's total"
-        );
-        SeenRows::new(wallet, day)
-    })
+/// The day's reward rows as last seen (`today_rows`), and whether their
+/// file's reads and saves are failing, so each streak is logged once.
+#[derive(Debug, Default)]
+struct Rows {
+    /// The rows of the wallet and day sampled; `None` until their file is read.
+    seen: Option<SeenRows>,
+    load_failing: bool,
+    save_failing: bool,
+}
+
+impl Rows {
+    /// `wallet`'s rows of `day`, from their file in the samples folder `dir`
+    /// for a new wallet or day. A file that is no rows is set aside (logged)
+    /// and replaced at the next save; one that can't be read for now leaves
+    /// them `None`, to be read again at the next read and never saved over.
+    async fn of(&mut self, dir: &std::path::Path, wallet: Address, day: NaiveDate) -> Option<&mut SeenRows> {
+        if !self.seen.as_ref().is_some_and(|seen| seen.is_for(wallet, day)) {
+            self.seen = match today_rows::load(dir, wallet, day).await {
+                Ok(seen) => {
+                    if self.load_failing {
+                        tracing::info!("today's reward rows are read again");
+                    }
+                    self.load_failing = false;
+                    Some(seen)
+                }
+                Err(LoadError::Invalid(e)) => {
+                    tracing::warn!(
+                        "today's reward rows set aside: {e:#}. Markets Polymarket stopped listing earlier today may \
+                         be missing from today's total"
+                    );
+                    self.load_failing = false;
+                    Some(SeenRows::new(wallet, day))
+                }
+                Err(LoadError::Unreadable(e)) => {
+                    if !self.load_failing {
+                        tracing::warn!(
+                            "today's reward rows couldn't be read: {e:#}. Markets Polymarket no longer lists are left \
+                             out until they are; retried at each read (no more warnings until then)"
+                        );
+                    }
+                    self.load_failing = true;
+                    None
+                }
+            };
+        }
+        self.seen.as_mut()
+    }
+
+    /// Save the rows if they changed since last saved.
+    async fn save(&mut self, dir: &std::path::Path) {
+        if let Some(seen) = self.seen.as_mut().filter(|seen| seen.unsaved()) {
+            self.save_failing = log_rows_saved(today_rows::save(dir, seen).await, self.save_failing);
+        }
+    }
 }
 
 /// A change worth one log line.
@@ -1262,5 +1305,62 @@ mod unlisted_tests {
         tokio::time::sleep(Duration::from_secs(1)).await;
         sampler.stop().await;
         assert!(!old.exists() && kept.exists());
+    }
+
+    /// A rows file that can't be read for now (here: no permission) is read
+    /// again on the next read, never taken for none and saved over.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn an_unreadable_rows_file_is_read_again_not_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir();
+        let farmed = || row(FARMED, "Farmed market", "10.00");
+        let before = Script::new([Ok(vec![farmed(), putin("3.71")])]);
+        let sampler = start(&dir, &Arc::new(Caches::default()), &before, at("2026-12-17T11:00:00Z"));
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        sampler.stop().await;
+        let file = rows_file(&dir, day("2026-12-17"));
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&file).is_ok() {
+            return; // Root reads it anyway: nothing to test here.
+        }
+
+        let after = Script::new([Ok(vec![farmed()])]);
+        let sampler = start(&dir, &Arc::new(Caches::default()), &after, at("2026-12-17T13:00:00Z"));
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        sampler.stop().await;
+        assert_eq!(totals(&dir, day("2026-12-17")).await, [dec!(13.71), dec!(10.00), dec!(13.71)]);
+    }
+
+    /// A market no longer listed shows its amount, with "—" for its share
+    /// and its pool: Polymarket no longer gives them.
+    #[tokio::test(start_paused = true)]
+    async fn a_market_no_longer_listed_shows_no_share_or_pool() {
+        let dir = temp_dir();
+        let (_e, state) = web_state();
+        let key = "2026-12-17";
+        let script = Script::new([
+            Ok(vec![row(FARMED, "Farmed market", "20.00"), putin("3.71")]),
+            Ok(vec![row(FARMED, "Farmed market", "20.10")]),
+        ]);
+        let sampler = start(&dir, &state.caches, &script, at("2026-12-17T12:03:00Z"));
+        tokio::time::sleep(Duration::from_secs(90)).await;
+        let table = table_from(&state, entries_with(&state, key, no_fetch()).await).await.0;
+        sampler.stop().await;
+        let cells = |html: &str| -> Vec<String> {
+            html.split("<td")
+                .skip(1)
+                .map(|c| c.split_once('>').unwrap().1.split("</td>").next().unwrap().to_string())
+                .collect()
+        };
+        let gone = cells(table_row(&table, "Putin and Zelenskyy meet in 2026?"));
+        assert_eq!(gone[2], "<b>—</b>", "share: {gone:?}");
+        assert!(gone[3].contains("$3.71"), "{gone:?}");
+        assert_eq!(gone[4], "—", "pool: {gone:?}");
+        let listed = cells(table_row(&table, "Farmed market"));
+        assert_eq!(listed[2], "<b>2.50%</b>", "{listed:?}");
+        assert_eq!(listed[4], "$25", "{listed:?}");
     }
 }

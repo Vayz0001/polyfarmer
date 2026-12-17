@@ -1012,16 +1012,19 @@ fn build_table_marked(
                 return None;
             }
             let pool: Decimal = e.rewards_config.iter().map(|r| r.rate_per_day).sum();
+            // Its share and pool are as last listed, not now: not shown.
+            let unlisted = unlisted.contains(&e.condition_id);
             Some(RewardRow {
                 label: e.question.clone(),
                 slug: e.market_slug.clone(),
                 status,
                 paused_too,
-                unlisted: unlisted.contains(&e.condition_id),
-                share: share_percent(e.earning_percentage),
+                unlisted,
+                share: if unlisted { "—".into() } else { share_percent(e.earning_percentage) },
                 earned_today: money_fine(paid),
                 earned_exact: money_exact(paid),
                 pool_per_day: match super::dashboard::daily_rewards(pool) {
+                    _ if unlisted => "—".into(),
                     s if s.is_empty() => "—".into(),
                     s => s,
                 },

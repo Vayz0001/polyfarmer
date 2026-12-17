@@ -96,6 +96,7 @@ impl SeenRows {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
+    wallet: Address,
     day: NaiveDate,
     rows: Vec<Row>,
 }
@@ -237,29 +238,60 @@ pub(super) fn day_of(name: &str) -> Option<NaiveDate> {
     (format!("{day}{SUFFIX}") == file).then_some(day)
 }
 
+/// Why saved rows weren't read.
+#[derive(Debug)]
+pub(super) enum LoadError {
+    /// The file couldn't be read for now (an I/O error): it may hold good
+    /// rows, so it must be read again, never saved over.
+    Unreadable(eyre::Report),
+    /// The file is no day's rows of this wallet (not JSON, another wallet or
+    /// day, a bad amount, too large, a link): set aside, and replaced at the
+    /// next save.
+    Invalid(eyre::Report),
+}
+
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LoadError::Unreadable(e) | LoadError::Invalid(e) => write!(f, "{e:#}"),
+        }
+    }
+}
+
 /// `wallet`'s rows of `day` as saved in the samples folder `root`: none when
-/// there is no file. A file that can't be read or isn't that day's rows is
-/// an error.
-pub(super) async fn load(root: &Path, wallet: Address, day: NaiveDate) -> eyre::Result<SeenRows> {
+/// there is no file. A link is never followed.
+pub(super) async fn load(root: &Path, wallet: Address, day: NaiveDate) -> Result<SeenRows, LoadError> {
     let path = file_for(root, wallet, day);
     let fail = |why: &dyn std::fmt::Display| eyre::eyre!("{}: {why}", path.display());
-    let file = match tokio::fs::File::open(&path).await {
-        Ok(file) => file,
+    let unreadable = |e: std::io::Error| LoadError::Unreadable(fail(&e));
+    let invalid = |why: &dyn std::fmt::Display| LoadError::Invalid(fail(why));
+    match tokio::fs::symlink_metadata(&path).await {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Err(invalid(&"not a plain file")),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(SeenRows::new(wallet, day)),
-        Err(e) => return Err(fail(&e)),
-    };
-    let mut bytes = Vec::new();
-    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes).await.map_err(|e| fail(&e))?;
-    if bytes.len() as u64 > MAX_FILE_BYTES {
-        return Err(fail(&format!("larger than {MAX_FILE_BYTES} bytes")));
+        Err(e) => return Err(unreadable(e)),
     }
-    let read: File = serde_json::from_slice(&bytes).map_err(|e| fail(&e))?;
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    // Closes the race with a link put there after the look above.
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW);
+    let file = options.open(&path).await.map_err(unreadable)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes).await.map_err(unreadable)?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(invalid(&format!("larger than {MAX_FILE_BYTES} bytes")));
+    }
+    let read: File = serde_json::from_slice(&bytes).map_err(|e| invalid(&e))?;
+    if read.wallet != wallet {
+        return Err(invalid(&format!("holds wallet {:#x}", read.wallet)));
+    }
     if read.day != day {
-        return Err(fail(&format!("holds {}", read.day)));
+        return Err(invalid(&format!("holds {}", read.day)));
     }
     let mut seen = SeenRows::new(wallet, day);
     for row in read.rows {
-        let row = row.parse().map_err(|e| fail(&e))?;
+        let row = row.parse().map_err(|e| invalid(&e))?;
         seen.rows.insert(row.condition_id, row);
     }
     Ok(seen)
@@ -267,29 +299,47 @@ pub(super) async fn load(root: &Path, wallet: Address, day: NaiveDate) -> eyre::
 
 /// Save `seen` in the samples folder `root`, owner-only, replacing the day's
 /// file whole (a crash leaves the old file or the new, never half of one).
+/// Rows [`load`] would refuse as too large are not saved: an error, and the
+/// file saved before stays. A link in the way is replaced, never followed.
 pub(super) async fn save(root: &Path, seen: &mut SeenRows) -> std::io::Result<()> {
     let path = file_for(root, seen.wallet, seen.day);
+    let file = File { wallet: seen.wallet, day: seen.day, rows: seen.rows.values().map(Row::of).collect() };
+    let bytes = serde_json::to_vec(&file)?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(std::io::Error::other(format!(
+            "{} bytes, more than the {MAX_FILE_BYTES} a read accepts",
+            bytes.len()
+        )));
+    }
+    let dir = path.parent().ok_or_else(|| std::io::Error::other("no folder"))?;
     let mut folder = tokio::fs::DirBuilder::new();
     folder.recursive(true);
     #[cfg(unix)]
     folder.mode(0o700);
-    if let Some(dir) = path.parent() {
-        folder.create(dir).await?;
-    }
-    let file = File { day: seen.day, rows: seen.rows.values().map(Row::of).collect() };
-    let bytes = serde_json::to_vec(&file)?;
+    folder.create(dir).await?;
     let mut temp = path.clone().into_os_string();
     temp.push(TEMP);
     let temp = PathBuf::from(temp);
+    // A file (or link) left by a crash goes first; removing a link never
+    // touches what it points to, and `create_new` refuses one put back since.
+    match tokio::fs::remove_file(&temp).await {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
     let mut options = tokio::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     options.mode(0o600);
     let mut out = options.open(&temp).await?;
     out.write_all(&bytes).await?;
+    // Tokio may still hold the write (and its error): out with it first.
+    out.flush().await?;
     out.sync_all().await?;
     drop(out);
     tokio::fs::rename(&temp, &path).await?;
+    // The rename itself survives a crash once the folder is synced.
+    #[cfg(unix)]
+    tokio::fs::File::open(dir).await?.sync_all().await?;
     seen.unsaved = false;
     Ok(())
 }
@@ -440,5 +490,98 @@ mod tests {
         seen.merge(&[row(1, &["20.00"]), row(2, &["3.85"]), row(3, &["3.71"])]);
         let merged = seen.merge(&[row(1, &["20.10"]), row(2, &["3.85"])]);
         assert_eq!(super::super::rewards::total_earned(&merged.entries), dec!(27.66));
+    }
+
+    /// Rows the reader would refuse (over its size cap) are never saved:
+    /// the file saved before stays.
+    #[tokio::test]
+    async fn rows_too_large_to_read_back_are_not_saved() {
+        let root = temp_dir();
+        let d = day("2026-12-17");
+        let mut seen = SeenRows::new(WALLET, d);
+        seen.merge(&[row(1, &["2"])]);
+        save(&root, &mut seen).await.unwrap();
+        let mut huge = row(2, &["3"]);
+        huge.question = "x".repeat(MAX_FILE_BYTES as usize);
+        seen.merge(&[huge]);
+        assert!(save(&root, &mut seen).await.is_err());
+        assert!(seen.unsaved(), "still to save");
+        assert_eq!(load(&root, WALLET, d).await.unwrap().rows.len(), 1, "the last good file stays");
+    }
+
+    /// A link where the half-saved file goes is replaced, never written through.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_save_never_writes_through_a_link() {
+        let root = temp_dir();
+        let d = day("2026-12-17");
+        let path = file_for(&root, WALLET, d);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let elsewhere = root.join("elsewhere.txt");
+        std::fs::write(&elsewhere, b"keep").unwrap();
+        let mut temp = path.clone().into_os_string();
+        temp.push(TEMP);
+        std::os::unix::fs::symlink(&elsewhere, PathBuf::from(temp)).unwrap();
+        let mut seen = SeenRows::new(WALLET, d);
+        seen.merge(&[row(1, &["2"])]);
+        save(&root, &mut seen).await.unwrap();
+        assert_eq!(std::fs::read(&elsewhere).unwrap(), b"keep");
+        assert_eq!(load(&root, WALLET, d).await.unwrap().rows.len(), 1);
+    }
+
+    /// A rows file that is a link is refused, even to a good file.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_linked_rows_file_is_refused() {
+        let root = temp_dir();
+        let d = day("2026-12-17");
+        let mut seen = SeenRows::new(WALLET, d);
+        seen.merge(&[row(1, &["2"])]);
+        save(&root, &mut seen).await.unwrap();
+        let path = file_for(&root, WALLET, d);
+        let real = root.join("real.json");
+        std::fs::rename(&path, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &path).unwrap();
+        let e = load(&root, WALLET, d).await.unwrap_err();
+        assert!(e.to_string().contains(".rows.json"), "{e}");
+    }
+
+    /// A file saved for one wallet is refused in another's folder.
+    #[tokio::test]
+    async fn another_wallets_rows_are_refused() {
+        let root = temp_dir();
+        let d = day("2026-12-17");
+        let other = Address::repeat_byte(0x77);
+        let mut seen = SeenRows::new(WALLET, d);
+        seen.merge(&[row(1, &["2"])]);
+        save(&root, &mut seen).await.unwrap();
+        let theirs = file_for(&root, other, d);
+        std::fs::create_dir_all(theirs.parent().unwrap()).unwrap();
+        std::fs::copy(file_for(&root, WALLET, d), &theirs).unwrap();
+        assert!(load(&root, other, d).await.is_err());
+    }
+
+    /// A file that can't be read for now is told apart from one that is no
+    /// rows: only the second may be saved over.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unreadable_file_is_not_taken_for_a_bad_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_dir();
+        let d = day("2026-12-17");
+        let mut seen = SeenRows::new(WALLET, d);
+        seen.merge(&[row(1, &["2"])]);
+        save(&root, &mut seen).await.unwrap();
+        let path = file_for(&root, WALLET, d);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&path).is_err() {
+            assert!(matches!(load(&root, WALLET, d).await, Err(LoadError::Unreadable(_))));
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&path, b"{").unwrap();
+        assert!(matches!(load(&root, WALLET, d).await, Err(LoadError::Invalid(_))));
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(root.join("nowhere"), &path).unwrap();
+        assert!(matches!(load(&root, WALLET, d).await, Err(LoadError::Invalid(_))), "a link, even a dangling one");
     }
 }
