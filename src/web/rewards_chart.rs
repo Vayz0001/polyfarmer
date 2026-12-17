@@ -2185,7 +2185,7 @@ fn today_plot(t: &TodaySeries, surface: Surface) -> (Plot, Vec<(Point, String)>)
     let mut labels = Vec::new();
     if let Some(p) = live {
         labels.push(Free {
-            tag: Tag { x: p.x, y: p.y, text: &live_text },
+            tag: Tag { x: p.x, y: p.y, text: &p.value },
             above: DY_NOW_ABOVE,
             below: DY_NOW_BELOW,
             class: " rc-mint",
@@ -4628,5 +4628,101 @@ mod tests {
             assert_eq!(today_of(&draw(at_on(TODAY(), 9, 2))).kicker, "Accrued · 09:01 UTC", "{surface:?}");
             assert_eq!(today_of(&draw(at_on(TODAY(), 11, 0))).kicker, "Last reading · 09:01 UTC", "{surface:?}");
         }
+    }
+
+    // ── Today: Now's label ────────────────────────────────────────────────
+
+    /// Today's labels over its latest reading (Now's class): each one's size
+    /// ("n" or "w" when it shows at one size only) and text.
+    fn now_labels(svg: &str) -> Vec<(String, String)> {
+        svg.split("<text class=\"rc-value rc-mint")
+            .skip(1)
+            .map(|t| {
+                let fit = t.split('"').next().unwrap().trim().to_string();
+                (fit, t.split_once('>').unwrap().1.split("</text>").next().unwrap().to_string())
+            })
+            .collect()
+    }
+
+    /// Like every other range, Today labels its latest reading with the
+    /// amount, fresh (Now) or stale (the last reading); its time is in the
+    /// headline.
+    #[test]
+    fn todays_latest_reading_is_labelled_with_its_amount() {
+        let samples = vec![reading(TODAY(), 16, 8, dec!(30.5)), reading(TODAY(), 16, 9, dec!(30.86))];
+        for surface in [Surface::Rewards, Surface::Overview] {
+            let c = today_chart(&week_paying(dec!(46.21)), Readings::Read(samples.clone()), Vec::new(), surface);
+            let ls = now_labels(today_svg(&c));
+            assert!(!ls.is_empty() && ls.iter().all(|(_, t)| t == "$30.86"), "{surface:?}: {ls:?}");
+            assert_eq!(today_of(&c).kicker, "Accrued · 16:09 UTC", "{surface:?}");
+            let read = read_at(samples.clone(), at_on(TODAY(), 18, 30));
+            let c = chart_with_readings(&week_paying(dec!(46.21)), LAST(), surface, None, Some(&read));
+            let ls = now_labels(today_svg(&c));
+            assert!(!ls.is_empty() && ls.iter().all(|(_, t)| t == "$30.86"), "{surface:?} stale: {ls:?}");
+            assert_eq!(today_of(&c).kicker, "Last reading · 16:09 UTC", "{surface:?}");
+        }
+    }
+
+    /// Long amounts on Now's label, fresh and stale, wherever the latest
+    /// reading is and whatever the pace: on both surfaces, at every size and
+    /// width, it stays inside the plot and clear of the pace's end label.
+    #[test]
+    fn todays_amount_label_stays_inside_and_clear_at_every_size() {
+        let day = TODAY();
+        let up_to = |top: Decimal, last: u32| move |m: u32| top * Decimal::from(m) / Decimal::from(last);
+        let shapes: Vec<(&str, Vec<Sample>)> = vec![
+            ("first minutes", minutes(day, 0, 2, &|_| dec!(12345.67))),
+            ("to noon", minutes(day, 0, 720, &up_to(dec!(12345.67), 720))),
+            ("to 16:09", minutes(day, 0, 969, &up_to(dec!(12345.67), 969))),
+            ("last minutes", minutes(day, 1430, 1439, &|_| dec!(12345.67))),
+            ("a million", minutes(day, 0, 800, &up_to(dec!(1234567.89), 800))),
+            ("negative", minutes(day, 0, 600, &|_| dec!(-12345.67))),
+        ];
+        let mut failures = Vec::new();
+        for (name, samples) in shapes {
+            let (last, amount) = samples.last().map(|s| (s.at, dollars(s.total))).unwrap();
+            for avg in [dec!(0), dec!(46.21), dec!(12345.67), dec!(98765.43), dec!(-3)] {
+                for surface in [Surface::Rewards, Surface::Overview] {
+                    for (stale, at) in [(false, last + Duration::minutes(1)), (true, last + Duration::minutes(150))] {
+                        let read = read_at(samples.clone(), at);
+                        let c = chart_with_readings(&week_paying(avg), LAST(), surface, None, Some(&read));
+                        let p = &today_of(&c).plots[0].plot;
+                        let ls = labels(&p.svg);
+                        for (fit, _, heights) in sizes(surface) {
+                            let shown: Vec<&Label> = ls.iter().filter(|l| l.fit.is_empty() || l.fit == fit).collect();
+                            let at = format!("{name} avg={avg} stale={stale} {surface:?} {fit}");
+                            if !shown.iter().any(|l| l.text == amount) {
+                                failures.push(format!("{at}: no amount label: {ls:?}"));
+                            }
+                            let narrowest = drawing_min(surface, fit, p);
+                            for &(h, room) in &heights {
+                                for w in [narrowest, narrowest + 100.0, narrowest + 400.0, narrowest + 1200.0] {
+                                    let boxes: Vec<_> =
+                                        shown.iter().map(|l| (l.text.clone(), label_box(l, 0.0, w, h))).collect();
+                                    for (text, b) in &boxes {
+                                        if b.1 < -room || b.3 > h || b.0 < 0.0 || b.2 > w {
+                                            failures.push(format!("{at} h={h} w={w}: {text} leaves the plot: {b:?}"));
+                                        }
+                                    }
+                                    for (i, a) in boxes.iter().enumerate() {
+                                        for b in &boxes[i + 1..] {
+                                            if overlap(a.1, b.1) {
+                                                failures.push(format!("{at} h={h} w={w}: {} and {} overlap", a.0, b.0));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} failures, e.g.:\n{}",
+            failures.len(),
+            failures[..failures.len().min(25)].join("\n")
+        );
     }
 }
