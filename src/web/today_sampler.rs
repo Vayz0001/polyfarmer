@@ -5,6 +5,12 @@
 //! (`FeedState::Running`) pages only read today's key of
 //! `Caches::reward_markets`, and it fills that key once a minute, at once
 //! when the engine starts and at each UTC midnight.
+//!
+//! A market that paid today but drops out of Polymarket's list during the
+//! day keeps counting: the sampler adds its last seen row back to every list
+//! it caches (`today_rows`), and tells the pages which markets those are
+//! (`Caches::reward_unlisted`). Only the sampler does: pages that fetch for
+//! themselves (no sampler) show the list as Polymarket gives it.
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -19,6 +25,7 @@ use tokio::task::JoinHandle;
 
 use super::rewards::{fetch_entries_on, total_earned};
 use super::state::{Caches, FeedState, WebState};
+use super::today_rows::{self, SeenRows};
 use super::today_samples::{self, Sample};
 
 /// How often today's total is sampled.
@@ -62,6 +69,7 @@ struct FeedRelease(Arc<Caches>);
 impl Drop for FeedRelease {
     fn drop(&mut self) {
         self.0.reward_feed.set(FeedState::Off);
+        self.0.reward_unlisted.set(Arc::default());
     }
 }
 
@@ -82,6 +90,8 @@ where
     let mut pruned_on: Option<NaiveDate> = None;
     let mut prunes_failing = false;
     let mut writes_failing = false;
+    let mut seen: Option<SeenRows> = None;
+    let mut rows_failing = false;
     loop {
         let at = now();
         let day = at.date_naive();
@@ -91,7 +101,7 @@ where
             prunes_failing = prune(&dir, day, prunes_failing).await;
         }
         let read = tokio::select! {
-            read = read_total(&caches, day, &entries) => read,
+            read = read_total(&caches, &dir, day, &entries, &mut seen) => read,
             () = &mut stop => break,
         };
         match &read {
@@ -102,6 +112,9 @@ where
                 // Not raced with `stop`: a write once begun is finished.
                 let written = today_samples::append(&dir, *wallet, &Sample { at, total: *total }).await;
                 writes_failing = log_write(written, writes_failing);
+                if let Some(seen) = seen.as_mut().filter(|seen| seen.unsaved()) {
+                    rows_failing = log_rows_saved(today_rows::save(&dir, seen).await, rows_failing);
+                }
             }
             Read::Failed(_) => {
                 failing = true;
@@ -169,6 +182,28 @@ fn log_write(written: std::io::Result<()>, was_failing: bool) -> bool {
     }
 }
 
+/// Log a rows save's outcome: the first failure of a streak and its end.
+/// Whether it failed. An unsaved change is saved again after the next read.
+fn log_rows_saved(saved: std::io::Result<()>, was_failing: bool) -> bool {
+    match saved {
+        Ok(()) => {
+            if was_failing {
+                tracing::info!("today's reward rows are saved again");
+            }
+            false
+        }
+        Err(e) => {
+            if !was_failing {
+                tracing::warn!(
+                    "today's reward rows not saved: {e}. A restart today would forget markets Polymarket no longer \
+                     lists (no more warnings until they are saved)"
+                );
+            }
+            true
+        }
+    }
+}
+
 /// The wait before the next read: `wait`, but a read that would fall after
 /// the next UTC midnight is made at midnight, so the new day is sampled from
 /// its start; at once if the day rolled during this read. While reads fail
@@ -197,9 +232,17 @@ enum Read {
     Failed(eyre::Report),
 }
 
-/// `day`'s total, fetched, its entries cached for the pages. A failed fetch
-/// is a failure, never the last value.
-async fn read_total<E, EFut, F>(caches: &Caches, day: NaiveDate, entries: &E) -> Read
+/// `day`'s total, fetched, its entries cached for the pages with the markets
+/// Polymarket no longer lists added back from `seen` (read from the samples
+/// folder `dir` for a new wallet or day). A failed fetch is a failure, never
+/// the last value.
+async fn read_total<E, EFut, F>(
+    caches: &Caches,
+    dir: &std::path::Path,
+    day: NaiveDate,
+    entries: &E,
+    seen: &mut Option<SeenRows>,
+) -> Read
 where
     E: Fn(NaiveDate) -> EFut,
     EFut: Future<Output = Option<(Address, F)>>,
@@ -209,11 +252,29 @@ where
     let asked = std::time::Instant::now();
     match fetch.await {
         Ok(fetched) => {
-            caches.reward_markets.put_answer(&day.to_string(), Arc::clone(&fetched), asked);
-            Read::Total { wallet, total: total_earned(&fetched) }
+            let seen = match seen {
+                Some(seen) if seen.is_for(wallet, day) => seen,
+                _ => seen.insert(seen_rows(dir, wallet, day).await),
+            };
+            let merged = seen.merge(&fetched);
+            caches.reward_unlisted.set(merged.unlisted);
+            caches.reward_markets.put_answer(&day.to_string(), Arc::clone(&merged.entries), asked);
+            Read::Total { wallet, total: total_earned(&merged.entries) }
         }
         Err(e) => Read::Failed(e),
     }
+}
+
+/// `wallet`'s rows of `day` as saved: none when there are none, or when
+/// they can't be read (logged; sampling goes on without them).
+async fn seen_rows(dir: &std::path::Path, wallet: Address, day: NaiveDate) -> SeenRows {
+    today_rows::load(dir, wallet, day).await.unwrap_or_else(|e| {
+        tracing::warn!(
+            "today's reward rows couldn't be read: {e:#}. Set aside: markets Polymarket stopped listing earlier \
+             today may be missing from today's total"
+        );
+        SeenRows::new(wallet, day)
+    })
 }
 
 /// A change worth one log line.
@@ -928,5 +989,278 @@ mod tests {
         for (i, (read, wait, change)) in steps.into_iter().enumerate() {
             assert_eq!(b.after(&read), (wait, change), "step {i}: {read:?}");
         }
+    }
+}
+
+/// Markets that drop out of Polymarket's list during the day.
+#[cfg(test)]
+mod unlisted_tests {
+    use std::collections::VecDeque;
+    use std::path::Path;
+    use std::sync::Mutex;
+
+    use alloy::primitives::B256;
+    use chrono::TimeDelta;
+    use rust_decimal_macros::dec;
+
+    use super::*;
+    use crate::web::rewards::{entries_with, kpis_from, table_from, TodayRead};
+    use crate::web::today_samples::samples_on;
+
+    const WALLET: Address = Address::repeat_byte(0x5A);
+    const FARMED: u8 = 0xA1;
+    const OTHER: u8 = 0xB2;
+    const PUTIN: u8 = 0xF8;
+
+    fn at(rfc3339: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(rfc3339).unwrap().with_timezone(&Utc)
+    }
+
+    fn day(s: &str) -> NaiveDate {
+        s.parse().unwrap()
+    }
+
+    fn temp_dir() -> PathBuf {
+        std::env::temp_dir().join(format!("polyfarmer-unlisted-{}", uuid::Uuid::new_v4())).join(today_samples::DIR)
+    }
+
+    /// Polymarket's row for the market `id`, paid `amount` so far today.
+    fn row(id: u8, question: &str, amount: &str) -> UserRewardsEarningResponse {
+        let zero = format!("0x{}", "0".repeat(40));
+        serde_json::from_value(serde_json::json!({
+            "condition_id": B256::repeat_byte(id).to_string(),
+            "question": question, "market_slug": format!("m-{id}"), "event_slug": "e", "image": "",
+            "rewards_max_spread": "3", "rewards_min_size": "50", "market_competitiveness": "1",
+            "rewards_config": [{ "asset_address": zero, "start_date": "2026-12-01", "end_date": "2500-12-31",
+                                 "rate_per_day": "25", "total_rewards": "1000" }],
+            "maker_address": zero, "earning_percentage": "2.5",
+            "earnings": [{ "asset_address": zero, "earnings": amount, "asset_rate": "1" }],
+        }))
+        .unwrap()
+    }
+
+    fn putin(amount: &str) -> UserRewardsEarningResponse {
+        row(PUTIN, "Putin and Zelenskyy meet in 2026?", amount)
+    }
+
+    /// A fake engine answering each read from a script, then repeating its
+    /// last answer.
+    #[derive(Clone)]
+    struct Script(Arc<Mutex<(VecDeque<Answer>, Entries)>>);
+
+    /// One read's answer: the list Polymarket gives, or why it failed.
+    type Answer = Result<Vec<UserRewardsEarningResponse>, &'static str>;
+
+    type Fetch = std::pin::Pin<Box<dyn Future<Output = eyre::Result<Entries>> + Send>>;
+
+    impl Script {
+        fn new(answers: impl IntoIterator<Item = Answer>) -> Self {
+            Script(Arc::new(Mutex::new((answers.into_iter().collect(), Arc::new(Vec::new())))))
+        }
+
+        fn entries(&self) -> impl Fn(NaiveDate) -> std::future::Ready<Option<(Address, Fetch)>> + Send + 'static {
+            let script = self.clone();
+            move |_| {
+                let script = script.clone();
+                let fetch: Fetch = Box::pin(async move {
+                    let mut s = script.0.lock().unwrap();
+                    match s.0.pop_front() {
+                        Some(Ok(rows)) => {
+                            s.1 = Arc::new(rows);
+                            Ok(Arc::clone(&s.1))
+                        }
+                        Some(Err(why)) => Err(eyre::eyre!(why)),
+                        None => Ok(Arc::clone(&s.1)),
+                    }
+                });
+                std::future::ready(Some((WALLET, fetch)))
+            }
+        }
+    }
+
+    struct Running {
+        task: JoinHandle<()>,
+        stop: tokio::sync::oneshot::Sender<()>,
+    }
+
+    fn start(dir: &Path, caches: &Arc<Caches>, script: &Script, start: DateTime<Utc>) -> Running {
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let t0 = tokio::time::Instant::now();
+        let clock = move || start + TimeDelta::from_std(t0.elapsed()).unwrap();
+        let task = tokio::spawn(run(dir.to_path_buf(), Arc::clone(caches), script.entries(), clock, async {
+            let _ = stopped.await;
+        }));
+        Running { task, stop }
+    }
+
+    impl Running {
+        async fn stop(self) {
+            self.stop.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(1), self.task).await.unwrap().unwrap();
+        }
+    }
+
+    async fn totals(dir: &Path, d: NaiveDate) -> Vec<Decimal> {
+        samples_on(dir, WALLET, d).await.unwrap().samples.iter().map(|s| s.total).collect()
+    }
+
+    fn web_state() -> (crate::engine::test_support::Env, WebState) {
+        let e = crate::engine::test_support::env(Vec::new());
+        let store = crate::creds::CredentialStore::open(e.dir.join("data")).unwrap();
+        let state = WebState::new(Arc::new(store), Arc::clone(&e.state));
+        (e, state)
+    }
+
+    /// A page's fetch, which must never run while the sampler does.
+    fn no_fetch() -> Option<impl FnOnce() -> std::future::Ready<eyre::Result<Entries>> + Send + 'static> {
+        Some(|| -> std::future::Ready<eyre::Result<Entries>> { panic!("a page fetched while the sampler runs") })
+    }
+
+    /// The `<tr>` of the market asking `question`.
+    fn table_row<'a>(html: &'a str, question: &str) -> &'a str {
+        let (before, after) = html.split_once(question).unwrap_or_else(|| panic!("no row for {question}: {html}"));
+        let start = before.rfind("<tr>").unwrap();
+        let end = after.find("</tr>").unwrap();
+        &html[start..before.len() + question.len() + end]
+    }
+
+    fn rows_file(dir: &Path, d: NaiveDate) -> PathBuf {
+        dir.join(format!("{WALLET:#x}")).join(format!("{d}.rows.json"))
+    }
+
+    /// The owner's case (2026-12-17): $27.56 earned across three markets,
+    /// then Polymarket stops listing one (it left the rewards program) whose
+    /// $3.71 it still pays. Every surface keeps counting it, and the table
+    /// shows it as no longer listed.
+    #[tokio::test(start_paused = true)]
+    async fn a_market_that_drops_out_of_the_list_still_counts_today() {
+        let dir = temp_dir();
+        let (_e, state) = web_state();
+        let today = day("2026-12-17");
+        let key = today.to_string();
+        let script = Script::new([
+            Ok(vec![row(FARMED, "Farmed market", "20.00"), row(OTHER, "Other market", "3.85"), putin("3.71")]),
+            Ok(vec![row(FARMED, "Farmed market", "20.10"), row(OTHER, "Other market", "3.85")]),
+        ]);
+        let sampler = start(&dir, &state.caches, &script, at("2026-12-17T12:03:00Z"));
+        tokio::time::sleep(Duration::from_secs(90)).await;
+
+        assert_eq!(totals(&dir, today).await, [dec!(27.56), dec!(27.66)], "the sampler's readings");
+        let cached = state.caches.reward_markets.peek(&key).unwrap().0;
+        assert_eq!(total_earned(&cached), dec!(27.66), "what every page reads");
+        let overview = crate::web::dashboard::rewards_read_on(&state, &key, no_fetch());
+        assert_eq!(overview, crate::cache::Capped::Value(dec!(27.66)), "Overview tile, share card, chart Now");
+        let read = || entries_with(&state, &key, no_fetch());
+        let kpis = kpis_from(&state, today, read().await, Ok(Vec::new()));
+        assert!(kpis.contains("$27.66"), "Rewards KPI: {kpis}");
+        let table = table_from(&state, read().await).await.0;
+        let (_, footer) = table.split_once("<tfoot>").unwrap();
+        assert!(footer.contains("$27.66"), "Total today: {footer}");
+        let gone = table_row(&table, "Putin and Zelenskyy meet in 2026?");
+        assert!(gone.contains("$3.71") && gone.contains("No longer listed"), "{gone}");
+        let listed = table_row(&table, "Farmed market");
+        assert!(!listed.contains("No longer listed"), "{listed}");
+        sampler.stop().await;
+    }
+
+    /// A market listed again shows its fresh row, even one that paid less;
+    /// a failed read changes nothing; when it drops out again its last row
+    /// as listed counts.
+    #[tokio::test(start_paused = true)]
+    async fn a_market_listed_again_uses_its_fresh_row() {
+        let dir = temp_dir();
+        let caches = Arc::new(Caches::default());
+        let farmed = || row(FARMED, "Farmed market", "10.00");
+        let script = Script::new([
+            Ok(vec![farmed(), putin("3.71")]),
+            Ok(vec![farmed()]),
+            Err("502 Bad Gateway"),
+            Ok(vec![farmed()]),
+            Ok(vec![farmed(), putin("3.80")]),
+            Ok(vec![farmed(), putin("1.00")]),
+            Ok(vec![farmed()]),
+        ]);
+        let sampler = start(&dir, &caches, &script, at("2026-12-17T12:00:00Z"));
+        tokio::time::sleep(Duration::from_secs(60 * 6 + 30)).await;
+        sampler.stop().await;
+        assert_eq!(
+            totals(&dir, day("2026-12-17")).await,
+            [dec!(13.71), dec!(13.71), dec!(13.71), dec!(13.80), dec!(11.00), dec!(11.00)]
+        );
+    }
+
+    /// A restart during the day keeps the rows of markets no longer listed.
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_mid_day_keeps_markets_no_longer_listed() {
+        let dir = temp_dir();
+        let farmed = || row(FARMED, "Farmed market", "10.00");
+        let before = Script::new([Ok(vec![farmed(), putin("3.71")])]);
+        let sampler = start(&dir, &Arc::new(Caches::default()), &before, at("2026-12-17T11:00:00Z"));
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        sampler.stop().await;
+
+        let caches = Arc::new(Caches::default());
+        let after = Script::new([Ok(vec![farmed()])]);
+        let sampler = start(&dir, &caches, &after, at("2026-12-17T13:00:00Z"));
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        sampler.stop().await;
+        assert_eq!(totals(&dir, day("2026-12-17")).await, [dec!(13.71), dec!(13.71)]);
+        let cached = caches.reward_markets.peek("2026-12-17").unwrap().0;
+        assert!(cached.iter().any(|e| e.question == "Putin and Zelenskyy meet in 2026?"), "{cached:?}");
+    }
+
+    /// A new UTC day starts with no market carried over from the day before.
+    #[tokio::test(start_paused = true)]
+    async fn midnight_starts_the_day_without_carried_markets() {
+        let dir = temp_dir();
+        let caches = Arc::new(Caches::default());
+        let script = Script::new([
+            Ok(vec![row(FARMED, "Farmed market", "1.00"), putin("3.71")]),
+            Ok(vec![row(FARMED, "Farmed market", "0.10")]),
+            Ok(vec![row(FARMED, "Farmed market", "0.20")]),
+        ]);
+        let sampler = start(&dir, &caches, &script, at("2026-12-16T23:59:30Z"));
+        tokio::time::sleep(Duration::from_secs(100)).await;
+        sampler.stop().await;
+        assert_eq!(totals(&dir, day("2026-12-16")).await, [dec!(4.71)]);
+        assert_eq!(totals(&dir, day("2026-12-17")).await, [dec!(0.10), dec!(0.20)]);
+        let (_e, state) = web_state();
+        let table = table_from(&state, TodayRead::Ready(caches.reward_markets.peek("2026-12-17").unwrap().0)).await.0;
+        assert!(!table.contains("Putin"), "yesterday's market is not today's: {table}");
+    }
+
+    /// A rows file that can't be read is logged and set aside: sampling goes on.
+    #[tokio::test(start_paused = true)]
+    async fn a_bad_rows_file_is_logged_and_ignored() {
+        for bad in [&b"{not json"[..], br#"{"day":"2026-12-17","rows":[{"condition_id":"0x12"}]}"#, b""] {
+            let dir = temp_dir();
+            let file = rows_file(&dir, day("2026-12-17"));
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, bad).unwrap();
+            let logs = crate::engine::test_support::Captured::default();
+            let _logger = logs.install();
+            let script = Script::new([Ok(vec![row(FARMED, "Farmed market", "2.00")])]);
+            let sampler = start(&dir, &Arc::new(Caches::default()), &script, at("2026-12-17T10:00:00Z"));
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            sampler.stop().await;
+            assert_eq!(totals(&dir, day("2026-12-17")).await, [dec!(2.00)]);
+            assert!(logs.text().contains("WARN") && logs.text().contains(".rows.json"), "{}", logs.text());
+        }
+    }
+
+    /// Rows files go with the samples, past the days kept.
+    #[tokio::test(start_paused = true)]
+    async fn old_rows_files_are_pruned_with_the_samples() {
+        let dir = temp_dir();
+        let old = rows_file(&dir, day("2026-11-01"));
+        let kept = rows_file(&dir, day("2026-12-01"));
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, b"{}").unwrap();
+        std::fs::write(&kept, b"{}").unwrap();
+        let script = Script::new([]);
+        let sampler = start(&dir, &Arc::new(Caches::default()), &script, at("2026-12-17T10:00:00Z"));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        sampler.stop().await;
+        assert!(!old.exists() && kept.exists());
     }
 }

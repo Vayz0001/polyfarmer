@@ -2,11 +2,13 @@
 //! upstream reads, the live order-book hub, a tiny login rate-limiter and the
 //! bell's shared seen marker.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use alloy::primitives::B256;
 use chrono::{DateTime, NaiveDate, Utc};
 use polymarket_client_sdk_v2::clob::types::response::UserRewardsEarningResponse;
 use rust_decimal::Decimal;
@@ -114,6 +116,9 @@ pub struct Caches {
     /// Whether the today sampler runs: while it does, pages only read
     /// today's `reward_markets`, never fetch it.
     pub reward_feed: RewardFeed,
+    /// The markets in the sampler's latest `reward_markets` value that
+    /// Polymarket no longer lists (see `today_rows`).
+    pub reward_unlisted: UnlistedMarkets,
     /// Full reward payout history (one payout a day — slow-moving).
     pub reward_payouts: Arc<TtlCache<Vec<Activity>>>,
     /// Your PolyRewards leaderboard rank, keyed by wallet address.
@@ -133,6 +138,7 @@ impl Default for Caches {
             activity: Arc::new(TtlCache::new(PORTFOLIO_TTL)),
             reward_markets: Arc::new(TtlCache::new(REWARDS_TTL)),
             reward_feed: RewardFeed::default(),
+            reward_unlisted: UnlistedMarkets::default(),
             reward_payouts: Arc::new(TtlCache::new(PAYOUTS_TTL)),
             // An hour after a success, five minutes after a failure (see `LpRank::ttl`).
             lp_rank: Arc::new(TtlCache::new(lp_rank::REFRESH_EVERY).with_ttl_for(LpRank::ttl)),
@@ -170,6 +176,23 @@ impl RewardFeed {
 
     pub(super) fn set(&self, state: FeedState) {
         *self.0.lock_or_recover() = state;
+    }
+}
+
+/// The markets the today sampler added back to the entries it last cached:
+/// they paid today but Polymarket no longer lists them (see `today_rows`).
+/// Set with each value it caches, and emptied when it stops, as pages then
+/// fetch the list as Polymarket gives it.
+#[derive(Debug, Default)]
+pub struct UnlistedMarkets(std::sync::Mutex<Arc<BTreeSet<B256>>>);
+
+impl UnlistedMarkets {
+    pub(super) fn get(&self) -> Arc<BTreeSet<B256>> {
+        Arc::clone(&self.0.lock_or_recover())
+    }
+
+    pub(super) fn set(&self, markets: Arc<BTreeSet<B256>>) {
+        *self.0.lock_or_recover() = markets;
     }
 }
 

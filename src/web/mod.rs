@@ -29,6 +29,7 @@ mod setup_paste;
 mod share_card;
 mod shell;
 mod state;
+mod today_rows;
 pub mod today_sampler;
 pub mod today_samples;
 
