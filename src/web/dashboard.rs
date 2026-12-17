@@ -1143,7 +1143,8 @@ where
 }
 
 /// [`rewards_today_read`] for the UTC day whose cache key is `key` (the
-/// date), reading its entries with `fetch`.
+/// date), reading its entries with `fetch`, unless the today sampler fetches
+/// them (`Caches::fed_entries`).
 pub(super) fn rewards_read_on<F, Fut>(state: &WebState, key: &str, fetch: Option<F>) -> Capped<Decimal>
 where
     F: FnOnce() -> Fut + Send + 'static,
@@ -1151,7 +1152,7 @@ where
 {
     let cache = &state.caches.reward_markets;
     match fetch {
-        Some(fetch) => cache.get_swr_capped(key, fetch),
+        Some(fetch) => state.caches.fed_entries(key).unwrap_or_else(|| cache.get_swr_capped(key, fetch)),
         // The engine has never run in this process, so nothing old is cached.
         None => cache.peek(key).map_or(Capped::Unavailable, |(v, _)| Capped::Value(v)),
     }

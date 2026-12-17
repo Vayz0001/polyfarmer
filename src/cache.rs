@@ -33,13 +33,24 @@ pub struct TtlCache<V> {
     /// Optional per-value freshness (e.g. a failed lookup retries sooner).
     ttl_for: Option<fn(&V) -> Duration>,
     capacity: usize,
-    /// key → (stored at, fresh for, value)
-    entries: Mutex<HashMap<String, (Instant, Duration, V)>>,
+    entries: Mutex<HashMap<String, Entry<V>>>,
     /// Keys with a background refresh in flight (dedupes `get_swr` refreshes).
     refreshing: Mutex<HashSet<String>>,
     /// Keys whose last background refresh ended without a value, until one
     /// lands: when [`Self::get_swr_capped`] may try the key again.
     failed: Mutex<HashMap<String, Instant>>,
+}
+
+/// One cached value.
+struct Entry<V> {
+    /// When it was stored: its age counts from here.
+    at: Instant,
+    /// When it was asked for. An answer asked for earlier than the one
+    /// cached never replaces it, however late it lands.
+    asked: Instant,
+    /// How long it stays fresh.
+    ttl: Duration,
+    value: V,
 }
 
 /// What [`TtlCache::get_swr_capped`] has to show.
@@ -80,12 +91,14 @@ impl<V> Capped<V> {
 struct RefreshGuard<V: Clone + Send + 'static> {
     cache: Arc<TtlCache<V>>,
     key: String,
+    /// When the refresh started: see [`TtlCache::put_answer`].
+    asked: Instant,
     landed: bool,
 }
 
 impl<V: Clone + Send + 'static> RefreshGuard<V> {
     fn land(&mut self, value: V) {
-        self.cache.put(&self.key, value);
+        self.cache.put_answer(&self.key, value, self.asked);
         self.landed = true;
     }
 }
@@ -146,10 +159,22 @@ impl<V: Clone + Send + 'static> TtlCache<V> {
     /// Cached value, whether it is still fresh, and how old it is.
     fn peek_aged(&self, key: &str) -> Option<(V, bool, Duration)> {
         let entries = lock(&self.entries);
-        entries.get(key).map(|(at, ttl, v)| {
-            let age = at.elapsed();
-            (v.clone(), age < *ttl, age)
+        entries.get(key).map(|e| {
+            let age = e.at.elapsed();
+            (e.value.clone(), age < e.ttl, age)
         })
+    }
+
+    /// Cached value young enough to show (see [`Self::useless_after`]),
+    /// without fetching anything.
+    pub fn peek_capped(&self, key: &str) -> Option<V> {
+        self.peek_showable(key).and_then(|(v, showable)| showable.then_some(v))
+    }
+
+    /// Cached value and whether it is young enough to show, read under one
+    /// lock: a value landing meanwhile can't make "none yet" look like "too old".
+    pub fn peek_showable(&self, key: &str) -> Option<(V, bool)> {
+        self.peek_aged(key).map(|(v, _, age)| (v, age < self.useless_after()))
     }
 
     /// Age past which an entry is too old to show as anything useful: eviction
@@ -167,23 +192,40 @@ impl<V: Clone + Send + 'static> TtlCache<V> {
 
     /// [`Self::put`] with the time the value was fetched (tests age entries this way).
     pub(crate) fn put_at(&self, key: &str, value: V, at: Instant) {
-        lock(&self.failed).remove(key);
+        self.insert(key, value, at, at, true);
+    }
+
+    /// Cache `value`, the answer to a fetch started at `asked`, unless the
+    /// cached value was asked for later: two fetches of a key at once may
+    /// answer out of order, and the older answer must not replace the newer.
+    pub fn put_answer(&self, key: &str, value: V, asked: Instant) {
+        self.insert(key, value, Instant::now(), asked, false);
+    }
+
+    /// Store `value` as stored at `at` and asked for at `asked`; with
+    /// `replace_newer` false, a cached value asked for after `asked` stays.
+    fn insert(&self, key: &str, value: V, at: Instant, asked: Instant, replace_newer: bool) {
         let mut entries = lock(&self.entries);
+        if !replace_newer && entries.get(key).is_some_and(|e| e.asked > asked) {
+            return;
+        }
+        lock(&self.failed).remove(key);
         if !entries.contains_key(key) && entries.len() >= self.capacity {
             let horizon = self.useless_after();
-            entries.retain(|_, (at, _, _)| at.elapsed() < horizon);
+            entries.retain(|_, e| e.at.elapsed() < horizon);
             while entries.len() >= self.capacity {
-                let Some(oldest) = entries.iter().min_by_key(|(_, (at, _, _))| *at).map(|(k, _)| k.clone()) else {
+                let Some(oldest) = entries.iter().min_by_key(|(_, e)| e.at).map(|(k, _)| k.clone()) else {
                     break;
                 };
                 entries.remove(&oldest);
             }
         }
         let ttl = self.ttl_for.map_or(self.ttl, |f| f(&value));
-        entries.insert(key.to_string(), (at, ttl, value));
+        entries.insert(key.to_string(), Entry { at, asked, ttl, value });
     }
 
-    /// Fresh cached value, or await `fetch` and cache its success. Errors are
+    /// Fresh cached value, or await `fetch` and cache its success (unless a
+    /// newer answer landed meanwhile: see [`Self::put_answer`]). Errors are
     /// not cached; a stale value is returned instead of an error if one exists.
     pub async fn get_or_fetch<F, Fut, E>(&self, key: &str, fetch: F) -> Result<V, E>
     where
@@ -195,9 +237,10 @@ impl<V: Clone + Send + 'static> TtlCache<V> {
             Some((v, false)) => Some(v),
             None => None,
         };
+        let asked = Instant::now();
         match fetch().await {
             Ok(v) => {
-                self.put(key, v.clone());
+                self.put_answer(key, v.clone(), asked);
                 Ok(v)
             }
             Err(e) => stale.ok_or(e),
@@ -279,7 +322,8 @@ impl<V: Clone + Send + 'static> TtlCache<V> {
         if !lock(&self.refreshing).insert(key.to_string()) {
             return;
         }
-        let mut guard = RefreshGuard { cache: Arc::clone(self), key: key.to_string(), landed: false };
+        let mut guard =
+            RefreshGuard { cache: Arc::clone(self), key: key.to_string(), asked: Instant::now(), landed: false };
         tokio::spawn(async move {
             if let Ok(v) = fetch().await {
                 guard.land(v);
@@ -419,6 +463,44 @@ mod tests {
         // The failed refresh freed its slot: the next stale read refreshes again.
         assert_eq!(c.get_swr_or_fetch("k", || async { Ok::<_, &str>(3) }).await, Ok(1));
         settle(&c, "k", 3).await;
+    }
+
+    /// Two reads at once: the one asked first answers last. Its older answer
+    /// goes to its caller but never replaces the newer one in the cache, for
+    /// an awaited read and for a background refresh alike.
+    #[tokio::test]
+    async fn an_older_answer_landing_last_never_replaces_a_newer_one() {
+        let c: Arc<TtlCache<u32>> = Arc::new(TtlCache::new(TTL));
+        let (tx, rx) = tokio::sync::oneshot::channel::<u32>();
+        let older = tokio::spawn({
+            let c = Arc::clone(&c);
+            async move { c.get_or_fetch("k", move || async move { rx.await.map_err(|_| ()) }).await }
+        });
+        yield_a_while().await;
+        assert_eq!(c.get_or_fetch("k", || async { Ok::<_, ()>(2) }).await, Ok(2));
+        tx.send(1).unwrap();
+        assert_eq!(older.await.unwrap(), Ok(1), "its caller still gets its own answer");
+        assert_eq!(c.peek("k"), Some((2, true)));
+
+        c.put_at("k", 2, ago(TTL * 2));
+        let (tx, rx) = tokio::sync::oneshot::channel::<u32>();
+        assert_eq!(c.get_swr("k", move || async move { rx.await.map_err(|_| ()) }), Some(2));
+        yield_a_while().await;
+        assert_eq!(c.get_or_fetch("k", || async { Ok::<_, ()>(3) }).await, Ok(3));
+        tx.send(1).unwrap();
+        yield_a_while().await;
+        assert_eq!(c.peek("k"), Some((3, true)), "the refresh asked first lands last and is dropped");
+    }
+
+    #[test]
+    fn peek_capped_hides_only_a_value_too_old_to_show() {
+        let c: TtlCache<u32> = TtlCache::new(TTL);
+        assert_eq!(c.peek_capped("k"), None);
+        c.put_at("k", 1, ago(TTL * 3 / 2));
+        assert_eq!(c.peek_capped("k"), Some(1), "stale but young enough to show");
+        c.put_at("k", 1, ago(TTL * 4 + Duration::from_secs(1)));
+        assert_eq!(c.peek_capped("k"), None);
+        assert_eq!(c.peek("k"), Some((1, false)), "still cached");
     }
 
     #[tokio::test]

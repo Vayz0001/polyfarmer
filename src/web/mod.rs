@@ -28,6 +28,8 @@ mod setup_paste;
 mod share_card;
 mod shell;
 mod state;
+pub mod today_sampler;
+pub mod today_samples;
 
 pub use markets::prewarm_browse;
 pub use notify::spawn_daily_summary;

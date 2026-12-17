@@ -15,8 +15,10 @@
       <td class="num muted">{{ row.pool_per_day }}</td>
     </tr>
     {% endfor %}
-    {% if rows.is_empty() %}<tr><td colspan="5"><div class="feed-empty">No markets yet. Start farming one from Find Markets; your share appears here once a qualifying order rests in the reward zone.</div></td></tr>{% endif %}
+    {% if rows.is_empty() %}<tr><td colspan="5"><div class="feed-empty">{% if self.repoll() %}Today's rewards are on their way.{% else %}No markets yet. Start farming one from Find Markets; your share appears here once a qualifying order rests in the reward zone.{% endif %}</div></td></tr>{% endif %}
   </tbody>
   {% if !rows.is_empty() %}<tfoot><tr><td colspan="3"><b>Total today</b> <span class="faint">· not final until after midnight UTC</span></td><td class="num pos"><b>{{ today_total }}</b></td><td></td></tr></tfoot>{% endif %}
 </table>
+{#- Today's numbers are on their way: look again soon instead of at the next 30 s poll. #}
+{% if self.repoll() %}<div hidden data-pf-repoll hx-get="/rewards/table" hx-trigger="load delay:2s" hx-target="#rewards-today" hx-swap="innerHTML"></div>{% endif %}
 {% endif %}

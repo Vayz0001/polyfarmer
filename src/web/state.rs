@@ -7,13 +7,13 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use polymarket_client_sdk_v2::clob::types::response::UserRewardsEarningResponse;
 use rust_decimal::Decimal;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, mpsc, watch, Notify, RwLock};
 
-use crate::cache::TtlCache;
+use crate::cache::{Capped, TtlCache};
 use crate::creds::CredentialStore;
 use crate::engine::alerts::Alerter;
 use crate::engine::executor::Executor;
@@ -34,7 +34,9 @@ use super::session_store::BoundedSessionStore;
 const SCORING_TTL: Duration = Duration::from_secs(15);
 const BALANCE_TTL: Duration = Duration::from_secs(15);
 const PORTFOLIO_TTL: Duration = Duration::from_secs(15);
-const REWARDS_TTL: Duration = Duration::from_secs(30);
+/// The today sampler's period (`today_sampler::SAMPLE_EVERY`): a page that
+/// fetches for itself (no sampler value yet) asks no more often than it.
+const REWARDS_TTL: Duration = Duration::from_secs(60);
 const PAYOUTS_TTL: Duration = Duration::from_secs(300);
 /// A market's minimum order size is set when it is listed and rarely changes;
 /// ten minutes keeps repeat edits off the network while a change still shows
@@ -106,8 +108,12 @@ pub struct Caches {
     pub value: Arc<TtlCache<Decimal>>,
     pub activity: Arc<TtlCache<Vec<Activity>>>,
     /// Today's per-market reward entries (earning % and $ so far), keyed by
-    /// UTC date. One heavy call shared by Overview, Rewards and the market view.
+    /// UTC date. One heavy call shared by Overview, Rewards and the market
+    /// view, made once a minute by the today sampler (see [`RewardFeed`]).
     pub reward_markets: Arc<TtlCache<Arc<Vec<UserRewardsEarningResponse>>>>,
+    /// Whether the today sampler runs: while it does, pages only read
+    /// today's `reward_markets`, never fetch it.
+    pub reward_feed: RewardFeed,
     /// Full reward payout history (one payout a day — slow-moving).
     pub reward_payouts: Arc<TtlCache<Vec<Activity>>>,
     /// Your PolyRewards leaderboard rank, keyed by wallet address.
@@ -126,11 +132,65 @@ impl Default for Caches {
             value: Arc::new(TtlCache::new(PORTFOLIO_TTL)),
             activity: Arc::new(TtlCache::new(PORTFOLIO_TTL)),
             reward_markets: Arc::new(TtlCache::new(REWARDS_TTL)),
+            reward_feed: RewardFeed::default(),
             reward_payouts: Arc::new(TtlCache::new(PAYOUTS_TTL)),
             // An hour after a success, five minutes after a failure (see `LpRank::ttl`).
             lp_rank: Arc::new(TtlCache::new(lp_rank::REFRESH_EVERY).with_ttl_for(LpRank::ttl)),
             min_order_size: Arc::new(TtlCache::new(MIN_ORDER_TTL)),
         }
+    }
+}
+
+/// Whether the today sampler (`today_sampler`) runs, for which UTC day, and
+/// whether its reads are failing. While it runs and the engine does, the key
+/// of its day (and of any later one, as midnight passes before its midnight
+/// read) in `Caches::reward_markets` is fetched by the sampler alone, once a
+/// minute, and pages only read it ([`Caches::fed_entries`]), however many
+/// are open.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FeedState {
+    /// No sampler: pages fetch today's entries for themselves.
+    #[default]
+    Off,
+    Running {
+        /// The UTC day it samples, by its clock.
+        day: NaiveDate,
+        /// Its last read failed.
+        failing: bool,
+    },
+}
+
+#[derive(Debug, Default)]
+pub struct RewardFeed(std::sync::Mutex<FeedState>);
+
+impl RewardFeed {
+    pub fn state(&self) -> FeedState {
+        *self.0.lock_or_recover()
+    }
+
+    pub(super) fn set(&self, state: FeedState) {
+        *self.0.lock_or_recover() = state;
+    }
+}
+
+impl Caches {
+    /// What a page may show of the reward entries under `key` (a UTC date)
+    /// when the engine runs: `None` unless the sampler runs and `key` is its
+    /// day or later, and then the page fetches for itself. Otherwise, from
+    /// one look at the cache: the value, if young enough to show; else
+    /// "unavailable" when it is too old or the sampler's reads are failing,
+    /// and "pending" before its first value of the day.
+    pub(super) fn fed_entries(&self, key: &str) -> Option<Capped<Arc<Vec<UserRewardsEarningResponse>>>> {
+        let FeedState::Running { day, failing } = self.reward_feed.state() else { return None };
+        if !key.parse::<NaiveDate>().is_ok_and(|key_day| key_day >= day) {
+            return None;
+        }
+        Some(match self.reward_markets.peek_showable(key) {
+            Some((entries, true)) => Capped::Value(entries),
+            Some((_, false)) => Capped::Unavailable,
+            None if failing => Capped::Unavailable,
+            None => Capped::Pending,
+        })
     }
 }
 
