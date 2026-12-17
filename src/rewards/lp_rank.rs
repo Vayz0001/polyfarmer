@@ -91,7 +91,9 @@ impl LpRank {
         }
     }
 
-    /// "Top 1000", or the percentile bucket, e.g. "Top 1%", "Top 10%", "Top 37%".
+    /// "Top 1000", or the percentile bucket rounded up (never flattering): to
+    /// the tenth under 10% ("Top 0.9%", "Top 2.7%", "Top 3%"), else to the
+    /// whole percent ("Top 10%", "Top 37%"), from "Top 0.1%" to "Top 100%".
     pub fn tier(&self) -> Option<String> {
         let (LpRank::Ranked { rank, total } | LpRank::Outdated { rank, total }) = *self else { return None };
         if rank <= 1000 {
@@ -100,10 +102,17 @@ impl LpRank {
         if total == 0 {
             return None;
         }
-        // Smallest whole percent that contains the rank (ceil). Saturating: the
-        // numbers come from a third party.
-        let pct = rank.saturating_mul(100).div_ceil(total).clamp(1, 100);
-        Some(format!("Top {pct}%"))
+        // Widened so third-party numbers can't overflow (u64::MAX * 1000 fits).
+        let (rank, total) = (u128::from(rank), u128::from(total));
+        let tenths = (rank * 1000).div_ceil(total).max(1);
+        if tenths >= 100 {
+            let pct = (rank * 100).div_ceil(total).min(100);
+            return Some(format!("Top {pct}%"));
+        }
+        Some(match tenths % 10 {
+            0 => format!("Top {}%", tenths / 10),
+            tenth => format!("Top {}.{tenth}%", tenths / 10),
+        })
     }
 }
 
@@ -384,7 +393,7 @@ mod tests {
         assert_eq!(outdated.ttl(), RETRY_AFTER_FAILURE);
         assert_eq!(ranked.ttl(), REFRESH_EVERY);
         assert!(RETRY_AFTER_FAILURE < REFRESH_EVERY);
-        assert_eq!(outdated.tier().as_deref(), Some("Top 1%"));
+        assert_eq!(outdated.tier().as_deref(), Some("Top 0.9%"));
     }
 
     #[test]
@@ -400,13 +409,41 @@ mod tests {
     fn tiers() {
         let r = |rank, total| LpRank::Ranked { rank, total }.tier();
         assert_eq!(r(7, 171_709).as_deref(), Some("Top 1000"));
-        assert_eq!(r(1_500, 171_709).as_deref(), Some("Top 1%"));
-        assert_eq!(r(1_718, 171_709).as_deref(), Some("Top 2%"));
+        assert_eq!(r(1_500, 171_709).as_deref(), Some("Top 0.9%"));
+        assert_eq!(r(1_718, 171_709).as_deref(), Some("Top 1.1%"));
         assert_eq!(r(17_000, 171_709).as_deref(), Some("Top 10%"));
         assert_eq!(r(171_709, 171_709).as_deref(), Some("Top 100%"));
         assert_eq!(LpRank::NotRanked { total: 5 }.tier(), None);
         // Nonsense from upstream doesn't overflow or divide by zero.
         assert_eq!(r(u64::MAX, 171_709).as_deref(), Some("Top 100%"));
+        assert_eq!(r(5_000, 0), None);
+    }
+
+    #[test]
+    fn tiers_under_ten_percent_show_one_decimal_rounded_up() {
+        let r = |rank, total| LpRank::Ranked { rank, total }.tier();
+        assert_eq!(r(1_000, 171_709).as_deref(), Some("Top 1000"));
+        // 1,001 of 171,709 is 0.58%: rounded up to the tenth.
+        assert_eq!(r(1_001, 171_709).as_deref(), Some("Top 0.6%"));
+        assert_eq!(r(1_500, 171_709).as_deref(), Some("Top 0.9%"));
+        // 1.0005% rounds up, never down to a flattering 1.0%.
+        assert_eq!(r(1_718, 171_709).as_deref(), Some("Top 1.1%"));
+        assert_eq!(r(4_500, 171_709).as_deref(), Some("Top 2.7%"));
+        // A whole tenth-rounded percent drops the ".0".
+        assert_eq!(r(1_717_090, 171_709_000).as_deref(), Some("Top 1%"));
+        assert_eq!(r(3_000, 100_000).as_deref(), Some("Top 3%"));
+        assert_eq!(r(3_001, 100_000).as_deref(), Some("Top 3.1%"));
+        assert_eq!(r(9_901, 100_000).as_deref(), Some("Top 10%"));
+        // Smallest shown is 0.1%, even on a huge field.
+        assert_eq!(r(1_001, u64::MAX).as_deref(), Some("Top 0.1%"));
+        // Rounding up to 10.0% or more switches to whole percents.
+        assert_eq!(r(17_000, 171_709).as_deref(), Some("Top 10%"));
+        assert_eq!(r(17_200, 171_709).as_deref(), Some("Top 11%"));
+        assert_eq!(r(171_709, 171_709).as_deref(), Some("Top 100%"));
+        assert_eq!(LpRank::Outdated { rank: 1_718, total: 171_709 }.tier().as_deref(), Some("Top 1.1%"));
+        // Nonsense from upstream doesn't overflow, divide by zero or flatter.
+        assert_eq!(r(u64::MAX, 171_709).as_deref(), Some("Top 100%"));
+        assert_eq!(r(u64::MAX / 500, u64::MAX).as_deref(), Some("Top 0.2%"));
         assert_eq!(r(5_000, 0), None);
     }
 }
