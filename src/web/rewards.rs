@@ -1033,7 +1033,11 @@ mod tests {
         state.set_wallet_address(Some(wallet.into()));
         state.caches.reward_payouts.put(wallet, payouts_of(dec!(1234.5)));
         cache_today(&state, "2.25");
-        let Html(html) = super::super::dashboard::overview_rewards(State(state.clone())).await;
+        let response =
+            super::super::dashboard::overview_rewards(State(state.clone()), axum::extract::Query(Default::default()))
+                .await;
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let html = String::from_utf8(body.to_vec()).unwrap();
         assert!(html.contains("data-kind=\"now\"") && html.contains("data-value=\"$2.25\""), "{html}");
         assert!(html.contains("<span class=\"k\">Yesterday</span><span class=\"v\">$1.2k</span>"), "{html}");
         assert!(!html.contains(">$1,234.50</span>"), "the short form on the card: {html}");

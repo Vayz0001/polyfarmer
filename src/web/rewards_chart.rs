@@ -394,6 +394,9 @@ pub(super) struct Chart {
     pub today: String,
     /// What has been paid ([`paid_key`]), for app.js to compare with the KPI row.
     pub paid: String,
+    /// Everything the chart is drawn from (day, payouts, today's figure): the
+    /// Overview card's poll sends it back and gets nothing when it's unchanged.
+    pub key: String,
     pub views: Vec<View>,
 }
 
@@ -1250,6 +1253,8 @@ fn line_view(s: &Span, key: &'static str, surface: Surface, now: Option<(NaiveDa
 /// The chart for `payouts` up to `last` (yesterday). `now`, today so far, is
 /// drawn on the 7D and 30D lines in its own lane, apart from every paid total.
 pub(super) fn chart(payouts: &[DailyPayout], last: NaiveDate, surface: Surface, now: Option<Decimal>) -> Chart {
+    let paid = paid_key(payouts, last);
+    let key = format!("{last}|{paid}|{}", now.map_or("-".into(), |v| v.normalize().to_string()));
     let h = History::new(payouts, last);
     let mini = surface == Surface::Overview;
     let today = last.succ_opt().unwrap_or(last);
@@ -1259,7 +1264,8 @@ pub(super) fn chart(payouts: &[DailyPayout], last: NaiveDate, surface: Surface, 
             mini,
             empty: true,
             today: today.to_string(),
-            paid: paid_key(payouts, last),
+            paid,
+            key,
             views: Vec::new(),
         };
     };
@@ -1349,7 +1355,8 @@ pub(super) fn chart(payouts: &[DailyPayout], last: NaiveDate, surface: Surface, 
         mini,
         empty: false,
         today: today.to_string(),
-        paid: paid_key(payouts, last),
+        paid,
+        key,
         views: vec![week_view, month_view, all_view],
     }
 }

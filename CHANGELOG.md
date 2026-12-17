@@ -45,7 +45,8 @@ anything may change between releases.
   "Per day | Running total" (All: "Per week") draws the running total instead: on 7D and 30D from $0 on the first
   day, with the prior periods as running totals too, so you can see whether you are ahead of their pace. Every pick
   is kept in this browser. Hover, drag or tap a chart, or use the arrow keys, Home and End, to read each amount.
-  Days stay UTC earned days; "Show as table" stays.
+  Days stay UTC earned days; "Show as table" stays. The Overview card's 30 s refresh sends nothing while its chart
+  is unchanged.
 - **Positions: resolved positions are grouped and marked Won or Lost; a position with no known cost shows — instead
   of 0¢.** The table now has Open, Resolved · won and Resolved · lost sections instead of an orange "redeemable" tag.
   Won rows say how much there is to collect, and the header adds "To collect" when there is any. Lost rows of one

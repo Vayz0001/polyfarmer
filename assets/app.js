@@ -2582,6 +2582,14 @@
     var kpis = $("#rewards-kpis");
     if (kpis) rcSyncNow(kpis);
   }
+  // The Overview card's own poll names the chart it shows: the server answers
+  // 204 (nothing to swap) while it is unchanged, instead of sending it again.
+  document.addEventListener("htmx:configRequest", function (e) {
+    var d = e.detail, elt = d.elt;
+    if (!elt || !elt.classList || !elt.classList.contains("ov-rewards")) return;
+    var rc = $(".rc[data-key]", elt);
+    if (rc) d.parameters.have = rc.dataset.key;
+  });
   // Charts about to be swapped out are no longer watched.
   document.addEventListener("htmx:beforeSwap", function (e) {
     var t = e.detail && e.detail.target;
