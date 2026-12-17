@@ -17,6 +17,9 @@
 //!     the bell, toasts and folded rows).
 //!     Optional: DEMO_ALERTS_HISTORY=N writes N older sample alerts on first
 //!     run, half of them in the rotated log (for Activity's Load older).
+//!     Optional: DEMO_REWARDS=<shape> swaps the sample reward history (and
+//!     today's figure) for one of the shapes in `reward_shape`, to check the
+//!     rewards charts on awkward data (e.g. DEMO_REWARDS=steady-max-last).
 
 #![expect(
     clippy::print_stdout,
@@ -461,17 +464,83 @@ impl SampleLegs {
 
 const DEMO_ADDRESS: &str = "0x00000000000000000000000000000000000000de";
 
+/// A reward history for `DEMO_REWARDS`: `(days before today it was earned,
+/// amount)` pairs, and today's figure so far (`None`: Polymarket gave none).
+type RewardShape = (Vec<(i64, Decimal)>, Option<Decimal>);
+
+/// The named demo reward shape, or `None` for an unknown name.
+fn reward_shape(name: &str) -> Option<RewardShape> {
+    let days = |n: i64, f: &dyn Fn(i64) -> Decimal| (1..=n).map(|ago| (ago, f(ago))).collect::<Vec<_>>();
+    let usual = Some(dec!(2.25));
+    Some(match name {
+        "empty" => (Vec::new(), usual),
+        "one-day" => (vec![(1, dec!(3.25))], usual),
+        "all-zero" => (days(60, &|_| dec!(0)), Some(dec!(0))),
+        "flat" => (days(120, &|_| dec!(10)), usual),
+        // About +800% on the 30 days before.
+        "steep" => (days(60, &|ago| if ago <= 30 { Decimal::from(62 - 2 * ago) } else { dec!(3.4) }), usual),
+        // The owner's card: steady growth, the last day the highest, Now just above.
+        "steady-max-last" => (
+            days(60, &|ago| if ago <= 30 { Decimal::from(42 - ago) * dec!(0.9557) } else { dec!(2.7) }),
+            Some(dec!(3.42)),
+        ),
+        "now-far-above" => (days(40, &|_| dec!(1)), Some(dec!(500))),
+        "now-zero" => (days(60, &|_| dec!(5)), Some(dec!(0))),
+        "no-now" => (days(60, &|_| dec!(5)), None),
+        "spike-first" => (days(60, &|ago| if ago == 60 { dec!(300) } else { dec!(2) }), usual),
+        "spike-last" => (days(60, &|ago| if ago == 1 { dec!(300) } else { dec!(2) }), usual),
+        "one-huge" => (days(90, &|ago| if ago == 40 { dec!(950) } else { dec!(1.5) }), usual),
+        "huge" => (days(60, &|_| dec!(1234567.89)), Some(dec!(345678.12))),
+        "tiny" => (days(60, &|_| dec!(0.01)), Some(dec!(0.004))),
+        "negative" => (days(40, &|ago| if ago == 3 { dec!(-12.5) } else { dec!(5) }), usual),
+        "sparse" => (
+            days(200, &|ago| if ago % 9 == 0 { Decimal::from(ago % 13 + 2) } else { dec!(0) })
+                .into_iter()
+                .filter(|(_, v)| !v.is_zero())
+                .collect(),
+            usual,
+        ),
+        "short" => (days(5, &|ago| Decimal::from(ago + 2)), usual),
+        // Short histories, where All draws every day.
+        "d10" => (days(10, &|ago| Decimal::from(ago % 5 + 3)), usual),
+        "d14" => (days(14, &|ago| Decimal::from(ago % 6 + 2)), usual),
+        "d45" => (days(45, &|ago| Decimal::from(ago % 9 + 2)), usual),
+        "d90" => (days(90, &|ago| Decimal::from(ago % 11 + 4)), usual),
+        "d91" => (days(91, &|ago| Decimal::from(ago % 11 + 4)), usual),
+        "two-years" => (
+            days(730, &|ago| Decimal::from((ago * 37) % 23 + 4) / dec!(3) + Decimal::from(730 - ago) / dec!(40)),
+            usual,
+        ),
+        _ => return None,
+    })
+}
+
 /// About 41 weeks of payouts (growing, with a day that paid nothing), so the
 /// All chart draws weekly totals; today's per-market earnings for the demo
 /// farms (plus one removed market that paid), and a leaderboard rank.
+/// `DEMO_REWARDS` swaps the history and today's figure for a named shape.
 async fn seed_sample_rewards(state: &WebState) -> eyre::Result<()> {
     let today = Utc::now().date_naive();
-    let payouts = (1..=287)
-        .filter(|d| d % 61 != 0)
-        .map(|d: i64| {
+    let shape = match std::env::var("DEMO_REWARDS") {
+        Ok(name) => Some(reward_shape(&name).ok_or_else(|| eyre::eyre!("DEMO_REWARDS: no shape {name:?}"))?),
+        Err(_) => None,
+    };
+    let sample = || {
+        (1..=287_i64).filter(|d| d % 61 != 0).map(|d| {
+            let usd = Decimal::from((d * 37) % 23 + 4) / dec!(3) + Decimal::from(287 - d) / dec!(12) + dec!(1.25);
+            (d, usd)
+        })
+    };
+    let earned: Vec<(i64, Decimal)> = match &shape {
+        Some((days, _)) => days.clone(),
+        None => sample().collect(),
+    };
+    let payouts = earned
+        .into_iter()
+        .map(|(d, usd)| {
+            // Paid just after the midnight that ends the day it was earned.
             let paid =
                 (today - Duration::days(d - 1)).and_hms_opt(0, 0, 10).ok_or_eyre("sample payout time")?.and_utc();
-            let usd = Decimal::from((d * 37) % 23 + 4) / dec!(3) + Decimal::from(287 - d) / dec!(12) + dec!(1.25);
             serde_json::from_value(serde_json::json!({
                 "timestamp": paid.timestamp(), "type": "REWARD", "usdc_size": usd.round_dp(4).to_string(),
             }))
@@ -492,6 +561,13 @@ async fn seed_sample_rewards(state: &WebState) -> eyre::Result<()> {
         }))
         .wrap_err("sample reward market")
     };
+    // A shape's figure for today is all on the removed market; with no figure
+    // nothing is cached for today.
+    let today_figure = match &shape {
+        Some((_, None)) => None,
+        Some((_, Some(v))) => Some(Some(v.to_string())),
+        None => Some(None),
+    };
     let mut seen = Vec::new();
     let mut entries = Vec::new();
     for c in state.engine.read().await.configs.iter() {
@@ -502,12 +578,16 @@ async fn seed_sample_rewards(state: &WebState) -> eyre::Result<()> {
         // after earning earlier in the day).
         let (pct, earned) =
             [("4.12", "1.8312"), ("2.50", "0.9120"), ("0", "0"), ("0", "0.4400"), ("0", "0.1200")][seen.len() % 5];
+        let earned = if matches!(today_figure, Some(Some(_))) { "0" } else { earned };
         seen.push(c.condition_id.clone());
         let slug = c.url.rsplit('/').next().unwrap_or_default();
         entries.push(entry(&c.condition_id, &c.label, slug, pct, earned, "250")?);
     }
-    entries.push(entry(&format!("0x{}", "ab".repeat(32)), "A market you removed today", "", "0", "0.2150", "100")?);
-    state.caches.reward_markets.put(&today.to_string(), Arc::new(entries));
+    if let Some(figure) = today_figure {
+        let removed = figure.unwrap_or_else(|| "0.2150".into());
+        entries.push(entry(&format!("0x{}", "ab".repeat(32)), "A market you removed today", "", "0", &removed, "100")?);
+        state.caches.reward_markets.put(&today.to_string(), Arc::new(entries));
+    }
     state.caches.lp_rank.put(DEMO_ADDRESS, LpRank::Ranked { rank: 1_482, total: 171_709 });
     Ok(())
 }

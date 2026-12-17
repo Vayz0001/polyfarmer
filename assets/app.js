@@ -2501,12 +2501,13 @@
     return pts.map(function (p) {
       var hit = rects.filter(function (r) { return r.svg === p.svg; })[0];
       if (!hit) { hit = { svg: p.svg, r: p.svg.getBoundingClientRect() }; rects.push(hit); }
-      return { x: hit.r.left - box.left + p.x / 100 * hit.r.width, y: hit.r.top - box.top + p.y / 100 * hit.r.height, bottom: hit.r.bottom - box.top };
+      return { x: hit.r.left - box.left + p.x / 100 * hit.r.width, y: hit.r.top - box.top + p.y / 100 * hit.r.height, top: hit.r.top - box.top, bottom: hit.r.bottom - box.top };
     });
   }
   function rcHide(plot) {
     if (plot._rc) { plot._rc.active = false; plot._rc.pin = false; }
     $$(".rc-guide, .rc-cursor, .rc-tip", plot).forEach(function (el) { el.hidden = true; });
+    plot.classList.remove("rc-reading");
   }
   function rcShow(plot, i) {
     var st = plot._rc, pts = rcPoints(plot);
@@ -2526,8 +2527,10 @@
     tip.classList.toggle("now", d.kind === "now");
     var at = rcPlace(plot, [pts[st.idx]])[0];
     guide.hidden = cursor.hidden = tip.hidden = false;
+    // The readout says it all: the fixed labels would only sit under it.
+    plot.classList.add("rc-reading");
     var foot = plot.classList.contains("bars") ? at.y : at.bottom;
-    guide.style.left = at.x + "px"; guide.style.top = "8px"; guide.style.height = Math.max(0, foot - 8) + "px";
+    guide.style.left = at.x + "px"; guide.style.top = at.top + "px"; guide.style.height = Math.max(0, foot - at.top) + "px";
     cursor.style.left = at.x + "px"; cursor.style.top = at.y + "px"; cursor.dataset.kind = d.kind;
     var w = tip.offsetWidth, h = tip.offsetHeight, room = plot.clientWidth;
     var left = at.x + 14 + w > room ? at.x - w - 14 : at.x + 14;
@@ -2590,10 +2593,11 @@
     var rc = $(".rc[data-key]", elt);
     if (rc) d.parameters.have = rc.dataset.key;
   });
-  // Charts about to be swapped out are no longer watched.
-  document.addEventListener("htmx:beforeSwap", function (e) {
-    var t = e.detail && e.detail.target;
-    if (rcResize && t && t.querySelectorAll) $$(".rc", t).forEach(function (rc) { rcResize.unobserve(rc); });
+  // A chart is no longer watched once a swap removes it. Not on beforeSwap:
+  // a 204 poll or a skipped refresh fires that too, and the chart stays.
+  document.addEventListener("htmx:beforeCleanupElement", function (e) {
+    var el = e.target;
+    if (rcResize && el.classList && el.classList.contains("rc")) rcResize.unobserve(el);
   });
   document.addEventListener("pointerdown", function (e) {
     $$(".rc-plot").forEach(function (p) { if (p._rc && p._rc.pin && !p.contains(e.target)) rcHide(p); });
