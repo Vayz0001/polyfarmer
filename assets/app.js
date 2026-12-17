@@ -2593,10 +2593,11 @@
     var rc = $(".rc[data-key]", elt);
     if (rc) d.parameters.have = rc.dataset.key;
   });
-  // Charts about to be swapped out are no longer watched.
-  document.addEventListener("htmx:beforeSwap", function (e) {
-    var t = e.detail && e.detail.target;
-    if (rcResize && t && t.querySelectorAll) $$(".rc", t).forEach(function (rc) { rcResize.unobserve(rc); });
+  // A chart is no longer watched once a swap removes it. Not on beforeSwap:
+  // a 204 poll or a skipped refresh fires that too, and the chart stays.
+  document.addEventListener("htmx:beforeCleanupElement", function (e) {
+    var el = e.target;
+    if (rcResize && el.classList && el.classList.contains("rc")) rcResize.unobserve(el);
   });
   document.addEventListener("pointerdown", function (e) {
     $$(".rc-plot").forEach(function (p) { if (p._rc && p._rc.pin && !p.contains(e.target)) rcHide(p); });

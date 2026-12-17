@@ -386,6 +386,82 @@ const DY_BELOW: f64 = 18.0;
 const DY_NOW_ABOVE: f64 = -17.0;
 const DY_NOW_BELOW: f64 = 23.0;
 
+/// The chart's (`.rc`, app.css's `rc` container) narrowest width at each
+/// size: on a 320 px phone (its 288 px card inside the border, and on the
+/// Overview card inside the panel's 14 px padding), then the 520 and 900 px
+/// container breakpoints.
+fn chart_widths(surface: Surface) -> [f64; 3] {
+    match surface {
+        Surface::Rewards => [286.0, 520.0, 900.0],
+        Surface::Overview => [258.0, 520.0, 900.0],
+    }
+}
+
+/// Now lane widths, narrow and wide (`.rc-lane`).
+const LANE: [f64; 2] = [54.0, 120.0];
+
+/// What sets a plot's drawing width (the curves' box, left of the Now lane)
+/// for a chart width, as app.css lays it out.
+#[derive(Clone, Copy)]
+struct Frame {
+    surface: Surface,
+    /// The left gutter, wide and narrow ([`Scale::gutter_px`]).
+    gutter: [f64; 2],
+    lane: bool,
+    bars: bool,
+}
+
+impl Frame {
+    /// The plot box's padding left of the drawing area.
+    fn left(&self, narrow: bool) -> f64 {
+        match (self.surface, self.bars) {
+            (Surface::Rewards, _) => self.gutter[usize::from(narrow)],
+            (Surface::Overview, true) => 1.0,
+            (Surface::Overview, false) => 22.0,
+        }
+    }
+
+    /// The plot box's padding right of the drawing area (and of the lane).
+    fn right(&self, narrow: bool) -> f64 {
+        match (self.surface, self.lane, self.bars) {
+            (Surface::Rewards, true, _) => 0.0,
+            (Surface::Rewards, false, true) => {
+                if narrow {
+                    2.0
+                } else {
+                    4.0
+                }
+            }
+            (Surface::Rewards, false, false) => {
+                if narrow {
+                    12.0
+                } else {
+                    20.0
+                }
+            }
+            (Surface::Overview, _, true) => 1.0,
+            (Surface::Overview, _, false) => 22.0,
+        }
+    }
+
+    fn lane_width(&self, narrow: bool) -> f64 {
+        if !self.lane {
+            0.0
+        } else if narrow {
+            LANE[0]
+        } else {
+            LANE[1]
+        }
+    }
+
+    /// The drawing width in a chart `chart` px wide.
+    fn drawing(&self, chart: f64, narrow: bool) -> f64 {
+        // On the Rewards page the panel body (14 px padding) is inside the chart.
+        let inset = if self.surface == Surface::Rewards { 28.0 } else { 0.0 };
+        chart - inset - self.left(narrow) - self.right(narrow) - self.lane_width(narrow)
+    }
+}
+
 /// One of the sizes a plot is drawn at: app.css switches at 520 px of chart
 /// width. `fit` is the class that shows a label only at this size ("n" or
 /// "w", as for the date ticks).
@@ -393,25 +469,32 @@ struct Fit {
     fit: &'static str,
     /// The Now lane's width.
     lane: f64,
-    /// The drawing area's narrowest and widest width (left of the lane):
-    /// the narrowest is a 320 px phone, or a chart just over 520 px with the
-    /// widest dollar labels.
+    /// The drawing area's narrowest and a wide width at this size.
     widths: [f64; 2],
     /// Its lowest and tallest height.
     heights: [f64; 2],
 }
 
-fn fits(surface: Surface) -> [Fit; 2] {
-    match surface {
-        Surface::Rewards => [
-            Fit { fit: "n", lane: 54.0, widths: [160.0, 440.0], heights: [220.0, 220.0] },
-            Fit { fit: "w", lane: 120.0, widths: [320.0, 1800.0], heights: [280.0, 280.0] },
-        ],
-        Surface::Overview => [
-            Fit { fit: "n", lane: 54.0, widths: [160.0, 440.0], heights: [119.0, 131.0] },
-            Fit { fit: "w", lane: 120.0, widths: [320.0, 1200.0], heights: [131.0, 131.0] },
-        ],
-    }
+fn fits(frame: &Frame) -> [Fit; 2] {
+    let [phone, wide, _] = chart_widths(frame.surface);
+    let (narrow_h, wide_h) = match frame.surface {
+        Surface::Rewards => ([220.0, 220.0], [280.0, 280.0]),
+        Surface::Overview => ([119.0, 131.0], [131.0, 131.0]),
+    };
+    [
+        Fit {
+            fit: "n",
+            lane: LANE[0],
+            widths: [frame.drawing(phone, true), frame.drawing(wide, true)],
+            heights: narrow_h,
+        },
+        Fit {
+            fit: "w",
+            lane: LANE[1],
+            widths: [frame.drawing(wide, false), frame.drawing(4.0 * wide, false)],
+            heights: wide_h,
+        },
+    ]
 }
 
 /// A box in px: left, top, right, bottom.
@@ -514,8 +597,8 @@ fn place(f: &Fit, main: Option<&Tag>, now: Option<&Tag>) -> (Option<Spot>, Optio
 
 /// The labels for `main` and `now` at both sizes: one label when both sizes
 /// place it alike, else one per size, shown by its class.
-fn placed_labels(surface: Surface, main: Option<&Tag>, now: Option<&Tag>) -> (String, String) {
-    let [narrow, wide] = fits(surface);
+fn placed_labels(frame: &Frame, main: Option<&Tag>, now: Option<&Tag>) -> (String, String) {
+    let [narrow, wide] = fits(frame);
     let (mn, nn) = place(&narrow, main, now);
     let (mw, nw) = place(&wide, main, now);
     let (nf, wf) = (format!(" {}", narrow.fit), format!(" {}", wide.fit));
@@ -798,10 +881,11 @@ impl Scale {
         s + "</g>"
     }
 
-    /// The left gutter for `grid`'s dollar labels: [`Plot::gutter`].
-    fn gutter(&self, grid: Grid) -> String {
+    /// The left gutter in px for `grid`'s dollar labels, wide and narrow:
+    /// app.css's default, or wider to fit them.
+    fn gutter_px(&self, grid: Grid) -> [f64; 2] {
         if grid != Grid::Labelled {
-            return String::new();
+            return AXIS_GUTTER;
         }
         let chars = (-self.lo_steps..=self.hi_steps)
             .filter_map(|k| self.step.checked_mul(Decimal::from(k)))
@@ -810,12 +894,16 @@ impl Scale {
             .unwrap_or(0) as f64;
         let [wide, narrow] = AXIS_GUTTER;
         let fit = |char_w: f64, least: f64| (AXIS_GAP + chars * char_w + 3.0).ceil().max(least);
-        let (w, n) = (fit(AXIS_CHAR_W[0], wide), fit(AXIS_CHAR_W[1], narrow));
-        if w == wide && n == narrow {
-            String::new()
-        } else {
-            format!("--rc-axis:{w}px;--rc-axis-n:{n}px")
-        }
+        [fit(AXIS_CHAR_W[0], wide), fit(AXIS_CHAR_W[1], narrow)]
+    }
+}
+
+/// [`Plot::gutter`] for a gutter of `px` (wide, narrow).
+fn gutter_style(px: [f64; 2]) -> String {
+    if px == AXIS_GUTTER {
+        String::new()
+    } else {
+        format!("--rc-axis:{}px;--rc-axis-n:{}px", px[0], px[1])
     }
 }
 
@@ -969,8 +1057,9 @@ fn keyboard_hint(what: &str, span: &str) -> String {
 // each size app.css draws it at: at each, as many evenly spread dates as fit
 // its narrowest width without meeting, each inside the plot box.
 
-/// Room kept between two dates, in px.
-const TICK_GAP: f64 = 6.0;
+/// Room kept between two dates, in px (on top of `tick_width`'s margin:
+/// real dates come out about 8% narrower).
+const TICK_GAP: f64 = 4.0;
 
 /// A date tick's width in px at `px`: Geist's advances in em, rounded up
 /// (checked in Chromium against every month, day and year label).
@@ -980,6 +1069,7 @@ fn tick_width(text: &str, px: f64) -> f64 {
         .map(|c| match c {
             '0'..='9' => 0.67,
             ' ' => 0.3,
+            'w' | 'm' => 0.82,
             c if c.is_uppercase() => 0.78,
             _ => 0.6,
         })
@@ -994,8 +1084,8 @@ struct TickSize {
     /// wide dates however wide it gets).
     class: &'static str,
     narrow: bool,
-    /// Font size, narrowest drawing width, Now lane width, and the plot
-    /// box's room left and right of the drawing area (without the lane).
+    /// Font size, narrowest drawing width, Now lane width (0 without), and
+    /// the plot box's padding left and right of the drawing area.
     px: f64,
     width: f64,
     lane: f64,
@@ -1003,47 +1093,33 @@ struct TickSize {
     right: f64,
 }
 
-fn tick_sizes(surface: Surface, bars: bool) -> Vec<TickSize> {
-    let [gutter, gutter_n] = AXIS_GUTTER;
-    match surface {
+fn tick_sizes(frame: &Frame) -> Vec<TickSize> {
+    let [phone, wide, wider] = chart_widths(frame.surface);
+    let size = |class, narrow: bool, px, chart| TickSize {
+        class,
+        narrow,
+        px,
+        width: frame.drawing(chart, narrow),
+        lane: frame.lane_width(narrow),
+        left: frame.left(narrow),
+        right: frame.right(narrow),
+    };
+    match frame.surface {
         Surface::Rewards => {
-            // `.rc-plot` right padding: 20 px (12 narrow), 4 px (2) for bars.
-            let (right, right_n) = if bars { (4.0, 2.0) } else { (20.0, 12.0) };
-            vec![
-                TickSize {
-                    class: "n",
-                    narrow: true,
-                    px: 11.0,
-                    width: 160.0,
-                    lane: 54.0,
-                    left: gutter_n,
-                    right: right_n,
-                },
-                TickSize { class: "w", narrow: false, px: 12.0, width: 330.0, lane: 120.0, left: gutter, right },
-                TickSize { class: "x", narrow: false, px: 12.0, width: 710.0, lane: 120.0, left: gutter, right },
-            ]
+            vec![size("n", true, 11.0, phone), size("w", false, 12.0, wide), size("x", false, 12.0, wider)]
         }
-        Surface::Overview => {
-            // `.rc.mini .rc-plot` padding: 22 px, 1 px for bars.
-            let pad = if bars { 1.0 } else { 22.0 };
-            vec![
-                TickSize { class: "n", narrow: true, px: 11.0, width: 160.0, lane: 54.0, left: pad, right: pad },
-                TickSize { class: "w x", narrow: false, px: 11.0, width: 330.0, lane: 120.0, left: pad, right: pad },
-            ]
-        }
+        Surface::Overview => vec![size("n", true, 11.0, phone), size("w x", false, 11.0, wide)],
     }
 }
 
 /// A plot's row of dates: `n` points at `x(i)` percent, at most `most`
-/// intervals between dates (narrow, wide), and whether the Now lane (with
-/// its own "Now") is to the right.
+/// intervals between dates (narrow, wide), in `frame` (with the Now lane, and
+/// its own "Now", to the right when it has one).
 struct TickRow<'a> {
-    surface: Surface,
+    frame: Frame,
     n: usize,
     x: &'a dyn Fn(usize) -> f64,
     most: [usize; 2],
-    lane: bool,
-    bars: bool,
 }
 
 /// A date placed at one size: point, text, anchor, left and right in px.
@@ -1053,7 +1129,7 @@ impl TickRow<'_> {
     /// The ticks, `label(i, narrow)` naming point `i`: one per point and
     /// placement, classed by the sizes it shows at ("" for all).
     fn marks(&self, label: &dyn Fn(usize, bool) -> String) -> String {
-        let sizes = tick_sizes(self.surface, self.bars);
+        let sizes = tick_sizes(&self.frame);
         let picks: Vec<Vec<PlacedTick>> = sizes.iter().map(|s| self.pick(s, label)).collect();
         let mut out = String::new();
         for i in 0..self.n {
@@ -1078,7 +1154,7 @@ impl TickRow<'_> {
     /// least, else the last alone), each centred where it fits.
     fn pick(&self, s: &TickSize, label: &dyn Fn(usize, bool) -> String) -> Vec<PlacedTick> {
         // With the lane, a date may reach into it up to the "Now" under its dot.
-        let right = if self.lane { s.lane * 0.62 - tick_width("Now", s.px) / 2.0 - TICK_GAP } else { s.right };
+        let right = if self.frame.lane { s.lane * 0.62 - tick_width("Now", s.px) / 2.0 - TICK_GAP } else { s.right };
         let place = |i: usize| -> PlacedTick {
             let text = label(i, s.narrow);
             let w = tick_width(&text, s.px);
@@ -1222,7 +1298,7 @@ fn line_plot(s: &Span, key: &str, surface: Surface, mode: Mode, now: Option<(Nai
         .collect();
     let mode_key = if mode == Mode::Per { "per" } else { "total" };
     let id = format!("rc-shade-{}-{key}-{mode_key}", surface_key(surface));
-    let gutter = scale.gutter(Grid::of(mini));
+    let gutter = scale.gutter_px(Grid::of(mini));
     let mut body = scale.grid(Grid::of(mini)) + &line_marks(&id, &line, &prior_lines, scale.zero());
     let labelled = match mode {
         Mode::Per => s.best.and_then(|b| points.iter().find(|p| p.name == day_name(b.date))),
@@ -1231,7 +1307,8 @@ fn line_plot(s: &Span, key: &str, surface: Surface, mode: Mode, now: Option<(Nai
     let now_pt = now.and_then(|(day, b, v)| now_point(&scale, day, b, v, mode == Mode::Running).map(|p| (day, v, p)));
     let main_tag = labelled.map(|p| Tag { x: p.x, y: p.y, text: &p.value });
     let now_tag = now_pt.as_ref().map(|(_, _, p)| Tag { x: p.x, y: p.y, text: &p.value });
-    let (main_label, now_label) = placed_labels(surface, main_tag.as_ref(), now_tag.as_ref());
+    let frame = Frame { surface, gutter, lane: now_pt.is_some(), bars: false };
+    let (main_label, now_label) = placed_labels(&frame, main_tag.as_ref(), now_tag.as_ref());
     body += &main_label;
     let r = match (len > 7, mini) {
         (false, false) => 4.0,
@@ -1250,7 +1327,7 @@ fn line_plot(s: &Span, key: &str, surface: Surface, mode: Mode, now: Option<(Nai
     }
     // A week's narrow Rewards plot names each day by its number.
     let most = if len <= 7 { [len - 1; 2] } else { [3, 7] };
-    let row = TickRow { surface, n: len, x: &x, most, lane: now_pt.is_some(), bars: false };
+    let row = TickRow { frame, n: len, x: &x, most };
     body += &row.marks(&|i, narrow| {
         let format = if narrow && len <= 7 && !mini { "%-d" } else { "%b %-d" };
         s.days[i].date.format(format).to_string()
@@ -1277,7 +1354,7 @@ fn line_plot(s: &Span, key: &str, surface: Surface, mode: Mode, now: Option<(Nai
         label_without_now,
         aria_label,
         valuetext: last_text.unwrap_or_default(),
-        gutter,
+        gutter: gutter_style(gutter),
     }
 }
 
@@ -1289,7 +1366,7 @@ fn bars_plot(m: &Span, surface: Surface) -> Plot {
     let slot = 100.0 / n as f64;
     let split = n.saturating_sub(7);
     let zero = scale.zero();
-    let gutter = scale.gutter(Grid::of(mini));
+    let gutter = scale.gutter_px(Grid::of(mini));
     let mut body = scale.grid(Grid::of(mini));
     if m.days[..split].iter().any(|d| d.amount.is_some()) {
         let x = split as f64 * slot;
@@ -1325,7 +1402,8 @@ fn bars_plot(m: &Span, surface: Surface) -> Plot {
         body += &p.circle(0.0, "");
     }
     let x = |i: usize| slot * (i as f64 + 0.5);
-    let row = TickRow { surface, n, x: &x, most: [4, 8], lane: false, bars: true };
+    let frame = Frame { surface, gutter, lane: false, bars: true };
+    let row = TickRow { frame, n, x: &x, most: [4, 8] };
     body += &row.marks(&|i, _| m.days[i].date.format("%b %-d").to_string());
     let range = span_label(m.days[0].date, m.days[n - 1].date);
     Plot {
@@ -1336,7 +1414,7 @@ fn bars_plot(m: &Span, surface: Surface) -> Plot {
         aria_label: keyboard_hint("Daily payouts", &range),
         points: points.len(),
         valuetext: points.last().map(Point::text).unwrap_or_default(),
-        gutter,
+        gutter: gutter_style(gutter),
     }
 }
 
@@ -1400,7 +1478,8 @@ fn all_plot(a: &AllTime, surface: Surface, mode: Mode) -> Plot {
     let line: Vec<(f64, f64)> = points.iter().map(|p| (p.x, p.y)).collect();
     let mode_key = if mode == Mode::Per { "per" } else { "total" };
     let id = format!("rc-shade-{}-all-{mode_key}", surface_key(surface));
-    let gutter = scale.gutter(Grid::of(mini));
+    let gutter = scale.gutter_px(Grid::of(mini));
+    let frame = Frame { surface, gutter, lane: false, bars: false };
     let mut body = scale.grid(Grid::of(mini)) + &line_marks(&id, &line, &[], scale.zero());
     for p in &points {
         body += &p.circle(0.0, "");
@@ -1414,13 +1493,13 @@ fn all_plot(a: &AllTime, surface: Surface, mode: Mode) -> Plot {
             body += &format!("<circle class=\"rc-peak\" cx=\"{:.3}%\" cy=\"{:.3}%\" r=\"4\"/>", p.x, p.y);
         }
         let tag = Tag { x: p.x, y: p.y, text: &p.value };
-        body += &placed_labels(surface, Some(&tag), None).0;
+        body += &placed_labels(&frame, Some(&tag), None).0;
     }
     if let Some(p) = points.last() {
         body += &format!("<circle class=\"rc-end\" cx=\"{:.3}%\" cy=\"{:.3}%\" r=\"5\"/>", p.x, p.y);
     }
     let format = if a.bucket_days > 1 && a.days >= 365 { "%b %Y" } else { "%b %-d" };
-    let row = TickRow { surface, n, x: &x, most: [4, 9], lane: false, bars: false };
+    let row = TickRow { frame, n, x: &x, most: [4, 9] };
     body += &row.marks(&|i, _| a.periods[i].end.format(format).to_string());
     let what = match (mode, a.bucket_days) {
         (Mode::Running, _) => "Total paid over time",
@@ -1436,7 +1515,7 @@ fn all_plot(a: &AllTime, surface: Surface, mode: Mode) -> Plot {
         aria_label: keyboard_hint(what, &span_label(a.first, a.last)),
         points: points.len(),
         valuetext: points.last().map(Point::text).unwrap_or_default(),
-        gutter,
+        gutter: gutter_style(gutter),
     }
 }
 
@@ -2306,9 +2385,8 @@ mod tests {
     }
 
     /// The sizes the plot is drawn at, as app.css sets them: which labels
-    /// show ("n" or "w"), the lane's width, drawing-area widths to try and
-    /// `(height, room above)` pairs.
-    type Size = (&'static str, f64, [f64; 2], Vec<(f64, f64)>);
+    /// show ("n" or "w"), the lane's width and `(height, room above)` pairs.
+    type Size = (&'static str, f64, Vec<(f64, f64)>);
 
     fn sizes(surface: Surface) -> Vec<Size> {
         let lane = |rule: &str| css_rule(rule).3.unwrap();
@@ -2319,22 +2397,44 @@ mod tests {
             Surface::Rewards => vec![boxes[1]],
             Surface::Overview => vec![boxes[0], boxes[1]],
         };
-        vec![
-            ("n", lane(".rc-lane { width"), [160.0, 440.0], narrow),
-            ("w", lane(".rc-lane { flex"), [320.0, 900.0], vec![boxes[0]]),
-        ]
+        vec![("n", lane(".rc-lane { width"), narrow), ("w", lane(".rc-lane { flex"), vec![boxes[0]])]
     }
 
     #[test]
     fn the_label_geometry_matches_app_css() {
+        let payouts = every_day(LAST() - Duration::days(59), LAST(), dec!(4));
         for surface in [Surface::Rewards, Surface::Overview] {
-            let [narrow, wide] = fits(surface);
-            for (fit, lane, _, boxes) in sizes(surface) {
+            // A plot with the Now lane and app.css's default gutter.
+            let c = chart(&payouts, LAST(), surface, Some(dec!(0.5)));
+            let p = plot(&c.views[1], "per");
+            assert!(p.lane.is_some() && p.gutter.is_empty());
+            let frame = Frame { surface, gutter: AXIS_GUTTER, lane: true, bars: false };
+            let [narrow, wide] = fits(&frame);
+            for (fit, lane, boxes) in sizes(surface) {
                 let f = if fit == "n" { &narrow } else { &wide };
                 assert_eq!(f.lane, lane, "{surface:?} {fit}: lane");
+                assert_eq!(f.widths[0], drawing_min(surface, fit, p), "{surface:?} {fit}: narrowest drawing width");
                 for (h, room) in boxes {
                     assert_eq!(room, LABEL_ROOM, "{surface:?} {fit}: room above the plot");
                     assert!(f.heights[0] <= h && h <= f.heights[1], "{surface:?} {fit}: height {h} vs {:?}", f.heights);
+                }
+            }
+            // The dates' widths, with the lane, without it, and for bars.
+            let bare = chart(&payouts, LAST(), surface, None);
+            let plots = [
+                (p, true, false),
+                (plot(&bare.views[1], "per"), false, false),
+                (plot(&bare.views[1], "bars"), false, true),
+            ];
+            for (p, lane, bars) in plots {
+                assert!(p.gutter.is_empty() && p.lane.is_some() == lane && p.bars == bars);
+                let frame = Frame { surface, gutter: AXIS_GUTTER, lane, bars };
+                for size in tick_sizes(&frame) {
+                    let fit = size.class.split_whitespace().next().unwrap();
+                    let at = format!("{surface:?} {fit} lane={lane} bars={bars}");
+                    assert_eq!(size.width, drawing_min(surface, fit, p), "{at}: narrowest drawing width");
+                    assert_eq!((size.left, size.right), plot_sides(surface, fit, p), "{at}: padding");
+                    assert_eq!(size.lane, if lane { css_lane(fit) } else { 0.0 }, "{at}: lane");
                 }
             }
         }
@@ -2435,6 +2535,7 @@ mod tests {
             .map(|c| match c {
                 '0'..='9' => 0.67,
                 ' ' => 0.3,
+                'w' | 'm' => 0.82,
                 c if c.is_uppercase() => 0.78,
                 _ => 0.6,
             })
@@ -2457,7 +2558,10 @@ mod tests {
             .nth(nth)
             .unwrap_or_else(|| panic!("no rule {rule}"));
         let body = line.split_once('{').unwrap().1.trim_end_matches('}');
-        let px = |v: &str| v.trim().strip_suffix("px").and_then(|n| n.parse::<f64>().ok());
+        let px = |v: &str| {
+            let v = v.trim();
+            v.strip_suffix("px").and_then(|n| n.parse::<f64>().ok()).or((v == "0").then_some(0.0))
+        };
         let (mut l, mut r) = (None, None);
         for decl in body.split(';').map(str::trim).filter(|d| !d.is_empty()) {
             let (k, v) = decl.split_once(':').unwrap();
@@ -2465,13 +2569,98 @@ mod tests {
                 "padding-right" => r = px(v),
                 "padding" => {
                     let parts: Vec<&str> = v.split_whitespace().collect();
-                    r = px(parts[1]);
-                    l = px(parts.get(3).copied().unwrap_or(parts[1]));
+                    let side = parts.get(1).copied().unwrap_or(parts[0]);
+                    r = px(side);
+                    l = px(parts.get(3).copied().unwrap_or(side));
                 }
                 _ => {}
             }
         }
         (l, r)
+    }
+
+    /// The Now lane's width at size `fit`, from app.css.
+    fn css_lane(fit: &str) -> f64 {
+        css_rule(if fit == "n" { ".rc-lane { width" } else { ".rc-lane { flex" }).3.unwrap()
+    }
+
+    /// The left gutter plot `p` asks for (`--rc-axis` or `--rc-axis-n`).
+    fn plot_gutter(p: &Plot, var: &str) -> Option<f64> {
+        p.gutter
+            .split(';')
+            .find_map(|d| d.strip_prefix(&format!("{var}:")))
+            .map(|v| v.trim_end_matches("px").parse::<f64>().unwrap())
+    }
+
+    /// Plot `p`'s box padding left and right of its drawing area at size
+    /// `fit` ("n", "w" or "x"), from app.css and the gutter it asks for.
+    fn plot_sides(surface: Surface, fit: &str, p: &Plot) -> (f64, f64) {
+        let narrow = fit == "n";
+        match surface {
+            Surface::Rewards => {
+                let left = if narrow {
+                    plot_gutter(p, "--rc-axis-n").unwrap_or(31.0)
+                } else {
+                    plot_gutter(p, "--rc-axis").unwrap_or(43.0)
+                };
+                let right = if p.lane.is_some() {
+                    css_sides_nth(".rc-plot.has-lane {", usize::from(narrow)).1.unwrap()
+                } else if p.bars {
+                    css_sides_nth(".rc-plot.bars {", usize::from(narrow)).1.unwrap()
+                } else if narrow {
+                    css_sides(".rc-plot { height").1.unwrap()
+                } else {
+                    css_sides(".rc-plot { position").1.unwrap()
+                };
+                (left, right)
+            }
+            Surface::Overview => {
+                let rule =
+                    if p.bars { ".rc.mini .rc-plot.bars {" } else { ".rc.mini .rc-plot, .rc.mini .rc-plot.has-lane {" };
+                let (l, r) = css_sides(rule);
+                (l.unwrap(), r.unwrap())
+            }
+        }
+    }
+
+    /// Plot `p`'s narrowest drawing width at size `fit`: the chart's
+    /// narrowest width (a 320 px phone, measured in Chromium: 286 px on the
+    /// Rewards page, 258 on the card; then app.css's 520 and 900 px
+    /// breakpoints), less the panel body's padding inside it (Rewards), the
+    /// plot box's padding and the Now lane.
+    fn drawing_min(surface: Surface, fit: &str, p: &Plot) -> f64 {
+        assert!(CSS.contains("@container rc (width < 520px)") && CSS.contains("@container rc (width >= 900px)"));
+        let chart = match (surface, fit) {
+            (Surface::Rewards, "n") => 286.0,
+            (Surface::Overview, "n") => 258.0,
+            (_, "w") => 520.0,
+            _ => 900.0,
+        };
+        let inset = if surface == Surface::Rewards { 2.0 * css_sides(".panel-body {").1.unwrap() } else { 0.0 };
+        let (left, right) = plot_sides(surface, fit, p);
+        let lane = if p.lane.is_some() { css_lane(fit) } else { 0.0 };
+        chart - inset - left - right - lane
+    }
+
+    /// Without a Now point, the dates are spaced for the plot's whole width:
+    /// all seven days of a Rewards 7D from 520 px, four on a phone-wide card.
+    #[test]
+    fn a_plot_without_now_spaces_its_dates_for_the_full_width() {
+        let payouts = every_day(LAST() - Duration::days(39), LAST(), dec!(1.5));
+        let shown = |svg: &str, fit: &str| {
+            svg.split("<text class=\"rc-tick")
+                .skip(1)
+                .filter(|t| {
+                    let class = t.split('"').next().unwrap();
+                    let sizes: Vec<&str> = class.split_whitespace().filter(|c| ["n", "w", "x"].contains(c)).collect();
+                    sizes.is_empty() || sizes.contains(&fit)
+                })
+                .count()
+        };
+        let rewards = chart(&payouts, LAST(), Surface::Rewards, None);
+        assert_eq!(shown(&plot(&rewards.views[0], "per").svg, "w"), 7, "Rewards 7D, 520 px up");
+        let card = chart(&payouts, LAST(), Surface::Overview, None);
+        assert_eq!(shown(&plot(&card.views[1], "per").svg, "n"), 4, "the card's 30D on a phone");
     }
 
     /// For every history length up to 800 days, every view, mode and style,
@@ -2488,51 +2677,14 @@ mod tests {
                 for view in &c.views {
                     for mp in &view.plots {
                         let p = &mp.plot;
-                        let gutter = |k: &str| {
-                            p.gutter
-                                .split(';')
-                                .find_map(|d| d.strip_prefix(&format!("{k}:")))
-                                .map(|v| v.trim_end_matches("px").parse::<f64>().unwrap())
+                        let sizes: &[&str] = match surface {
+                            Surface::Rewards => &["n", "w", "x"],
+                            Surface::Overview => &["n", "w"],
                         };
-                        // Narrowest drawing width per size: a 320 px phone; a
-                        // 520 px chart with the Now lane and the widest dollar
-                        // labels; a 900 px one (Rewards only).
-                        let tick_sizes: &[(&str, f64, f64)] = match surface {
-                            Surface::Rewards => &[("n", 54.0, 160.0), ("w", 120.0, 330.0), ("x", 120.0, 710.0)],
-                            Surface::Overview => &[("n", 54.0, 160.0), ("w", 120.0, 330.0)],
-                        };
-                        for &(fit, lane_w, w) in tick_sizes {
-                            let (px, left, right) = match (surface, fit) {
-                                // Bars: their own right padding, wide then narrow.
-                                (Surface::Rewards, "n") if p.bars => (
-                                    11.0,
-                                    gutter("--rc-axis-n").unwrap_or(31.0),
-                                    css_sides_nth(".rc-plot.bars {", 1).1.unwrap(),
-                                ),
-                                (Surface::Rewards, _) if p.bars => (
-                                    12.0,
-                                    gutter("--rc-axis").unwrap_or(43.0),
-                                    css_sides_nth(".rc-plot.bars {", 0).1.unwrap(),
-                                ),
-                                (Surface::Rewards, "n") => (
-                                    11.0,
-                                    gutter("--rc-axis-n").unwrap_or(31.0),
-                                    css_sides(".rc-plot { height").1.unwrap(),
-                                ),
-                                (Surface::Rewards, _) => (
-                                    12.0,
-                                    gutter("--rc-axis").unwrap_or(43.0),
-                                    css_sides(".rc-plot { position").1.unwrap(),
-                                ),
-                                (_, _) if p.bars => {
-                                    let (l, r) = css_sides(".rc.mini .rc-plot.bars {");
-                                    (11.0, l.unwrap(), r.unwrap())
-                                }
-                                _ => {
-                                    let (l, r) = css_sides(".rc.mini .rc-plot, .rc.mini .rc-plot.has-lane {");
-                                    (11.0, l.unwrap(), r.unwrap())
-                                }
-                            };
+                        for &fit in sizes {
+                            let px = if surface == Surface::Rewards && fit != "n" { 12.0 } else { 11.0 };
+                            let (left, right) = plot_sides(surface, fit, p);
+                            let (w, lane_w) = (drawing_min(surface, fit, p), css_lane(fit));
                             let mut boxes = Vec::new();
                             let mut read = |svg: &str, x0: f64, width: f64| {
                                 for t in svg.split("<text class=\"rc-tick").skip(1) {
@@ -2666,7 +2818,9 @@ mod tests {
         let (main, now) = (labels(&p.svg), labels(lane));
         assert!(main.iter().any(|l| l.text == c.views[1].total), "the last point keeps its label");
         assert!(!now.is_empty());
-        for (fit, lane_w, widths, heights) in sizes(Surface::Overview) {
+        for (fit, lane_w, heights) in sizes(Surface::Overview) {
+            let narrowest = drawing_min(Surface::Overview, fit, p);
+            let widths = [narrowest, narrowest + 400.0];
             let shown = |l: &&Label| l.fit.is_empty() || l.fit == fit;
             for &(h, room) in &heights {
                 for w in widths {
@@ -2697,7 +2851,9 @@ mod tests {
                         for mp in &view.plots {
                             let main = labels(&mp.plot.svg);
                             let lane = mp.plot.lane.as_deref().map(labels).unwrap_or_default();
-                            for (fit, lane_w, widths, heights) in sizes(surface) {
+                            for (fit, lane_w, heights) in sizes(surface) {
+                                let narrowest = drawing_min(surface, fit, &mp.plot);
+                                let widths = [narrowest, narrowest + 400.0];
                                 let shown = |l: &&Label| l.fit.is_empty() || l.fit == fit;
                                 for &(h, room) in &heights {
                                     for w in widths {
