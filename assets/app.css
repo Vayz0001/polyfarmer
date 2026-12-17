@@ -462,7 +462,10 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
 .rc-tools { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin: 16px 0 -10px; }
 .rc-tools .seg button[aria-pressed="true"], .rc-back .seg button[aria-pressed="true"] { background: var(--panel-2); color: var(--fg); box-shadow: 0 0 0 1px var(--line-2); }
 .rc-tools [hidden], .rc-plot[hidden], .rc-keys[hidden] { display: none; }
-.rc-plot { position: relative; display: flex; height: 310px; margin: 23px 0 12px; padding: 0 20px 30px 43px; cursor: crosshair; touch-action: pan-y; user-select: none; -webkit-user-select: none; border-radius: 4px; }
+/* padding-top is the room for a value label over the highest point
+   (LABEL_ROOM in rewards_chart.rs, which also reads these heights); the left
+   gutter fits the dollar labels (AXIS_GUTTER, widened per plot by --rc-axis). */
+.rc-plot { position: relative; display: flex; height: 340px; margin: 23px 0 12px; padding: 30px 20px 30px var(--rc-axis, 43px); cursor: crosshair; touch-action: pan-y; user-select: none; -webkit-user-select: none; border-radius: 4px; }
 .rc-plot.bars { padding-right: 4px; }
 .rc-plot:focus-visible { outline: 2px solid var(--accent-2); outline-offset: 6px; }
 .rc-plot.has-lane { padding-right: 0; }
@@ -505,9 +508,9 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
 .rc-cursor[data-kind="bar"] { background: var(--bar); }
 .rc-cursor[data-kind="recent"] { background: var(--accent-2); }
 .rc-cursor[data-kind="now"] { background: var(--bid); }
-.rc-tip { z-index: 2; min-width: 135px; padding: 9px 12px; border-radius: var(--r-sm); background: var(--panel-2); box-shadow: var(--pop); color: var(--fg-2); font-size: 11.5px; line-height: 1.65; white-space: nowrap; }
+.rc-tip { z-index: 2; min-width: 135px; padding: 9px 12px; border-radius: var(--r-sm); background: var(--panel-2); box-shadow: var(--pop); color: var(--fg-2); font-size: 11.5px; line-height: 1.65; white-space: nowrap; max-width: 100%; }
 .rc-tip b { display: block; font: 600 17px/1.5 var(--mono); color: var(--bid); }
-.rc-tip small { display: block; font-size: 11.5px; color: var(--fg-2); }
+.rc-tip small { display: block; font-size: 11.5px; color: var(--fg-2); white-space: normal; }
 .rc-tip.now small:first-of-type { color: var(--warn); }
 .rc-tp::before { content: ""; display: inline-block; width: 10px; margin: 0 6px 0 0; vertical-align: middle; border-top: 2px solid; }
 .rc-tp.p1::before { border-color: var(--prior-1); }
@@ -531,15 +534,15 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
 .rc-back .seg button:disabled { opacity: .4; cursor: default; }
 
 @container rc (width < 520px) {
-  .rc-plot { height: 250px; margin: 17px 0 5px; padding-left: 31px; padding-right: 12px; }
+  .rc-plot { height: 280px; margin: 17px 0 5px; padding-left: var(--rc-axis-n, 31px); padding-right: 12px; }
   .rc-plot.bars { padding-right: 2px; }
   .rc-plot.has-lane { padding-right: 0; }
   .rc-lane { width: 54px; }
   .rc-plot text { font-size: 11px; }
   .rc-plot .rc-axis, .rc-plot .rc-value { font-size: 10px; }
-  .rc-tick.w { display: none; }
+  .rc-tick.w, .rc-value.w { display: none; }
   .rc-total { font-size: 28px; }
-  .rc-stats { width: 100%; gap: 21px; }
+  .rc-stats { width: 100%; flex-wrap: wrap; gap: 10px 21px; }
   .rc-stats > div + div { padding-left: 21px; }
   .rc-stats .v { font-size: 17px; }
   .rc-keys { gap: 3px 14px; font-size: 11.5px; }
@@ -548,7 +551,7 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
   .rc-tip { min-width: 114px; padding: 7px 9px; }
 }
 @container rc (width >= 520px) {
-  .rc-tick.n { display: none; }
+  .rc-tick.n, .rc-value.n { display: none; }
 }
 @media (max-width: 640px) {
   .rc-switch button { height: 44px; min-width: 44px; }
@@ -565,8 +568,8 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
 .rc.mini .rc-tools { margin: 10px 0 4px; }
 .rc.mini .rc-total { font-size: 27px; }
 .rc.mini .rc-statline { gap: 4px 9px; }
-.rc.mini .rc-plot, .rc.mini .rc-plot.has-lane { height: 161px; margin: 6px 0 12px; padding: 0 19px 30px; }
-.rc.mini .rc-plot.bars { padding: 0 1px 30px; }
+.rc.mini .rc-plot, .rc.mini .rc-plot.has-lane { height: 191px; margin: 6px 0 12px; padding: 30px 19px 30px; }
+.rc.mini .rc-plot.bars { padding: 30px 1px 30px; }
 .rc.mini .rc-plot text { font-size: 11px; }
 .rc.mini .rc-plot .rc-value { font-size: 11.5px; }
 .rc.mini .rc-stats { justify-content: space-between; gap: 0; padding: 14px 0 4px; border-top: 1px solid var(--line); }
@@ -575,7 +578,7 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
 .rc.mini .rc-stats .v { font-size: 17px; }
 .rc.mini .rc-table { margin-top: 12px; }
 @container rc (width < 420px) {
-  .rc.mini .rc-plot { height: 149px; }
+  .rc.mini .rc-plot { height: 179px; }
   .rc.mini .rc-stats > div + div { padding-left: 5%; }
   .rc.mini .rc-stats .k { font-size: 11.5px; }
   .rc.mini .rc-stats .v { font-size: 16px; }

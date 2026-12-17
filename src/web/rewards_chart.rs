@@ -366,6 +366,173 @@ fn span_label_year(a: NaiveDate, b: NaiveDate) -> String {
 /// Space above the top gridline, in percent of the plot height.
 const TOP_PAD: f64 = 4.0;
 
+// ── Label geometry ──────────────────────────────────────────────────────────
+//
+// A value label sits at its point (percent of the plot) plus a px offset, so
+// whether it fits, and whether it meets another label, depends on the plot's
+// size in px. These mirror app.css (a test reads them back from it), and the
+// text sizes are estimated on the large side for Geist Mono 12px and its halo.
+
+/// Room above the drawing area, inside the plot box (`.rc-plot` padding-top):
+/// a label over the highest point is drawn there, below the switches.
+const LABEL_ROOM: f64 = 30.0;
+const LABEL_CHAR_W: f64 = 7.6;
+const LABEL_HALO: f64 = 2.0;
+const LABEL_ASCENT: f64 = 12.0;
+const LABEL_DESCENT: f64 = 5.0;
+/// Baseline offsets: a point's label above it, Now's above or below its ring.
+const DY_ABOVE: f64 = -12.0;
+const DY_BELOW: f64 = 18.0;
+const DY_NOW_ABOVE: f64 = -17.0;
+const DY_NOW_BELOW: f64 = 23.0;
+
+/// One of the sizes a plot is drawn at: app.css switches at 520 px of chart
+/// width. `fit` is the class that shows a label only at this size ("n" or
+/// "w", as for the date ticks).
+struct Fit {
+    fit: &'static str,
+    /// The Now lane's width.
+    lane: f64,
+    /// The drawing area's narrowest and widest width (left of the lane):
+    /// the narrowest is a 320 px phone, or a chart just over 520 px with the
+    /// widest dollar labels.
+    widths: [f64; 2],
+    /// Its lowest and tallest height.
+    heights: [f64; 2],
+}
+
+fn fits(surface: Surface) -> [Fit; 2] {
+    match surface {
+        Surface::Rewards => [
+            Fit { fit: "n", lane: 54.0, widths: [160.0, 440.0], heights: [220.0, 220.0] },
+            Fit { fit: "w", lane: 120.0, widths: [320.0, 1800.0], heights: [280.0, 280.0] },
+        ],
+        Surface::Overview => [
+            Fit { fit: "n", lane: 54.0, widths: [160.0, 440.0], heights: [119.0, 131.0] },
+            Fit { fit: "w", lane: 120.0, widths: [320.0, 1200.0], heights: [131.0, 131.0] },
+        ],
+    }
+}
+
+/// A box in px: left, top, right, bottom.
+type Rect = (f64, f64, f64, f64);
+
+fn text_width(text: &str) -> f64 {
+    text.chars().count() as f64 * LABEL_CHAR_W + 2.0 * LABEL_HALO
+}
+
+/// A label to place: at `x`, `y` (percent of its SVG) saying `text`.
+struct Tag<'a> {
+    x: f64,
+    y: f64,
+    text: &'a str,
+}
+
+/// Where a label goes: its anchor and baseline offset.
+#[derive(Clone, Copy, PartialEq)]
+struct Spot {
+    anchor: &'static str,
+    dy: f64,
+}
+
+/// The anchor that keeps a label `w` px wide inside a plot `width` px wide
+/// at `x` percent: centred when it fits, else from or to the point.
+fn anchor_within(x: f64, w: f64, width: f64) -> &'static str {
+    let at = x / 100.0 * width;
+    if at >= w / 2.0 && width - at >= w / 2.0 {
+        "middle"
+    } else if width - at >= w || at < width / 2.0 {
+        "start"
+    } else {
+        "end"
+    }
+}
+
+/// The box of a label in px, `x0` being where its SVG starts, `width` and
+/// `height` its size.
+fn label_rect(t: &Tag, spot: Spot, x0: f64, width: f64, height: f64) -> Rect {
+    let w = text_width(t.text);
+    let at = x0 + t.x / 100.0 * width;
+    let left = match spot.anchor {
+        "start" => at,
+        "end" => at - w,
+        _ => at - w / 2.0,
+    };
+    let base = t.y / 100.0 * height + spot.dy;
+    (left, base - LABEL_ASCENT, left + w, base + LABEL_DESCENT)
+}
+
+fn rects_meet(a: Rect, b: Rect) -> bool {
+    const GAP: f64 = 2.0;
+    a.0 < b.2 + GAP && b.0 < a.2 + GAP && a.1 < b.3 + GAP && b.1 < a.3 + GAP
+}
+
+/// Where the point's label (`main`) and Now's (`now`, in the lane) go at
+/// the size `f`, so that each stays inside the plot box and they never meet:
+/// both above their points if they can; else Now below its ring, else the
+/// point's label below it, else the point's label goes (Now is the live
+/// figure, and the headline states the paid total).
+fn place(f: &Fit, main: Option<&Tag>, now: Option<&Tag>) -> (Option<Spot>, Option<Spot>) {
+    let fits_above = |t: &Tag, dy: f64| f.heights.iter().all(|h| t.y / 100.0 * h + dy - LABEL_ASCENT >= -LABEL_ROOM);
+    let main_spot = main.map(|t| Spot {
+        anchor: anchor_within(t.x, text_width(t.text), f.widths[0]),
+        dy: if fits_above(t, DY_ABOVE) { DY_ABOVE } else { DY_BELOW },
+    });
+    let Some(n) = now else { return (main_spot, None) };
+    let nw = text_width(n.text);
+    // Centred over its dot when that fits in the lane, else right-aligned to
+    // the lane's edge (reaching back over the plot, which is in the box).
+    let now_anchor = if n.x / 100.0 * f.lane + nw / 2.0 <= f.lane { "middle" } else { "end" };
+    let now_tag = Tag { x: if now_anchor == "end" { 100.0 } else { n.x }, ..*n };
+    let fits_below = |t: &Tag, dy: f64| f.heights.iter().all(|h| t.y / 100.0 * h + dy + LABEL_DESCENT <= *h);
+    let clear = |m: Option<(&Tag, Spot)>, ns: Spot| {
+        let Some((m, ms)) = m else { return true };
+        let widths = [f.widths[0], (f.widths[0] + f.widths[1]) / 2.0, f.widths[1]];
+        widths.iter().all(|w| {
+            f.heights
+                .iter()
+                .all(|h| !rects_meet(label_rect(m, ms, -w, *w, *h), label_rect(&now_tag, ns, 0.0, f.lane, *h)))
+        })
+    };
+    let above = Spot { anchor: now_anchor, dy: if fits_above(n, DY_NOW_ABOVE) { DY_NOW_ABOVE } else { DY_NOW_BELOW } };
+    let below = Spot { anchor: now_anchor, dy: DY_NOW_BELOW };
+    let m = main.zip(main_spot);
+    if clear(m, above) {
+        return (main_spot, Some(above));
+    }
+    if fits_below(n, DY_NOW_BELOW) && clear(m, below) {
+        return (main_spot, Some(below));
+    }
+    if let Some((t, ms)) = m {
+        let low = Spot { dy: DY_BELOW, ..ms };
+        if fits_below(t, DY_BELOW) && clear(Some((t, low)), above) {
+            return (Some(low), Some(above));
+        }
+    }
+    (None, Some(above))
+}
+
+/// The labels for `main` and `now` at both sizes: one label when both sizes
+/// place it alike, else one per size, shown by its class.
+fn placed_labels(surface: Surface, main: Option<&Tag>, now: Option<&Tag>) -> (String, String) {
+    let [narrow, wide] = fits(surface);
+    let (mn, nn) = place(&narrow, main, now);
+    let (mw, nw) = place(&wide, main, now);
+    let (nf, wf) = (format!(" {}", narrow.fit), format!(" {}", wide.fit));
+    let marks = |t: Option<&Tag>, a: Option<Spot>, b: Option<Spot>, class: &str, now: bool| -> String {
+        let Some(t) = t else { return String::new() };
+        let one = |s: Spot, fit: &str| {
+            let x = if now && s.anchor == "end" { 100.0 } else { t.x };
+            value_label(x, t.y, t.text, &format!("{class}{fit}"), s.dy, s.anchor)
+        };
+        match (a, b) {
+            (Some(a), Some(b)) if a == b => one(a, ""),
+            (a, b) => a.map(|a| one(a, &nf)).unwrap_or_default() + &b.map(|b| one(b, &wf)).unwrap_or_default(),
+        }
+    };
+    (marks(main, mn, mw, "", false), marks(now, nn, nw, " rc-mint", true))
+}
+
 /// Where the chart is shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Surface {
@@ -448,6 +615,9 @@ pub(super) struct Plot {
     pub points: usize,
     /// What a screen reader hears before any key is pressed: the last point.
     pub valuetext: String,
+    /// The `.rc-plot` style that widens its left gutter to fit the dollar
+    /// labels ("" where app.css's default fits them).
+    pub gutter: String,
 }
 
 /// The legend under the plot.
@@ -496,6 +666,19 @@ pub(super) fn dollars(v: Decimal) -> String {
 
 /// An axis label: "$20", "$2.50", "$1,000".
 fn axis_label(v: Decimal) -> String {
+    // Gridlines are 1, 2, 2.5 or 5 steps of a power of ten, so the short form
+    // stays exact: "$12.5k", "$1.25M".
+    let (thousand, million) = (Decimal::from(1_000), Decimal::from(1_000_000));
+    let short = |unit: Decimal, suffix: &str| {
+        let sign = if v.is_sign_negative() { "-" } else { "" };
+        format!("{sign}${}{suffix}", (v.abs() / unit).normalize())
+    };
+    if v.abs() >= million {
+        return short(million, "M");
+    }
+    if v.abs() >= Decimal::from(10_000) {
+        return short(thousand, "k");
+    }
     let s = dollars(v);
     if v.fract().is_zero() {
         s.trim_end_matches(".00").to_string()
@@ -603,14 +786,41 @@ impl Scale {
             s += &format!("<line class=\"{class}\" x1=\"0\" x2=\"100%\" y1=\"{y:.2}%\" y2=\"{y:.2}%\"/>");
             if let (Grid::Labelled, Some(v)) = (grid, self.step.checked_mul(Decimal::from(k))) {
                 s += &format!(
-                    "<text class=\"rc-axis\" x=\"-10\" y=\"{y:.2}%\" dy=\"4\" text-anchor=\"end\">{}</text>",
+                    "<text class=\"rc-axis\" x=\"-{AXIS_GAP}\" y=\"{y:.2}%\" dy=\"4\" text-anchor=\"end\">{}</text>",
                     esc(&axis_label(v))
                 );
             }
         }
         s + "</g>"
     }
+
+    /// The left gutter for `grid`'s dollar labels: [`Plot::gutter`].
+    fn gutter(&self, grid: Grid) -> String {
+        if grid != Grid::Labelled {
+            return String::new();
+        }
+        let chars = (-self.lo_steps..=self.hi_steps)
+            .filter_map(|k| self.step.checked_mul(Decimal::from(k)))
+            .map(|v| axis_label(v).chars().count())
+            .max()
+            .unwrap_or(0) as f64;
+        let [wide, narrow] = AXIS_GUTTER;
+        let fit = |char_w: f64, least: f64| (AXIS_GAP + chars * char_w + 3.0).ceil().max(least);
+        let (w, n) = (fit(AXIS_CHAR_W[0], wide), fit(AXIS_CHAR_W[1], narrow));
+        if w == wide && n == narrow {
+            String::new()
+        } else {
+            format!("--rc-axis:{w}px;--rc-axis-n:{n}px")
+        }
+    }
 }
+
+/// `.rc-plot`'s left gutter in px in app.css, wide and narrow: room for the
+/// dollar labels, drawn `AXIS_GAP` px left of the plot.
+const AXIS_GUTTER: [f64; 2] = [43.0, 31.0];
+const AXIS_GAP: f64 = 10.0;
+/// A dollar label's character width at 11.5 and 10 px mono, on the large side.
+const AXIS_CHAR_W: [f64; 2] = [7.2, 6.3];
 
 /// Text for SVG markup built here: `<`, `>`, `&` and `"` escaped ("<$0.01").
 fn esc(s: &str) -> String {
@@ -723,15 +933,8 @@ fn line_marks(id: &str, pts: &[(f64, f64)], prior: &[Vec<(f64, f64)>], zero: f64
     s + "</svg>"
 }
 
-/// A value label above the point at `x`, `y`, kept inside the plot at the ends.
-fn value_label(x: f64, y: f64, text: &str, class: &str, dy: i32) -> String {
-    let anchor = if x < 6.0 {
-        "start"
-    } else if x > 94.0 {
-        "end"
-    } else {
-        "middle"
-    };
+/// A value label at `x`, `y`, `dy` px off, placed by [`placed_labels`].
+fn value_label(x: f64, y: f64, text: &str, class: &str, dy: f64, anchor: &str) -> String {
     format!(
         "<text class=\"rc-value{class}\" x=\"{x:.3}%\" y=\"{y:.3}%\" dy=\"{dy}\" text-anchor=\"{anchor}\">{}</text>",
         esc(text)
@@ -793,16 +996,9 @@ fn spread(n: usize, intervals: usize) -> Vec<usize> {
 /// connector: at `base` (the running total through yesterday, or $0) plus
 /// `amount`. app.js redraws the chart when the KPI row brings a new figure
 /// and hides the point when there is none.
-fn now_lane(
-    scale: &Scale,
-    today: NaiveDate,
-    base: Decimal,
-    amount: Decimal,
-    running: bool,
-    from: Option<f64>,
-) -> Option<(Point, String)> {
+fn now_point(scale: &Scale, today: NaiveDate, base: Decimal, amount: Decimal, running: bool) -> Option<Point> {
     let value = base.checked_add(amount)?;
-    let point = Point {
+    Some(Point {
         x: 62.0,
         y: scale.y(value),
         name: format!("Today so far · {}", today.format("%b %-d")),
@@ -814,7 +1010,11 @@ fn now_lane(
         },
         prior: Vec::new(),
         kind: "now",
-    };
+    })
+}
+
+/// The lane for `point`, with its `label` (from [`placed_labels`]).
+fn now_lane(scale: &Scale, today: NaiveDate, amount: Decimal, point: &Point, from: Option<f64>, label: &str) -> String {
     let body = format!(
         "{grid}<rect class=\"rc-lane-bg\" x=\"24%\" y=\"0\" width=\"76%\" height=\"100%\"/>\
          <line class=\"rc-split\" x1=\"24%\" x2=\"24%\" y1=\"0\" y2=\"100%\"/>\
@@ -828,11 +1028,10 @@ fn now_lane(
         }),
         y = point.y,
         dot = point.circle(6.0, "rc-now"),
-        label = value_label(62.0, point.y, &point.value, " rc-mint", -17),
     );
     // app.js compares this with the KPI row's figure to know when to redraw.
     let attrs = format!(" data-rc-lane data-day=\"{today}\" data-amount=\"{}\"", amount.normalize());
-    Some((point, svg("rc-lane", &attrs, &body)))
+    svg("rc-lane", &attrs, &body)
 }
 
 /// A line plot (7D or 30D): each day's amount or the running total, prior
@@ -901,14 +1100,17 @@ fn line_plot(s: &Span, key: &str, surface: Surface, mode: Mode, now: Option<(Nai
         .collect();
     let mode_key = if mode == Mode::Per { "per" } else { "total" };
     let id = format!("rc-shade-{}-{key}-{mode_key}", surface_key(surface));
+    let gutter = scale.gutter(Grid::of(mini));
     let mut body = scale.grid(Grid::of(mini)) + &line_marks(&id, &line, &prior_lines, scale.zero());
     let labelled = match mode {
         Mode::Per => s.best.and_then(|b| points.iter().find(|p| p.name == day_name(b.date))),
         Mode::Running => points.last(),
     };
-    if let Some(p) = labelled {
-        body += &value_label(p.x, p.y, &p.value, "", -12);
-    }
+    let now_pt = now.and_then(|(day, b, v)| now_point(&scale, day, b, v, mode == Mode::Running).map(|p| (day, v, p)));
+    let main_tag = labelled.map(|p| Tag { x: p.x, y: p.y, text: &p.value });
+    let now_tag = now_pt.as_ref().map(|(_, _, p)| Tag { x: p.x, y: p.y, text: &p.value });
+    let (main_label, now_label) = placed_labels(surface, main_tag.as_ref(), now_tag.as_ref());
+    body += &main_label;
     let r = match (len > 7, mini) {
         (false, false) => 4.0,
         (true, true) => 2.0,
@@ -928,7 +1130,10 @@ fn line_plot(s: &Span, key: &str, surface: Surface, mode: Mode, now: Option<(Nai
         for (i, d) in s.days.iter().enumerate() {
             let wide = d.date.format("%b %-d").to_string();
             if mini {
-                body += &tick(x(i), &wide, "middle", "");
+                // Every other day: seven dates don't fit a phone-wide card.
+                if spread(len, 3).contains(&i) {
+                    body += &tick(x(i), &wide, "middle", "");
+                }
             } else {
                 body += &tick(x(i), &wide, "middle", "w");
                 body += &tick(x(i), &d.date.format("%-d").to_string(), "middle", "n");
@@ -951,12 +1156,11 @@ fn line_plot(s: &Span, key: &str, surface: Surface, mode: Mode, now: Option<(Nai
     let mut last_text = points.last().map(Point::text);
     let from = points.last().filter(|p| p.x >= 100.0).map(|p| p.y);
     let mut label_without_now = None;
-    if let Some((point, markup)) = now.and_then(|(day, b, v)| now_lane(&scale, day, b, v, mode == Mode::Running, from))
-    {
+    if let Some((day, amount, point)) = &now_pt {
         label_without_now = Some(aria_label.clone());
         aria_label += " The last point, Now, is today so far: provisional, not paid yet.";
         last_text = Some(point.text());
-        lane = Some(markup);
+        lane = Some(now_lane(&scale, *day, *amount, point, from, &now_label));
     }
     Plot {
         svg: svg("rc-svg", "", &body),
@@ -966,6 +1170,7 @@ fn line_plot(s: &Span, key: &str, surface: Surface, mode: Mode, now: Option<(Nai
         label_without_now,
         aria_label,
         valuetext: last_text.unwrap_or_default(),
+        gutter,
     }
 }
 
@@ -977,6 +1182,7 @@ fn bars_plot(m: &Span, surface: Surface) -> Plot {
     let slot = 100.0 / n as f64;
     let split = n.saturating_sub(7);
     let zero = scale.zero();
+    let gutter = scale.gutter(Grid::of(mini));
     let mut body = scale.grid(Grid::of(mini));
     if m.days[..split].iter().any(|d| d.amount.is_some()) {
         let x = split as f64 * slot;
@@ -1012,7 +1218,8 @@ fn bars_plot(m: &Span, surface: Surface) -> Plot {
         body += &p.circle(0.0, "");
     }
     const WIDE: [usize; 9] = [0, 4, 8, 12, 15, 19, 23, 26, 29];
-    const NARROW: [usize; 5] = [0, 7, 15, 22, 29];
+    // Four dates fit a 200 px plot (a 320 px phone).
+    const NARROW: [usize; 4] = [0, 10, 19, 29];
     for (i, d) in m.days.iter().enumerate() {
         if let Some(fit) = tick_fit(i, &WIDE, &NARROW, mini) {
             body += &tick(slot * (i as f64 + 0.5), &d.date.format("%b %-d").to_string(), anchor(i, n), fit);
@@ -1027,6 +1234,7 @@ fn bars_plot(m: &Span, surface: Surface) -> Plot {
         aria_label: keyboard_hint("Daily payouts", &range),
         points: points.len(),
         valuetext: points.last().map(Point::text).unwrap_or_default(),
+        gutter,
     }
 }
 
@@ -1090,6 +1298,7 @@ fn all_plot(a: &AllTime, surface: Surface, mode: Mode) -> Plot {
     let line: Vec<(f64, f64)> = points.iter().map(|p| (p.x, p.y)).collect();
     let mode_key = if mode == Mode::Per { "per" } else { "total" };
     let id = format!("rc-shade-{}-all-{mode_key}", surface_key(surface));
+    let gutter = scale.gutter(Grid::of(mini));
     let mut body = scale.grid(Grid::of(mini)) + &line_marks(&id, &line, &[], scale.zero());
     for p in &points {
         body += &p.circle(0.0, "");
@@ -1102,13 +1311,16 @@ fn all_plot(a: &AllTime, surface: Surface, mode: Mode) -> Plot {
         if mode == Mode::Per {
             body += &format!("<circle class=\"rc-peak\" cx=\"{:.3}%\" cy=\"{:.3}%\" r=\"4\"/>", p.x, p.y);
         }
-        body += &value_label(p.x, p.y, &p.value, "", -12);
+        let tag = Tag { x: p.x, y: p.y, text: &p.value };
+        body += &placed_labels(surface, Some(&tag), None).0;
     }
     if let Some(p) = points.last() {
         body += &format!("<circle class=\"rc-end\" cx=\"{:.3}%\" cy=\"{:.3}%\" r=\"5\"/>", p.x, p.y);
     }
     let long = a.days >= 365;
-    let (wide, narrow) = (spread(n, 9), spread(n, if long { 3 } else { 4 }));
+    // Month-and-year dates are wider: seven of them fit a 520 px plot, three
+    // a 200 px one (four day dates do).
+    let (wide, narrow) = (spread(n, if long { 6 } else { 9 }), spread(n, if long { 2 } else { 3 }));
     for (i, p) in a.periods.iter().enumerate() {
         if let Some(fit) = tick_fit(i, &wide, &narrow, mini) {
             let label = if a.bucket_days > 1 && long { p.end.format("%b %Y") } else { p.end.format("%b %-d") };
@@ -1129,6 +1341,7 @@ fn all_plot(a: &AllTime, surface: Surface, mode: Mode) -> Plot {
         aria_label: keyboard_hint(what, &span_label(a.first, a.last)),
         points: points.len(),
         valuetext: points.last().map(Point::text).unwrap_or_default(),
+        gutter,
     }
 }
 
@@ -1933,6 +2146,319 @@ mod tests {
             Some("Daily payouts in UTC, Dec 9 – 15. Use the left and right arrow keys to read each amount.")
         );
         assert!(plot(&chart(&payouts, LAST(), Surface::Rewards, None).views[0], "per").label_without_now.is_none());
+    }
+
+    // ── Label geometry ────────────────────────────────────────────────────
+    //
+    // Value labels sit at a point (percent of the plot) plus a pixel offset,
+    // so whether they fit depends on the plot's size in pixels. These tests
+    // read that size from app.css and model each label's box conservatively
+    // (wider and taller than Geist Mono 12px with its halo draws it).
+
+    const CSS: &str = include_str!("../../assets/app.css");
+    const CHAR_W: f64 = 7.5;
+    const HALO: f64 = 2.0;
+    const ASCENT: f64 = 9.5 + HALO;
+    const DESCENT: f64 = 2.7 + HALO;
+
+    /// `(height, padding-top, padding-bottom)` set by the rule starting with
+    /// `rule` (`None` where it doesn't set them).
+    fn css_box(rule: &str) -> (Option<f64>, Option<f64>, Option<f64>) {
+        let (h, t, b, _) = css_rule(rule);
+        (h, t, b)
+    }
+
+    /// [`css_box`] and the rule's width.
+    fn css_rule(rule: &str) -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>) {
+        let line = CSS.lines().map(str::trim).find(|l| l.starts_with(rule)).unwrap_or_else(|| panic!("no rule {rule}"));
+        let body = line.split_once('{').unwrap().1.trim_end_matches('}');
+        // px values only (a height of 100% sets nothing here).
+        let px = |v: &str| {
+            v.trim().strip_suffix("px").and_then(|n| n.parse::<f64>().ok()).or((v.trim() == "0").then_some(0.0))
+        };
+        let (mut h, mut t, mut b, mut w) = (None, None, None, None);
+        for decl in body.split(';').map(str::trim).filter(|d| !d.is_empty()) {
+            let (k, v) = decl.split_once(':').unwrap();
+            match k.trim() {
+                "height" => h = px(v).or(h),
+                "width" => w = px(v).or(w),
+                "padding-top" => t = px(v),
+                "padding-bottom" => b = px(v),
+                "padding" => {
+                    let parts: Vec<&str> = v.split_whitespace().collect();
+                    t = px(parts[0]);
+                    b = px(parts.get(2).copied().unwrap_or(parts[0]));
+                }
+                _ => {}
+            }
+        }
+        (h, t, b, w)
+    }
+
+    /// The drawing area's height and the room above it inside the plot box,
+    /// in px, for each width the surface is drawn at: `[wide, narrow]`.
+    fn plot_boxes(surface: Surface) -> Vec<(f64, f64)> {
+        let rules: [&str; 2] = match surface {
+            Surface::Rewards => [".rc-plot { position", ".rc-plot { height"],
+            Surface::Overview => [".rc.mini .rc-plot, .rc.mini .rc-plot.has-lane {", ".rc.mini .rc-plot { height"],
+        };
+        let (h0, t0, b0) = css_box(rules[0]);
+        let (h1, t1, b1) = css_box(rules[1]);
+        let (t0, b0) = (t0.unwrap_or(0.0), b0.unwrap_or(0.0));
+        let wide = (h0.unwrap() - t0 - b0, t0);
+        let (t1, b1) = (t1.unwrap_or(t0), b1.unwrap_or(b0));
+        vec![wide, (h1.unwrap() - t1 - b1, t1)]
+    }
+
+    /// The sizes the plot is drawn at, as app.css sets them: which labels
+    /// show ("n" or "w"), the lane's width, drawing-area widths to try and
+    /// `(height, room above)` pairs.
+    type Size = (&'static str, f64, [f64; 2], Vec<(f64, f64)>);
+
+    fn sizes(surface: Surface) -> Vec<Size> {
+        let lane = |rule: &str| css_rule(rule).3.unwrap();
+        let boxes = plot_boxes(surface);
+        let narrow = match surface {
+            // Below 520 px the Rewards plot takes the narrow height; the card
+            // keeps its own until 420 px, then the narrower one.
+            Surface::Rewards => vec![boxes[1]],
+            Surface::Overview => vec![boxes[0], boxes[1]],
+        };
+        vec![
+            ("n", lane(".rc-lane { width"), [160.0, 440.0], narrow),
+            ("w", lane(".rc-lane { flex"), [320.0, 900.0], vec![boxes[0]]),
+        ]
+    }
+
+    #[test]
+    fn the_label_geometry_matches_app_css() {
+        for surface in [Surface::Rewards, Surface::Overview] {
+            let [narrow, wide] = fits(surface);
+            for (fit, lane, _, boxes) in sizes(surface) {
+                let f = if fit == "n" { &narrow } else { &wide };
+                assert_eq!(f.lane, lane, "{surface:?} {fit}: lane");
+                for (h, room) in boxes {
+                    assert_eq!(room, LABEL_ROOM, "{surface:?} {fit}: room above the plot");
+                    assert!(f.heights[0] <= h && h <= f.heights[1], "{surface:?} {fit}: height {h} vs {:?}", f.heights);
+                }
+            }
+        }
+    }
+
+    /// A value label as drawn: where (percent of its SVG plus a px offset),
+    /// how it is anchored and what it says.
+    #[derive(Debug)]
+    struct Label {
+        /// "n" or "w" when it shows at one size only.
+        fit: String,
+        x: f64,
+        y: f64,
+        dy: f64,
+        anchor: String,
+        text: String,
+    }
+
+    fn labels(svg: &str) -> Vec<Label> {
+        svg.split("<text class=\"rc-value")
+            .skip(1)
+            .map(|t| {
+                let attr =
+                    |k: &str| t.split_once(&format!(" {k}=\"")).unwrap().1.split('"').next().unwrap().to_string();
+                let pct = |k: &str| attr(k).trim_end_matches('%').parse::<f64>().unwrap();
+                let text = t
+                    .split_once('>')
+                    .unwrap()
+                    .1
+                    .split("</text>")
+                    .next()
+                    .unwrap()
+                    .replace("&lt;", "<")
+                    .replace("&amp;", "&");
+                let class = t.split('"').next().unwrap();
+                let fit = class.split_whitespace().find(|c| *c == "n" || *c == "w").unwrap_or("").to_string();
+                Label {
+                    fit,
+                    x: pct("x"),
+                    y: pct("y"),
+                    dy: attr("dy").parse().unwrap(),
+                    anchor: attr("text-anchor"),
+                    text,
+                }
+            })
+            .collect()
+    }
+
+    /// A label's box in px: `x0` is where its SVG starts and `w` how wide the
+    /// SVG is; y from the drawing area's top.
+    fn label_box(l: &Label, x0: f64, w: f64, h: f64) -> (f64, f64, f64, f64) {
+        let tw = l.text.chars().count() as f64 * CHAR_W + 2.0 * HALO;
+        let at = x0 + l.x / 100.0 * w;
+        let left = match l.anchor.as_str() {
+            "start" => at,
+            "end" => at - tw,
+            _ => at - tw / 2.0,
+        };
+        let base = l.y / 100.0 * h + l.dy;
+        (left, base - ASCENT, left + tw, base + DESCENT)
+    }
+
+    fn overlap(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> bool {
+        a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3
+    }
+
+    /// Payout shapes that have broken label placement, or could: the owner's
+    /// (steady growth, the last day the highest, today just above it) first.
+    type Shape = (&'static str, Vec<DailyPayout>, Vec<Option<Decimal>>);
+
+    fn shapes() -> Vec<Shape> {
+        let day = |ago: i64, v: Decimal| payout(LAST() - Duration::days(ago), v);
+        let span = |days: i64, f: &dyn Fn(i64) -> Decimal| (0..days).map(|ago| day(ago, f(ago))).collect::<Vec<_>>();
+        let nows =
+            vec![None, Some(dec!(0)), Some(dec!(2.25)), Some(dec!(3.42)), Some(dec!(500)), Some(dec!(1234567.89))];
+        vec![
+            ("owner", span(60, &|ago| if ago < 30 { Decimal::from(44 - ago) } else { dec!(2.7) }), nows.clone()),
+            ("one day", vec![day(0, dec!(3.25))], nows.clone()),
+            ("all zero", span(60, &|_| dec!(0)), nows.clone()),
+            ("flat", span(120, &|_| dec!(10)), nows.clone()),
+            ("spike last", span(60, &|ago| if ago == 0 { dec!(300) } else { dec!(2) }), nows.clone()),
+            ("spike first", span(60, &|ago| if ago == 59 { dec!(300) } else { dec!(2) }), nows.clone()),
+            ("spike before last", span(40, &|ago| if ago == 1 { dec!(90) } else { dec!(2) }), nows.clone()),
+            ("huge", span(60, &|_| dec!(1234567.89)), nows.clone()),
+            ("tiny", span(60, &|_| dec!(0.01)), nows.clone()),
+            ("negative", span(40, &|ago| if ago == 3 { dec!(-12.5) } else { dec!(5) }), nows.clone()),
+            ("negative last", span(40, &|ago| if ago == 0 { dec!(-30) } else { dec!(5) }), nows.clone()),
+            ("decline", span(60, &|ago| Decimal::from(ago + 1)), nows.clone()),
+            ("two years", span(730, &|ago| Decimal::from(ago % 17 + 3)), nows),
+        ]
+    }
+
+    #[test]
+    fn axis_labels_are_short_and_exact_from_10k() {
+        assert_eq!(axis_label(dec!(9999)), "$9,999");
+        assert_eq!(axis_label(dec!(10000)), "$10k");
+        assert_eq!(axis_label(dec!(12500)), "$12.5k");
+        assert_eq!(axis_label(dec!(-25000)), "-$25k");
+        assert_eq!(axis_label(dec!(1250000)), "$1.25M");
+        assert_eq!(axis_label(dec!(80000000)), "$80M");
+    }
+
+    /// Every dollar label fits the gutter its plot asks app.css for (Geist
+    /// Mono advances 0.6 em: 6.9 px at 11.5 px, 6 px at 10 px).
+    #[test]
+    fn every_axis_label_fits_its_gutter() {
+        assert!(CSS.contains("var(--rc-axis, 43px)") && CSS.contains("var(--rc-axis-n, 31px)"), "app.css gutters");
+        let mut failures = Vec::new();
+        for (name, payouts, nows) in shapes() {
+            for now in nows {
+                let c = chart(&payouts, LAST(), Surface::Rewards, now);
+                for view in &c.views {
+                    for mp in &view.plots {
+                        let g = &mp.plot.gutter;
+                        let var = |k: &str| {
+                            g.split(';')
+                                .find_map(|d| d.strip_prefix(&format!("{k}:")))
+                                .map(|v| v.trim_end_matches("px").parse::<f64>().unwrap())
+                        };
+                        let (wide, narrow) = (var("--rc-axis").unwrap_or(43.0), var("--rc-axis-n").unwrap_or(31.0));
+                        for t in mp.plot.svg.split("<text class=\"rc-axis\"").skip(1) {
+                            let text = t.split_once('>').unwrap().1.split("</text>").next().unwrap();
+                            let n = text.chars().count() as f64;
+                            if 10.0 + n * 6.9 > wide || 10.0 + n * 6.0 > narrow {
+                                failures.push(format!("{name} {} {}: {text} in {wide}/{narrow}px", view.key, mp.mode));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        failures.dedup();
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// The owner's card: 30D running total, steady growth to $781.15 on the
+    /// last day, today's $3.42 putting Now at $784.57, just above it.
+    #[test]
+    fn the_owners_30d_running_total_keeps_both_labels_inside_and_apart() {
+        let mut payouts: Vec<DailyPayout> =
+            (0..30).map(|ago| payout(LAST() - Duration::days(ago), Decimal::from(41 - ago) * dec!(0.9557))).collect();
+        payouts.extend((30..60).map(|ago| payout(LAST() - Duration::days(ago), dec!(2.7))));
+        let c = chart(&payouts, LAST(), Surface::Overview, Some(dec!(3.42)));
+        let p = plot(&c.views[1], "total");
+        let lane = p.lane.as_deref().unwrap();
+        let (main, now) = (labels(&p.svg), labels(lane));
+        assert!(main.iter().any(|l| l.text == c.views[1].total), "the last point keeps its label");
+        assert!(!now.is_empty());
+        for (fit, lane_w, widths, heights) in sizes(Surface::Overview) {
+            let shown = |l: &&Label| l.fit.is_empty() || l.fit == fit;
+            for &(h, room) in &heights {
+                for w in widths {
+                    let m: Vec<_> = main.iter().filter(shown).map(|l| label_box(l, 0.0, w, h)).collect();
+                    let n: Vec<_> = now.iter().filter(shown).map(|l| label_box(l, w, lane_w, h)).collect();
+                    for b in m.iter().chain(&n) {
+                        assert!(b.1 >= -room, "{fit} w={w} h={h}: a label above the plot, over the switches: {b:?}");
+                        assert!(b.2 <= w + lane_w, "{fit} w={w}: a label past the plot: {b:?}");
+                    }
+                    for a in &m {
+                        for b in &n {
+                            assert!(!overlap(*a, *b), "{fit} w={w} h={h}: the last label and Now's meet: {a:?} {b:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_value_label_stays_inside_its_plot_and_clear_of_the_others() {
+        let mut failures = Vec::new();
+        for (name, payouts, nows) in shapes() {
+            for surface in [Surface::Rewards, Surface::Overview] {
+                for now in &nows {
+                    let c = chart(&payouts, LAST(), surface, *now);
+                    for view in &c.views {
+                        for mp in &view.plots {
+                            let main = labels(&mp.plot.svg);
+                            let lane = mp.plot.lane.as_deref().map(labels).unwrap_or_default();
+                            for (fit, lane_w, widths, heights) in sizes(surface) {
+                                let shown = |l: &&Label| l.fit.is_empty() || l.fit == fit;
+                                for &(h, room) in &heights {
+                                    for w in widths {
+                                        let mut boxes = Vec::new();
+                                        for l in main.iter().filter(shown) {
+                                            boxes.push(("value", label_box(l, 0.0, w, h), (0.0, w)));
+                                        }
+                                        for l in lane.iter().filter(shown) {
+                                            // The Now label may reach back over the plot, never past the lane.
+                                            boxes.push(("now", label_box(l, w, lane_w, h), (0.0, w + lane_w)));
+                                        }
+                                        let at = format!("{name} {surface:?} now={now:?} {} {} {fit} h={h} room={room} w={w} lane={lane_w}", view.key, mp.mode);
+                                        for (kind, b, (lo, hi)) in &boxes {
+                                            if b.1 < -room || b.3 > h || b.0 < *lo || b.2 > *hi {
+                                                failures.push(format!("{at}: {kind} label leaves the plot: {b:?}"));
+                                            }
+                                        }
+                                        for (i, a) in boxes.iter().enumerate() {
+                                            for b in &boxes[i + 1..] {
+                                                if overlap(a.1, b.1) {
+                                                    failures.push(format!("{at}: {} and {} labels overlap", a.0, b.0));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        failures.dedup_by(|a, b| a.split(':').next() == b.split(':').next());
+        assert!(
+            failures.is_empty(),
+            "{} failures, e.g.:\n{}",
+            failures.len(),
+            failures[..failures.len().min(25)].join("\n")
+        );
     }
 
     #[test]

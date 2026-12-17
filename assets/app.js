@@ -2501,7 +2501,7 @@
     return pts.map(function (p) {
       var hit = rects.filter(function (r) { return r.svg === p.svg; })[0];
       if (!hit) { hit = { svg: p.svg, r: p.svg.getBoundingClientRect() }; rects.push(hit); }
-      return { x: hit.r.left - box.left + p.x / 100 * hit.r.width, y: hit.r.top - box.top + p.y / 100 * hit.r.height, bottom: hit.r.bottom - box.top };
+      return { x: hit.r.left - box.left + p.x / 100 * hit.r.width, y: hit.r.top - box.top + p.y / 100 * hit.r.height, top: hit.r.top - box.top, bottom: hit.r.bottom - box.top };
     });
   }
   function rcHide(plot) {
@@ -2527,7 +2527,7 @@
     var at = rcPlace(plot, [pts[st.idx]])[0];
     guide.hidden = cursor.hidden = tip.hidden = false;
     var foot = plot.classList.contains("bars") ? at.y : at.bottom;
-    guide.style.left = at.x + "px"; guide.style.top = "8px"; guide.style.height = Math.max(0, foot - 8) + "px";
+    guide.style.left = at.x + "px"; guide.style.top = at.top + "px"; guide.style.height = Math.max(0, foot - at.top) + "px";
     cursor.style.left = at.x + "px"; cursor.style.top = at.y + "px"; cursor.dataset.kind = d.kind;
     var w = tip.offsetWidth, h = tip.offsetHeight, room = plot.clientWidth;
     var left = at.x + 14 + w > room ? at.x - w - 14 : at.x + 14;

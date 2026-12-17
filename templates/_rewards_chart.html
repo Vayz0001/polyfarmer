@@ -20,7 +20,7 @@
     {%- endif %}
   </div>
   {%- for p in v.plots %}
-  <div class="rc-plot{% if p.plot.bars %} bars{% endif %}{% if p.plot.lane.is_some() %} has-lane{% endif %}" data-rc-mode="{{ p.mode }}" data-rc-title="{{ p.title }}"{% if let Some(l) = p.plot.label_without_now %} data-rc-label="{{ l }}"{% endif %}{% if !loop.first %} hidden{% endif %} tabindex="0" role="slider" aria-label="{{ p.plot.aria_label }}" aria-valuemin="1" aria-valuemax="{{ p.plot.points }}" aria-valuenow="{{ p.plot.points }}" aria-valuetext="{{ p.plot.valuetext }}">
+  <div class="rc-plot{% if p.plot.bars %} bars{% endif %}{% if p.plot.lane.is_some() %} has-lane{% endif %}" data-rc-mode="{{ p.mode }}" data-rc-title="{{ p.title }}"{% if let Some(l) = p.plot.label_without_now %} data-rc-label="{{ l }}"{% endif %}{% if !loop.first %} hidden{% endif %} tabindex="0" role="slider" aria-label="{{ p.plot.aria_label }}" aria-valuemin="1" aria-valuemax="{{ p.plot.points }}" aria-valuenow="{{ p.plot.points }}" aria-valuetext="{{ p.plot.valuetext }}"{% if !p.plot.gutter.is_empty() %} style="{{ p.plot.gutter }}"{% endif %}>
     {{ p.plot.svg|safe }}{% if let Some(lane) = p.plot.lane %}{{ lane|safe }}{% endif %}
     <span class="rc-guide" hidden></span><span class="rc-cursor" hidden></span><div class="rc-tip" aria-hidden="true" hidden></div>
   </div>
