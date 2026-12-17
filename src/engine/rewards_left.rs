@@ -131,7 +131,18 @@ impl Watcher {
 
     /// Market `cid` (lowercase) answered `program`: tell it once it has been
     /// out twice in a row and not told yet; forget the telling once it is back in.
-    pub(crate) async fn heard(&mut self, state: &RwLock<AppState>, alerter: &Alerter, cid: &str, program: Program) {
+    /// Once `stop` is set the answer is dropped: nothing is told or saved.
+    pub(crate) async fn heard(
+        &mut self,
+        state: &RwLock<AppState>,
+        alerter: &Alerter,
+        cid: &str,
+        program: Program,
+        stop: &watch::Receiver<bool>,
+    ) {
+        if *stop.borrow() {
+            return;
+        }
         match program {
             Program::In => {
                 self.empties.remove(cid);
@@ -149,6 +160,10 @@ impl Watcher {
                 let Some((leg, detail)) = describe(&state.read().await.configs, cid, Utc::now()) else {
                     return;
                 };
+                // The stop may have come while waiting for the state.
+                if *stop.borrow() {
+                    return;
+                }
                 leg.headed(alerter, AlertLevel::Warn, AlertKind::Expired, TITLE, detail);
                 self.told.insert(cid.to_string());
                 self.save().await;
@@ -186,8 +201,9 @@ impl Watcher {
 }
 
 /// The alert about market `cid` leaving the program: about its first live
-/// leg (else its first unexpired one), saying which legs still farm. Only
-/// live legs (unpaused, unexpired) farm. `None` when every leg on it has
+/// leg (else its first unexpired one), saying which legs are still active
+/// (unpaused, unexpired). It never says they farm: an empty answer is also
+/// what a closed market gets, and a leg set to never expire outlives it. `None` when every leg on it has
 /// expired or none is left: it farms nothing to tell about.
 fn describe(configs: &[MarketConfig], cid: &str, now: DateTime<Utc>) -> Option<(LegAlert, String)> {
     let legs: Vec<&MarketConfig> = configs.iter().filter(|c| c.condition_id.eq_ignore_ascii_case(cid)).collect();
@@ -196,13 +212,14 @@ fn describe(configs: &[MarketConfig], cid: &str, now: DateTime<Utc>) -> Option<(
     let what = match (legs.iter().filter(live).count(), legs.len()) {
         (0, 1) => "The leg is paused.".to_string(),
         (0, n) if legs.iter().all(|c| c.paused) => format!("Its {n} legs are paused."),
-        (0, n) => format!("None of its {n} legs is farming: each is paused or expired."),
-        (1, 1) => "The leg keeps farming until you pause or remove it.".to_string(),
-        (f, n) if f == n => format!("Its {n} legs keep farming until you pause or remove them."),
-        (1, n) => format!("1 of its {n} legs keeps farming until you pause or remove it."),
-        (f, n) => format!("{f} of its {n} legs keep farming until you pause or remove them."),
+        (0, n) => format!("None of its {n} legs is active: each is paused or expired."),
+        (1, 1) => "The leg stays active until you pause or remove it.".to_string(),
+        (f, n) if f == n => format!("Its {n} legs stay active until you pause or remove them."),
+        (1, n) => format!("1 of its {n} legs stays active until you pause or remove it."),
+        (f, n) => format!("{f} of its {n} legs stay active until you pause or remove them."),
     };
-    Some((LegAlert::from(*first), format!("Polymarket no longer pays rewards on this market. {what}")))
+    let said = format!("Polymarket no longer pays rewards on this market (it may have closed). {what}");
+    Some((LegAlert::from(*first), said))
 }
 
 /// The distinct condition ids of the markets with a leg not expired,
@@ -219,6 +236,11 @@ fn farmed(configs: &[MarketConfig], now: DateTime<Utc>) -> BTreeSet<String> {
         .collect()
 }
 
+/// Whether market `cid` (lowercase) has a leg not expired: [`farmed`] for one market.
+fn farms(configs: &[MarketConfig], cid: &str, now: DateTime<Utc>) -> bool {
+    configs.iter().any(|c| c.expires_at > now && c.condition_id.eq_ignore_ascii_case(cid))
+}
+
 /// Start watching the farmed markets' reward programs until `stop`.
 pub fn spawn(state: Arc<RwLock<AppState>>, alerter: Arc<Alerter>, file: PathBuf, stop: watch::Receiver<bool>) {
     match PublicRewards::new() {
@@ -233,9 +255,11 @@ pub fn spawn(state: Arc<RwLock<AppState>>, alerter: Arc<Alerter>, file: PathBuf,
 /// read first). Reads are [`ROUND_EVERY`] / the number of markets apart (at
 /// least [`MIN_GAP`]); after a failure the backoff, when longer. No market is
 /// read again within [`ROUND_EVERY`] of its last read, whatever was added or
-/// failed meanwhile. The stop is heard during every wait and every read: an
-/// answer that comes after it is dropped, not told. No lock is held across
-/// an await.
+/// failed meanwhile, removed and added again included. A market is checked
+/// again right before its read: one whose legs all expired or went during
+/// the wait is skipped. The stop is heard during every wait and every read,
+/// and before an answer is told or saved: an answer that comes after it is
+/// dropped. No lock is held across an await.
 async fn watch_loop<S: ProgramSource>(
     state: Arc<RwLock<AppState>>,
     alerter: Arc<Alerter>,
@@ -250,7 +274,10 @@ async fn watch_loop<S: ProgramSource>(
     loop {
         let markets = farmed(&state.read().await.configs, Utc::now());
         watcher.keep_only(&markets).await;
-        last_read.retain(|cid, _| markets.contains(cid));
+        // A market gone from the legs keeps its last read until its round is
+        // up, so removing and adding it again can't bring a read forward.
+        let now = Instant::now();
+        last_read.retain(|cid, at| markets.contains(cid) || now.duration_since(*at) < ROUND_EVERY);
         let Some(cid) = markets.iter().min_by_key(|cid| last_read.get(*cid)).cloned() else {
             if stopped_by(&mut stop, Instant::now() + ROUND_EVERY).await {
                 return;
@@ -265,6 +292,11 @@ async fn watch_loop<S: ProgramSource>(
         if stopped_by(&mut stop, due).await {
             return;
         }
+        // The legs may have changed during the wait: a market no leg farms any
+        // more is not read.
+        if !farms(&state.read().await.configs, &cid, Utc::now()) {
+            continue;
+        }
         last_read.insert(cid.clone(), Instant::now());
         let answer = tokio::select! {
             biased;
@@ -277,7 +309,7 @@ async fn watch_loop<S: ProgramSource>(
         match answer {
             Ok(program) => {
                 backoff = None;
-                watcher.heard(&state, &alerter, &cid, program).await;
+                watcher.heard(&state, &alerter, &cid, program, &stop).await;
             }
             Err(e) => {
                 watcher.failed(&cid);
@@ -345,7 +377,7 @@ mod tests {
     /// Each answer heard with a fresh alerter: a second telling always shows.
     async fn hear(w: &mut Watcher, e: &Env, cid: &str, answers: &[Program]) {
         for p in answers {
-            w.heard(&e.state, &fresh_alerter(e), cid, *p).await;
+            w.heard(&e.state, &fresh_alerter(e), cid, *p, &watch::channel(false).1).await;
         }
     }
     use Program::{In, Out};
@@ -393,8 +425,8 @@ mod tests {
         assert_eq!((alert.kind, alert.level, alert.market.as_deref()), (AlertKind::Expired, AlertLevel::Warn, Some(A)));
         assert_eq!(
             alert.message,
-            "Rewards ended · leg a\nPolymarket no longer pays rewards on this market. \
-             The leg keeps farming until you pause or remove it."
+            "Rewards ended · leg a\nPolymarket no longer pays rewards on this market (it may have closed). \
+             The leg stays active until you pause or remove it."
         );
     }
 
@@ -454,20 +486,18 @@ mod tests {
         let mut w = watcher(&e).await;
         hear(&mut w, &e, A, &[Out, Out]).await;
         assert_eq!(told(&e), 1);
-        assert!(alerts(&e).contains("2 of its 3 legs keep farming until you pause or remove them."), "{}", alerts(&e));
+        assert!(alerts(&e).contains("2 of its 3 legs stay active until you pause or remove them."), "{}", alerts(&e));
     }
 
-    /// Only live legs (unpaused, unexpired) are said to farm.
+    /// Only live legs (unpaused, unexpired) are said to be active, and none
+    /// is said to farm: the market may have closed.
     #[tokio::test]
-    async fn the_alert_counts_only_live_legs_as_farming() {
+    async fn the_alert_counts_only_live_legs_as_active() {
         let cases = [
-            (vec![on("a", A), expired(on("b", A))], "1 of its 2 legs keeps farming until you pause or remove it."),
-            (
-                vec![paused(on("a", A)), expired(on("b", A))],
-                "None of its 2 legs is farming: each is paused or expired.",
-            ),
+            (vec![on("a", A), expired(on("b", A))], "1 of its 2 legs stays active until you pause or remove it."),
+            (vec![paused(on("a", A)), expired(on("b", A))], "None of its 2 legs is active: each is paused or expired."),
             (vec![paused(on("a", A)), paused(on("b", A))], "Its 2 legs are paused."),
-            (vec![on("a", A), on("b", A)], "Its 2 legs keep farming until you pause or remove them."),
+            (vec![on("a", A), on("b", A)], "Its 2 legs stay active until you pause or remove them."),
         ];
         for (legs, said) in cases {
             let e = env(legs);
@@ -475,11 +505,28 @@ mod tests {
             hear(&mut w, &e, A, &[Out, Out]).await;
             assert_eq!(told(&e), 1);
             assert!(alerts(&e).contains(said), "{said}: {}", alerts(&e));
+            assert!(!alerts(&e).contains("farming"), "{}", alerts(&e));
         }
     }
 
+    /// A leg set to never expire (100 years) on a market that closed: the
+    /// market answers empty, and the alert doesn't claim the leg farms.
+    #[tokio::test]
+    async fn a_never_expiring_leg_on_a_closed_market_is_not_said_to_farm() {
+        let mut never = on("a", A);
+        never.expires_at = Utc::now() + chrono::Duration::days(36_500);
+        let e = env(vec![never]);
+        let mut w = watcher(&e).await;
+        hear(&mut w, &e, A, &[Out, Out]).await;
+        assert_eq!(told(&e), 1);
+        let text = alerts(&e);
+        assert!(text.contains("no longer pays rewards on this market (it may have closed)."), "{text}");
+        assert!(text.contains("The leg stays active until you pause or remove it."), "{text}");
+        assert!(!text.contains("farming"), "{text}");
+    }
+
     /// Paused legs are watched too: when every leg on the market is paused,
-    /// the alert says so instead of "keeps farming".
+    /// the alert says so instead of "stays active".
     #[tokio::test]
     async fn a_market_whose_legs_are_all_paused_is_still_told() {
         let e = env(vec![paused(on("a", A))]);
@@ -782,5 +829,58 @@ mod tests {
         running.stop.send(true).unwrap();
         tokio::time::timeout(Duration::from_secs(1), running.task).await.unwrap().unwrap();
         assert!(running.reads.try_recv().is_err());
+    }
+
+    /// The market chosen next loses its last leg while the loop waits to read
+    /// it: it is not read.
+    #[tokio::test(start_paused = true)]
+    async fn a_market_whose_last_leg_expires_during_the_wait_is_not_read() {
+        let e = env(vec![on("a", A), on("b", B)]);
+        let mut running = start(&e, Arc::clone(&e.alerter), vec![Answer::Is(In)], &[]);
+        let first = running.next(1).await;
+        assert_eq!(first[0].0, A);
+        // The loop has chosen B and waits for its turn.
+        let b = e.state.read().await.configs.iter().position(|c| c.condition_id == B).unwrap();
+        e.state.write().await.configs[b].expires_at = Utc::now() - chrono::Duration::seconds(1);
+        let reads = running.next(3).await;
+        running.stop().await;
+        assert!(reads.iter().all(|(m, _)| m == A), "{reads:?}");
+    }
+
+    /// A removed then re-added market keeps its last read: re-adding it
+    /// within its round doesn't bring its next read forward.
+    #[tokio::test(start_paused = true)]
+    async fn removing_and_re_adding_a_market_never_brings_its_read_forward() {
+        const C: &str = "0x00000000000000000000000000000000000000000000000000000000000000cc";
+        const D: &str = "0x00000000000000000000000000000000000000000000000000000000000000dd";
+        let e = env(vec![on("a", A), on("b", B), on("c", C), on("d", D)]);
+        let mut running = start(&e, Arc::clone(&e.alerter), vec![Answer::Is(In)], &[]);
+        let mut reads = running.next(1).await;
+        assert_eq!(reads[0].0, A);
+        let a = e.state.write().await.configs.remove(0);
+        reads.extend(running.next(1).await);
+        e.state.write().await.configs.push(a);
+        reads.extend(running.next(8).await);
+        running.stop().await;
+        assert!(reads.iter().filter(|(m, _)| m == A).count() >= 2, "{reads:?}");
+        assert_each_market_once_a_round(&reads);
+    }
+
+    /// The answer wins over the stop, and the stop comes while the alert is
+    /// being decided (the state lock is held meanwhile): nothing is told or saved.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_after_the_answer_but_before_the_alert_tells_and_saves_nothing() {
+        let e = env(vec![on("a", A)]);
+        let mut running = start(&e, Arc::clone(&e.alerter), vec![Answer::Is(Out), Answer::OutAfterGate], &[]);
+        running.next(2).await;
+        let held = e.state.write().await;
+        running.gate.notify_one();
+        // The loop takes the answer, then waits for the state lock to decide.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        running.stop.send(true).unwrap();
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(1), running.task).await.unwrap().unwrap();
+        assert_eq!(told(&e), 0);
+        assert!(!file(&e).exists());
     }
 }
