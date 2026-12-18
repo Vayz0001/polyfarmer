@@ -13,6 +13,9 @@
 //! including repeats of the same total: a record a minute is about 60 KiB a
 //! day, and then a stretch without records always means no reading was made
 //! (see [`gaps`]).
+//!
+//! Beside each day's samples, `today_rows` keeps the day's reward rows as
+//! last seen (`YYYY-MM-DD.rows.json`), pruned with them.
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -22,6 +25,8 @@ use chrono::{DateTime, NaiveDate, SecondsFormat, TimeDelta, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+
+use super::today_rows;
 
 /// The folder in the data directory. Versioned: a new record format gets a new folder.
 pub const DIR: &str = "today_samples.v1";
@@ -84,7 +89,7 @@ pub fn dir_in(data_dir: &Path) -> PathBuf {
 }
 
 /// `wallet`'s folder in the samples folder `root`.
-fn wallet_dir(root: &Path, wallet: Address) -> PathBuf {
+pub(super) fn wallet_dir(root: &Path, wallet: Address) -> PathBuf {
     root.join(format!("{wallet:#x}"))
 }
 
@@ -183,9 +188,9 @@ fn parse_line(line: &[u8]) -> Option<Sample> {
     (total >= Decimal::ZERO).then_some(Sample { at, total })
 }
 
-/// Delete the day files more than [`KEEP_DAYS`] days older than `today` in
-/// every wallet folder of the samples folder `root`; other files are left
-/// alone. One that can't be deleted is reported and the rest still go.
+/// Delete the day files (samples, and the rows of `today_rows`) more than
+/// [`KEEP_DAYS`] days older than `today` in every wallet folder of the
+/// samples folder `root`; other files are left alone. One that can't be deleted is reported and the rest still go.
 /// Only a samples folder that can't be listed is an error.
 pub async fn prune(root: &Path, today: NaiveDate) -> std::io::Result<Pruned> {
     let mut pruned = Pruned::default();
@@ -219,7 +224,8 @@ pub async fn prune(root: &Path, today: NaiveDate) -> std::io::Result<Pruned> {
 async fn prune_wallet(dir: &Path, today: NaiveDate, pruned: &mut Pruned) -> std::io::Result<()> {
     let mut entries = tokio::fs::read_dir(dir).await?;
     while let Some(entry) = entries.next_entry().await? {
-        let old = entry.file_name().to_str().and_then(day_of).is_some_and(|day| (today - day).num_days() > KEEP_DAYS);
+        let day = entry.file_name().to_str().and_then(|name| day_of(name).or_else(|| today_rows::day_of(name)));
+        let old = day.is_some_and(|day| (today - day).num_days() > KEEP_DAYS);
         if old {
             match tokio::fs::remove_file(entry.path()).await {
                 Ok(()) => pruned.deleted += 1,

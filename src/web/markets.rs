@@ -1457,7 +1457,15 @@ async fn position_view(state: &WebState, cid: &str, market: Option<&MarketRef>, 
         (Some(_), Some(entries)) => entries
             .iter()
             .find(|e| e.condition_id.to_string().eq_ignore_ascii_case(cid))
-            .map(|e| (Some(rewards::share_percent(e.earning_percentage)), Some(super::dashboard::earned_label(e))))
+            .map(|e| {
+                // A market Polymarket no longer lists: its share is as last listed, not now.
+                let share = if state.caches.reward_unlisted.get().contains(&e.condition_id) {
+                    "—".into()
+                } else {
+                    rewards::share_percent(e.earning_percentage)
+                };
+                (Some(share), Some(super::dashboard::earned_label(e)))
+            })
             .unwrap_or((None, None)),
         _ => (None, None),
     };
@@ -10304,5 +10312,41 @@ mod tests {
             assert!(!redirect && html.contains("Your price must be below the current best bid."), "{html}");
             assert!(e.state.read().await.configs.is_empty());
         }
+    }
+
+    /// The position panel shows "—" for your share of a market Polymarket no
+    /// longer lists (its share is as last listed, not now), and still its
+    /// amount earned today.
+    #[tokio::test]
+    async fn the_position_panel_shows_no_share_for_a_market_no_longer_listed() {
+        use crate::creds::CredentialStore;
+        use crate::engine::test_support::{env, leg};
+        use alloy::primitives::B256;
+        let e = env(vec![leg("a", dec!(0.01))]);
+        let cid = B256::repeat_byte(0xF8);
+        e.state.write().await.configs[0].condition_id = cid.to_string();
+        let state = WebState::new(Arc::new(CredentialStore::open(e.dir.join("data")).unwrap()), Arc::clone(&e.state));
+        let zero = format!("0x{}", "0".repeat(40));
+        let row: polymarket_client_sdk_v2::clob::types::response::UserRewardsEarningResponse =
+            serde_json::from_value(serde_json::json!({
+                "condition_id": cid.to_string(), "question": "Q", "market_slug": "m", "event_slug": "e", "image": "",
+                "rewards_max_spread": "3", "rewards_min_size": "50", "market_competitiveness": "1",
+                "maker_address": zero, "earning_percentage": "2.5",
+                "earnings": [{ "asset_address": zero, "earnings": "3.71", "asset_rate": "1" }],
+            }))
+            .unwrap();
+        state.caches.reward_markets.put(&rewards::today_key(), Arc::new(vec![row]));
+        let panel = || async { position_view(&state, &cid.to_string(), None, "t".into()).await.render().unwrap() };
+        let share = |html: &str| {
+            html.split("Your share of today's rewards</span><span class=\"v\">")
+                .nth(1)
+                .and_then(|s| s.split('<').next())
+                .map(str::to_string)
+        };
+        assert_eq!(share(&panel().await).as_deref(), Some("2.50%"));
+        state.caches.reward_unlisted.set(Arc::new(std::collections::BTreeSet::from([cid])));
+        let html = panel().await;
+        assert_eq!(share(&html).as_deref(), Some("—"), "{html}");
+        assert!(html.contains("$3.71"), "{html}");
     }
 }

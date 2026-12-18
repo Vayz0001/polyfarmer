@@ -7,7 +7,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use alloy::primitives::Address;
+use alloy::primitives::{Address, B256};
 use askama::Template;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -852,6 +852,9 @@ pub struct RewardRow {
     pub status: &'static str,
     /// An "expired" market whose legs are all paused too: it stays paused after Renew.
     pub paused_too: bool,
+    /// Polymarket no longer lists it (it left the rewards program): its
+    /// earnings are as last listed, still paid (see `today_rows`).
+    pub unlisted: bool,
     pub share: String,
     pub earned_today: String,
     pub earned_exact: String,
@@ -925,7 +928,7 @@ pub(super) async fn table_from(state: &WebState, today: TodayRead) -> Html<Strin
         let s = state.engine.read().await;
         (s.configs.clone(), s.order_status.clone())
     };
-    let rows = build_table(&entries, &configs, &order_status);
+    let rows = build_table_marked(&entries, &configs, &order_status, &state.caches.reward_unlisted.get());
     render(&RewardsTableTemplate {
         engine_running: true,
         rows,
@@ -955,6 +958,16 @@ fn build_table(
     entries: &[UserRewardsEarningResponse],
     configs: &[MarketConfig],
     order_status: &HashMap<String, OrderStatus>,
+) -> Vec<RewardRow> {
+    build_table_marked(entries, configs, order_status, &BTreeSet::new())
+}
+
+/// [`build_table`], marking the markets in `unlisted` as no longer listed.
+fn build_table_marked(
+    entries: &[UserRewardsEarningResponse],
+    configs: &[MarketConfig],
+    order_status: &HashMap<String, OrderStatus>,
+    unlisted: &BTreeSet<B256>,
 ) -> Vec<RewardRow> {
     // Only a confirmed cancel counts as gone: until then the leg may still
     // have an order on the book, paused or not.
@@ -999,15 +1012,19 @@ fn build_table(
                 return None;
             }
             let pool: Decimal = e.rewards_config.iter().map(|r| r.rate_per_day).sum();
+            // Its share and pool are as last listed, not now: not shown.
+            let unlisted = unlisted.contains(&e.condition_id);
             Some(RewardRow {
                 label: e.question.clone(),
                 slug: e.market_slug.clone(),
                 status,
                 paused_too,
-                share: share_percent(e.earning_percentage),
+                unlisted,
+                share: if unlisted { "—".into() } else { share_percent(e.earning_percentage) },
                 earned_today: money_fine(paid),
                 earned_exact: money_exact(paid),
                 pool_per_day: match super::dashboard::daily_rewards(pool) {
+                    _ if unlisted => "—".into(),
                     s if s.is_empty() => "—".into(),
                     s => s,
                 },
@@ -1031,6 +1048,7 @@ fn build_table(
             slug: slug_of(&c.url),
             status,
             paused_too,
+            unlisted: false,
             share: "0.00%".into(),
             earned_today: money_fine(Decimal::ZERO),
             earned_exact: money_exact(Decimal::ZERO),
