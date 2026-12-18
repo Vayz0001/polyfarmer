@@ -188,6 +188,10 @@ anything may change between releases.
   day keeps them; each UTC day starts fresh. No extra Polymarket call. It is the bot's once-a-minute reading that
   keeps them, so pages show them with the engine on or off; only a dashboard run without that reading (the demo
   preview) shows the list as Polymarket gives it.
+- **Today's chart labels its latest reading with the amount.** The label over Now (or over the last reading, once
+  readings stop) showed its time ("16:09"), which the headline already gives, while every other range labels its
+  latest point with the amount. It now shows the amount ("$30.86"), kept inside the chart and clear of the pace's end
+  label at every size, up to amounts like "$1,234,567.89".
 - **The rewards chart's labels stay inside the chart and clear of each other.** When the highest point was the
   latest (steady growth, say), its amount and Now's were drawn above the chart, over the "Per day | Running total"
   and "Line | Bars" switches, and could run into each other. The chart now keeps room above its highest point for
