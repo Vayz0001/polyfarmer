@@ -41,7 +41,7 @@
         <span class="label">Discord alerts</span>
         <input type="hidden" name="alerts_shown" value="" />
         <label><input type="checkbox" name="alert_fills" value="true" id="d-alert-fills"{% if d.alerts.fills %} checked{% endif %} /> Fills</label>
-        <label><input type="checkbox" name="alert_pauses" value="true" id="d-alert-pauses"{% if d.alerts.pauses %} checked{% endif %} /> Pauses &amp; expiry</label>
+        <label title="Also tells you when Polymarket stops paying rewards on a market"><input type="checkbox" name="alert_pauses" value="true" id="d-alert-pauses"{% if d.alerts.pauses %} checked{% endif %} /> Pauses &amp; expiry</label>
         <label><input type="checkbox" name="alert_orders" value="true" id="d-alert-orders"{% if d.alerts.orders %} checked{% endif %} /> Orders</label>
         <label><input type="checkbox" name="alert_errors" value="true" id="d-alert-errors"{% if d.alerts.errors %} checked{% endif %} /> Errors</label>
         <p class="help">Ticked in Start farming for a market you don't farm yet. They go out through the webhook in <a href="/setup#notify-panel">Notifications (Discord)</a>.</p>
