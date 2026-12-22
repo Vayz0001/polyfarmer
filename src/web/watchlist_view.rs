@@ -677,6 +677,25 @@ mod tests {
         assert!(html.contains("3 on your watchlist"), "{html}");
     }
 
+    /// A price that isn't known is a bare dash, never "—¢"; a known price
+    /// reads as it always has.
+    #[tokio::test]
+    async fn an_unknown_price_is_a_dash_without_a_cent_sign() {
+        let (markets, mut known) = three();
+        known.insert(cid(1), Figures { rewards: Read::Unread, gamma: Read::Unread });
+        let (html, _) = fragment("", markets, known).await;
+        assert!(!html.contains("—¢"), "{html}");
+        let row = |question: &str| html.split("<tr").find(|tr| tr.contains(question)).expect("the market's row");
+        assert!(
+            row(ETH).contains(r#"Yes <span class="num">—</span> · No <span class="num">—</span>"#),
+            "the saved outcomes, each with a dash: {html}"
+        );
+        assert!(
+            row(OKC).contains(r#"Yes <span class="num">32.5¢</span> · No <span class="num">67.5¢</span>"#),
+            "known prices keep their cent sign: {html}"
+        );
+    }
+
     #[tokio::test]
     async fn search_narrows_the_list_by_question_before_any_figure_is_read() {
         let (markets, known) = three();

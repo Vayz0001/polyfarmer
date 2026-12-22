@@ -6,7 +6,7 @@
           <div style="min-width:0">
             <a class="name" href="/markets/view?slug={{ row.market_slug }}" target="_blank" rel="noopener" title="{{ row.question }}">{{ row.question }}</a>
             <div class="mkt-sub">
-              {% for (o, p) in row.outcomes.iter().zip(row.prices_cents.iter()) %}{{ o }} <span class="num">{{ p }}¢</span>{% if !loop.last %} · {% endif %}{% endfor %}
+              {% for (o, p) in row.outcomes.iter().zip(row.prices_cents.iter()) %}{{ o }} <span class="num">{{ p }}{% if p != "—" %}¢{% endif %}</span>{% if !loop.last %} · {% endif %}{% endfor %}
               {% if row.needs_two_sided %} · <span class="tag warn" title="Midpoint is outside 10–90¢: only two-sided liquidity scores">2-sided only</span>{% endif %}
               {% if row.farming %} · <span class="tag accent">farming</span>{% endif %}
             </div>
