@@ -67,6 +67,10 @@ async fn main() -> eyre::Result<()> {
         format!("{dir}/alerts.json").into(),
         Arc::new(tokio::sync::Notify::new()),
     );
+    // The watchlist is the data dir's own (`{dir}/watchlist.json`, empty until a market is starred).
+    if let Some(problem) = state.watchlist.problem() {
+        eprintln!("watchlist unavailable: {problem}");
+    }
     if demo && std::env::var("DEMO_WALLET").is_err() {
         // Sample reward data never expires, so it isn't replaced by real (empty) reads.
         let forever = std::time::Duration::from_secs(10 * 365 * 86_400);

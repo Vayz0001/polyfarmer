@@ -32,6 +32,9 @@ mod state;
 mod today_rows;
 pub mod today_sampler;
 pub mod today_samples;
+pub mod watchlist;
+mod watchlist_star;
+mod watchlist_view;
 
 pub use markets::prewarm_browse;
 pub use notify::spawn_daily_summary;

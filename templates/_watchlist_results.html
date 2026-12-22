@@ -1,0 +1,25 @@
+{#- The Watchlist tab's results, swapped into #browse-results like Find Markets' own: the starred markets through the shared row partial, all at once (no filters, no Load more). The page keeps the address bar itself on this tab, so there is no `#browse-state` here; `#browse-table` is what the row styles hang on. -#}
+{% match body %}
+{% when Body::Unavailable(why) %}
+<div class="panel-body"><div class="alert err" role="alert"><svg class="i"><use href="#i-warn"/></svg><span>Your watchlist couldn't be loaded, so it can't be shown or changed until the bot is restarted: {{ why }}</span></div></div>
+{% when Body::NothingWatched %}
+<div class="empty"><div>No markets on your watchlist. Star a market in All markets to keep it here.</div><div class="actions"><a class="btn sm" href="/markets/browse">All markets</a></div></div>
+{% when Body::Table(table) %}
+<table class="tbl" id="browse-table">
+  <thead>
+    <tr><th>Market</th><th class="num">Daily rewards</th><th class="num">Zone</th><th class="num">Min size</th><th class="num">Spread now</th><th class="num">24h vol</th><th class="num">Liquidity</th><th>Ends</th><th><span class="sr-only">Watchlist and open</span></th></tr>
+  </thead>
+  <tbody id="browse-body">
+    {% for row in table.rows %}
+    {% include "_browse_row.html" %}
+    {% endfor %}
+    <tr id="browse-more"><td colspan="9">
+      {% if table.rows.is_empty() %}<div class="empty"><div>No markets on your watchlist match your search.</div></div>{% endif %}
+      <div class="browse-foot">
+        <span class="browse-tally" role="status">{{ table.tally }}</span>
+        {% if let Some(note) = table.unread %}<span class="help warn" role="status">{{ note }}</span>{% endif %}
+      </div>
+    </td></tr>
+  </tbody>
+</table>
+{% endmatch %}
