@@ -889,12 +889,14 @@ tr:hover .row-actions, .row-actions:focus-within { opacity: 1; }
 .browse-tabs { flex: none; }
 .browse-actions { display: inline-flex; align-items: center; justify-content: flex-end; gap: 4px; }
 #browse-results td.right { white-space: nowrap; }
-.btn.icon.star { width: 24px; height: 24px; color: var(--faint); }
-.btn.icon.star:hover { color: var(--fg); }
-.btn.icon.star .i { stroke-width: 1.7; }
-.btn.icon.star[aria-pressed="true"] { color: var(--warn); }
-.btn.icon.star[aria-pressed="true"] .i { fill: currentColor; }
-.btn.icon.star[aria-pressed="true"]:hover { color: var(--warn); background: var(--warn-bg); }
+.btn.icon.star { width: 24px; height: 24px; }
+/* The watchlist star, there and in a market page's header (.btn.square): an outline, filled amber when watched. */
+.btn.star { color: var(--faint); }
+.btn.star:hover { color: var(--fg); }
+.btn.star .i { stroke-width: 1.7; }
+.btn.star[aria-pressed="true"] { color: var(--warn); }
+.btn.star[aria-pressed="true"] .i { fill: currentColor; }
+.btn.star[aria-pressed="true"]:hover { color: var(--warn); background: var(--warn-bg); }
 /* A market whose rewards ended keeps its row, dimmed (tr.dim): what it says where its end date was. */
 #browse-results tr.dim .ended { color: var(--fg-2); }
 /* Find Markets filters: a plain GET form in a <details>, so it works without JS. */

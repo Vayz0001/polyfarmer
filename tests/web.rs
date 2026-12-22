@@ -7045,6 +7045,23 @@ async fn find_markets_has_the_all_markets_and_watchlist_switch_with_the_saved_co
     assert!(page.contains(r#"<span class="num" id="watch-count">3</span>"#), "{page}");
 }
 
+/// The star's icon is defined once on every signed-in page, with the app's other icons, so a star can sit on any of
+/// them (Find Markets' rows, a market's own page). Only a page with a star has the place its changes are announced:
+/// Find Markets has one, and a page without a star has none.
+#[tokio::test]
+async fn every_page_defines_the_star_icon_once_and_find_markets_the_place_to_announce_a_change() {
+    let (app, pw, _, _) = watchlist_app();
+    let cookie = login(&app, &pw).await;
+    let no_such_market = format!("/markets/view?slug={}", "x".repeat(300));
+    for path in ["/markets/browse", "/markets/browse?tab=watchlist", "/markets", "/positions", &no_such_market] {
+        let (status, page, _) = get_authed(&app, &cookie, path).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert_eq!(page.matches(r#"<symbol id="i-star""#).count(), 1, "{path}: {page}");
+        let announces = usize::from(path.starts_with("/markets/browse"));
+        assert_eq!(page.matches(r#"id="watch-live""#).count(), announces, "{path}: {page}");
+    }
+}
+
 /// `?tab=watchlist` opens the Watchlist tab, so a reload or a shared link keeps it: its rows come from the
 /// watchlist with the link's search and sort, and the filters are out of the way (one must never hide a watched
 /// market). Any other `tab` is All markets.

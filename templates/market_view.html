@@ -18,6 +18,8 @@
     </div>
   </div>
   <div class="btn-row">
+    {#- The watchlist star, as on a Find Markets row (app.js "watchlist stars"). Here it names its market itself: by the condition id as the watchlist keeps it (lower case), and by the slug this page was opened at. -#}
+    <button type="button" class="btn square star" data-action="watch-star" data-condition-id="{{ condition_id|lower }}" data-slug="{{ slug }}" aria-pressed="{% if watched %}true{% else %}false{% endif %}" aria-label="Watchlist: {{ question }}" data-tip="{% if watched %}Remove from watchlist{% else %}Add to watchlist{% endif %}"><svg class="i" aria-hidden="true"><use href="#i-star"/></svg></button>
     <a class="btn" href="{{ url }}" target="_blank" rel="noopener noreferrer"><svg class="i sm"><use href="#i-ext"/></svg>Polymarket</a>
     <span class="copy-split">
       <button type="button" class="btn square copy" data-copy="{{ url }}" title="Copy Polymarket link" aria-label="Copy Polymarket link" data-copy-discord="{{ copy_discord }}" data-copy-discord-from="#position-panel"><svg class="i sm"><use href="#i-globe"/></svg></button>
@@ -222,4 +224,5 @@
     </section>
   </div>
 </div>
+{% include "_watch_live.html" %}
 {% endblock %}

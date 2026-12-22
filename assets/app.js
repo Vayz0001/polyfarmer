@@ -2825,13 +2825,19 @@
     // A reload can bring back the fields' old on/off state: the tab decides.
     var fields = $("#browse-filter-fields");
     if (fields) fields.disabled = browseOnWatchlist();
+    // The Watchlist tab's rows come with the list's size: another browser tab
+    // may have changed it.
+    document.body.addEventListener("pf-watch-count", function (e) { watchCount((e.detail || {}).count); });
+  }
+
+  // A page with watchlist stars (Find Markets, a market's own page) has
+  // #watch-live.
+  function initWatch() {
+    if (!$("#watch-live") || !window.htmx) return;
     document.body.addEventListener("htmx:configRequest", function (e) {
       if (isWatchPath(e.detail.path)) e.detail.timeout = WATCH_TIMEOUT_MS;
     });
     document.body.addEventListener("pf-watch", function (e) { watchSaid(e.detail || {}); });
-    // The Watchlist tab's rows come with the list's size: another browser tab
-    // may have changed it.
-    document.body.addEventListener("pf-watch-count", function (e) { watchCount((e.detail || {}).count); });
     // An answer says what happened itself (pf-watch, or pf-error's toast), and
     // a session that ended sends the page to the login. Anything else (no
     // connection, a timeout, an error page) is said here. The star is left as
@@ -2880,7 +2886,9 @@
     htmx.trigger(form, "pf:browse-tab");
   }
 
-  // A star posts its market (its row's condition id and its own slug) to
+  // ── watchlist stars: on Find Markets' rows and on a market's own page ───
+  // A star posts its market (its own slug, and the condition id its row
+  // carries or, on a market's own page, the star itself) to
   // /markets/watch or /markets/unwatch. The answer is an event: pf-watch with
   // where the market stands and the list's size, or pf-error (a toast) with
   // the star left as it is. One request per market at a time: a double click
@@ -2895,7 +2903,7 @@
   var watchHeard = {};
   function isWatchPath(path) { return path === "/markets/watch" || path === "/markets/unwatch"; }
   function watchToggle(star) {
-    var row = star.closest("tr"), id = row && row.dataset.conditionId, live = $("#watch-live");
+    var named = star.closest("[data-condition-id]"), id = named && named.dataset.conditionId, live = $("#watch-live");
     var csrf = $('form[action="/logout"] input[name="csrf"]');
     if (!id || !live || !csrf || !window.htmx || watchBusy[id]) return;
     var from = document.createElement("span");
@@ -2914,11 +2922,15 @@
   function watchRows(id) {
     return $$("#browse-results tr[data-condition-id]").filter(function (row) { return row.dataset.conditionId === id; });
   }
+  // Every star of a market on the page: its rows' on Find Markets, and one
+  // that names the market itself (a market's own page).
+  function watchStars(id) {
+    var own = $$(".star[data-condition-id]").filter(function (star) { return star.dataset.conditionId === id; });
+    return watchRows(id).map(function (row) { return $(".star", row); }).filter(Boolean).concat(own);
+  }
   function watchShow(id, watched) {
-    watchRows(id).forEach(function (row) {
-      var star = $(".star", row);
-      row.toggleAttribute("data-watched", watched);
-      if (!star) return;
+    watchRows(id).forEach(function (row) { row.toggleAttribute("data-watched", watched); });
+    watchStars(id).forEach(function (star) {
       star.setAttribute("aria-pressed", String(watched));
       star.setAttribute("data-tip", watched ? "Remove from watchlist" : "Add to watchlist");
       tipRefresh(star);
@@ -2932,7 +2944,7 @@
     var id = String(d.condition_id || ""), watched = !!d.watched, live = $("#watch-live");
     watchCount(d.count);
     watchHeard[id] = watched;
-    var row = watchRows(id)[0], star = row && $(".star", row);
+    var star = watchStars(id)[0];
     watchShow(id, watched);
     if (live && star) live.textContent = (watched ? "Added to watchlist: " : "Removed from watchlist: ") + (star.getAttribute("aria-label") || "").replace(/^Watchlist: /, "");
     if (watchlistFollow(id, watched)) watchlistAsk();
@@ -3184,7 +3196,7 @@
   document.addEventListener("scroll", function (e) { if (MV && e.target && e.target.id === "book") MV.scrolled = true; }, true);
 
   // ── tooltips: one floating bubble on <body>, never clipped by a container ──
-  // Any element with data-tip has one: the "i" marks (.tip) and a row's star.
+  // Any element with data-tip has one: the "i" marks (.tip) and a watchlist star.
   // tipRefresh(el): el's text changed or el left the page while its bubble
   // may be showing (a star just clicked): show the new text, or put it away.
   var tipRefresh = function () {};
@@ -3652,6 +3664,7 @@
     initSearch();
     initPasteSetup();
     initBrowse();
+    initWatch();
     startedToast();
     $$(".pf-feed").forEach(function (f) { syncFeed(f, false); });
     PF.relTime();

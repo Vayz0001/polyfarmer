@@ -22,8 +22,10 @@ anything may change between releases.
   so it is the same in every browser and survives a restart: the count on the switch is read again with the
   Watchlist tab's rows, so it follows a star set in another browser tab. The star sends only which market it is; the
   question, image and outcomes are read from Polymarket by the bot. If the list is full, the market can't be found,
-  the file can't be saved or it didn't load at startup, a toast says so and the star stays as it was. There are no
-  alerts, no sidebar entry and no new columns: starring a market changes nothing about your farms.
+  the file can't be saved or it didn't load at startup, a toast says so and the star stays as it was. The same star
+  is at the top of a market's own page (the one Open leads to), before the Polymarket button, so you can add the
+  market or take it off there too, whether or not it has a reward program. There are no alerts, no sidebar entry and
+  no new columns: starring a market changes nothing about your farms.
 - **An alert when a farmed market leaves Polymarket's rewards program.** While the engine runs, it reads each farmed
   market's public reward config (`/rewards/markets/{condition_id}`, no credentials), one market at a time: each at
   most once every 10 minutes, the reads spread over the 10 minutes (at least 2 s apart), with a 10 s time limit each.

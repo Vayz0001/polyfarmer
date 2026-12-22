@@ -1,10 +1,11 @@
-//! Starring a market on Find Markets: `POST /markets/watch` puts it on the
-//! watchlist (`WebState::watchlist`) and `POST /markets/unwatch` takes it off.
+//! Starring a market, on its Find Markets row or on its own page:
+//! `POST /markets/watch` puts it on the watchlist (`WebState::watchlist`) and
+//! `POST /markets/unwatch` takes it off.
 //!
 //! The star sends only the market's condition id and slug. What the
 //! watchlist keeps of the market (its question, image and outcome names) is
-//! read here, from the Find Markets rows just served or else from Polymarket
-//! by the slug, never from the request.
+//! read here, from the page just served (Find Markets' rows, or the market's
+//! own page) or else from Polymarket by the slug, never from the request.
 //!
 //! Both answer with an `HX-Trigger` and no body: `pf-watch` with the market's
 //! condition id, whether it is on the list now and how many are, or
@@ -45,7 +46,7 @@ pub struct WatchForm {
     /// The market to star or unstar.
     #[serde(default)]
     condition_id: String,
-    /// Where Polymarket has the market, for one Find Markets didn't just list.
+    /// Where Polymarket has the market, for one no page just showed.
     #[serde(default)]
     slug: String,
 }
@@ -102,8 +103,8 @@ fn answer(outcome: Outcome) -> Response {
 }
 
 /// Put the form's market on `watchlist`. One already there needs no lookup;
-/// otherwise its snapshot comes from Find Markets' rows or from `resolve`
-/// (the market at a slug, or why it couldn't be read).
+/// otherwise its snapshot comes from the page that showed it or from
+/// `resolve` (the market at a slug, or why it couldn't be read).
 async fn add<R, F>(watchlist: &Arc<Watchlist>, form: &WatchForm, resolve: R) -> Outcome
 where
     R: FnOnce(String) -> F,
@@ -135,9 +136,10 @@ fn standing(watchlist: &Watchlist, id: ConditionId, watched: bool) -> Outcome {
     Ok(Standing { id, watched, count })
 }
 
-/// What the watchlist keeps of market `id`: as Find Markets just listed it,
-/// else as `resolve` finds it at `slug`. A market found there under another
-/// condition id is not the one starred.
+/// What the watchlist keeps of market `id`: as a page just showed it (Find
+/// Markets' rows, the market's own page), else as `resolve` finds it at
+/// `slug`. A market found there under another condition id is not the one
+/// starred.
 async fn snapshot<R, F>(id: &ConditionId, slug: &str, resolve: R) -> Result<WatchedMarket, String>
 where
     R: FnOnce(String) -> F,
