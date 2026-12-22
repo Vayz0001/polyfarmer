@@ -20,7 +20,9 @@
 //! was read by then is kept, the rest is [`Read::Unread`]. Answers are cached
 //! for a few minutes per market; a failed read is not tried again for a
 //! short while, and a 429 stops the reward reads for that long, so a tab
-//! opened again and again never hammers a failing Polymarket.
+//! opened again and again never hammers a failing Polymarket. Loads running
+//! at once (two browser tabs) share all of it: the bound on reward reads in
+//! flight, the cool-down, and each other's answers.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -35,6 +37,7 @@ use polymarket_client_sdk_v2::gamma::types::response::Market;
 use polymarket_client_sdk_v2::types::B256;
 use rust_decimal::Decimal;
 use serde::Deserialize;
+use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use tracing::warn;
 
@@ -44,7 +47,7 @@ use super::markets_browse::{RewardsMultiConfig, RewardsMultiToken};
 use crate::cache::TtlCache;
 
 const PROGRAM_URL: &str = "https://clob.polymarket.com/rewards/markets";
-/// Reward reads one load has in flight at once.
+/// Reward reads in flight at once, over every load there is.
 const IN_FLIGHT: usize = 8;
 /// Gamma calls one load has in flight at once: a full watchlist is two batches.
 const GAMMA_IN_FLIGHT: usize = 2;
@@ -168,7 +171,9 @@ async fn read_program(http: &reqwest::Client, base: &str, condition_id: &str) ->
     let failed = |e: reqwest::Error| ReadError::Failed(e.into());
     let resp = http.get(format!("{base}/{condition_id}")).send().await.map_err(failed)?;
     let status = resp.status().as_u16();
-    let body = resp.text().await.map_err(failed)?;
+    // Only a 200 is read further: a 429 whose body fails to arrive is still
+    // a 429, and must start the cool-down.
+    let body = if status == 200 { resp.text().await.map_err(failed)? } else { String::new() };
     read_rewards(condition_id, status, &body)
 }
 
@@ -227,13 +232,16 @@ fn gamma_market(m: Market) -> GammaMarket {
     }
 }
 
-/// The answers kept between loads, each market under its condition id.
+/// What every load shares: the answers kept between loads, each market
+/// under its condition id, and the reward reads' turns.
 struct Caches {
     rewards: TtlCache<Rewards>,
     gamma: TtlCache<Gamma>,
     /// Reads that failed a moment ago (see [`rewards_key`], [`gamma_key`])
     /// and [`THROTTLED`]: none is sent again while its mark is fresh.
     failed: TtlCache<()>,
+    /// A permit per reward read in flight, [`IN_FLIGHT`] in all.
+    turns: Semaphore,
 }
 
 /// The mark in [`Caches::failed`] for "Polymarket answered a reward read with 429".
@@ -254,6 +262,7 @@ impl Caches {
             gamma: TtlCache::with_capacity(TTL, CAPACITY),
             // A mark per reward read, one per Gamma market, and the 429's.
             failed: TtlCache::with_capacity(RETRY_AFTER, 2 * CAPACITY + 1),
+            turns: Semaphore::new(IN_FLIGHT),
         }
     }
 
@@ -298,8 +307,8 @@ async fn load_from<S: Source>(
 }
 
 /// The reward program's answer about each market that has one: cached, or
-/// read now, [`IN_FLIGHT`] at a time until `deadline`. A market left out
-/// is unread.
+/// read now, each read in its turn, until `deadline`. A market left out is
+/// unread.
 async fn rewards_of<S: Source>(
     caches: &Caches,
     source: &S,
@@ -320,31 +329,18 @@ async fn rewards_of<S: Source>(
     if misses.is_empty() || caches.failed_recently(THROTTLED) || Instant::now() >= deadline {
         return found;
     }
-    let mut reads = stream::iter(misses)
-        .map(|id| async move {
-            let read = tokio::time::timeout(READ_LIMIT, source.rewards(&id))
-                .await
-                .unwrap_or_else(|_| Err(ReadError::Failed(eyre!("no answer within {}s", READ_LIMIT.as_secs()))));
-            (id, read)
-        })
+    // A load has no more markets waiting for a turn than there are turns.
+    let mut turns = stream::iter(misses)
+        .map(|id| async move { (take_turn(caches, source, &id).await, id) })
         .buffer_unordered(IN_FLIGHT);
     // Leaving the loop early drops the stream, and with it the reads still in flight.
     loop {
-        match tokio::time::timeout_at(deadline, reads.next()).await {
-            Ok(Some((id, Ok(rewards)))) => {
-                caches.rewards.put(&id, rewards.clone());
+        match tokio::time::timeout_at(deadline, turns.next()).await {
+            Ok(Some((Turn::Known(rewards), id))) => {
                 found.insert(id, Read::Known(rewards));
             }
-            Ok(Some((id, Err(ReadError::Failed(e))))) => {
-                warn!("Watchlist: can't read the reward program of {id}: {e:#}");
-                caches.failed.put(&rewards_key(&id), ());
-            }
-            Ok(Some((_, Err(ReadError::Throttled)))) => {
-                warn!("Watchlist: Polymarket answered 429; reward programs are not read again for a while");
-                caches.failed.put(THROTTLED, ());
-                break;
-            }
-            Ok(None) => break,
+            Ok(Some((Turn::Unread, _))) => {}
+            Ok(Some((Turn::Throttled, _))) | Ok(None) => break,
             Err(_) => {
                 warn!("Watchlist: the reward programs were not all read in time");
                 break;
@@ -352,6 +348,57 @@ async fn rewards_of<S: Source>(
         }
     }
     found
+}
+
+/// How one market's turn at the reward program went.
+enum Turn {
+    /// Its answer: read now, or by another load while this one waited.
+    Known(Rewards),
+    /// No answer: the read failed, or was not sent because it failed a
+    /// moment ago or the reward reads are cooling down.
+    Unread,
+    /// Polymarket answered this read with 429.
+    Throttled,
+}
+
+/// Read `id`'s reward program when a turn is free, unless the wait made
+/// the read needless (another load has the answer) or unwanted (it failed a
+/// moment ago, or Polymarket answered 429). What the read says is in the
+/// caches before the turn is given up, so the next read in line sees it.
+async fn take_turn<S: Source>(caches: &Caches, source: &S, id: &str) -> Turn {
+    let _turn = match caches.turns.acquire().await {
+        Ok(turn) => turn,
+        Err(e) => {
+            warn!("Watchlist: no turn to read the reward program of {id}: {e}");
+            return Turn::Unread;
+        }
+    };
+    if let Some((rewards, true)) = caches.rewards.peek(id) {
+        return Turn::Known(rewards);
+    }
+    if caches.failed_recently(THROTTLED) || caches.failed_recently(&rewards_key(id)) {
+        return Turn::Unread;
+    }
+    let asked = std::time::Instant::now();
+    let read = tokio::time::timeout(READ_LIMIT, source.rewards(id))
+        .await
+        .unwrap_or_else(|_| Err(ReadError::Failed(eyre!("no answer within {}s", READ_LIMIT.as_secs()))));
+    match read {
+        Ok(rewards) => {
+            caches.rewards.put_answer(id, rewards.clone(), asked);
+            Turn::Known(rewards)
+        }
+        Err(ReadError::Failed(e)) => {
+            warn!("Watchlist: can't read the reward program of {id}: {e:#}");
+            caches.failed.put(&rewards_key(id), ());
+            Turn::Unread
+        }
+        Err(ReadError::Throttled) => {
+            warn!("Watchlist: Polymarket answered 429; reward programs are not read again for a while");
+            caches.failed.put(THROTTLED, ());
+            Turn::Throttled
+        }
+    }
 }
 
 /// Gamma's answer about each market that has one: cached, or asked now,
@@ -374,13 +421,17 @@ async fn gamma_of<S: Source>(
             _ => misses.push((*parsed, id.clone())),
         }
     }
+    // One time for every answer of this load, the earliest any of them was
+    // asked for: an answer about a market Gamma has closed, or lacks, takes
+    // two calls, and is no newer than the first.
+    let asked = std::time::Instant::now();
     let mut unlisted = Vec::new();
     for (batch, answer) in gamma_calls(source, &misses, Listing::Open, deadline).await {
         let Some(mut markets) = heard(caches, &batch, answer) else { continue };
         for (parsed, id) in batch {
             match markets.remove(&parsed) {
                 Some(market) => {
-                    caches.gamma.put(&id, Gamma::Found(market.clone()));
+                    caches.gamma.put_answer(&id, Gamma::Found(market.clone()), asked);
                     found.insert(id, Read::Known(Gamma::Found(market)));
                 }
                 None => unlisted.push((parsed, id)),
@@ -391,7 +442,7 @@ async fn gamma_of<S: Source>(
         let Some(mut markets) = heard(caches, &batch, answer) else { continue };
         for (parsed, id) in batch {
             let gamma = markets.remove(&parsed).map_or(Gamma::Missing, Gamma::Found);
-            caches.gamma.put(&id, gamma.clone());
+            caches.gamma.put_answer(&id, gamma.clone(), asked);
             found.insert(id, Read::Known(gamma));
         }
     }
@@ -473,6 +524,7 @@ pub(crate) fn seed(condition_id: &str, figures: &Figures) {
 mod tests {
     use super::*;
     use rust_decimal_macros::dec;
+    use std::collections::VecDeque;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 
@@ -542,6 +594,15 @@ mod tests {
         Hangs,
     }
 
+    /// What a scripted Gamma call answers.
+    #[derive(Clone, Copy)]
+    enum GammaHas {
+        /// What it would have without a script.
+        Markets,
+        /// None of the markets asked for.
+        Nothing,
+    }
+
     /// A Polymarket that lists every market for rewards and has it open on
     /// Gamma, unless told otherwise. It counts what it is asked.
     #[derive(Default)]
@@ -553,6 +614,12 @@ mod tests {
         gamma_down: Mutex<bool>,
         /// How long each reward read takes.
         delay: Mutex<Duration>,
+        /// A market's next reward reads, in turn: how long each takes and
+        /// what it says. After them, as `rewards` and `delay` say.
+        scripted: Mutex<HashMap<String, VecDeque<(Duration, Says)>>>,
+        /// The next Gamma calls, in turn: how long each takes and whether
+        /// it has the markets it is asked for.
+        gamma_script: Mutex<VecDeque<(Duration, GammaHas)>>,
         asked_rewards: Mutex<Vec<String>>,
         asked_gamma: Mutex<Vec<(Listing, Vec<String>)>>,
         in_flight: AtomicUsize,
@@ -580,6 +647,16 @@ mod tests {
             *self.delay.lock().unwrap() = delay;
             self
         }
+        /// The next reward read of `id` not yet scripted takes `delay` and says `says`.
+        fn then(self, id: &str, delay: Duration, says: Says) -> Self {
+            self.scripted.lock().unwrap().entry(id.to_string()).or_default().push_back((delay, says));
+            self
+        }
+        /// The next Gamma call not yet scripted takes `delay` and has `has`.
+        fn then_gamma(self, delay: Duration, has: GammaHas) -> Self {
+            self.gamma_script.lock().unwrap().push_back((delay, has));
+            self
+        }
         fn set(&self, id: &str, says: Says) {
             self.rewards.lock().unwrap().insert(id.to_string(), says);
         }
@@ -597,10 +674,13 @@ mod tests {
     impl Source for Fake {
         async fn rewards(&self, condition_id: &str) -> Result<Rewards, ReadError> {
             self.asked_rewards.lock().unwrap().push(condition_id.to_string());
-            let says = self.rewards.lock().unwrap().get(condition_id).copied().unwrap_or(Says::Listed);
+            let scripted = self.scripted.lock().unwrap().get_mut(condition_id).and_then(VecDeque::pop_front);
+            let (delay, says) = scripted.unwrap_or_else(|| {
+                let says = self.rewards.lock().unwrap().get(condition_id).copied().unwrap_or(Says::Listed);
+                (*self.delay.lock().unwrap(), says)
+            });
             let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             self.most_in_flight.fetch_max(now, Ordering::SeqCst);
-            let delay = *self.delay.lock().unwrap();
             tokio::time::sleep(delay).await;
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
             match says {
@@ -617,6 +697,13 @@ mod tests {
             self.asked_gamma.lock().unwrap().push((listing, keys.clone()));
             if *self.gamma_down.lock().unwrap() {
                 return Err(eyre!("gamma down"));
+            }
+            let scripted = self.gamma_script.lock().unwrap().pop_front();
+            if let Some((delay, has)) = scripted {
+                tokio::time::sleep(delay).await;
+                if matches!(has, GammaHas::Nothing) {
+                    return Ok(Vec::new());
+                }
             }
             let (closed, unknown) = (self.closed.lock().unwrap().clone(), self.unknown.lock().unwrap().clone());
             Ok(ids
@@ -988,6 +1075,150 @@ mod tests {
         let healed = load_from(&caches, &fake, &asked, later()).await;
         assert!(healed.values().all(is_listed));
         assert_eq!(fake.take_rewards().len(), 40);
+    }
+
+    /// Two loads can read a market at once and hear back out of order. The
+    /// cache keeps the answer asked for last, whichever arrives last: here
+    /// the first read is slow and says what was true when it was asked (out
+    /// of the program), the second is asked a second later and hears of the
+    /// listing at once.
+    #[tokio::test(start_paused = true)]
+    async fn an_older_reward_answer_arriving_late_does_not_replace_a_newer_one() {
+        let (caches, id) = (caches(), cid(1));
+        let fake =
+            Fake::default().then(&id, Duration::from_secs(2), Says::Ended).then(&id, Duration::ZERO, Says::Listed);
+        let asked = vec![id.clone()];
+        let (older, newer) = tokio::join!(load_from(&caches, &fake, &asked, later()), async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            load_from(&caches, &fake, &asked, later()).await
+        });
+        assert!(matches!(older[&id].rewards, Read::Known(Rewards::Ended)), "each load shows what it heard");
+        assert!(is_listed(&newer[&id]));
+        assert_eq!(fake.take_rewards().len(), 2, "both loads read the market");
+
+        let after = load_from(&caches, &fake, &asked, later()).await;
+        assert!(is_listed(&after[&id]), "the older answer came last and must not stand for the TTL");
+        assert_eq!(fake.take_rewards(), Vec::<String>::new(), "answered from the cache");
+    }
+
+    /// The same for Gamma: a slow call that has the market neither open nor
+    /// closed must not replace the answer of a call made after it.
+    #[tokio::test(start_paused = true)]
+    async fn an_older_gamma_answer_arriving_late_does_not_replace_a_newer_one() {
+        let (caches, id) = (caches(), cid(1));
+        // The first load's open call, the second load's, then the first load's closed call.
+        let fake = Fake::default()
+            .then_gamma(Duration::from_secs(2), GammaHas::Nothing)
+            .then_gamma(Duration::ZERO, GammaHas::Markets)
+            .then_gamma(Duration::ZERO, GammaHas::Nothing);
+        let asked = vec![id.clone()];
+        let (older, newer) = tokio::join!(load_from(&caches, &fake, &asked, later()), async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            load_from(&caches, &fake, &asked, later()).await
+        });
+        assert_eq!(older[&id].gamma, Read::Known(Gamma::Missing), "each load shows what it heard");
+        assert_eq!(newer[&id].gamma, Read::Known(Gamma::Found(gamma_figures(false))));
+        assert_eq!(fake.take_gamma().len(), 3);
+
+        let after = load_from(&caches, &fake, &asked, later()).await;
+        assert_eq!(after[&id].gamma, Read::Known(Gamma::Found(gamma_figures(false))), "the older answer came last");
+        assert_eq!(fake.take_gamma(), Vec::new(), "answered from the cache");
+    }
+
+    /// The bound on reward reads is one for all loads: two tabs opened at
+    /// once read no more markets at a time than one does.
+    #[tokio::test(start_paused = true)]
+    async fn two_loads_at_once_share_the_bound_on_reward_reads() {
+        let (caches, fake) = (caches(), Fake::default().slow(Duration::from_millis(50)));
+        let (one, other) = (ids(0..40), ids(100..140));
+        let (first, second) =
+            tokio::join!(load_from(&caches, &fake, &one, later()), load_from(&caches, &fake, &other, later()));
+        assert!(first.len() == 40 && first.values().all(is_listed));
+        assert!(second.len() == 40 && second.values().all(is_listed));
+        assert_eq!(fake.most_in_flight.load(Ordering::SeqCst), IN_FLIGHT);
+        assert_eq!(fake.take_rewards().len(), 80);
+    }
+
+    /// The same watchlist opened twice at once: the load that waits its turn
+    /// finds the other's answers in the cache and reads nothing twice.
+    #[tokio::test(start_paused = true)]
+    async fn a_load_waiting_its_turn_uses_what_another_load_read_meanwhile() {
+        let (caches, fake) = (caches(), Fake::default().slow(Duration::from_millis(50)));
+        let asked = ids(0..40);
+        let (first, second) =
+            tokio::join!(load_from(&caches, &fake, &asked, later()), load_from(&caches, &fake, &asked, later()));
+        assert!(first.len() == 40 && first.values().all(is_listed));
+        assert!(second.len() == 40 && second.values().all(is_listed));
+        assert_eq!(fake.take_rewards(), asked, "each market is read once");
+        assert_eq!(fake.most_in_flight.load(Ordering::SeqCst), IN_FLIGHT);
+    }
+
+    /// A 429 heard by one load stops the reads another load has not sent
+    /// yet: the answers already on their way are kept, nothing new goes out.
+    #[tokio::test(start_paused = true)]
+    async fn a_429_heard_by_one_load_stops_the_reads_another_has_not_sent_yet() {
+        let caches = caches();
+        let throttled = cid(100);
+        // 1s a read; the other load's one read is refused 0.1s after it goes out.
+        let fake =
+            Fake::default().slow(Duration::from_secs(1)).then(&throttled, Duration::from_millis(100), Says::Throttles);
+        let (many, one) = (ids(0..40), vec![throttled.clone()]);
+        let (running, refused) =
+            tokio::join!(load_from(&caches, &fake, &many, later()), load_from(&caches, &fake, &one, later()));
+        assert!(matches!(refused[&throttled].rewards, Read::Unread));
+        // The running load had 8 answers when the refused read took its
+        // turn, and 7 more reads out when the 429 came.
+        let read = many.iter().filter(|id| is_listed(&running[*id])).count();
+        assert_eq!(read, 2 * IN_FLIGHT - 1, "the reads already out are kept");
+        assert!(many.iter().all(|id| is_listed(&running[id]) || matches!(running[id].rewards, Read::Unread)));
+        assert_eq!(fake.take_rewards().len(), 2 * IN_FLIGHT, "nothing goes out after the 429");
+        assert!(
+            running.values().all(|f| matches!(f.gamma, Read::Known(Gamma::Found(_)))),
+            "Gamma is read all the same"
+        );
+    }
+
+    /// One HTTP answer from a listener on this machine: `status`, a body
+    /// promised to be `promised` bytes long, `body`, then the connection is
+    /// closed. Returns the base URL.
+    async fn answering(status: &'static str, promised: usize, body: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/rewards/markets", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (mut request, mut buf) = (Vec::new(), [0u8; 1024]);
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                match sock.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => request.extend_from_slice(&buf[..n]),
+                }
+            }
+            let answer = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {promised}\r\nConnection: close\r\n\r\n{body}"
+            );
+            sock.write_all(answer.as_bytes()).await.unwrap();
+            sock.shutdown().await.unwrap();
+        });
+        base
+    }
+
+    /// A 429 says all it has to in its status line. Its body may never
+    /// arrive whole, and the cool-down must not be lost with it.
+    #[tokio::test]
+    async fn a_429_is_a_429_even_when_its_body_cannot_be_read() {
+        let http = reqwest::Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
+        let id = cid(1);
+        // 500 bytes promised, a few sent.
+        let base = answering("429 Too Many Requests", 500, r#"{"error":"#).await;
+        let read = read_program(&http, &base, &id).await;
+        assert!(matches!(read, Err(ReadError::Throttled)), "{read:?}");
+        let base = answering("200 OK", 500, r#"{"data":[]"#).await;
+        let read = read_program(&http, &base, &id).await;
+        assert!(matches!(read, Err(ReadError::Failed(_))), "a cut 200 is neither an answer nor a 429: {read:?}");
+        let base = answering("200 OK", REWARDS_ENDED.len(), REWARDS_ENDED).await;
+        let read = read_program(&http, &base, &id).await;
+        assert!(matches!(read, Ok(Rewards::Ended)), "the listener's whole answers are read: {read:?}");
     }
 
     #[tokio::test(start_paused = true)]
