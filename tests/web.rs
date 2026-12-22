@@ -6946,3 +6946,249 @@ async fn the_payout_calendar_needs_a_login_a_date_and_a_wallet() {
         assert!(body.contains("Payout calendar") && body.contains("Configure your wallet"), "{ok}: {body}");
     }
 }
+
+// ── Find Markets: the All markets | Watchlist switch and the stars ────────────
+
+/// An initialized dashboard and its state, whose watchlist is saved in `dir`.
+fn watchlist_app() -> (Router, String, WebState, std::path::PathBuf) {
+    let dir = unique_dir();
+    let store = CredentialStore::open(&dir).unwrap();
+    let pw = "test-password-123".to_string();
+    store.set_password(&pw).unwrap();
+    let state = WebState::new(Arc::new(store), empty_engine());
+    (router(state.clone()), pw, state, dir)
+}
+
+/// Market `n`'s condition id.
+fn watch_id(n: usize) -> polyfarmer::web::watchlist::ConditionId {
+    polyfarmer::web::watchlist::ConditionId::parse(&format!("0x{n:064x}")).unwrap()
+}
+
+/// Put market `n` on the watchlist, as a star did before.
+async fn star_market(state: &WebState, n: usize) {
+    use polyfarmer::web::watchlist::{AddOutcome, WatchedMarket};
+    let market = WatchedMarket::new(
+        watch_id(n),
+        &format!("starred-{n}"),
+        &format!("Starred {n}?"),
+        None,
+        &["Yes".to_string(), "No".to_string()],
+        chrono::Utc::now(),
+    )
+    .unwrap();
+    assert_eq!(state.watchlist.add(market).await.unwrap(), AddOutcome::Added);
+}
+
+/// POST a star's form as htmx does: the status and the event the answer triggers, as JSON text.
+async fn post_star(app: &Router, cookie: &str, path: &str, body: String) -> (StatusCode, Option<String>) {
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(header::COOKIE, cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header("HX-Request", "true")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    (res.status(), res.headers().get("HX-Trigger").map(|v| v.to_str().unwrap().to_string()))
+}
+
+/// Find Markets opens on All markets, with the switch at the left of the search row and the watchlist's size in
+/// the Watchlist tab's label. The page defines the star's icon and a place to announce a change.
+#[tokio::test]
+async fn find_markets_has_the_all_markets_and_watchlist_switch_with_the_saved_count() {
+    let (app, pw, state, _) = watchlist_app();
+    let cookie = login(&app, &pw).await;
+    let (status, page, _) = get_authed(&app, &cookie, "/markets/browse").await;
+    assert_eq!(status, StatusCode::OK);
+
+    let all = tag_with(&page, r#"data-tab="all""#);
+    assert!(all.starts_with("<button ") && all.contains(r#"type="button""#), "{all}");
+    assert!(all.contains(r#"data-action="browse-tab""#) && all.contains(r#"class="selected""#), "{all}");
+    assert!(all.contains(r#"aria-pressed="true""#), "{all}");
+    let watchlist = tag_with(&page, r#"data-tab="watchlist""#);
+    assert!(watchlist.contains(r#"data-action="browse-tab""#) && !watchlist.contains("selected"), "{watchlist}");
+    assert!(watchlist.contains(r#"aria-pressed="false""#) && !watchlist.contains("title="), "{watchlist}");
+    assert!(page.contains(r#">All markets</button>"#), "{page}");
+    assert!(page.contains(r#">Watchlist <span class="num" id="watch-count">0</span></button>"#), "{page}");
+
+    // The app's segmented control, inside the search form and before the search box.
+    let switch = tag_with(&page, r#"aria-label="Which markets""#);
+    assert!(switch.contains(r#"class="seg browse-tabs""#) && switch.contains(r#"role="group""#), "{switch}");
+    let at = |text: &str| page.find(text).unwrap_or_else(|| panic!("no {text}"));
+    assert!(at(r#"id="browse-form""#) < at(r#"aria-label="Which markets""#), "{page}");
+    assert!(at(r#"aria-label="Which markets""#) < at(r#"id="browse-q""#), "{page}");
+
+    // All markets: the tab isn't sent, the filters are there, the rows come from the listing.
+    let tab = tag_with_id(&page, "browse-tab");
+    assert!(tab.contains(r#"type="hidden""#) && tab.contains(r#"name="tab""#), "{tab}");
+    assert!(tab.contains(r#"value="watchlist""#) && tab.contains(" disabled"), "{tab}");
+    assert!(tab.contains(r#"autocomplete="off""#), "a reload must not restore another tab: {tab}");
+    assert!(page.contains(r#"<details class="browse-filters" id="browse-filters">"#), "{page}");
+    let results = tag_with_id(&page, "browse-results");
+    assert!(results.contains(r#"hx-get="/markets/browse/results?q=&sort=rate_per_day&dir=DESC""#), "{results}");
+    assert!(tag_with_id(&page, "browse-form").contains("pf:browse-tab"), "the switch reloads the rows");
+
+    assert!(page.contains(r#"<symbol id="i-star""#), "{page}");
+    let live = tag_with_id(&page, "watch-live");
+    assert!(live.contains(r#"class="sr-only""#) && live.contains(r#"role="status""#), "{live}");
+
+    for n in [1, 2, 3] {
+        star_market(&state, n).await;
+    }
+    let (_, page, _) = get_authed(&app, &cookie, "/markets/browse").await;
+    assert!(page.contains(r#"<span class="num" id="watch-count">3</span>"#), "{page}");
+}
+
+/// `?tab=watchlist` opens the Watchlist tab, so a reload or a shared link keeps it: its rows come from the
+/// watchlist with the link's search and sort, and the filters are out of the way (one must never hide a watched
+/// market). Any other `tab` is All markets.
+#[tokio::test]
+async fn the_watchlist_tab_is_kept_in_the_page_link() {
+    let (app, pw, state, _) = watchlist_app();
+    star_market(&state, 1).await;
+    let cookie = login(&app, &pw).await;
+    let url = "/markets/browse?tab=watchlist&q=fed%20cut&sort=volume_24hr&dir=ASC&yes_min=30&tag=crypto";
+    let (status, page, _) = get_authed(&app, &cookie, url).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let watchlist = tag_with(&page, r#"data-tab="watchlist""#);
+    assert!(watchlist.contains(r#"class="selected""#) && watchlist.contains(r#"aria-pressed="true""#), "{watchlist}");
+    let all = tag_with(&page, r#"data-tab="all""#);
+    assert!(!all.contains("selected") && all.contains(r#"aria-pressed="false""#), "{all}");
+    assert!(page.contains(r#"<span class="num" id="watch-count">1</span>"#), "{page}");
+
+    let tab = tag_with_id(&page, "browse-tab");
+    assert!(tab.contains(r#"value="watchlist""#) && !tab.contains("disabled"), "the tab stays in the link: {tab}");
+    assert!(page.contains(r#"<details class="browse-filters" id="browse-filters" hidden>"#), "{page}");
+    let results = tag_with_id(&page, "browse-results");
+    assert!(
+        results.contains(r#"hx-get="/markets/browse/watchlist?q=fed%20cut&sort=volume_24hr&dir=ASC""#),
+        "search and sort only: {results}"
+    );
+    assert!(!results.contains("/markets/browse/results"), "{results}");
+    // Search and sort stay.
+    assert!(tag_with_id(&page, "browse-q").contains(r#"value="fed cut""#));
+    assert!(tag_with(&page, r#"value="volume_24hr""#).contains("selected"));
+    assert!(tag_with(&page, r#"value="ASC""#).contains("selected"));
+
+    // A sort that isn't one falls back to the default there too.
+    let (_, page, _) = get_authed(&app, &cookie, "/markets/browse?tab=watchlist&sort=bogus&dir=sideways").await;
+    let results = tag_with_id(&page, "browse-results");
+    assert!(results.contains(r#"hx-get="/markets/browse/watchlist?q=&sort=rate_per_day&dir=DESC""#), "{results}");
+
+    for other in ["tab=bogus", "tab=", "tab=Watchlist", "tab=%3Cscript%3E"] {
+        let (_, page, _) = get_authed(&app, &cookie, &format!("/markets/browse?{other}")).await;
+        assert!(tag_with(&page, r#"data-tab="all""#).contains(r#"class="selected""#), "{other}");
+        assert!(tag_with_id(&page, "browse-tab").contains(" disabled"), "{other}");
+        assert!(tag_with_id(&page, "browse-results").contains("/markets/browse/results?"), "{other}");
+        assert!(!page.contains("<script>alert") && !page.contains(r#"id="browse-filters" hidden"#), "{other}");
+    }
+}
+
+/// The stars answer a signed-in owner's own form only. Taking a market off needs no lookup, so it runs here end
+/// to end: the star is told, the file on disk no longer has the market, and asking again changes nothing.
+#[tokio::test]
+async fn the_star_routes_need_a_login_and_the_sessions_token_and_save_to_the_bot() {
+    let (app, pw, state, dir) = watchlist_app();
+    for n in [1, 2] {
+        star_market(&state, n).await;
+    }
+    let file = dir.join("watchlist.json");
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert!(saved.contains("Starred 1?") && saved.contains("Starred 2?"), "{saved}");
+    let form = |csrf: &str, n: usize| format!("csrf={csrf}&condition_id={}&slug=starred-{n}", watch_id(n));
+
+    // Not signed in: sent to the login page, as htmx is told.
+    for path in ["/markets/watch", "/markets/unwatch"] {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header("HX-Request", "true")
+                    .body(Body::from(form("x", 1)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT, "{path}");
+        assert_eq!(res.headers().get("HX-Redirect").unwrap(), "/login", "{path}");
+    }
+
+    let cookie = login(&app, &pw).await;
+    let (_, page, _) = get_authed(&app, &cookie, "/markets/browse").await;
+    let csrf = extract_csrf(&page);
+
+    // Signed in without the page's token: refused, with a toast that says to reload.
+    for path in ["/markets/watch", "/markets/unwatch"] {
+        let (status, event) = post_star(&app, &cookie, path, form("wrong", 1)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+        assert_eq!(event.as_deref(), Some(r#"{"pf-error":"Invalid session. Reload the page."}"#), "{path}");
+    }
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), saved, "nothing was changed");
+
+    // Unstar: the star hears the market is off the list and how many are left.
+    let event = |watched: bool, n: usize, count: usize| {
+        let standing = serde_json::json!({ "condition_id": watch_id(n).as_str(), "watched": watched, "count": count });
+        serde_json::json!({ "pf-watch": standing })
+    };
+    let read = |answer: (StatusCode, Option<String>)| {
+        assert_eq!(answer.0, StatusCode::OK);
+        serde_json::from_str::<serde_json::Value>(&answer.1.expect("an HX-Trigger")).unwrap()
+    };
+    assert_eq!(read(post_star(&app, &cookie, "/markets/unwatch", form(&csrf, 1)).await), event(false, 1, 1));
+    let after = std::fs::read_to_string(&file).unwrap();
+    assert!(!after.contains("Starred 1?") && after.contains("Starred 2?"), "{after}");
+    // A second click, or another tab that still shows it starred: the same answer, nothing written.
+    assert_eq!(read(post_star(&app, &cookie, "/markets/unwatch", form(&csrf, 1)).await), event(false, 1, 1));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), after);
+    // Starring one already on the list: the same again, with no lookup.
+    assert_eq!(read(post_star(&app, &cookie, "/markets/watch", form(&csrf, 2)).await), event(true, 2, 1));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), after);
+
+    // The page shows the new count on its next load.
+    let (_, page, _) = get_authed(&app, &cookie, "/markets/browse?tab=watchlist").await;
+    assert!(page.contains(r#"<span class="num" id="watch-count">1</span>"#), "{page}");
+}
+
+/// A watchlist file that didn't load is said, not shown as an empty list: the tab has no count and names the
+/// reason, and a star's click is answered with it. Find Markets itself still opens.
+#[tokio::test]
+async fn find_markets_says_when_the_watchlist_cannot_be_used() {
+    use polyfarmer::web::watchlist::Watchlist;
+    let store = CredentialStore::open(unique_dir()).unwrap();
+    let pw = "test-password-123".to_string();
+    store.set_password(&pw).unwrap();
+    let unavailable = Watchlist::unavailable("watchlist.json is not a watchlist".to_string());
+    let app = router(WebState::new(Arc::new(store), empty_engine()).with_watchlist(unavailable));
+    let cookie = login(&app, &pw).await;
+
+    for url in ["/markets/browse", "/markets/browse?tab=watchlist"] {
+        let (status, page, _) = get_authed(&app, &cookie, url).await;
+        assert_eq!(status, StatusCode::OK, "{url}");
+        assert!(page.contains("<h1>Find markets</h1>"), "{url}");
+        assert!(page.contains(r#"<span class="num" id="watch-count"></span>"#), "no count, not 0: {page}");
+        let tab = tag_with(&page, r#"data-tab="watchlist""#);
+        assert!(tab.contains(r#"title="The watchlist can't be used: watchlist.json is not a watchlist""#), "{tab}");
+    }
+
+    let (_, page, _) = get_authed(&app, &cookie, "/markets/browse").await;
+    let csrf = extract_csrf(&page);
+    let said = "The watchlist can't be used until Polyfarmer is restarted, so nothing was changed: watchlist.json \
+                is not a watchlist";
+    for path in ["/markets/watch", "/markets/unwatch"] {
+        let body = format!("csrf={csrf}&condition_id={}&slug=starred-1", watch_id(1));
+        let (status, event) = post_star(&app, &cookie, path, body).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        let event: serde_json::Value = serde_json::from_str(&event.expect("an HX-Trigger")).unwrap();
+        assert_eq!(event, serde_json::json!({ "pf-error": said }), "{path}");
+    }
+}

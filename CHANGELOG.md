@@ -9,6 +9,20 @@ anything may change between releases.
 
 ### Added
 
+- **A watchlist on Find Markets.** Every row has a star beside Open: click it (or press Space or Enter on it) to keep
+  the market on your watchlist, click again to take it off. A filled amber star is a watched market; its tooltip says
+  "Add to watchlist" or "Remove from watchlist". Above the table, an "All markets | Watchlist N" switch shows either
+  the usual list or only your starred markets, with the same columns and figures read from Polymarket when you open
+  the tab (nothing is polled in the background). The tab is kept in the page link (`?tab=watchlist`), so a reload or
+  a bookmark opens it again. Search and sort work on the Watchlist tab; the Filters button and the filter chips are
+  hidden there, so a filter can never hide a market you starred. Taking a star off on the Watchlist tab removes the
+  row, and an empty list says how to add one. A market Polymarket no longer pays rewards on stays on the list: its
+  row is dimmed and reads "Rewards ended" where its end date was. The list is saved on the bot, in `watchlist.json`
+  beside markets.json (up to 200 markets: condition id, slug, question, image, outcome names and when it was added),
+  so it is the same in every browser and survives a restart. The star sends only which market it is; the question,
+  image and outcomes are read from Polymarket by the bot. If the list is full, the market can't be found, the file
+  can't be saved or it didn't load at startup, a toast says so and the star stays as it was. There are no alerts, no
+  sidebar entry and no new columns: starring a market changes nothing about your farms.
 - **An alert when a farmed market leaves Polymarket's rewards program.** While the engine runs, it reads each farmed
   market's public reward config (`/rewards/markets/{condition_id}`, no credentials), one market at a time: each at
   most once every 10 minutes, the reads spread over the 10 minutes (at least 2 s apart), with a 10 s time limit each.

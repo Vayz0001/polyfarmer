@@ -1,6 +1,8 @@
 {% extends "base.html" %}
 {% block title %}Find markets{% endblock %}
 {% block content %}
+{#- The star of each row (_browse_row.html), on either tab. -#}
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><symbol id="i-star" viewBox="0 0 24 24"><path d="m12 2 3.08 6.27 6.92 1-5 4.88 1.18 6.89L12 17.79l-6.18 3.25L7 14.15 2 9.27l6.92-1z"/></symbol></svg>
 <a class="crumb" href="/markets"><svg class="i sm"><use href="#i-back"/></svg>Farms</a>
 <div class="page-head">
   <div>
@@ -26,7 +28,15 @@
     <form id="browse-form" class="toolbar browse-toolbar" style="flex:1" method="get" action="/markets/browse"
           hx-get="/markets/browse/results" hx-target="#browse-results" hx-swap="innerHTML"
           hx-sync="#browse-results:replace" hx-indicator="#browse-results"
-          hx-trigger="input delay:300ms from:#browse-q, change from:#browse-sort, change from:#browse-dir">
+          hx-trigger="input delay:300ms from:#browse-q, change from:#browse-sort, change from:#browse-dir, pf:browse-tab">
+      {#- Which list the rows below are (app.js "find markets"). On the Watchlist tab the form's requests go to
+          /markets/browse/watchlist with the search and sort only, and `tab` (sent only then) keeps the tab in the
+          page link. -#}
+      <div class="seg browse-tabs" role="group" aria-label="Which markets">
+        <button type="button" data-action="browse-tab" data-tab="all" aria-pressed="{% if self.on_watchlist() %}false{% else %}true{% endif %}"{% if !self.on_watchlist() %} class="selected"{% endif %}>All markets</button>
+        <button type="button" data-action="browse-tab" data-tab="watchlist" aria-pressed="{% if self.on_watchlist() %}true{% else %}false{% endif %}"{% if self.on_watchlist() %} class="selected"{% endif %}{% if let Err(why) = watch_count %} title="The watchlist can't be used: {{ why }}"{% endif %}>Watchlist <span class="num" id="watch-count">{% if let Ok(n) = watch_count %}{{ n }}{% endif %}</span></button>
+      </div>
+      <input type="hidden" name="tab" id="browse-tab" value="watchlist" autocomplete="off"{% if !self.on_watchlist() %} disabled{% endif %} />
       <div class="affix browse-search"><input class="input" type="search" name="q" id="browse-q" aria-label="Search markets" placeholder="Search markets…" value="{{ q }}" style="height:30px" /></div>
       <select class="input" name="sort" id="browse-sort" aria-label="Sort by" style="width:auto;height:30px">
         <option value="rate_per_day" {% if sort == "rate_per_day" %}selected{% endif %}>Daily rewards</option>
@@ -39,7 +49,7 @@
         <option value="DESC" {% if dir == "DESC" %}selected{% endif %}>High → low</option>
         <option value="ASC" {% if dir == "ASC" %}selected{% endif %}>Low → high</option>
       </select>
-      <details class="browse-filters" id="browse-filters">
+      <details class="browse-filters" id="browse-filters"{% if self.on_watchlist() %} hidden{% endif %}>
         <summary class="btn sm">Filters<span id="browse-filter-count" class="filter-count">{% if filter_count > 0 %}{{ filter_count }}{% endif %}</span><svg class="i sm" aria-hidden="true"><use href="#i-chev-down"/></svg></summary>
         <div class="browse-filter-panel">
           <fieldset class="bf-group">
@@ -92,8 +102,10 @@
     </form>
   </div>
   {% if !ignored.is_empty() %}<div class="browse-alert"><span class="help warn" role="status">Ignored: {{ ignored }}</span></div>{% endif %}
-  <div id="browse-results" hx-get="/markets/browse/results?{% for (k, v) in pairs %}{% if !loop.first %}&{% endif %}{{ k }}={{ v|urlencode }}{% endfor %}" hx-trigger="load" hx-swap="innerHTML" hx-sync="#browse-results:drop">
-    <div class="skel-rows"><span class="faint">Loading reward markets from Polymarket — the first load can take a few seconds…</span><span class="skel"></span><span class="skel"></span><span class="skel"></span></div>
+  <div id="browse-results" hx-get="{% if self.on_watchlist() %}/markets/browse/watchlist?q={{ q|urlencode }}&sort={{ sort }}&dir={{ dir }}{% else %}/markets/browse/results?{% for (k, v) in pairs %}{% if !loop.first %}&{% endif %}{{ k }}={{ v|urlencode }}{% endfor %}{% endif %}" hx-trigger="load" hx-swap="innerHTML" hx-sync="#browse-results:drop">
+    <div class="skel-rows"><span class="faint">{% if self.on_watchlist() %}Loading your watchlist from Polymarket…{% else %}Loading reward markets from Polymarket — the first load can take a few seconds…{% endif %}</span><span class="skel"></span><span class="skel"></span><span class="skel"></span></div>
   </div>
 </section>
+{#- What a star just did, for screen readers; app.js also sends the stars' requests from here. -#}
+<div class="sr-only" role="status" id="watch-live"></div>
 {% endblock %}

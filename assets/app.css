@@ -885,6 +885,18 @@ tr:hover .row-actions, .row-actions:focus-within { opacity: 1; }
 .toolbar { display: flex; align-items: center; gap: 8px; }
 #browse-results.htmx-request { opacity: .55; transition: opacity .15s; }
 #browse-table .mkt-title .name { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; overflow-wrap: anywhere; }
+/* Find Markets: the All markets | Watchlist switch, and each row's star beside Open. */
+.browse-tabs { flex: none; }
+.browse-actions { display: inline-flex; align-items: center; justify-content: flex-end; gap: 4px; }
+#browse-results td.right { white-space: nowrap; }
+.btn.icon.star { width: 24px; height: 24px; color: var(--faint); }
+.btn.icon.star:hover { color: var(--fg); }
+.btn.icon.star .i { stroke-width: 1.7; }
+.btn.icon.star[aria-pressed="true"] { color: var(--warn); }
+.btn.icon.star[aria-pressed="true"] .i { fill: currentColor; }
+.btn.icon.star[aria-pressed="true"]:hover { color: var(--warn); background: var(--warn-bg); }
+/* A market whose rewards ended keeps its row, dimmed (tr.dim): what it says where its end date was. */
+#browse-results tr.dim .ended { color: var(--fg-2); }
 /* Find Markets filters: a plain GET form in a <details>, so it works without JS. */
 .browse-toolbar { flex-wrap: wrap; }
 .browse-search { flex: 1; max-width: 420px; }
