@@ -22,7 +22,8 @@ use std::sync::Arc;
 
 use askama::Template;
 use axum::extract::{Query, State};
-use axum::response::Html;
+use axum::http::HeaderValue;
+use axum::response::{Html, IntoResponse, Response};
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use tokio::time::Instant;
@@ -215,14 +216,36 @@ struct WatchlistResultsTemplate {
 }
 
 /// GET /markets/browse/watchlist: htmx target for the Watchlist tab's
-/// search and sort. The figures are read now, like Find Markets' own.
-pub async fn results(State(state): State<WebState>, Query(pairs): Query<Vec<(String, String)>>) -> Html<String> {
+/// search and sort. The figures are read now, like Find Markets' own. Over
+/// a usable watchlist the answer also says how many markets are on it (all
+/// of them, whatever the search): `HX-Trigger: {"pf-watch-count": {"count"}}`,
+/// which keeps the tab switch's count right in a browser tab that didn't
+/// make the change.
+pub async fn results(State(state): State<WebState>, Query(pairs): Query<Vec<(String, String)>>) -> Response {
     let params = BrowseParams::read(&pairs);
     let farmed: Vec<String> = state.engine.read().await.configs.iter().map(|c| c.condition_id.to_lowercase()).collect();
-    results_from(&params, &farmed, state.watchlist.list(), Instant::now(), |ids, deadline| async move {
+    let list = state.watchlist.list();
+    let size = list.as_ref().ok().map(|markets| markets.len());
+    let fragment = results_from(&params, &farmed, list, Instant::now(), |ids, deadline| async move {
         watchlist_data::load(&ids, deadline).await
     })
-    .await
+    .await;
+    match size {
+        Some(size) => with_size(fragment, size),
+        None => fragment.into_response(),
+    }
+}
+
+/// `fragment` with the watchlist's `size` as the `pf-watch-count` event.
+fn with_size(fragment: Html<String>, size: usize) -> Response {
+    let event = serde_json::json!({ "pf-watch-count": { "count": size } });
+    match HeaderValue::from_str(&event.to_string()) {
+        Ok(value) => ([("HX-Trigger", value)], fragment).into_response(),
+        Err(e) => {
+            tracing::error!("Watchlist: the list's size couldn't be sent with its rows: {e}");
+            fragment.into_response()
+        }
+    }
 }
 
 /// [`results`] with the watchlist, the time and the figures' source passed
@@ -881,6 +904,69 @@ mod tests {
         let html = body(response).await;
         assert!(html.contains("watchlist.json is version 7") && html.contains("alert err"), "{html}");
         assert!(!html.contains(EMPTY), "{html}");
+    }
+
+    /// What the answer's `HX-Trigger` carries, when it has one.
+    fn triggered(response: &axum::response::Response) -> Option<serde_json::Value> {
+        let header = response.headers().get("HX-Trigger")?;
+        Some(serde_json::from_str(header.to_str().unwrap()).unwrap())
+    }
+
+    /// Every answer over a usable watchlist says how many markets are on it
+    /// (all of them, not the search's matches), so the tab switch's count is
+    /// right in a browser tab that didn't make the change.
+    #[tokio::test]
+    async fn every_answer_over_a_usable_watchlist_carries_its_size() {
+        let (state, _dir) = dashboard();
+        let cookie = signed_in(&state).await;
+        let size = |n: u64| Some(serde_json::json!({ "pf-watch-count": { "count": n } }));
+
+        let empty = get(&state, "/markets/browse/watchlist", Some(&cookie), true).await;
+        assert_eq!(triggered(&empty), size(0));
+        assert!(body(empty).await.contains(EMPTY));
+
+        // Ids of this test alone: the cache is shared.
+        let (first, second, third) = (900_011, 900_012, 900_013);
+        let questions = ["Will the count be sent?", "Will the count ignore the search?", "Will a third market count?"];
+        for (n, question) in [first, second, third].into_iter().zip(questions) {
+            state.watchlist.add(watched(n, question)).await.unwrap();
+        }
+        let known = figures(vec![
+            (first, listed(first, dec!(40), dec!(0.5)), gamma(dec!(0.01), dec!(900), Some(in_days(3)))),
+            (second, ended(), Read::Known(Gamma::Missing)),
+            (third, listed(third, dec!(7), dec!(0.2)), gamma(dec!(0.02), dec!(50), None)),
+        ]);
+        for (id, read) in &known {
+            watchlist_data::seed(id, read);
+        }
+
+        let table = get(&state, "/markets/browse/watchlist?sort=rate_per_day&dir=DESC", Some(&cookie), true).await;
+        assert_eq!(triggered(&table), size(3));
+        assert!(body(table).await.contains("3 on your watchlist"));
+
+        let searched = get(&state, "/markets/browse/watchlist?q=search", Some(&cookie), true).await;
+        assert_eq!(triggered(&searched), size(3), "the whole list, not the one match");
+        assert!(body(searched).await.contains("1 of 3 on your watchlist"));
+
+        let no_match = get(&state, "/markets/browse/watchlist?q=nothing+like+this", Some(&cookie), true).await;
+        assert_eq!(triggered(&no_match), size(3));
+        assert!(body(no_match).await.contains("0 of 3 on your watchlist"));
+    }
+
+    #[tokio::test]
+    async fn an_answer_without_a_usable_watchlist_carries_no_size() {
+        let (state, _dir) = dashboard();
+        let state = state.with_watchlist(Watchlist::unavailable("watchlist.json is version 7".to_string()));
+        let cookie = signed_in(&state).await;
+        let response = get(&state, "/markets/browse/watchlist", Some(&cookie), true).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(triggered(&response), None, "no count is known, so none is sent");
+        assert!(body(response).await.contains("watchlist.json is version 7"));
+
+        let (state, _dir) = dashboard();
+        let stranger = get(&state, "/markets/browse/watchlist", Some("polyfarmer_session=not-a-session"), true).await;
+        assert_eq!(stranger.status(), StatusCode::NO_CONTENT);
+        assert_eq!(triggered(&stranger), None, "nor to a visitor who is not signed in");
     }
 
     #[tokio::test]
