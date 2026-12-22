@@ -1,5 +1,5 @@
-{#- One Find Markets table row (`row`: BrowseRow), nine cells to match the table head of the page that includes it. -#}
-    <tr>
+{#- One Find Markets table row (`row`: BrowseRow), nine cells to match the table head of the page that includes it. The row names its market and says whether it is starred; one whose rewards ended is dimmed. -#}
+    <tr data-condition-id="{{ row.condition_id }}"{% if row.rewards_ended %} class="dim"{% endif %}{% if row.watched %} data-watched{% endif %}>
       <td class="mkt">
         <div class="mkt-title">
           {% if let Some(img) = row.image %}<img class="thumb" src="{{ img }}" alt="" loading="lazy" />{% else %}<span class="thumb" aria-hidden="true"></span>{% endif %}

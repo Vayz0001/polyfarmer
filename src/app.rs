@@ -10,6 +10,7 @@ use crate::engine::{heartbeat, pairing, placer, rewards_left, runner, user_feed,
 use crate::notify::{DashboardUrl, HttpTransport, Notifications, Transport};
 use crate::storage::load_markets;
 use crate::types::{AlertKind, EnginePhase, MarketConfig, OrderStatus, WsCommand};
+use crate::web::watchlist::Watchlist;
 
 use eyre::Result;
 use std::collections::HashSet;
@@ -175,7 +176,8 @@ pub async fn run() -> Result<()> {
             Arc::clone(&quote_nudge),
         )
         .with_secure_cookies(config.secure_cookies)
-        .with_notifications(notifications.clone());
+        .with_notifications(notifications.clone())
+        .with_watchlist(load_watchlist(&config.markets_file, &config.alerts_file));
         // Show the configured wallet's public address to read-only
         // dashboard lookups (positions / fills) from the start.
         if let Ok(Some(w)) = store.load_wallet() {
@@ -673,6 +675,40 @@ fn rewards_ended_file(markets_file: &Path, alerts_file: &Path) -> Result<PathBuf
     Ok(file)
 }
 
+/// Where the dashboard's watchlist is kept (`storage::watchlist_file`).
+/// MARKETS_FILE and ALERTS_FILE can name that very file, under that name or
+/// another: then the error, and the watchlist is neither read nor ever
+/// written, as a star would write over the legs or the alerts.
+fn watchlist_file(markets_file: &Path, alerts_file: &Path) -> Result<PathBuf> {
+    let file = crate::storage::watchlist_file(markets_file);
+    let file_resolved = resolved(&file);
+    for (which, setting, other) in [("markets", "MARKETS_FILE", markets_file), ("alerts", "ALERTS_FILE", alerts_file)] {
+        if other == file || resolved(other) == file_resolved {
+            eyre::bail!(
+                "The watchlist file {} is the {which} file ({setting}), so the watchlist can't be used. Move or \
+                 rename the {which} file and point {setting} at its new path.",
+                file.display()
+            );
+        }
+    }
+    Ok(file)
+}
+
+/// The dashboard's watchlist at startup, read once. A file that clashes
+/// with the markets or alerts file, or that can't be used, is logged and
+/// leaves the watchlist unavailable until the next start (the dashboard
+/// says so where it shows it); the bot runs on, as the engine never reads it.
+fn load_watchlist(markets_file: &Path, alerts_file: &Path) -> Arc<Watchlist> {
+    let watchlist = match watchlist_file(markets_file, alerts_file) {
+        Ok(file) => Watchlist::load(file),
+        Err(e) => Watchlist::unavailable(format!("{e:#}")),
+    };
+    if let Some(problem) = watchlist.problem() {
+        error!("Watchlist unavailable: {problem}");
+    }
+    watchlist
+}
+
 /// The hourly summary: how many legs are unpaused and how many orders are live.
 fn hourly_summary(active: usize, live: usize) -> String {
     format!(
@@ -1122,6 +1158,70 @@ mod rewards_ended_startup_tests {
         fs::write(&ended, b"alerts\n").unwrap();
         assert!(rewards_ended_file(&dir.join("markets.json"), &other_name).is_err(), "an existing file too");
         assert_eq!(fs::read(&ended).unwrap(), b"alerts\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod watchlist_startup_tests {
+    use super::{load_watchlist, watchlist_file};
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn folder() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pf-watchlist-start-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_usual_layout_keeps_it_beside_markets_json() {
+        let dir = folder();
+        let (markets, alerts) = (dir.join("markets.json"), dir.join("alerts.json"));
+        assert_eq!(watchlist_file(&markets, &alerts).unwrap(), dir.join("watchlist.json"));
+        let watchlist = load_watchlist(&markets, &alerts);
+        assert_eq!((watchlist.problem(), watchlist.count()), (None, Ok(0)), "no file yet: an empty list");
+        assert!(fs::read_dir(&dir).unwrap().next().is_none(), "nothing written");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// MARKETS_FILE or ALERTS_FILE naming the file, under its name or
+    /// another, is refused: the watchlist is unavailable, says which setting
+    /// to change, and the legs or alerts in that file are left as they were.
+    #[test]
+    fn a_markets_or_alerts_file_that_is_the_watchlist_file_is_refused_and_left_alone() {
+        let dir = folder();
+        fs::create_dir(dir.join("sub")).unwrap();
+        let file = dir.join("watchlist.json");
+        let err = format!("{:#}", watchlist_file(&file, &dir.join("alerts.json")).unwrap_err());
+        assert!(err.contains(&format!("{} is the markets file (MARKETS_FILE)", file.display())), "{err}");
+        assert!(!err.to_ascii_lowercase().contains("delete"), "{err}");
+        let other_name = dir.join("sub").join("..").join("watchlist.json");
+        let err = format!("{:#}", watchlist_file(&dir.join("markets.json"), &other_name).unwrap_err());
+        assert!(err.contains("is the alerts file (ALERTS_FILE)"), "{err}");
+
+        // An existing file too, and one that would read as a watchlist.
+        let saved = br#"{"version": 1, "markets": []}"#;
+        fs::write(&file, saved).unwrap();
+        for (markets, alerts) in [(file.clone(), dir.join("alerts.json")), (dir.join("markets.json"), other_name)] {
+            let watchlist = load_watchlist(&markets, &alerts);
+            let problem = watchlist.problem().expect("unavailable").to_string();
+            assert!(problem.contains("The watchlist file") && problem.contains("_FILE)"), "{problem}");
+            assert!(watchlist.list().is_err() && watchlist.count().is_err());
+        }
+        assert_eq!(fs::read(&file).unwrap(), saved);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A watchlist file that can't be used doesn't stop the bot: the
+    /// watchlist is unavailable and the file is left as it was.
+    #[test]
+    fn a_file_that_cannot_be_used_leaves_the_watchlist_unavailable() {
+        let dir = folder();
+        fs::write(dir.join("watchlist.json"), b"not json").unwrap();
+        let watchlist = load_watchlist(&dir.join("markets.json"), &dir.join("alerts.json"));
+        assert!(watchlist.problem().expect("unavailable").to_string().contains("is not a watchlist"));
+        assert_eq!(fs::read(dir.join("watchlist.json")).unwrap(), b"not json");
         let _ = fs::remove_dir_all(&dir);
     }
 }

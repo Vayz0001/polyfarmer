@@ -31,6 +31,7 @@ use super::activity::{needs_owner, WINDOW_LIMIT};
 use super::book_hub::BookHub;
 use super::limiter::AttemptLimiter;
 use super::session_store::BoundedSessionStore;
+use super::watchlist::Watchlist;
 
 /// Freshness budgets for dashboard-only reads. None of these drive trading.
 const SCORING_TTL: Duration = Duration::from_secs(15);
@@ -97,6 +98,10 @@ pub struct WebState {
     pub notify: Notifications,
     /// The bell's shared seen marker (`bell.json` in the data directory).
     pub bell: Arc<Bell>,
+    /// The markets starred on Find Markets (`watchlist.json`). Without
+    /// [`Self::with_watchlist`] it is the one in the data directory, where
+    /// markets.json is unless MARKETS_FILE moves it.
+    pub watchlist: Arc<Watchlist>,
 }
 
 pub struct Caches {
@@ -463,6 +468,7 @@ impl WebState {
         let (state_tx, _) = broadcast::channel(16);
         let notify = Notifications::load(store.dir().to_path_buf(), None);
         let bell = Bell::load(store.dir().join(BELL_FILE), alerts_file.clone(), &alert_tx);
+        let watchlist = Watchlist::load(crate::storage::watchlist_file(&store.dir().join("markets.json")));
         Self {
             store,
             engine,
@@ -482,6 +488,7 @@ impl WebState {
             secure_cookies: false,
             notify,
             bell,
+            watchlist,
         }
     }
 
@@ -495,6 +502,13 @@ impl WebState {
     /// the send-nothing default.
     pub fn with_notifications(mut self, notify: Notifications) -> Self {
         self.notify = notify;
+        self
+    }
+
+    /// Use the watchlist the bot loaded beside its markets file, instead of
+    /// the data directory's.
+    pub fn with_watchlist(mut self, watchlist: Arc<Watchlist>) -> Self {
+        self.watchlist = watchlist;
         self
     }
 
@@ -591,5 +605,32 @@ mod bell_tests {
         assert_eq!((state.needs[0].ts, &state.needs[0].message), (fill.ts, &fill.message), "newest first");
         assert_eq!(state.needs.iter().filter(|a| a.message == fill.message).count(), 1, "once");
         assert!(state.needs.windows(2).all(|w| w[0].ts >= w[1].ts));
+    }
+}
+
+#[cfg(test)]
+mod watchlist_tests {
+    use super::*;
+    use crate::web::watchlist::{AddOutcome, ConditionId, WatchedMarket};
+
+    /// A dashboard made without `with_watchlist` (tests, the demo) has a
+    /// working watchlist of its own, in its data directory.
+    #[tokio::test]
+    async fn a_dashboard_keeps_its_watchlist_in_its_data_directory_unless_given_another() {
+        let dir = std::env::temp_dir().join(format!("pf-watchlist-state-{}", uuid::Uuid::new_v4()));
+        let store = CredentialStore::open(dir.join("data")).unwrap();
+        let engine = Arc::new(RwLock::new(AppState::new(dir.join("data").join("markets.json"))));
+        let state = WebState::new(Arc::new(store), engine);
+        assert_eq!((state.watchlist.problem(), state.watchlist.count()), (None, Ok(0)));
+        let id = ConditionId::parse(&format!("0x{}", "ab".repeat(32))).unwrap();
+        let market = WatchedMarket::new(id.clone(), "fixture-market", "Will it?", None, &[], Utc::now()).unwrap();
+        assert_eq!(state.watchlist.add(market).await.unwrap(), AddOutcome::Added);
+        assert!(dir.join("data").join("watchlist.json").is_file());
+        assert_eq!(state.clone().watchlist.contains(&id), Ok(true), "every clone of the state shares it");
+
+        let other = Watchlist::unavailable("not this one".to_string());
+        let state = state.with_watchlist(Arc::clone(&other));
+        assert!(Arc::ptr_eq(&state.watchlist, &other));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -15,7 +15,7 @@ use super::session_store::SWEEP_INTERVAL;
 use super::state::WebState;
 use super::{
     activity, assets, auth, closeout, dashboard, defaults, events, markets, notify, positions, rewards, setup,
-    share_card, shell,
+    share_card, shell, watchlist_star, watchlist_view,
 };
 
 /// A GET of an address whose page is a form's POST result (a reload, Back or
@@ -58,6 +58,7 @@ pub fn router(state: WebState) -> Router {
         .route("/markets/table", get(dashboard::markets_table))
         .route("/markets/browse", get(markets::browse_page))
         .route("/markets/browse/results", get(markets::browse_results))
+        .route("/markets/browse/watchlist", get(watchlist_view::results))
         .route("/markets/view", get(markets::market_view))
         .route("/markets/view/book", get(markets::view_book))
         .route("/markets/view/book/stream", get(markets::view_book_stream))
@@ -70,6 +71,8 @@ pub fn router(state: WebState) -> Router {
         .route("/markets/resolve", get(markets::resolve_url).post(markets::resolve_post))
         .route("/markets/paste", get(back_to("/markets/browse")).post(markets::paste_setup))
         .route("/markets/bulk", post(markets::bulk_markets))
+        .route("/markets/watch", post(watchlist_star::watch))
+        .route("/markets/unwatch", post(watchlist_star::unwatch))
         .route("/markets/{id}/edit", get(markets::edit_form).post(markets::edit_submit))
         .route("/markets/{id}/remove", post(markets::remove_market))
         .route("/markets/{id}/pause", post(markets::pause_market))
@@ -120,4 +123,109 @@ pub fn router(state: WebState) -> Router {
     let app = Router::new().merge(protected).merge(public).layer(slide).layer(session_layer).with_state(state);
     // Security headers + CSP, cross-site write filter, body cap, panic containment.
     harden(app, https)
+}
+
+#[cfg(test)]
+mod watchlist_route_tests {
+    use std::sync::Arc;
+
+    use axum::body::Body;
+    use axum::http::{header, Method, Request, StatusCode};
+    use tower::ServiceExt;
+    use tower_sessions::Session;
+
+    use super::router;
+    use crate::creds::CredentialStore;
+    use crate::engine::ws_manager::AppState;
+    use crate::web::auth::{begin_session, csrf_token};
+    use crate::web::state::WebState;
+
+    /// A data directory removed when the test ends.
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A dashboard over a fresh data directory, the engine not running,
+    /// before its first-run password is set.
+    fn dashboard() -> (WebState, TempDir) {
+        let dir = TempDir(std::env::temp_dir().join(format!("pf-watchlist-routes-{}", uuid::Uuid::new_v4())));
+        let store = CredentialStore::open(dir.0.join("data")).unwrap();
+        let engine = Arc::new(tokio::sync::RwLock::new(AppState::new(dir.0.join("data").join("markets.json"))));
+        (WebState::new(Arc::new(store), engine), dir)
+    }
+
+    /// Each watchlist route beside a neighbouring route of the same method.
+    fn routes() -> [(Method, &'static str, &'static str); 3] {
+        [
+            (Method::GET, "/markets/browse/watchlist", "/markets/browse/results"),
+            (Method::POST, "/markets/watch", "/markets/bulk"),
+            (Method::POST, "/markets/unwatch", "/markets/bulk"),
+        ]
+    }
+
+    fn request(method: &Method, path: &str, htmx: bool, cookie: Option<&str>, body: &str) -> Request<Body> {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        if htmx {
+            request = request.header("HX-Request", "true");
+        }
+        if let Some(cookie) = cookie {
+            request = request.header(header::COOKIE, cookie);
+        }
+        request.body(Body::from(body.to_string())).unwrap()
+    }
+
+    /// What a refusal by the login guard looks like: the status and where
+    /// the browser is sent.
+    async fn answer(state: &WebState, request: Request<Body>) -> (StatusCode, Option<String>, Option<String>) {
+        let response = router(state.clone()).oneshot(request).await.unwrap();
+        let header = |name: &str| response.headers().get(name).map(|v| v.to_str().unwrap().to_string());
+        (response.status(), header("location"), header("hx-redirect"))
+    }
+
+    /// Without a login the three routes answer as their neighbours do: sent
+    /// to the first-run page before a password exists and to the login page
+    /// after, by a redirect or, for htmx, by `HX-Redirect`.
+    #[tokio::test]
+    async fn the_watchlist_routes_are_behind_the_login_guard() {
+        let (state, _dir) = dashboard();
+        for page in ["/welcome", "/login"] {
+            if page == "/login" {
+                state.store.set_password("test-password-123").unwrap();
+            }
+            for (method, path, neighbour) in routes() {
+                let plain = answer(&state, request(&method, path, false, None, "")).await;
+                assert_eq!(plain, (StatusCode::SEE_OTHER, Some(page.to_string()), None), "{method} {path}");
+                assert_eq!(plain, answer(&state, request(&method, neighbour, false, None, "")).await, "{path}");
+                let htmx = answer(&state, request(&method, path, true, None, "")).await;
+                assert_eq!(htmx, (StatusCode::NO_CONTENT, None, Some(page.to_string())), "{method} {path}");
+                assert_eq!(htmx, answer(&state, request(&method, neighbour, true, None, "")).await, "{path}");
+            }
+        }
+    }
+
+    /// Signed in, each route is there for its method and answers for
+    /// itself: not a missing page, and no trip to the login page.
+    #[tokio::test]
+    async fn the_watchlist_routes_answer_a_signed_in_owner() {
+        let (state, _dir) = dashboard();
+        state.store.set_password("test-password-123").unwrap();
+        let session = Session::new(None, Arc::new(state.sessions.clone()), None);
+        begin_session(&session, &state).await;
+        let csrf = csrf_token(&session).await;
+        session.save().await.unwrap();
+        let cookie = format!("polyfarmer_session={}", session.id().unwrap());
+        for (method, path, _) in routes() {
+            let body = format!("csrf={csrf}&condition_id=0x{}", "ab".repeat(32));
+            let (status, location, hx_redirect) =
+                answer(&state, request(&method, path, true, Some(&cookie), &body)).await;
+            assert!(status != StatusCode::NOT_FOUND && status != StatusCode::METHOD_NOT_ALLOWED, "{path}: {status}");
+            assert_eq!((location, hx_redirect), (None, None), "{method} {path}: {status}");
+        }
+    }
 }

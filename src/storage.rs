@@ -168,6 +168,14 @@ pub fn rewards_ended_file(markets_file: &Path) -> PathBuf {
     markets_file.with_file_name("rewards_ended.json")
 }
 
+// ── watchlist.json ────────────────────────────────────────────────────────────
+
+/// Where the dashboard's watchlist is saved: `watchlist.json` beside
+/// markets.json (read and written by `web::watchlist`). No file: none watched.
+pub fn watchlist_file(markets_file: &Path) -> PathBuf {
+    markets_file.with_file_name("watchlist.json")
+}
+
 // ── alerts.json ───────────────────────────────────────────────────────────────
 
 /// Max size of alerts.json before rotation (10 MB).
@@ -560,6 +568,17 @@ mod zone_tests {
         let err = format!("{:#}", load_zone_markets(&path).unwrap_err());
         assert!(err.contains(&path.display().to_string()), "{err}");
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod watchlist_tests {
+    use super::*;
+
+    #[test]
+    fn the_watchlist_file_sits_beside_markets_json() {
+        assert_eq!(watchlist_file(Path::new("/data/markets.json")), PathBuf::from("/data/watchlist.json"));
+        assert_eq!(watchlist_file(Path::new("markets.json")), PathBuf::from("watchlist.json"));
     }
 }
 

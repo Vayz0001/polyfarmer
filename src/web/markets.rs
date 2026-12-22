@@ -2606,7 +2606,8 @@ pub struct BrowseParams {
 }
 
 impl BrowseParams {
-    fn read(pairs: &[(String, String)]) -> Self {
+    /// The page's parameters from its URL query pairs.
+    pub(super) fn read(pairs: &[(String, String)]) -> Self {
         let mut reader = FilterReader { pairs, ignored: Vec::new() };
         let filters = reader.filters();
         let text = |key| first_value(pairs, key).map(str::to_string);
@@ -2625,20 +2626,22 @@ impl BrowseParams {
         }
     }
 
-    fn sort_or_default(&self) -> String {
+    /// The listing column to sort by: one of Polymarket's, the daily pool by default.
+    pub(super) fn sort_or_default(&self) -> String {
         match self.sort.as_deref() {
             Some(s) if BROWSE_SORTS.contains(&s) => s.to_string(),
             _ => "rate_per_day".to_string(),
         }
     }
-    fn dir_or_default(&self) -> String {
+    /// `ASC` or `DESC` (the default).
+    pub(super) fn dir_or_default(&self) -> String {
         match self.dir.as_deref() {
             Some("ASC") => "ASC".to_string(),
             _ => "DESC".to_string(),
         }
     }
     /// Search text, bounded.
-    fn q(&self) -> String {
+    pub(super) fn q(&self) -> String {
         input::search_text(&self.q)
     }
     /// Pagination cursor, if plausible.
@@ -2829,7 +2832,10 @@ async fn browse_page_with(session: &Session, params: &BrowseParams, paste_error:
     })
 }
 
+/// One row of the Find Markets table (`templates/_browse_row.html`).
 pub struct BrowseRow {
+    /// The market's condition id, lowercase.
+    pub condition_id: String,
     pub question: String,
     pub market_slug: String,
     pub image: Option<String>,
@@ -2847,6 +2853,10 @@ pub struct BrowseRow {
     pub farming: bool,
     /// Gamma's liquidity, "—" when unknown.
     pub liquidity: String,
+    /// The market is on the watchlist.
+    pub watched: bool,
+    /// Polymarket no longer lists the market for rewards.
+    pub rewards_ended: bool,
 }
 
 /// A request for more rows from `cursor`, carrying the counts so far.
@@ -3035,7 +3045,8 @@ fn results_template(
     }
 }
 
-fn liquidity_label(liquidity: Option<Liquidity>) -> String {
+/// The Liquidity cell: the amount, or "—" when unknown.
+pub(super) fn liquidity_label(liquidity: Option<Liquidity>) -> String {
     match liquidity {
         Some(Liquidity::Known(v)) => market_data::fmt_usd(v),
         Some(Liquidity::Unknown) | None => "—".to_string(),
@@ -3052,15 +3063,20 @@ fn browse_ends(t: chrono::DateTime<Utc>) -> String {
     }
 }
 
-fn to_browse_row(m: markets_browse::RewardsMultiMarket, tracked: &[String]) -> BrowseRow {
+/// The row of a listed market: `farming` when `tracked` (lowercase condition
+/// ids) has it, liquidity unknown, not on the watchlist and in the rewards
+/// program until the caller says otherwise.
+pub(super) fn to_browse_row(m: markets_browse::RewardsMultiMarket, tracked: &[String]) -> BrowseRow {
     let daily_pool = m.daily_pool();
     let ends = m.ends_at();
     // The spread comes as a price (0.03), the reward zone in cents (2.5).
     let qualifies_now = m.spread * dec!(100) <= m.rewards_max_spread;
     let first_price = m.tokens.first().map(|t| t.price).unwrap_or(dec!(0.5));
-    let farming = tracked.contains(&m.condition_id.to_lowercase());
+    let condition_id = m.condition_id.to_lowercase();
+    let farming = tracked.contains(&condition_id);
     let (outcomes, prices_cents) = m.tokens.into_iter().map(|t| (t.outcome, cents(t.price))).unzip();
     BrowseRow {
+        condition_id,
         question: m.question,
         market_slug: m.market_slug,
         image: m.image.filter(|s| !s.is_empty()),
@@ -3076,6 +3092,8 @@ fn to_browse_row(m: markets_browse::RewardsMultiMarket, tracked: &[String]) -> B
         needs_two_sided: !market_data::single_sided_allowed(first_price),
         farming,
         liquidity: "—".to_string(),
+        watched: false,
+        rewards_ended: false,
     }
 }
 
@@ -6720,6 +6738,28 @@ mod tests {
         assert!(!row("0.03", "2.5").qualifies_now, "3¢ is wider than ±2.5¢");
         assert!(!row("0.10", "4.5").qualifies_now, "10¢ is wider than ±4.5¢");
         assert_eq!(row("0.03", "2.5").spread_now, "3¢");
+    }
+
+    /// A listed market's row names the market by its condition id, lowercase
+    /// as the watchlist keeps ids, and is neither starred nor out of the
+    /// rewards program until the page that shows it says so.
+    #[test]
+    fn a_browse_row_carries_the_market_id_and_starts_unwatched() {
+        let id = format!("0x{}", "AB".repeat(32));
+        let m: markets_browse::RewardsMultiMarket = serde_json::from_value(serde_json::json!({
+            "condition_id": id,
+            "event_slug": "e",
+            "market_slug": "m",
+            "question": "Q?",
+            "rewards_max_spread": "3",
+            "rewards_min_size": "50",
+            "spread": "0.02"
+        }))
+        .unwrap();
+        let row = to_browse_row(m, &[id.to_lowercase()]);
+        assert_eq!(row.condition_id, id.to_lowercase());
+        assert!(row.farming, "still matched to a farmed leg whatever the case");
+        assert!(!row.watched && !row.rewards_ended);
     }
 
     /// Find Markets' filters, from the URL to the rendered results. The
