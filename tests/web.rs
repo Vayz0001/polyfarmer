@@ -7192,3 +7192,47 @@ async fn find_markets_says_when_the_watchlist_cannot_be_used() {
         assert_eq!(event, serde_json::json!({ "pf-error": said }), "{path}");
     }
 }
+
+/// On the Watchlist tab every filter field, and Apply with them, is switched off in one place: a value typed in
+/// Filters and not applied can neither stop the tab's requests nor be sent with them. On All markets the fields
+/// are as they always were.
+#[tokio::test]
+async fn the_filter_fields_are_switched_off_on_the_watchlist_tab_only() {
+    let (app, pw, _, _) = watchlist_app();
+    let cookie = login(&app, &pw).await;
+
+    for (url, off) in [("/markets/browse?tab=watchlist&yes_min=30", true), ("/markets/browse?yes_min=30", false)] {
+        let (status, page, _) = get_authed(&app, &cookie, url).await;
+        assert_eq!(status, StatusCode::OK, "{url}");
+        let fields = tag_with_id(&page, "browse-filter-fields");
+        assert!(fields.starts_with("fieldset "), "{url}: {fields}");
+        assert_eq!(fields.contains(" disabled"), off, "{url}: {fields}");
+
+        let (_, filters) = page.split_once(r#"id="browse-filters""#).unwrap();
+        let (filters, _) = filters.split_once("</details>").unwrap();
+        let open = filters.find(r#"id="browse-filter-fields""#).unwrap();
+        let close = filters.rfind("</fieldset>").unwrap();
+        assert!(filters.find("<summary").unwrap() < open, "the Filters button itself stays usable: {filters}");
+        let fields = [
+            r#"name="tag""#,
+            r#"name="yes_min""#,
+            r#"name="yes_max""#,
+            r#"name="liq_min""#,
+            r#"name="liq_max""#,
+            r#"name="reward_min""#,
+            r#"name="vol_min""#,
+            r#"name="size_max""#,
+            r#"name="left""#,
+            r#"name="hide_farmed""#,
+            r#"name="show_zero""#,
+            r#"type="submit""#,
+        ];
+        for field in fields {
+            let first = filters.find(field).unwrap_or_else(|| panic!("{url}: no {field}"));
+            let last = filters.rfind(field).unwrap();
+            assert!(open < first && last < close, "{url}: {field} is outside the switch");
+        }
+        // Nothing with a name is in the form's filters but outside the switch.
+        assert!(!filters[..open].contains("name=") && !filters[close..].contains("name="), "{url}: {filters}");
+    }
+}

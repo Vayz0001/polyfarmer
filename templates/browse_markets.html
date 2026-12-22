@@ -52,6 +52,10 @@
       <details class="browse-filters" id="browse-filters"{% if self.on_watchlist() %} hidden{% endif %}>
         <summary class="btn sm">Filters<span id="browse-filter-count" class="filter-count">{% if filter_count > 0 %}{{ filter_count }}{% endif %}</span><svg class="i sm" aria-hidden="true"><use href="#i-chev-down"/></svg></summary>
         <div class="browse-filter-panel">
+          {#- Every filter field, and Apply. Off on the Watchlist tab (app.js "find markets"), where no filter
+              applies: a field that is off is neither checked nor sent, so a value typed here and not applied
+              can't stop or change that tab's requests. -#}
+          <fieldset class="bf-fields" id="browse-filter-fields" aria-label="Filters"{% if self.on_watchlist() %} disabled{% endif %}>
           <fieldset class="bf-group">
             <legend class="label">Category <span class="hint">any of these</span></legend>
             <div class="filters">
@@ -97,6 +101,7 @@
             </div>
             <button class="btn sm primary" type="submit">Apply</button>
           </div>
+          </fieldset>
         </div>
       </details>
     </form>
@@ -106,6 +111,6 @@
     <div class="skel-rows"><span class="faint">{% if self.on_watchlist() %}Loading your watchlist from Polymarket…{% else %}Loading reward markets from Polymarket — the first load can take a few seconds…{% endif %}</span><span class="skel"></span><span class="skel"></span><span class="skel"></span></div>
   </div>
 </section>
-{#- What a star just did, for screen readers; app.js also sends the stars' requests from here. -#}
+{#- What a star just did, for screen readers. app.js puts each star request's sender next to it, outside the rows. -#}
 <div class="sr-only" role="status" id="watch-live"></div>
 {% endblock %}

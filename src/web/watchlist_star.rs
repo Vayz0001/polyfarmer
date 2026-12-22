@@ -588,4 +588,75 @@ mod tests {
         }
         assert_eq!((state.watchlist.contains(&kept), state.watchlist.contains(&new)), (Ok(true), Ok(false)));
     }
+
+    /// The row both tabs render (`templates/_browse_row.html`): what its
+    /// "Spread now" cell says about the reward zone.
+    mod spread_cell {
+        use askama::Template;
+
+        use crate::web::markets::BrowseRow;
+
+        #[derive(Template)]
+        #[template(source = r#"{% for row in rows %}{% include "_browse_row.html" %}{% endfor %}"#, ext = "html")]
+        struct Rows {
+            rows: Vec<BrowseRow>,
+        }
+
+        fn row(max_spread: &str, spread_now: &str, qualifies_now: bool, rewards_ended: bool) -> BrowseRow {
+            BrowseRow {
+                condition_id: format!("0x{:064x}", 14),
+                question: "Spread fixture?".to_string(),
+                market_slug: "spread-fixture".to_string(),
+                image: None,
+                daily_pool: "$10".to_string(),
+                min_size: "20".to_string(),
+                max_spread: max_spread.to_string(),
+                spread_now: spread_now.to_string(),
+                qualifies_now,
+                volume_24hr: "$1.0k".to_string(),
+                ends: "3d 0h".to_string(),
+                outcomes: vec!["Yes".to_string(), "No".to_string()],
+                prices_cents: vec!["40".to_string(), "60".to_string()],
+                needs_two_sided: false,
+                farming: false,
+                liquidity: "$2.0k".to_string(),
+                watched: false,
+                rewards_ended,
+            }
+        }
+
+        /// The "Spread now" cell of the one row rendered: the fourth figure.
+        fn cell(row: BrowseRow) -> String {
+            let html = Rows { rows: vec![row] }.render().unwrap();
+            let figure = html.split(r#"<td class="num">"#).nth(4).unwrap();
+            figure.split_once("</td>").unwrap().0.to_string()
+        }
+
+        /// A spread is only called inside or outside the reward zone when
+        /// both are known. When the zone could not be read the spread is
+        /// shown without a verdict, whatever the row was built with.
+        #[test]
+        fn a_spread_is_not_compared_with_a_zone_that_is_not_known() {
+            for qualifies in [false, true] {
+                assert_eq!(cell(row("—", "1¢", qualifies, false)), r#"<span class="faint">1¢</span>"#, "{qualifies}");
+            }
+            assert_eq!(cell(row("—", "—", false, false)), r#"<span class="faint">—</span>"#);
+        }
+
+        /// Rows whose zone and spread are known say what they did before,
+        /// as do a row with no spread and one whose rewards ended.
+        #[test]
+        fn a_known_spread_is_still_compared_with_a_known_zone() {
+            assert_eq!(
+                cell(row("±3.5¢", "1¢", true, false)),
+                r#"<span class="pos" title="Current spread is inside the reward zone">1¢</span>"#
+            );
+            assert_eq!(
+                cell(row("±3.5¢", "6¢", false, false)),
+                r#"<span class="faint" title="Spread is wider than the reward zone right now">6¢</span>"#
+            );
+            assert_eq!(cell(row("±3.5¢", "—", false, false)), r#"<span class="faint">—</span>"#);
+            assert_eq!(cell(row("—", "1¢", false, true)), r#"<span class="faint">1¢</span>"#);
+        }
+    }
 }
