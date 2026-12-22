@@ -300,7 +300,7 @@ pub fn prewarm_browse() {
     });
 }
 
-/// What the watchlist keeps of a market, as Find Markets listed it.
+/// What the watchlist keeps of a market, as a page just showed it.
 pub(super) struct ListedMarket {
     pub slug: String,
     pub question: String,
@@ -315,8 +315,8 @@ const LISTED_TTL: Duration = Duration::from_secs(600);
 /// The most listed markets remembered: dozens of Load mores.
 const LISTED_CAPACITY: usize = 2_000;
 
-/// The markets of the rows Find Markets served, by condition id, so starring
-/// a row it just showed needs no second lookup.
+/// The markets the pages served (Find Markets' rows, a market's own page),
+/// by condition id, so starring one just shown needs no second lookup.
 static LISTED: LazyLock<TtlCache<Arc<ListedMarket>>> =
     LazyLock::new(|| TtlCache::with_capacity(LISTED_TTL, LISTED_CAPACITY));
 
@@ -336,7 +336,20 @@ pub(super) fn remember_listed(rows: &[BrowseRow]) {
     }
 }
 
-/// The market as Find Markets last listed it, if it did lately.
+/// Remember the market a market page is built from for [`listed_market`], as
+/// the page shows it now: what Find Markets listed of it may be older.
+fn remember_opened(mr: &MarketRef) {
+    let Some(id) = ConditionId::parse(&mr.condition_id) else { return };
+    let opened = ListedMarket {
+        slug: mr.market_slug.clone(),
+        question: mr.question.clone(),
+        image: mr.image.clone(),
+        outcomes: mr.outcomes.clone(),
+    };
+    LISTED.put(id.as_str(), Arc::new(opened));
+}
+
+/// The market as a page last showed it, if one did lately.
 pub(super) fn listed_market(id: &ConditionId) -> Option<Arc<ListedMarket>> {
     LISTED.peek(id.as_str()).map(|(market, _)| market)
 }
@@ -547,6 +560,8 @@ struct MarketViewTemplate {
     resolves: Option<String>,
     countdown: Option<String>,
     farming: bool,
+    /// The header's star: the market is on the watchlist.
+    watched: bool,
     position_html: String,
     sides: Vec<SideView>,
     selected_idx: usize,
@@ -852,6 +867,11 @@ async fn view_template(state: &WebState, session: &Session, mr: &MarketRef, inpu
     } else {
         String::new()
     };
+    // A watchlist that can't be used shows the star as not watched, and a
+    // click on it is answered with why. The market is remembered as this
+    // page shows it, so starring it here needs no second lookup.
+    let watched = ConditionId::parse(&mr.condition_id).is_some_and(|id| state.watchlist.contains(&id).unwrap_or(false));
+    remember_opened(mr);
     MarketViewTemplate {
         shell: shell(session, "markets").await,
         csrf_token,
@@ -884,6 +904,7 @@ async fn view_template(state: &WebState, session: &Session, mr: &MarketRef, inpu
             }
         }),
         farming,
+        watched,
         position_html,
         selected_label: mr.outcomes.get(side).cloned().unwrap_or_default(),
         group_opts: group_options(mr.tick_size),
@@ -5895,6 +5916,7 @@ mod tests {
             resolves: None,
             countdown: None,
             farming: true,
+            watched: false,
             position_html: String::new(),
             sides,
             selected_idx: 0,
@@ -10709,5 +10731,296 @@ mod tests {
         let html = panel().await;
         assert_eq!(share(&html).as_deref(), Some("—"), "{html}");
         assert!(html.contains("$3.71"), "{html}");
+    }
+
+    /// The watchlist star in the market page's header.
+    mod market_page_star {
+        use std::sync::Arc;
+
+        use axum::body::Body;
+        use axum::http::{header, Request, StatusCode};
+        use axum::response::Response;
+        use rust_decimal_macros::dec;
+        use tower::ServiceExt;
+        use tower_sessions::Session;
+
+        use super::super::{listed_market, view_template, ViewChoice, ViewInputs};
+        use super::two_outcome_market;
+        use crate::creds::CredentialStore;
+        use crate::engine::test_support::{env, Env};
+        use crate::rewards::gamma_resolve::MarketRef;
+        use crate::web::auth::{begin_session, csrf_token};
+        use crate::web::defaults::FormDefaults;
+        use crate::web::router::router;
+        use crate::web::watchlist::{AddOutcome, ConditionId, WatchedMarket, Watchlist};
+        use crate::web::WebState;
+
+        /// Market `n`, as Polymarket has it: every test names its own, as
+        /// the index of markets just shown is shared by all of them. Its
+        /// condition id is in upper case, as nothing says Polymarket's is not.
+        fn market(n: u8) -> MarketRef {
+            MarketRef {
+                condition_id: format!("0x{n:02X}{}", "CD".repeat(31)),
+                question: format!("Will \"{n}\" <win>?"),
+                market_slug: format!("opened-{n}"),
+                event_slug: format!("event-{n}"),
+                image: Some(format!("https://polymarket.example/opened-{n}.png")),
+                outcomes: vec!["Up".into(), "Down".into()],
+                ..two_outcome_market()
+            }
+        }
+
+        /// Market `n` with a reward program.
+        fn paying(n: u8) -> MarketRef {
+            MarketRef {
+                rewards_min_size: Some(dec!(50)),
+                rewards_max_spread: Some(dec!(3)),
+                reward_pool: dec!(100),
+                ..market(n)
+            }
+        }
+
+        fn id(mr: &MarketRef) -> ConditionId {
+            ConditionId::parse(&mr.condition_id).unwrap()
+        }
+
+        /// A signed-in dashboard: its state, the session, its cookie and its
+        /// CSRF token. The folder goes when the test ends.
+        struct Dashboard {
+            state: WebState,
+            session: Session,
+            cookie: String,
+            csrf: String,
+            _env: Env,
+        }
+
+        async fn dashboard() -> Dashboard {
+            let env = env(Vec::new());
+            let store = CredentialStore::open(env.dir.join("data")).unwrap();
+            store.set_password("test-password-123").unwrap();
+            let state = WebState::new(Arc::new(store), Arc::clone(&env.state));
+            let session = Session::new(None, Arc::new(state.sessions.clone()), None);
+            begin_session(&session, &state).await;
+            let csrf = csrf_token(&session).await;
+            session.save().await.unwrap();
+            let cookie = format!("polyfarmer_session={}", session.id().unwrap());
+            Dashboard { state, session, cookie, csrf, _env: env }
+        }
+
+        impl Dashboard {
+            /// The market page of `mr`, opened at `slug`: the page's own
+            /// steps once the market and its book are loaded.
+            async fn page(&self, mr: &MarketRef, slug: &str) -> String {
+                let choice = ViewChoice { slug: slug.into(), side: 0, both: false };
+                let inputs =
+                    ViewInputs { choice, defaults: FormDefaults::default(), book: None, mid: dec!(0.5), fill: None };
+                askama::Template::render(&view_template(&self.state, &self.session, mr, inputs).await).unwrap()
+            }
+
+            /// Click the star of `page` as app.js does: post what the star
+            /// carries to `path`.
+            async fn click(&self, page: &str, path: &str) -> Response {
+                let star = star(page);
+                self.post(path, attr(star, "data-condition-id"), attr(star, "data-slug")).await
+            }
+
+            /// A star's request for market `condition_id` at `slug`.
+            async fn post(&self, path: &str, condition_id: &str, slug: &str) -> Response {
+                let body = format!("csrf={}&condition_id={condition_id}&slug={slug}", self.csrf);
+                let request = Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header("HX-Request", "true")
+                    .header(header::COOKIE, &self.cookie)
+                    .body(Body::from(body))
+                    .unwrap();
+                router(self.state.clone()).oneshot(request).await.unwrap()
+            }
+        }
+
+        /// The star's opening tag: the page has exactly one.
+        fn star(page: &str) -> &str {
+            let marker = r#"data-action="watch-star""#;
+            assert_eq!(page.matches(marker).count(), 1, "the page has one star");
+            let at = page.find(marker).unwrap();
+            let start = page[..at].rfind('<').unwrap();
+            &page[start..=at + page[at..].find('>').unwrap()]
+        }
+
+        /// The value of `name` in `tag`, as written (still escaped).
+        fn attr<'a>(tag: &'a str, name: &str) -> &'a str {
+            let (_, rest) = tag.split_once(&format!(" {name}=\"")).unwrap_or_else(|| panic!("no {name} in {tag}"));
+            rest.split_once('"').unwrap().0
+        }
+
+        /// The one event an answer triggers, as JSON.
+        fn event(response: &Response) -> serde_json::Value {
+            assert_eq!(response.status(), StatusCode::OK);
+            serde_json::from_str(response.headers().get("HX-Trigger").expect("an HX-Trigger").to_str().unwrap())
+                .unwrap()
+        }
+
+        /// The header has one star, before the Polymarket button: a button
+        /// with the market's name, not pressed for a market that isn't
+        /// watched. It names the market by its condition id as the watchlist
+        /// keeps it (lower case) and by the slug the page was opened at, and
+        /// the page has the star's icon and the place a change is announced.
+        #[tokio::test]
+        async fn the_header_has_a_star_that_is_not_pressed_for_a_market_not_watched() {
+            let d = dashboard().await;
+            let mr = paying(0xA1);
+            let page = d.page(&mr, "the-slug-opened").await;
+            assert!(page.contains("Rewards on"), "{page}");
+
+            let tag = star(&page);
+            assert!(tag.starts_with("<button ") && attr(tag, "type") == "button", "{tag}");
+            assert_eq!(attr(tag, "class"), "btn square star", "sized as the header's copy button: {tag}");
+            assert_eq!(attr(tag, "aria-pressed"), "false", "{tag}");
+            assert_eq!(attr(tag, "data-tip"), "Add to watchlist", "{tag}");
+            assert_eq!(attr(tag, "data-condition-id"), id(&mr).as_str(), "{tag}");
+            assert_eq!(attr(tag, "data-slug"), "the-slug-opened", "{tag}");
+            assert_eq!(attr(tag, "aria-label"), "Watchlist: Will &#34;161&#34; &#60;win&#62;?", "{tag}");
+            assert!(!tag.contains(" title=") && !tag.contains("disabled"), "{tag}");
+
+            let at = |text: &str| page.find(text).unwrap_or_else(|| panic!("no {text} in {page}"));
+            assert!(at(r#"<header class="mv-head">"#) < at(r#"<div class="btn-row">"#), "{page}");
+            assert!(at(r#"<div class="btn-row">"#) < at(tag), "in the header's button row: {page}");
+            assert!(at(tag) < at(r##"<use href="#i-ext"/>"##), "before the Polymarket button: {page}");
+            let icon = &page[at(tag) + tag.len()..];
+            let icon = icon.split_once("</button>").unwrap().0;
+            assert_eq!(icon, r##"<svg class="i" aria-hidden="true"><use href="#i-star"/></svg>"##);
+
+            assert_eq!(page.matches(r#"<symbol id="i-star""#).count(), 1, "{page}");
+            assert_eq!(page.matches(r#"id="watch-live""#).count(), 1, "{page}");
+            let live = &page[..at(r#"id="watch-live""#)];
+            let live = &page[live.rfind('<').unwrap()..];
+            assert!(live.starts_with(r#"<div class="sr-only" role="status" id="watch-live"></div>"#), "{live}");
+        }
+
+        /// A watched market's star is pressed and offers to take it off.
+        #[tokio::test]
+        async fn the_star_is_pressed_for_a_watched_market() {
+            let d = dashboard().await;
+            let (mr, other) = (paying(0xA2), market(0xA3));
+            let saved = |mr: &MarketRef| {
+                WatchedMarket::new(id(mr), &mr.market_slug, &mr.question, None, &mr.outcomes, chrono::Utc::now())
+                    .unwrap()
+            };
+            assert_eq!(d.state.watchlist.add(saved(&mr)).await.unwrap(), AddOutcome::Added);
+
+            let page = d.page(&mr, &mr.market_slug).await;
+            let tag = star(&page);
+            assert_eq!(attr(tag, "aria-pressed"), "true", "{tag}");
+            assert_eq!(attr(tag, "data-tip"), "Remove from watchlist", "{tag}");
+            assert_eq!(attr(tag, "aria-label"), "Watchlist: Will &#34;162&#34; &#60;win&#62;?", "{tag}");
+
+            // Another market's page, with that one on the list: not pressed.
+            let page = d.page(&other, &other.market_slug).await;
+            assert_eq!(attr(star(&page), "aria-pressed"), "false");
+        }
+
+        /// A watchlist that didn't load still gets the star, not pressed: a
+        /// click is answered with why nothing was changed.
+        #[tokio::test]
+        async fn a_watchlist_that_did_not_load_still_gets_a_star_whose_click_says_why() {
+            let mut d = dashboard().await;
+            d.state = d.state.with_watchlist(Watchlist::unavailable("watchlist.json is not a watchlist".to_string()));
+            let mr = paying(0xA4);
+            let page = d.page(&mr, &mr.market_slug).await;
+            let tag = star(&page);
+            assert_eq!(attr(tag, "aria-pressed"), "false", "{tag}");
+            assert_eq!(attr(tag, "data-tip"), "Add to watchlist", "{tag}");
+            assert!(!tag.contains("disabled"), "{tag}");
+
+            let expected = "The watchlist can't be used until Polyfarmer is restarted, so nothing was changed: \
+                            watchlist.json is not a watchlist";
+            for path in ["/markets/watch", "/markets/unwatch"] {
+                let answer = event(&d.click(&page, path).await);
+                assert_eq!(answer, serde_json::json!({ "pf-error": expected }), "{path}");
+            }
+        }
+
+        /// The page was built from the market as Polymarket has it, and a
+        /// click on its star saves that with no second lookup. Here the page
+        /// is opened at a slug no lookup takes, so one would be refused
+        /// before anything is sent to Polymarket. The page opened again
+        /// shows the star pressed, and a click there takes the market off.
+        #[tokio::test]
+        async fn starring_on_the_page_saves_the_market_the_page_was_built_from_without_a_lookup() {
+            let d = dashboard().await;
+            let mr = paying(0xA5);
+            let no_lookup_takes = "x".repeat(300);
+            assert!(listed_market(&id(&mr)).is_none(), "not before its page is opened");
+            let page = d.page(&mr, &no_lookup_takes).await;
+            assert_eq!(attr(star(&page), "data-slug"), no_lookup_takes);
+
+            let starred = event(&d.click(&page, "/markets/watch").await);
+            let standing = |watched: bool, count: usize| {
+                let standing =
+                    serde_json::json!({ "condition_id": id(&mr).as_str(), "watched": watched, "count": count });
+                serde_json::json!({ "pf-watch": standing })
+            };
+            assert_eq!(starred, standing(true, 1));
+            let saved = d.state.watchlist.list().unwrap();
+            assert_eq!(saved.len(), 1);
+            assert_eq!(saved[0].condition_id(), &id(&mr));
+            assert_eq!((saved[0].slug(), saved[0].question()), ("opened-165", "Will \"165\" <win>?"));
+            assert_eq!(saved[0].image(), Some("https://polymarket.example/opened-165.png"));
+            assert_eq!(saved[0].outcomes(), ["Up", "Down"]);
+
+            // The page opened again shows it, and its star takes it off.
+            let page = d.page(&mr, &no_lookup_takes).await;
+            assert_eq!(attr(star(&page), "aria-pressed"), "true");
+            assert_eq!(event(&d.click(&page, "/markets/unwatch").await), standing(false, 0));
+            assert_eq!(d.state.watchlist.count(), Ok(0));
+            assert_eq!(attr(star(&d.page(&mr, &no_lookup_takes).await), "aria-pressed"), "false");
+        }
+
+        /// A market no page showed is still looked up by the slug its star
+        /// sends, whatever other market's page was opened: here a slug no
+        /// lookup takes, so the star hears why.
+        #[tokio::test]
+        async fn a_star_for_a_market_no_page_showed_is_still_looked_up_by_its_slug() {
+            let d = dashboard().await;
+            let (shown, never_shown) = (market(0xA6), market(0xA7));
+            d.page(&shown, &shown.market_slug).await;
+            let refused = event(&d.post("/markets/watch", id(&never_shown).as_str(), &"x".repeat(300)).await);
+            assert_eq!(refused, serde_json::json!({ "pf-error": "That doesn't look like a Polymarket market link." }));
+            assert_eq!(d.state.watchlist.count(), Ok(0));
+        }
+
+        /// A market with no reward program has the star too, and it works.
+        #[tokio::test]
+        async fn a_market_with_no_reward_program_can_be_starred() {
+            let d = dashboard().await;
+            let mr = market(0xA8);
+            assert!(!mr.has_rewards());
+            let page = d.page(&mr, &"x".repeat(300)).await;
+            assert!(page.contains("No reward program"), "{page}");
+            assert_eq!(attr(star(&page), "aria-pressed"), "false");
+
+            let starred = event(&d.click(&page, "/markets/watch").await);
+            assert_eq!(starred["pf-watch"]["watched"], serde_json::json!(true), "{starred}");
+            assert_eq!(d.state.watchlist.contains(&id(&mr)), Ok(true));
+            assert_eq!(attr(star(&d.page(&mr, &mr.market_slug).await), "aria-pressed"), "true");
+        }
+
+        /// Without the session's token a click changes nothing, as on Find
+        /// Markets.
+        #[tokio::test]
+        async fn a_click_without_the_sessions_token_is_refused() {
+            let mut d = dashboard().await;
+            let mr = market(0xA9);
+            let page = d.page(&mr, &mr.market_slug).await;
+            d.csrf = "not-the-token".into();
+            for path in ["/markets/watch", "/markets/unwatch"] {
+                let refused = d.click(&page, path).await;
+                assert_eq!(refused.status(), StatusCode::FORBIDDEN, "{path}");
+                let event = refused.headers().get("HX-Trigger").unwrap().to_str().unwrap();
+                assert_eq!(event, r#"{"pf-error":"Invalid session. Reload the page."}"#, "{path}");
+            }
+            assert_eq!(d.state.watchlist.count(), Ok(0));
+        }
     }
 }
