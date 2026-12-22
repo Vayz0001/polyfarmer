@@ -256,8 +256,8 @@ git checkout <tag>
 cargo run --release
 ```
 
-Your settings, wallet, markets and reward-zone switches (`zone.json`) are in the `data` folder (by default)
-and are kept.
+Your settings, wallet, markets, reward-zone switches (`zone.json`) and watchlist (`watchlist.json`) are in the
+`data` folder (by default) and are kept.
 
 If you run it as a service, build it instead of running it, install the new program where the service starts
 it, and restart the service (it cancels its orders as it stops):

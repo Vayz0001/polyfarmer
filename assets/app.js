@@ -2788,11 +2788,118 @@
     // New results carry their own page URL (search, sort and filters). The address
     // bar follows it, so a reload or a shared link shows the same view. Replacing
     // the current entry adds no history step: Back leaves the page as before.
+    // The Watchlist tab's rows have no filters to carry: its link is the tab
+    // with the search and sort.
     results.addEventListener("htmx:afterSwap", function () {
+      if (browseOnWatchlist()) { browseSetUrl(watchlistUrl()); return; }
       var state = $("#browse-state", results);
       var url = state && state.getAttribute("data-url");
-      if (url && url !== location.pathname + location.search) history.replaceState(history.state, "", url);
+      if (url) browseSetUrl(url);
     });
+    // On the Watchlist tab the form's requests (a search, a sort, the switch
+    // itself) ask for the watchlist's rows, with the search and sort only.
+    form.addEventListener("htmx:configRequest", function (e) {
+      var d = e.detail;
+      if (d.elt !== form || !browseOnWatchlist()) return;
+      d.path = "/markets/browse/watchlist";
+      Object.keys(d.parameters).forEach(function (k) { if (k !== "q" && k !== "sort" && k !== "dir") delete d.parameters[k]; });
+    });
+    document.body.addEventListener("htmx:configRequest", function (e) {
+      if (isWatchPath(e.detail.path)) e.detail.timeout = WATCH_TIMEOUT_MS;
+    });
+    document.body.addEventListener("pf-watch", function (e) { watchSaid(e.detail || {}); });
+    // An answer says what happened itself (pf-watch, or pf-error's toast), and
+    // a session that ended sends the page to the login. Anything else (no
+    // connection, a timeout, an error page) is said here. The star is left as
+    // it was, though a request that timed out may still have been saved: the
+    // next click or a reload shows where the market stands.
+    document.body.addEventListener("htmx:afterRequest", function (e) {
+      var d = e.detail, xhr = d.xhr;
+      if (!d.pathInfo || !isWatchPath(d.pathInfo.requestPath)) return;
+      if (xhr && (xhr.getResponseHeader("HX-Trigger") || xhr.getResponseHeader("HX-Redirect"))) return;
+      var said = "Polyfarmer didn't answer, so the star may not have been saved. Reload the page to check.";
+      toast("Couldn't update the watchlist", said, "err", -1, null, said);
+    });
+  }
+
+  // ── find markets: All markets | Watchlist, and each row's star ──────────
+  // The hidden #browse-tab field is the tab: it is enabled, and so sent (which
+  // keeps ?tab=watchlist in the page link), only on the Watchlist tab.
+  function browseOnWatchlist() { var tab = $("#browse-tab"); return !!tab && !tab.disabled; }
+  function watchlistUrl() {
+    var q = $("#browse-q").value.trim();
+    return "/markets/browse?tab=watchlist" + (q ? "&q=" + encodeURIComponent(q) : "") +
+      "&sort=" + encodeURIComponent($("#browse-sort").value) + "&dir=" + encodeURIComponent($("#browse-dir").value);
+  }
+  function browseSetUrl(url) {
+    if (url !== location.pathname + location.search) history.replaceState(history.state, "", url);
+  }
+  function browseSetTab(el) {
+    var tab = $("#browse-tab"), form = $("#browse-form"), watchlist = el.dataset.tab === "watchlist";
+    if (!tab || !form || !window.htmx || watchlist === !tab.disabled) return;
+    tab.disabled = !watchlist;
+    $$("button", el.parentElement).forEach(function (b) {
+      b.classList.toggle("selected", b === el);
+      b.setAttribute("aria-pressed", String(b === el));
+    });
+    // Filters never apply to the watchlist: one must not hide a watched market.
+    var filters = $("#browse-filters");
+    filters.open = false; filters.hidden = watchlist;
+    // The link follows the switch at once; All markets' rows then bring
+    // their own (with the filters).
+    var url = new URL(location.href);
+    url.searchParams.delete("tab");
+    browseSetUrl(watchlist ? watchlistUrl() : url.pathname + url.search);
+    htmx.trigger(form, "pf:browse-tab");
+  }
+
+  // A star posts its market (its row's condition id and its own slug) to
+  // /markets/watch or /markets/unwatch. The answer is an event: pf-watch with
+  // where the market stands and the list's size, or pf-error (a toast) with
+  // the star left as it is. Sent from #watch-live, which is never
+  // re-rendered, so an answer that lands after the rows were replaced is
+  // still heard. One request per market at a time: a double click is one.
+  var WATCH_TIMEOUT_MS = 15000;
+  var watchBusy = {};
+  function isWatchPath(path) { return path === "/markets/watch" || path === "/markets/unwatch"; }
+  function watchToggle(star) {
+    var row = star.closest("tr"), id = row && row.dataset.conditionId, from = $("#watch-live");
+    var csrf = $('form[action="/logout"] input[name="csrf"]');
+    if (!id || !from || !csrf || !window.htmx || watchBusy[id]) return;
+    watchBusy[id] = true;
+    function done() { delete watchBusy[id]; }
+    var path = star.getAttribute("aria-pressed") === "true" ? "/markets/unwatch" : "/markets/watch";
+    htmx.ajax("POST", path, {
+      source: from, target: from, swap: "none",
+      values: { csrf: csrf.value, condition_id: id, slug: star.dataset.slug }
+    }).then(done, done);
+  }
+  function watchSaid(d) {
+    var count = $("#watch-count"), live = $("#watch-live"), watched = !!d.watched;
+    if (count) count.textContent = d.count;
+    var star = document.getElementById("star-" + d.condition_id);
+    if (!star) return;   // its row has gone (a new search): the count is all there is to show
+    var row = star.closest("tr");
+    star.setAttribute("aria-pressed", String(watched));
+    star.setAttribute("data-tip", watched ? "Remove from watchlist" : "Add to watchlist");
+    row.toggleAttribute("data-watched", watched);
+    if (live) live.textContent = (watched ? "Added to watchlist: " : "Removed from watchlist: ") + (star.getAttribute("aria-label") || "").replace(/^Watchlist: /, "");
+    if (!watched && browseOnWatchlist()) watchlistDrop(row, star);
+    tipRefresh(star);
+  }
+  // On the Watchlist tab a market taken off leaves the table. Focus goes to
+  // the next star (else the one before, else the Watchlist tab), and the rows
+  // are asked for again: for the tally under them or, after the last one, the
+  // empty list's hint. htmx puts the focus back on the same star, by its id,
+  // after that swap.
+  function watchlistDrop(row, star) {
+    var stars = $$("#browse-results .star"), at = stars.indexOf(star);
+    var next = stars[at + 1] || stars[at - 1] || $('.browse-tabs [data-tab="watchlist"]');
+    var focused = document.activeElement;
+    var move = !focused || focused === document.body || row.contains(focused);
+    row.remove();
+    if (move && next) next.focus();
+    htmx.trigger($("#browse-form"), "pf:browse-tab");
   }
 
   // ── rewards share card ──────────────────────────────────────────────────
@@ -2951,6 +3058,8 @@
         setLostOpen(el, open);
         break;
       }
+      case "browse-tab": browseSetTab(el); break;
+      case "watch-star": watchToggle(el); break;
       case "position-tab": {
         var tab = $("#pos-tab");
         if (tab.value === el.dataset.tab || !window.htmx) break;
@@ -2992,6 +3101,10 @@
   document.addEventListener("scroll", function (e) { if (MV && e.target && e.target.id === "book") MV.scrolled = true; }, true);
 
   // ── tooltips: one floating bubble on <body>, never clipped by a container ──
+  // Any element with data-tip has one: the "i" marks (.tip) and a row's star.
+  // tipRefresh(el): el's text changed or el left the page while its bubble
+  // may be showing (a star just clicked): show the new text, or put it away.
+  var tipRefresh = function () {};
   function initTips() {
     var tip = document.createElement("div");
     tip.id = "pf-tip"; tip.setAttribute("role", "tooltip");
@@ -3028,10 +3141,11 @@
       tip.classList.remove("show"); tip.setAttribute("aria-hidden", "true");
       unlink();
     }
-    document.addEventListener("mouseover", function (e) { var el = e.target.closest && e.target.closest(".tip"); if (el) show(el); });
+    tipRefresh = function (el) { if (owner !== el) return; if (el.isConnected) show(el); else hide(); };
+    document.addEventListener("mouseover", function (e) { var el = e.target.closest && e.target.closest("[data-tip]"); if (el) show(el); });
     function leave(e) { if (owner && owner.contains(e.target) && !owner.contains(e.relatedTarget)) hide(); }
     document.addEventListener("mouseout", leave);
-    document.addEventListener("focusin", function (e) { var el = e.target.closest && e.target.closest(".tip"); if (el) show(el); });
+    document.addEventListener("focusin", function (e) { var el = e.target.closest && e.target.closest("[data-tip]"); if (el) show(el); });
     document.addEventListener("focusout", leave);
     document.addEventListener("scroll", function (e) { if (owner && e.target.contains(owner)) hide(); }, true);
     function beforeSwap(e) {

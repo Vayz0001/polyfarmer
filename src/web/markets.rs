@@ -55,6 +55,7 @@ use super::rewards;
 use super::setup_paste;
 use super::shell::{render, shell, Shell};
 use super::state::{EngineHandle, WebState};
+use super::watchlist::{ConditionId, WatchedMarket};
 
 /// Hard upper bound on any handler-initiated network call — a request
 /// handler must not hang on a flaky upstream.
@@ -299,12 +300,53 @@ pub fn prewarm_browse() {
     });
 }
 
+/// What the watchlist keeps of a market, as Find Markets listed it.
+pub(super) struct ListedMarket {
+    pub slug: String,
+    pub question: String,
+    pub image: Option<String>,
+    pub outcomes: Vec<String>,
+}
+
+/// How long a listed market counts as recent. One listed longer ago is still
+/// used (a question, image and outcome names don't change) until the index
+/// needs its room.
+const LISTED_TTL: Duration = Duration::from_secs(600);
+/// The most listed markets remembered: dozens of Load mores.
+const LISTED_CAPACITY: usize = 2_000;
+
+/// The markets of the rows Find Markets served, by condition id, so starring
+/// a row it just showed needs no second lookup.
+static LISTED: LazyLock<TtlCache<Arc<ListedMarket>>> =
+    LazyLock::new(|| TtlCache::with_capacity(LISTED_TTL, LISTED_CAPACITY));
+
+/// Remember the markets of `rows` for [`listed_market`].
+pub(super) fn remember_listed(rows: &[BrowseRow]) {
+    for row in rows {
+        if LISTED.peek(&row.condition_id).is_some() {
+            continue;
+        }
+        let listed = ListedMarket {
+            slug: row.market_slug.clone(),
+            question: row.question.clone(),
+            image: row.image.clone(),
+            outcomes: row.outcomes.clone(),
+        };
+        LISTED.put(&row.condition_id, Arc::new(listed));
+    }
+}
+
+/// The market as Find Markets last listed it, if it did lately.
+pub(super) fn listed_market(id: &ConditionId) -> Option<Arc<ListedMarket>> {
+    LISTED.peek(id.as_str()).map(|(market, _)| market)
+}
+
 /// Price history barely moves at chart resolution — cache per token+range.
 static HISTORY: LazyLock<TtlCache<Vec<(i64, Decimal)>>> = LazyLock::new(|| TtlCache::new(Duration::from_secs(60)));
 
 /// A market by its slug, for every view and fragment. A key-shaped slug is
 /// refused first: it is never looked up or logged.
-async fn load_market(slug: &str) -> Result<MarketRef, String> {
+pub(super) async fn load_market(slug: &str) -> Result<MarketRef, String> {
     if looks_secret(slug) {
         return Err("That looks like a key or secret, so it wasn't opened.".to_string());
     }
@@ -2590,11 +2632,33 @@ impl Tally {
     }
 }
 
-/// What the page shows: search, sort and filters, read from the URL. A filter
-/// value that doesn't parse, is out of range or contradicts its other end is
-/// dropped, so it never goes upstream, and named in `ignored`.
+/// Which list Find Markets shows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum BrowseTab {
+    /// Every reward-eligible market that passes the filters.
+    #[default]
+    All,
+    /// Only the starred markets. Filters don't apply: one must never hide a
+    /// watched market.
+    Watchlist,
+}
+
+impl BrowseTab {
+    /// The `tab` of a page link: `watchlist`, anything else being All markets.
+    fn read(raw: Option<&str>) -> Self {
+        match raw {
+            Some("watchlist") => Self::Watchlist,
+            _ => Self::All,
+        }
+    }
+}
+
+/// What the page shows: the tab, search, sort and filters, read from the URL.
+/// A filter value that doesn't parse, is out of range or contradicts its
+/// other end is dropped, so it never goes upstream, and named in `ignored`.
 #[derive(Clone, Default)]
 pub struct BrowseParams {
+    tab: BrowseTab,
     q: String,
     sort: Option<String>,
     dir: Option<String>,
@@ -2616,6 +2680,7 @@ impl BrowseParams {
         // Only a Load more has rows before it: a first page counts from zero.
         let so_far = if input::cursor(cursor.as_deref()).is_some() { Tally::read(pairs) } else { Tally::default() };
         Self {
+            tab: BrowseTab::read(first_value(pairs, "tab")),
             q: text("q").unwrap_or_default(),
             sort: text("sort"),
             dir: text("dir"),
@@ -2797,6 +2862,10 @@ impl FilterPanel {
 #[template(path = "browse_markets.html")]
 struct BrowsePageTemplate {
     shell: Shell,
+    tab: BrowseTab,
+    /// Markets on the watchlist, for the Watchlist tab's label, or why the
+    /// watchlist can't be used.
+    watch_count: Result<usize, String>,
     q: String,
     sort: String,
     dir: String,
@@ -2812,13 +2881,31 @@ struct BrowsePageTemplate {
     ignored: String,
 }
 
-pub async fn browse_page(session: Session, Query(pairs): Query<Vec<(String, String)>>) -> Html<String> {
-    browse_page_with(&session, &BrowseParams::read(&pairs), None).await
+impl BrowsePageTemplate {
+    /// The Watchlist tab is the one showing.
+    fn on_watchlist(&self) -> bool {
+        self.tab == BrowseTab::Watchlist
+    }
 }
 
-async fn browse_page_with(session: &Session, params: &BrowseParams, paste_error: Option<String>) -> Html<String> {
+pub async fn browse_page(
+    State(state): State<WebState>,
+    session: Session,
+    Query(pairs): Query<Vec<(String, String)>>,
+) -> Html<String> {
+    browse_page_with(&state, &session, &BrowseParams::read(&pairs), None).await
+}
+
+async fn browse_page_with(
+    state: &WebState,
+    session: &Session,
+    params: &BrowseParams,
+    paste_error: Option<String>,
+) -> Html<String> {
     render(&BrowsePageTemplate {
         shell: shell(session, "find").await,
+        tab: params.tab,
+        watch_count: state.watchlist.count().map_err(ToString::to_string),
         q: params.q(),
         sort: params.sort_or_default(),
         dir: params.dir_or_default(),
@@ -2909,16 +2996,40 @@ struct BrowseResultsTemplate {
 pub async fn browse_results(State(state): State<WebState>, Query(pairs): Query<Vec<(String, String)>>) -> Html<String> {
     let params = BrowseParams::read(&pairs);
     let farmed: Vec<String> = state.engine.read().await.configs.iter().map(|c| c.condition_id.to_lowercase()).collect();
-    browse_results_from(&params, &farmed, cached_page, |ids: Vec<String>| async move {
+    // A watchlist that can't be used stars no row here: the Watchlist tab
+    // and a click on any star say why.
+    let watched = state.watchlist.list();
+    let watched = watched.as_deref().unwrap_or_default();
+    browse_results_with(&params, &farmed, watched, cached_page, |ids: Vec<String>| async move {
         market_liquidity::lookup(&ids).await
     })
     .await
 }
 
-/// [`browse_results`] with its listing and Gamma lookups passed in.
+/// [`browse_results_with`] while nothing is on the watchlist.
+#[cfg(test)]
 async fn browse_results_from<P, PF, L, LF>(
     params: &BrowseParams,
     farmed: &[String],
+    fetch_page: P,
+    lookup_liquidity: L,
+) -> Html<String>
+where
+    P: Fn(BrowseQuery) -> PF,
+    PF: Future<Output = eyre::Result<Arc<markets_browse::RewardsMultiResponse>>>,
+    L: Fn(Vec<String>) -> LF,
+    LF: Future<Output = eyre::Result<HashMap<String, Liquidity>>>,
+{
+    browse_results_with(params, farmed, &[], fetch_page, lookup_liquidity).await
+}
+
+/// [`browse_results`] with the watchlist, and its listing and Gamma lookups,
+/// passed in. The markets of the rows it answers with are remembered for
+/// their stars ([`listed_market`]).
+async fn browse_results_with<P, PF, L, LF>(
+    params: &BrowseParams,
+    farmed: &[String],
+    watched: &[WatchedMarket],
     fetch_page: P,
     lookup_liquidity: L,
 ) -> Html<String>
@@ -2936,15 +3047,19 @@ where
         deadline: tokio::time::Instant::now() + BROWSE_TIMEOUT,
     };
     let outcome = markets_browse::scan(request, fetch_page, lookup_liquidity).await;
-    render(&results_template(params, outcome, farmed))
+    let template = results_template(params, outcome, farmed, watched);
+    remember_listed(&template.rows);
+    render(&template)
 }
 
 fn results_template(
     params: &BrowseParams,
     outcome: Result<Scan, ScanError>,
     farmed: &[String],
+    watched: &[WatchedMarket],
 ) -> BrowseResultsTemplate {
     let n = |v: u32| super::rewards::thousands(u64::from(v));
+    let watched: HashSet<&str> = watched.iter().map(|m| m.condition_id().as_str()).collect();
     let template = BrowseResultsTemplate {
         rows: Vec::new(),
         append: params.cursor().is_some(),
@@ -3032,7 +3147,11 @@ fn results_template(
         rows: scan
             .rows
             .into_iter()
-            .map(|r| BrowseRow { liquidity: liquidity_label(r.liquidity), ..to_browse_row(r.market, farmed) })
+            .map(|r| {
+                let row = to_browse_row(r.market, farmed);
+                let watched = watched.contains(row.condition_id.as_str());
+                BrowseRow { liquidity: liquidity_label(r.liquidity), watched, ..row }
+            })
             .collect(),
         more: scan.next_cursor.map(|cursor| More { label: "Load more", cursor, tally }),
         tally: tally.line(),
@@ -3234,7 +3353,9 @@ pub async fn paste_setup(State(state): State<WebState>, session: Session, Form(f
     let setup = match setup_paste::parse(&form.text) {
         Ok(s) => s,
         Err(e) => {
-            return browse_page_with(&session, &BrowseParams::default(), Some(e.to_string())).await.into_response()
+            return browse_page_with(&state, &session, &BrowseParams::default(), Some(e.to_string()))
+                .await
+                .into_response()
         }
     };
     match &setup.link {
@@ -7311,6 +7432,206 @@ mod tests {
             for query in ["q=cache-key-fixture&reward_min=5", "q=cache-key-fixture&size_max=50"] {
                 let Html(html) = browse_results_from(&params(query), &[], cached_page, no_gamma).await;
                 assert!(html.contains("Filter fixture 29?") && html.contains("30 shown"), "{query}: {html}");
+            }
+        }
+
+        /// The watchlist star on the same rows, and the tab the page link
+        /// names, with the same stand-ins.
+        mod stars {
+            use askama::Template;
+            use axum::response::Html;
+            use chrono::Utc;
+
+            use super::super::super::{browse_results_with, listed_market, to_browse_row, BrowseRow, BrowseTab};
+            use super::{more_url, no_gamma, page, params, row, Listing};
+            use crate::rewards::markets_browse::RewardsMultiMarket;
+            use crate::web::watchlist::{ConditionId, WatchedMarket};
+
+            /// The condition id of listing row `i`, as the watchlist keeps it.
+            fn id(i: usize) -> ConditionId {
+                ConditionId::parse(&format!("0x{i:064x}")).unwrap()
+            }
+
+            /// Listing row `i` as the watchlist saved it.
+            fn watched(i: usize) -> WatchedMarket {
+                WatchedMarket::new(id(i), "as-saved", "As saved?", None, &[], Utc::now()).unwrap()
+            }
+
+            /// The results for `query` with `watched` on the watchlist.
+            async fn html(query: &str, listing: &Listing, watched: &[WatchedMarket]) -> String {
+                let Html(html) =
+                    browse_results_with(&params(query), &[], watched, |q| listing.fetch(q), no_gamma).await;
+                html
+            }
+
+            /// The table row of listing row `i`: its opening tag and its cells.
+            fn tr(html: &str, i: usize) -> (&str, &str) {
+                let marker = format!(r#"<tr data-condition-id="{}""#, id(i));
+                let start = html.find(&marker).unwrap_or_else(|| panic!("no row {i} in {html}"));
+                let row = &html[start..start + html[start..].find("</tr>").unwrap()];
+                row.split_once('>').unwrap()
+            }
+
+            /// The star's opening tag in a row's cells.
+            fn star(cells: &str) -> &str {
+                let (_, rest) = cells.split_once("<button ").expect("a star button");
+                rest.split_once('>').unwrap().0
+            }
+
+            #[derive(Template)]
+            #[template(
+                source = r#"{% for row in rows %}
+{% include "_browse_row.html" %}
+{% endfor %}"#,
+                ext = "html"
+            )]
+            struct Rows {
+                rows: Vec<BrowseRow>,
+            }
+
+            /// Every row has one star, in the last cell before Open: filled
+            /// and "Remove" for a market on the watchlist, outline and "Add"
+            /// for any other. It names the market and carries its slug.
+            #[tokio::test]
+            async fn each_row_has_a_star_that_is_filled_only_for_a_watched_market() {
+                let listing = Listing::new([("", page((0..3).map(|i| row(i, "10")).collect(), "LTE="))]);
+                let html = html("q=stars", &listing, &[watched(7), watched(1)]).await;
+                for (i, on) in [(0, false), (1, true), (2, false)] {
+                    let (open, cells) = tr(&html, i);
+                    assert_eq!(open.contains(" data-watched"), on, "{open}");
+                    assert_eq!(cells.matches("<td").count(), 9, "no new column: {cells}");
+                    assert_eq!(cells.matches("<button ").count(), 1, "{cells}");
+                    let (_, last_cell) = cells.rsplit_once("<td").unwrap();
+                    assert!(last_cell.find("<button ").unwrap() < last_cell.find(">Open<").unwrap(), "{last_cell}");
+
+                    let star = star(cells);
+                    for attr in [
+                        r#"type="button""#.to_string(),
+                        r#"class="btn ghost icon star""#.to_string(),
+                        r#"data-action="watch-star""#.to_string(),
+                        format!(r#"id="star-{}""#, id(i)),
+                        format!(r#"data-slug="filter-fixture-{i}""#),
+                        format!(r#"aria-label="Watchlist: Filter fixture {i}?""#),
+                        format!(r#"aria-pressed="{on}""#),
+                        format!(r#"data-tip="{}""#, if on { "Remove from watchlist" } else { "Add to watchlist" }),
+                    ] {
+                        assert!(star.contains(&attr), "row {i}: no {attr} in {star}");
+                    }
+                    assert!(!star.contains("title="), "one tooltip, the app's: {star}");
+                    assert!(cells.contains(r##"<use href="#i-star"/>"##), "{cells}");
+                }
+            }
+
+            /// Rows added by Load more show their own watched state.
+            #[tokio::test]
+            async fn load_more_rows_carry_their_star() {
+                let listing = Listing::new([
+                    ("", page((0..30).map(|i| row(i, "10")).collect(), "MzA=")),
+                    ("MzA=", page((30..33).map(|i| row(i, "10")).collect(), "LTE=")),
+                ]);
+                let on_list = [watched(31)];
+                let first = html("q=more-stars", &listing, &on_list).await;
+                let more = more_url(&first);
+                let more = html(more.split_once('?').unwrap().1, &listing, &on_list).await;
+                assert!(!more.contains("<thead>"), "rows for the table already there: {more}");
+                for (i, on) in [(30, false), (31, true), (32, false)] {
+                    let (open, cells) = tr(&more, i);
+                    assert_eq!(open.contains(" data-watched"), on, "{open}");
+                    assert!(star(cells).contains(&format!(r#"aria-pressed="{on}""#)), "{cells}");
+                }
+            }
+
+            /// A market's own words can't break out of the star's name.
+            #[tokio::test]
+            async fn a_question_is_escaped_in_the_stars_name() {
+                let market = RewardsMultiMarket { question: r#"Will "A" <b>beat</b> B?"#.to_string(), ..row(0, "10") };
+                let listing = Listing::new([("", page(vec![market], "LTE="))]);
+                let html = html("q=escaped-star", &listing, &[]).await;
+                let star = star(tr(&html, 0).1);
+                assert!(
+                    star.contains(r#"aria-label="Watchlist: Will &#34;A&#34; &#60;b&#62;beat&#60;/b&#62; B?""#),
+                    "{star}"
+                );
+            }
+
+            /// The markets of the rows served are kept for their stars: a
+            /// click on one needs no second lookup.
+            #[tokio::test]
+            async fn the_rows_served_are_remembered_for_their_stars() {
+                let market: RewardsMultiMarket = serde_json::from_value(serde_json::json!({
+                    "condition_id": format!("0x{:064X}", 9_001),
+                    "event_slug": "remembered-event",
+                    "market_slug": "remembered-market",
+                    "image": "https://polymarket.example/remembered.png",
+                    "question": "Remembered?",
+                    "rewards_max_spread": "4.5",
+                    "rewards_min_size": "20",
+                    "spread": "0.01",
+                    "tokens": [
+                        { "token_id": "1", "outcome": "Up", "price": "0.4" },
+                        { "token_id": "2", "outcome": "Down", "price": "0.6" }
+                    ],
+                    "rewards_config": [{ "rate_per_day": "10" }]
+                }))
+                .unwrap();
+                assert!(listed_market(&id(9_001)).is_none(), "not before it is listed");
+                let listing = Listing::new([("", page(vec![market], "LTE="))]);
+                html("q=remembered", &listing, &[]).await;
+                let listed = listed_market(&id(9_001)).expect("remembered");
+                assert_eq!((listed.slug.as_str(), listed.question.as_str()), ("remembered-market", "Remembered?"));
+                assert_eq!(listed.image.as_deref(), Some("https://polymarket.example/remembered.png"));
+                assert_eq!(listed.outcomes, ["Up", "Down"]);
+                assert!(listed_market(&id(9_002)).is_none());
+            }
+
+            /// A market Polymarket no longer pays on keeps its row: dimmed,
+            /// "Rewards ended" where its end date was, and nothing said
+            /// about a reward zone it no longer has. Its star stays.
+            #[test]
+            fn an_ended_row_is_dimmed_and_reads_rewards_ended() {
+                let dash = || "—".to_string();
+                let listed = to_browse_row(row(1, "10"), &[]);
+                let ended = BrowseRow {
+                    daily_pool: dash(),
+                    max_spread: dash(),
+                    min_size: dash(),
+                    ends: "3d 0h".to_string(),
+                    watched: true,
+                    rewards_ended: true,
+                    ..to_browse_row(row(2, "10"), &[])
+                };
+                let html = Rows { rows: vec![listed, ended] }.render().unwrap();
+
+                let (open, cells) = tr(&html, 1);
+                assert!(!open.contains("class="), "{open}");
+                assert!(cells.contains(r#"<td class="num">20 sh</td>"#), "{cells}");
+                assert!(cells.contains("Current spread is inside the reward zone"), "{cells}");
+                assert!(!cells.contains("Rewards ended"), "{cells}");
+
+                let (open, cells) = tr(&html, 2);
+                assert!(open.contains(r#" class="dim""#), "{open}");
+                assert!(
+                    cells.contains(r#"<td class="nowrap muted"><span class="ended">Rewards ended</span></td>"#),
+                    "{cells}"
+                );
+                assert!(!cells.contains("3d 0h"), "not its end date: {cells}");
+                assert!(cells.contains(r#"<td class="num">—</td>"#) && !cells.contains("— sh"), "{cells}");
+                assert!(!cells.contains("reward zone"), "no zone to be inside or outside of: {cells}");
+                assert!(cells.contains(r#"<span class="faint">1¢</span>"#), "the spread is still shown: {cells}");
+                assert!(star(cells).contains(r#"aria-pressed="true""#), "{cells}");
+            }
+
+            /// Only `tab=watchlist` opens the Watchlist tab, and the tab is
+            /// the page's alone: no results request carries it.
+            #[test]
+            fn the_tab_is_read_from_the_page_link() {
+                assert_eq!(params("tab=watchlist&q=fed").tab, BrowseTab::Watchlist);
+                for other in ["", "tab=", "tab=all", "tab=Watchlist", "tab=watchlists", "q=watchlist"] {
+                    assert_eq!(params(other).tab, BrowseTab::All, "{other}");
+                }
+                let p = params("tab=watchlist&q=fed&yes_min=30");
+                assert!(p.pairs().iter().all(|(k, _)| *k != "tab"), "{:?}", p.pairs());
+                assert!(!p.page_url(&p.filters).contains("tab="));
             }
         }
     }
