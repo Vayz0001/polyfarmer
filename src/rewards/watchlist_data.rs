@@ -152,12 +152,8 @@ struct Polymarket;
 
 impl Source for Polymarket {
     async fn rewards(&self, condition_id: &str) -> Result<Rewards, ReadError> {
-        let failed = |e: reqwest::Error| ReadError::Failed(e.into());
         let http = HTTP.as_ref().map_err(|e| ReadError::Failed(eyre!("HTTP client unavailable: {e}")))?;
-        let resp = http.get(format!("{PROGRAM_URL}/{condition_id}")).send().await.map_err(failed)?;
-        let status = resp.status().as_u16();
-        let body = resp.text().await.map_err(failed)?;
-        read_rewards(condition_id, status, &body)
+        read_program(http, PROGRAM_URL, condition_id).await
     }
 
     async fn gamma(&self, ids: Vec<B256>, listing: Listing) -> Result<Vec<(B256, GammaMarket)>> {
@@ -165,6 +161,15 @@ impl Source for Polymarket {
         let markets = bounded("Gamma watchlist lookup", GAMMA.markets(&request)).await?;
         Ok(markets.into_iter().filter_map(|m| m.condition_id.map(|id| (id, gamma_market(m)))).collect())
     }
+}
+
+/// The reward program's answer about `condition_id`, from `GET {base}/{condition_id}`.
+async fn read_program(http: &reqwest::Client, base: &str, condition_id: &str) -> Result<Rewards, ReadError> {
+    let failed = |e: reqwest::Error| ReadError::Failed(e.into());
+    let resp = http.get(format!("{base}/{condition_id}")).send().await.map_err(failed)?;
+    let status = resp.status().as_u16();
+    let body = resp.text().await.map_err(failed)?;
+    read_rewards(condition_id, status, &body)
 }
 
 /// The Gamma request for one batch: every id, a `limit` that fits them all
