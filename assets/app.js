@@ -2811,12 +2811,13 @@
       if (browseOnWatchlist()) {
         d.path = "/markets/browse/watchlist";
         Object.keys(d.parameters).forEach(function (k) { if (k !== "q" && k !== "sort" && k !== "dir") delete d.parameters[k]; });
-      } else if (d.triggeringEvent && d.triggeringEvent.type === "pf:browse-tab") {
-        // The switch back to All markets must not be stopped by a filter
-        // typed out of range and never applied, or the Watchlist's rows
-        // would stay under it: those rows are asked for without that value.
-        // It stays in its field, where a search, a sort and Apply stop on
-        // it as before.
+      } else if ((d.triggeringEvent && d.triggeringEvent.type === "pf:browse-tab") || !$("#browse-state", results)) {
+        // All markets' rows must not be kept away by a filter typed out of
+        // range and never applied, or the Watchlist's rows would stay under
+        // All markets: the switch back asks for them without that value, and
+        // so does a search or a sort that replaces that request before its
+        // rows are shown. The value stays in its field; once All markets'
+        // rows are shown, a search, a sort and Apply stop on it as before.
         d.errors.forEach(function (err) { if (err.elt.name) delete d.parameters[err.elt.name]; });
         d.errors.length = 0;
       }
