@@ -72,7 +72,7 @@ const BOOK_PUSH_MIN_INTERVAL: Duration = Duration::from_millis(250);
 static BROWSE: LazyLock<Arc<TtlCache<Arc<markets_browse::RewardsMultiResponse>>>> =
     LazyLock::new(|| Arc::new(TtlCache::with_capacity(Duration::from_secs(60), 64)));
 /// Time limit on one Find Markets request, every page and Gamma call in it.
-const BROWSE_TIMEOUT: Duration = Duration::from_secs(15);
+pub(super) const BROWSE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Schemes a pasted market URL may have. Anything else (file:, javascript:,
 /// data:, …) can't be a Polymarket link, so it is rejected up front. The URL
@@ -2301,7 +2301,7 @@ fn rand_alpha(n: usize) -> String {
 
 /// Sort columns the browse form offers. Anything else (the value goes upstream and
 /// into a cache key) falls back to the default.
-const BROWSE_SORTS: [&str; 5] = ["rate_per_day", "competitiveness", "spread", "volume_24hr", "end_date"];
+pub(super) const BROWSE_SORTS: [&str; 5] = ["rate_per_day", "competitiveness", "spread", "volume_24hr", "end_date"];
 
 /// Largest dollar amount a filter takes.
 const MAX_FILTER_USD: Decimal = dec!(1_000_000_000);
