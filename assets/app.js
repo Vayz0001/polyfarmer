@@ -2796,18 +2796,41 @@
       var url = state && state.getAttribute("data-url");
       if (url) browseSetUrl(url);
     });
+    // New rows show the watchlist as it was when they were asked for: any
+    // star answer heard since is put back on them, once htmx has settled
+    // their attributes.
+    results.addEventListener("htmx:afterSettle", function (e) { watchSettle(e.target); });
+    document.body.addEventListener("htmx:beforeSend", function (e) {
+      if (results.contains(e.detail.target)) watchHeard = {};
+    });
     // On the Watchlist tab the form's requests (a search, a sort, the switch
     // itself) ask for the watchlist's rows, with the search and sort only.
     form.addEventListener("htmx:configRequest", function (e) {
       var d = e.detail;
-      if (d.elt !== form || !browseOnWatchlist()) return;
-      d.path = "/markets/browse/watchlist";
-      Object.keys(d.parameters).forEach(function (k) { if (k !== "q" && k !== "sort" && k !== "dir") delete d.parameters[k]; });
+      if (d.elt !== form) return;
+      if (browseOnWatchlist()) {
+        d.path = "/markets/browse/watchlist";
+        Object.keys(d.parameters).forEach(function (k) { if (k !== "q" && k !== "sort" && k !== "dir") delete d.parameters[k]; });
+      } else if (d.triggeringEvent && d.triggeringEvent.type === "pf:browse-tab") {
+        // The switch back to All markets must not be stopped by a filter
+        // typed out of range and never applied, or the Watchlist's rows
+        // would stay under it: those rows are asked for without that value.
+        // It stays in its field, where a search, a sort and Apply stop on
+        // it as before.
+        d.errors.forEach(function (err) { if (err.elt.name) delete d.parameters[err.elt.name]; });
+        d.errors.length = 0;
+      }
     });
+    // A reload can bring back the fields' old on/off state: the tab decides.
+    var fields = $("#browse-filter-fields");
+    if (fields) fields.disabled = browseOnWatchlist();
     document.body.addEventListener("htmx:configRequest", function (e) {
       if (isWatchPath(e.detail.path)) e.detail.timeout = WATCH_TIMEOUT_MS;
     });
     document.body.addEventListener("pf-watch", function (e) { watchSaid(e.detail || {}); });
+    // The Watchlist tab's rows come with the list's size: another browser tab
+    // may have changed it.
+    document.body.addEventListener("pf-watch-count", function (e) { watchCount((e.detail || {}).count); });
     // An answer says what happened itself (pf-watch, or pf-error's toast), and
     // a session that ended sends the page to the login. Anything else (no
     // connection, a timeout, an error page) is said here. The star is left as
@@ -2842,9 +2865,12 @@
       b.classList.toggle("selected", b === el);
       b.setAttribute("aria-pressed", String(b === el));
     });
-    // Filters never apply to the watchlist: one must not hide a watched market.
-    var filters = $("#browse-filters");
+    // Filters never apply to the watchlist: one must not hide a watched
+    // market. Their fields are switched off there, so htmx neither checks
+    // nor sends a value typed in them; it is kept for All markets.
+    var filters = $("#browse-filters"), fields = $("#browse-filter-fields");
     filters.open = false; filters.hidden = watchlist;
+    if (fields) fields.disabled = watchlist;
     // The link follows the switch at once; All markets' rows then bring
     // their own (with the filters).
     var url = new URL(location.href);
@@ -2856,50 +2882,106 @@
   // A star posts its market (its row's condition id and its own slug) to
   // /markets/watch or /markets/unwatch. The answer is an event: pf-watch with
   // where the market stands and the list's size, or pf-error (a toast) with
-  // the star left as it is. Sent from #watch-live, which is never
-  // re-rendered, so an answer that lands after the rows were replaced is
-  // still heard. One request per market at a time: a double click is one.
+  // the star left as it is. One request per market at a time: a double click
+  // is one. htmx gives an element one request at a time and drops what queues
+  // behind it, so each request has a sender of its own, outside the rows: no
+  // star waits for another market's answer or is lost behind it, and an
+  // answer that lands after the rows were replaced is still heard.
   var WATCH_TIMEOUT_MS = 15000;
   var watchBusy = {};
+  // Star answers heard since rows were last asked for: condition id → on the
+  // list or not. Rows already on their way then may be older than these.
+  var watchHeard = {};
   function isWatchPath(path) { return path === "/markets/watch" || path === "/markets/unwatch"; }
   function watchToggle(star) {
-    var row = star.closest("tr"), id = row && row.dataset.conditionId, from = $("#watch-live");
+    var row = star.closest("tr"), id = row && row.dataset.conditionId, live = $("#watch-live");
     var csrf = $('form[action="/logout"] input[name="csrf"]');
-    if (!id || !from || !csrf || !window.htmx || watchBusy[id]) return;
+    if (!id || !live || !csrf || !window.htmx || watchBusy[id]) return;
+    var from = document.createElement("span");
+    from.hidden = true;
+    live.after(from);
     watchBusy[id] = true;
-    function done() { delete watchBusy[id]; }
+    function done() { delete watchBusy[id]; from.remove(); }
     var path = star.getAttribute("aria-pressed") === "true" ? "/markets/unwatch" : "/markets/watch";
     htmx.ajax("POST", path, {
       source: from, target: from, swap: "none",
       values: { csrf: csrf.value, condition_id: id, slug: star.dataset.slug }
     }).then(done, done);
   }
-  function watchSaid(d) {
-    var count = $("#watch-count"), live = $("#watch-live"), watched = !!d.watched;
-    if (count) count.textContent = d.count;
-    var star = document.getElementById("star-" + d.condition_id);
-    if (!star) return;   // its row has gone (a new search): the count is all there is to show
-    var row = star.closest("tr");
-    star.setAttribute("aria-pressed", String(watched));
-    star.setAttribute("data-tip", watched ? "Remove from watchlist" : "Add to watchlist");
-    row.toggleAttribute("data-watched", watched);
-    if (live) live.textContent = (watched ? "Added to watchlist: " : "Removed from watchlist: ") + (star.getAttribute("aria-label") || "").replace(/^Watchlist: /, "");
-    if (!watched && browseOnWatchlist()) watchlistDrop(row, star);
-    tipRefresh(star);
+  // A market can be listed twice (the listing shifts between Load more
+  // pages), so it is found by its rows, not by one star's id.
+  function watchRows(id) {
+    return $$("#browse-results tr[data-condition-id]").filter(function (row) { return row.dataset.conditionId === id; });
   }
-  // On the Watchlist tab a market taken off leaves the table. Focus goes to
-  // the next star (else the one before, else the Watchlist tab), and the rows
-  // are asked for again: for the tally under them or, after the last one, the
-  // empty list's hint. htmx puts the focus back on the same star, by its id,
-  // after that swap.
-  function watchlistDrop(row, star) {
-    var stars = $$("#browse-results .star"), at = stars.indexOf(star);
-    var next = stars[at + 1] || stars[at - 1] || $('.browse-tabs [data-tab="watchlist"]');
+  function watchShow(id, watched) {
+    watchRows(id).forEach(function (row) {
+      var star = $(".star", row);
+      row.toggleAttribute("data-watched", watched);
+      if (!star) return;
+      star.setAttribute("aria-pressed", String(watched));
+      star.setAttribute("data-tip", watched ? "Remove from watchlist" : "Add to watchlist");
+      tipRefresh(star);
+    });
+  }
+  function watchCount(n) {
+    var count = $("#watch-count");
+    if (count && Number.isInteger(n) && n >= 0) count.textContent = n;
+  }
+  function watchSaid(d) {
+    var id = String(d.condition_id || ""), watched = !!d.watched, live = $("#watch-live");
+    watchCount(d.count);
+    watchHeard[id] = watched;
+    var row = watchRows(id)[0], star = row && $(".star", row);
+    watchShow(id, watched);
+    if (live && star) live.textContent = (watched ? "Added to watchlist: " : "Removed from watchlist: ") + (star.getAttribute("aria-label") || "").replace(/^Watchlist: /, "");
+    if (watchlistFollow(id, watched)) watchlistAsk();
+  }
+  // After a swap in the results (`swapped`: what htmx settled). A second copy
+  // of a market gives up its id, so no id is on the page twice (htmx puts
+  // focus back by id). Then what was heard while these rows were on their
+  // way is shown on them and, on the Watchlist tab, followed by its table.
+  function watchSettle(swapped) {
+    $$(".star[id]", swapped).forEach(function (star) {
+      if (document.getElementById(star.id) !== star) star.removeAttribute("id");
+    });
+    var heard = watchHeard, ask = false;
+    Object.keys(heard).forEach(function (id) {
+      watchShow(id, heard[id]);
+      if (watchlistFollow(id, heard[id])) ask = true;
+    });
+    if (ask) watchlistAsk();
+  }
+  // The Watchlist tab's table is the watchlist. When it and an answer
+  // disagree (a market taken off still has its row; one added has none, as
+  // when its save was answered after the tab's rows), the row goes and this
+  // says to ask for the rows again: for the new market's row, the tally
+  // under them or, after the last one, the empty list's hint. Asking again
+  // starts what was heard afresh, so one answer asks at most once.
+  function watchlistFollow(id, watched) {
+    // All markets' rows are still shown until the tab's own arrive.
+    if (!browseOnWatchlist() || $("#browse-results #browse-state")) return false;
+    var rows = watchRows(id);
+    if (watched === rows.length > 0) return false;
+    if (!watched) watchlistDrop(rows);
+    return true;
+  }
+  function watchlistAsk() { htmx.trigger($("#browse-form"), "pf:browse-tab"); }
+  // Focus goes from a row that leaves to the next star (else the one before,
+  // else the Watchlist tab); htmx puts it back on the same star, by its id,
+  // when the rows come again.
+  function watchlistDrop(rows) {
+    var stars = $$("#browse-results .star"), at = stars.indexOf($(".star", rows[0]));
+    function stays(star) { return rows.indexOf(star.closest("tr")) < 0; }
+    var next = stars.slice(at + 1).filter(stays)[0] || stars.slice(0, Math.max(at, 0)).filter(stays).pop() ||
+      $('.browse-tabs [data-tab="watchlist"]');
     var focused = document.activeElement;
-    var move = !focused || focused === document.body || row.contains(focused);
-    row.remove();
+    var move = !focused || focused === document.body || rows.some(function (row) { return row.contains(focused); });
+    rows.forEach(function (row) {
+      var star = $(".star", row);
+      row.remove();
+      if (star) tipRefresh(star);
+    });
     if (move && next) next.focus();
-    htmx.trigger($("#browse-form"), "pf:browse-tab");
   }
 
   // ── rewards share card ──────────────────────────────────────────────────

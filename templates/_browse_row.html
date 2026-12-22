@@ -1,4 +1,4 @@
-{#- One Find Markets table row (`row`: BrowseRow), nine cells to match the table head of the page that includes it. The row names its market and says whether it is starred; one whose rewards ended is dimmed, reads "Rewards ended" where its end date was and says nothing of a reward zone. A figure that isn't known is "—". The star (app.js "find markets") posts the row's condition id and its own slug, and needs the page's #i-star icon. -#}
+{#- One Find Markets table row (`row`: BrowseRow), nine cells to match the table head of the page that includes it. The row names its market and says whether it is starred; one whose rewards ended is dimmed, reads "Rewards ended" where its end date was and says nothing of a reward zone. A figure that isn't known is "—", and the spread is called inside or outside the zone only when both are known. The star (app.js "find markets") posts the row's condition id and its own slug, and needs the page's #i-star icon. -#}
     <tr data-condition-id="{{ row.condition_id }}"{% if row.rewards_ended %} class="dim"{% endif %}{% if row.watched %} data-watched{% endif %}>
       <td class="mkt">
         <div class="mkt-title">
@@ -16,7 +16,7 @@
       <td class="num"><b>{{ row.daily_pool }}</b></td>
       <td class="num">{{ row.max_spread }}</td>
       <td class="num">{% if row.min_size == "—" %}—{% else %}{{ row.min_size }} sh{% endif %}</td>
-      <td class="num">{% if row.rewards_ended || row.spread_now == "—" %}<span class="faint">{{ row.spread_now }}</span>{% else %}<span class="{% if row.qualifies_now %}pos{% else %}faint{% endif %}" title="{% if row.qualifies_now %}Current spread is inside the reward zone{% else %}Spread is wider than the reward zone right now{% endif %}">{{ row.spread_now }}</span>{% endif %}</td>
+      <td class="num">{% if row.rewards_ended || row.spread_now == "—" || row.max_spread == "—" %}<span class="faint">{{ row.spread_now }}</span>{% else %}<span class="{% if row.qualifies_now %}pos{% else %}faint{% endif %}" title="{% if row.qualifies_now %}Current spread is inside the reward zone{% else %}Spread is wider than the reward zone right now{% endif %}">{{ row.spread_now }}</span>{% endif %}</td>
       <td class="num">{{ row.volume_24hr }}</td>
       <td class="num">{{ row.liquidity }}</td>
       <td class="nowrap muted">{% if row.rewards_ended %}<span class="ended">Rewards ended</span>{% else %}{{ row.ends }}{% endif %}</td>
