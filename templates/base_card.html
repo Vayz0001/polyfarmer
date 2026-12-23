@@ -2,13 +2,14 @@
 <html lang="en" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml" />
   <link rel="apple-touch-icon" href="/assets/apple-touch-icon.png" />
   <title>{% block title %}{% endblock %} · Polyfarmer</title>
   <meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false}' />
   <script src="{{ crate::web::assets::url("/assets/theme.js") }}"></script>
   <link rel="stylesheet" href="{{ crate::web::assets::url("/assets/app.css") }}" />
+  <link rel="stylesheet" href="{{ crate::web::assets::url("/assets/phone.css") }}" media="(max-width: 1023px)" />
   <script src="{{ crate::web::assets::url("/assets/htmx.min.js") }}" defer></script>
 </head>
 <body>

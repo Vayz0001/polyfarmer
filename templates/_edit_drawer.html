@@ -1,7 +1,7 @@
 <form class="drawer-form" hx-post="/markets/{{ id }}/edit" hx-target="#pf-drawer" style="display:contents">
   <div class="drawer-head">
     <div>
-      <div class="muted" style="font-size:11.5px">Edit leg · <span class="leg-label">{{ side_label }}</span></div>
+      <div class="muted drawer-kicker">Edit leg · <span class="leg-label">{{ side_label }}</span></div>
       <h3>{{ label }}</h3>
     </div>
     <button type="button" class="btn ghost icon" data-action="drawer-close" aria-label="Close"><svg class="i sm"><use href="#i-x"/></svg></button>

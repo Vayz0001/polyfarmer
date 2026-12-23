@@ -3641,6 +3641,40 @@
     if (open && e.target.contains && e.target.contains(open)) e.preventDefault();
   });
 
+  // ── phone shell (below 1024 px) ─────────────────────────────────────────
+  // There the sidebar is the bottom tab bar (phone.css) and its last entry,
+  // More, is a <details>: open, the entries that are not tabs show as a sheet
+  // above the bar. It closes on Esc, on a tap outside it, when the page is
+  // left (Back must not bring the page back with it open) and when the window
+  // grows to desktop width, where nothing draws it. Tab stays inside it. The
+  // alerts list and the status list are sheets over a dimmed page there too:
+  // Tab stays inside the first and closes the second, which has no controls.
+  var PHONE = window.matchMedia("(max-width: 1023px)");
+  function closeNavMore(returnFocus) {
+    var more = $("#pf-nav-more"); if (!more || !more.open) return;
+    more.open = false;
+    if (returnFocus) $("summary", more).focus();
+  }
+  function initPhoneShell() {
+    var more = $("#pf-nav-more"), side = $("#pf-sidebar"); if (!more || !side) return;
+    document.addEventListener("click", function (e) {
+      if (more.open && !side.contains(e.target)) closeNavMore(false);
+    });
+    document.addEventListener("keydown", function (e) {
+      var modal = $("#pf-modal");
+      if (!PHONE.matches || (modal && !modal.hidden)) return;   // the dialog handles its own keys
+      if (more.open) {
+        if (e.key === "Escape") closeNavMore(true);
+        else if (e.key === "Tab") trapTab(e, side);
+      } else if (e.key === "Tab") {
+        if (bellIsOpen()) trapTab(e, bellPop());
+        else if (stripMoreOpen) closeStripMore(false);
+      }
+    });
+    window.addEventListener("pagehide", function () { closeNavMore(false); });
+    PHONE.addEventListener("change", function () { if (!PHONE.matches) closeNavMore(false); });
+  }
+
   // ── boot ────────────────────────────────────────────────────────────────
   function boot() {
     // First, so a failing init below can't leave the Top bar boxes hidden.
@@ -3655,6 +3689,7 @@
     initCloseoutSync();
     initShare();
     initBell();
+    initPhoneShell();
     mvInit();
     initStreams();
     syncExpiry();

@@ -1,0 +1,388 @@
+/* polyfarmer phone layer: the shell and the parts every page shares.
+   Linked after app.css with media="(max-width: 1023px)" (base.html,
+   base_card.html), so every rule here overrides app.css on the same markup
+   and desktop never applies one. Each area of the app adds its own layout in
+   assets/phone/<area>.css, linked after this file. */
+
+/* ── Tokens ──────────────────────────────────────────────────────────────── */
+:root {
+  --m-gutter: 12px;                 /* page side padding */
+  --m-pad: 14px;                    /* inside panels and cards */
+  --m-gap: 12px;                    /* between panels */
+  --m-touch: 44px;                  /* smallest tap target */
+  --m-input-h: 48px;
+  --m-cta-h: 52px;                  /* a form's or sheet's main action */
+  --m-bar-h: 44px;                  /* the sticky status row */
+  --m-tab-h: 56px;                  /* bottom tab bar */
+  --m-page-max: 760px;              /* the page column on a tablet */
+  --m-sheet-w: 560px;               /* a sheet on a tablet */
+  --m-sheet-r: 14px;
+  --m-sheet-max: 92dvh;
+  --m-fs-xs: 12px;                  /* the floor: nothing smaller */
+  --m-fs-sm: 13px;
+  --m-fs-body: 14px;
+  --m-fs-lg: 15px;
+  --m-fs-input: 16px;               /* iOS zooms into a field under 16px */
+  --m-fs-h1: 20px;
+  --m-fs-kpi: 20px;
+  --m-fs-hero: 28px;
+  --m-safe-t: env(safe-area-inset-top, 0px);
+  --m-safe-b: env(safe-area-inset-bottom, 0px);
+  --m-safe-l: env(safe-area-inset-left, 0px);
+  --m-safe-r: env(safe-area-inset-right, 0px);
+  --m-edge-l: max(var(--m-gutter), var(--m-safe-l));
+  --m-edge-r: max(var(--m-gutter), var(--m-safe-r));
+  --m-scrim: rgba(4, 6, 9, .62);
+  /* app.css hangs every sticky header and scroll margin on --strip-h: on a
+     phone that is the status row. */
+  --strip-h: calc(var(--m-bar-h) + var(--m-safe-t));
+  /* What the tab bar covers at the foot of the screen (its top border too). */
+  --m-bottom: calc(var(--m-tab-h) + 1px + var(--m-safe-b));
+}
+:root[data-theme="light"] { --m-scrim: rgba(18, 22, 28, .38); }
+
+html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+body { font-size: var(--m-fs-body); }
+a, button, summary, label, input, select { -webkit-tap-highlight-color: transparent; }
+/* app.css hides phone-only markup; here it takes its element's own display
+   (set another in the rule that styles it). */
+.phone-only { display: revert; }
+
+/* ── Shell ───────────────────────────────────────────────────────────────── */
+/* One column. The top strip's box is dissolved so its children can be laid
+   out on their own: the status row and the bell stick, the market box is the
+   first thing on the page and scrolls away under them. */
+.app { display: block; min-width: 0; min-height: 100dvh; background: var(--bg); }
+.main { flex-flow: row wrap; align-content: flex-start; padding-bottom: var(--m-bottom); }
+.strip { display: contents; }
+#status-strip { order: 1; flex: 1 1 0; position: sticky; top: 0; z-index: 50; display: flex; align-items: center; height: var(--strip-h); padding: var(--m-safe-t) 0 0 var(--m-edge-l); background: var(--bg); border-bottom: 1px solid var(--line); }
+.bell { order: 2; position: sticky; top: 0; z-index: 50; width: calc(var(--m-touch) + max(4px, var(--m-safe-r))); height: var(--strip-h); padding: var(--m-safe-t) max(4px, var(--m-safe-r)) 0 0; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: var(--bg); color: var(--fg-2); }
+.bell .i.sm { width: 19px; height: 19px; }
+.bell .badge-count { top: calc(var(--m-safe-t) + 5px); right: calc(max(4px, var(--m-safe-r)) + 2px); min-width: 18px; height: 18px; border-radius: 9px; font-size: var(--m-fs-xs); box-shadow: 0 0 0 2px var(--bg); }
+.bell.active { color: var(--accent-2); }
+.bell:focus-visible { outline: 2px solid var(--accent-line); outline-offset: -4px; }
+.qbar { order: 3; flex: 1 1 100%; min-width: 0; height: calc(var(--m-touch) + 2px); margin: 10px var(--m-edge-r) 0 var(--m-edge-l); border-radius: var(--r); }
+.qbar > .i { width: 16px; height: 16px; margin: 0 8px 0 12px; }
+.qbar input { font-size: var(--m-fs-input); text-overflow: ellipsis; }
+.qbar input::placeholder { font-size: var(--m-fs-body); }
+.qbar kbd { display: none; }
+.qbar-paste { min-width: var(--m-touch); padding: 0 14px; font-size: var(--m-fs-sm); border-radius: 0 var(--r) var(--r) 0; }
+/* The hint stays under the box it belongs to (not a bottom sheet: the
+   keyboard is up while it shows, and would cover one). */
+.qhint { padding: 4px; font-size: var(--m-fs-sm); border-radius: var(--r); z-index: 40; }
+.qhint .row { align-items: center; min-height: var(--m-touch); padding: 6px 10px; }
+/* overflow-x clip: whatever a page still lays out too wide is cut at the
+   page's edge instead of making the whole app pan sideways. Clip, not hidden,
+   so the page is no scroll box and sticky headers keep following the window. */
+.page, .page:has(> .settings) { order: 4; flex: 1 1 100%; min-width: 0; max-width: var(--m-page-max); margin-inline: auto; padding: 14px var(--m-edge-r) 28px var(--m-edge-l); overflow-x: clip; }
+
+/* The status row: label over value, so two lines carry what one can't.
+   app.js fitStrip() keeps what fits and moves the rest behind "+N more" as on
+   desktop; the gear stays last because fitStrip measures up to it. */
+#status-strip .strip-items { flex: 1; min-width: 0; height: var(--m-bar-h); gap: 14px; }
+#status-strip .strip-item { display: block; flex: none; font-size: var(--m-fs-xs); line-height: 15px; }
+#status-strip .strip-item b { font-size: var(--m-fs-sm); line-height: 17px; }
+#status-strip .strip-item b::before { content: "\A"; white-space: pre; }
+#status-strip .strip-item .dot { display: inline-block; margin-right: 5px; vertical-align: 1px; }
+#status-strip .strip-item[data-label] .dot { float: left; margin-top: 4px; }
+#status-strip .strip-item[data-label]::before { content: attr(data-label); }
+#status-strip .strip-item .faint { font-size: var(--m-fs-xs); }
+#status-strip .strip-sep { height: 24px; }
+#status-strip .strip-gear { width: var(--m-touch); height: var(--m-touch); margin-left: auto; }
+#status-strip .strip-gear .i.sm { width: 16px; height: 16px; }
+#status-strip .strip-more { height: var(--m-touch); min-width: var(--m-touch); padding: 0 6px; border: 0; background: none; color: var(--accent-2); font-size: var(--m-fs-sm); }
+#status-strip :is(.strip-gear, .strip-more):focus-visible { outline-offset: -4px; }
+
+/* The sidebar becomes the bottom tab bar: four destinations and More
+   (base.html: <details class="nav-more">, the sidebar's last child). The same
+   element grows upward into the More sheet. */
+.sidebar { position: fixed; top: auto; left: 0; right: 0; bottom: 0; z-index: 60; height: auto; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)) auto repeat(2, minmax(0, 1fr)); padding: 0 var(--m-safe-r) var(--m-safe-b) var(--m-safe-l); border-right: 0; border-top: 1px solid var(--line); background: var(--bg-side); }
+.sidebar .nav, .sidebar .side-foot, .sidebar .side-foot > form { display: contents; }
+.sidebar :is(.brand, .nav-sep, .spacer, .foot-note, .nav-btn), .sidebar .nav > a { display: none; }
+.sidebar .nav > a:is([href="/"], [href="/markets"], [href="/markets/browse"], [href="/rewards"]), .nav-more > summary { order: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; width: auto; height: var(--m-tab-h); padding: 0; border-radius: 0; color: var(--muted); font-size: var(--m-fs-xs); font-weight: 550; line-height: 1; cursor: pointer; }
+.nav-more { display: block; order: 2; }
+.nav-more > summary { list-style: none; }
+.nav-more > summary::-webkit-details-marker { display: none; }
+.sidebar .nav > a .i { width: 20px; height: 20px; stroke-width: 1.7; }
+/* Three dots, drawn here: the tab's icon. */
+.nav-more-icon { width: 20px; height: 20px; background: radial-gradient(circle, currentColor 1.6px, transparent 2.1px) center / 6px 100% repeat-x; background-clip: content-box; padding: 0 1px; }
+.sidebar .nav > a.active, .sidebar:has(.nav > a:is([href="/positions"], [href="/activity"], [href="/setup"]).active) .nav-more > summary { background: none; color: var(--fg); box-shadow: inset 0 2px 0 var(--accent); }
+.sidebar .nav > a:hover, .sidebar .nav-btn:hover { background: none; }
+.nav-more > summary:focus-visible, .sidebar a:focus-visible, .sidebar .nav-btn:focus-visible { outline: 2px solid var(--accent-line); outline-offset: -3px; border-radius: var(--r-sm); }
+/* "Find Markets" doesn't fit a fifth of 360px at 12px, so the middle tab is
+   as wide as its label and the other four share the rest. */
+.sidebar .nav > a[href="/markets/browse"] { padding: 0 6px; white-space: nowrap; }
+/* More, open: the rest of the sidebar as rows above the tabs, in the order
+   links, theme and log out, the note. */
+.sidebar:has(.nav-more[open]) { max-height: 100dvh; overflow-y: auto; overscroll-behavior: contain; padding-top: 6px; border-top: 0; border-radius: var(--m-sheet-r) var(--m-sheet-r) 0 0; box-shadow: var(--pop); }
+.sidebar:has(.nav-more[open]) :is(.brand, .nav-btn:not(.side-toggle), .nav > a:is([href="/positions"], [href="/activity"], [href="/setup"])) { grid-column: 1 / -1; display: flex; flex-direction: row; align-items: center; gap: 14px; width: auto; height: var(--m-cta-h); padding: 0 18px; border-radius: 0; background: none; box-shadow: none; color: var(--fg); font-size: var(--m-fs-lg); font-weight: 500; }
+.sidebar:has(.nav-more[open]) .brand { order: -4; height: 48px; font-weight: 650; }
+.sidebar:has(.nav-more[open]) .nav > a:is([href="/positions"], [href="/activity"], [href="/setup"]) { order: -3; }
+.sidebar:has(.nav-more[open]) .nav-btn:not(.side-toggle) { order: -2; }
+.sidebar:has(.nav-more[open]) .nav-btn[data-action="theme"] { border-top: 1px solid var(--line); }
+.sidebar:has(.nav-more[open]) .foot-note { order: -1; grid-column: 1 / -1; display: block; padding: 6px 18px 12px; border-bottom: 1px solid var(--line); color: var(--muted); font-size: var(--m-fs-xs); }
+.sidebar:has(.nav-more[open]) .nav > a:is([href="/positions"], [href="/activity"], [href="/setup"]) .i,
+.sidebar:has(.nav-more[open]) .nav-btn .i { width: 18px; height: 18px; color: var(--muted); }
+.sidebar:has(.nav-more[open]) .nav > a.active:is([href="/positions"], [href="/activity"], [href="/setup"]),
+.sidebar:has(.nav-more[open]) .nav > a.active:is([href="/positions"], [href="/activity"], [href="/setup"]) .i { color: var(--accent-2); }
+.sidebar:has(.nav-more[open]) .nav-more > summary { color: var(--fg); }
+/* A sidebar folded on desktop must not fold the tab bar. */
+html[data-collapsed~="sidebar"] .app { --side-w: 0px; }
+html[data-collapsed~="sidebar"] .sidebar { padding: 0 var(--m-safe-r) var(--m-safe-b) var(--m-safe-l); }
+html[data-collapsed~="sidebar"] .sidebar:has(.nav-more[open]) { padding-top: 6px; }
+html[data-collapsed~="sidebar"] .sidebar .nav > a { font-size: var(--m-fs-xs); gap: 3px; }
+html[data-collapsed~="sidebar"] .sidebar:has(.nav-more[open]) :is(.brand, .nav-btn, .nav > a:is([href="/positions"], [href="/activity"], [href="/setup"])) { justify-content: flex-start; gap: 14px; padding: 0 18px; font-size: var(--m-fs-lg); }
+#pf-side-tip { display: none; }
+
+/* ── Page furniture ──────────────────────────────────────────────────────── */
+.page-head { flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-bottom: 12px; }
+.page-head > div:first-child { flex: 1 1 200px; min-width: 0; }
+.page-head h1 { font-size: var(--m-fs-h1); }
+.page-head .sub { font-size: var(--m-fs-sm); }
+.page-head .actions { flex-wrap: wrap; min-width: 0; max-width: 100%; }
+/* "Paste a Polymarket URL": its own row, the field takes what the button leaves. */
+.url-form { flex: 1 1 100%; min-width: 0; gap: 8px; }
+.url-form .input { flex: 1; width: auto; min-width: 0; height: var(--m-input-h); }
+.url-form .btn { height: var(--m-input-h); }
+.crumb { min-height: var(--m-touch); margin: -8px 0 0 -4px; padding-right: 12px; font-size: var(--m-fs-sm); }
+.stack-lg { gap: var(--m-gap); }
+.grid { gap: var(--m-gap); }
+.grid.side-main, .grid.main-side { grid-template-columns: minmax(0, 1fr); }
+.panel { border-radius: 10px; }
+.panel-head { flex-wrap: wrap; min-height: 48px; padding: 2px var(--m-pad); }
+.panel-head h2 { font-size: var(--m-fs-body); }
+.panel-head .meta, .panel-foot { font-size: var(--m-fs-xs); }
+.panel-head a.meta { display: inline-flex; align-items: center; justify-content: flex-end; min-width: var(--m-touch); min-height: var(--m-touch); }
+.panel-body { padding: var(--m-pad); }
+.alert { padding: 11px 12px; font-size: var(--m-fs-sm); }
+.empty { padding: 32px 16px; }
+.help, .mkt-sub, .cell-stack small, .quote-detail { font-size: var(--m-fs-xs); }
+.pill { height: 22px; font-size: var(--m-fs-xs); }
+.tag { height: 20px; font-size: var(--m-fs-xs); letter-spacing: 0; text-transform: none; }
+.tip { width: 18px; height: 18px; font-size: var(--m-fs-xs); }
+.tip::after { content: ""; position: absolute; inset: -13px; }
+#pf-tip { max-width: min(300px, calc(100vw - 16px)); padding: 10px 12px; font-size: var(--m-fs-sm); }
+
+/* Controls: 44px boxes. A chip keeps its slim look inside a 44px box
+   (transparent border + inset outline), so a row of them doesn't turn into
+   slabs. */
+.btn { height: var(--m-touch); padding: 0 14px; font-size: var(--m-fs-body); border-radius: var(--r); }
+.btn.sm { height: var(--m-touch); min-width: var(--m-touch); padding: 0 12px; font-size: var(--m-fs-sm); }
+.btn.icon, .btn.square { width: var(--m-touch); height: var(--m-touch); }
+.btn.icon .i.sm, .btn.square .i.sm { width: 17px; height: 17px; }
+.btn.icon .i { width: 19px; height: 19px; }
+.btn.block { height: var(--m-cta-h); font-size: var(--m-fs-input); }
+.seg { border-radius: var(--r); }
+.seg button, .seg.sm button, .seg.full button { height: var(--m-touch); min-width: var(--m-touch); padding: 0 12px; font-size: var(--m-fs-sm); border-radius: var(--r-sm); }
+.seg button .num { font-size: var(--m-fs-xs); }
+.chip { height: var(--m-touch); padding: 0 12px; border: 6px solid transparent; border-radius: 22px; background-clip: padding-box; box-shadow: inset 0 0 0 1px var(--line-2); font-size: var(--m-fs-sm); white-space: nowrap; }
+.chip.selected { border-color: transparent; box-shadow: none; }
+/* A row of chips is the one thing that scrolls sideways: a single rail. */
+.filters { flex-wrap: nowrap; gap: 0; margin-inline: -6px; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; }
+.filters::-webkit-scrollbar { display: none; }
+
+/* Forms: one column, labels above, 48px fields with 16px text. */
+.field { gap: 7px; }
+.label { font-size: var(--m-fs-sm); }
+.label .hint { font-size: var(--m-fs-xs); }
+input, select, textarea { font-size: var(--m-fs-input); }
+.input, .input.mono, .card .input { height: var(--m-input-h); padding: 0 12px; font-size: var(--m-fs-input); border-radius: var(--r); }
+textarea.input { height: auto; padding: 10px 12px; }
+select.input { padding-right: 34px; background-position: right 14px center; }
+.affix .pre { left: 12px; }
+.affix .pre + .input { padding-left: 26px; }
+.affix .suf { right: 12px; font-size: var(--m-fs-xs); }
+.affix .act { right: 2px; }
+.form-grid, .defaults-form { grid-template-columns: minmax(0, 1fr); }
+/* Checkboxes are drawn (22px, the product's blue) so a ticked one reads at
+   arm's length in both themes. One that stands alone, outside a label
+   (.bulk-all, .bulk-pick), sits in a 44px box of its own. */
+input[type="checkbox"], .field.checks input, .strip-pref input { appearance: none; -webkit-appearance: none; flex: none; width: 22px; height: 22px; margin: 0; border-radius: 6px; background: var(--bg) center / 14px no-repeat; box-shadow: inset 0 0 0 1.5px var(--faint); cursor: pointer; }
+input[type="checkbox"]:checked { background-color: var(--accent-solid); background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 14 14' fill='none' stroke='%23fff' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 7.5l3 3 6-7'/%3E%3C/svg%3E"); box-shadow: none; }
+input[type="checkbox"]:indeterminate { background-color: var(--accent-solid); background-image: linear-gradient(#fff, #fff); background-size: 10px 2px; box-shadow: none; }
+input[type="checkbox"]:focus-visible { outline: 2px solid var(--accent-line); outline-offset: 2px; }
+input[type="checkbox"]:disabled { opacity: .5; }
+input:is(.bulk-all, .bulk-pick) { width: var(--m-touch); height: var(--m-touch); border: 11px solid transparent; border-radius: 17px; background-clip: padding-box; }
+.field > label:not(.label), .field.checks > label, label.label:has(input[type="checkbox"]) { display: flex; align-items: center; justify-content: flex-start; gap: 10px; min-height: var(--m-touch); font-size: var(--m-fs-body); }
+.field.checks { flex-flow: column; gap: 0; }
+.field.checks > .label { margin-bottom: 2px; }
+.actions { flex-wrap: wrap; }
+
+/* KPI tiles: two across, the first across both when the count is odd (label
+   and note at its left, the figure at its right). */
+.kpis, #rewards-kpis .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; overflow: hidden; background: var(--line); border-radius: 10px; }
+.kpi { padding: 11px var(--m-pad) 12px; border: 0; background: var(--panel); }
+.kpi .k { flex-wrap: wrap; gap: 2px 6px; font-size: var(--m-fs-xs); letter-spacing: .04em; }
+.kpi .v { margin-top: 3px; font-size: var(--m-fs-kpi); }
+.kpi .s { overflow: visible; white-space: normal; font-size: var(--m-fs-xs); }
+.kpi:first-child:nth-last-child(odd) { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; column-gap: 12px; }
+.kpi:first-child:nth-last-child(odd) .v { grid-column: 2; grid-row: 1 / span 2; margin: 0; font-size: 26px; }
+.kpi:first-child:nth-last-child(odd) .s { grid-column: 1; }
+.rank-sub { flex-wrap: wrap; }
+#rewards-kpis .kpi .k { height: auto; min-height: 1.5em; white-space: normal; }
+/* A placeholder is as tall as the tile that replaces it. */
+:is(#kpis, #rewards-kpis) .kpis:has(.skel) .kpi { min-height: 79px; }
+
+/* ── Tables on a phone ───────────────────────────────────────────────────────
+   The page never scrolls sideways. A table of things you open or act on
+   becomes cards (class m-cards: a title, labelled figures, actions); a table
+   of records becomes two-line rows (m-rows: what and how much, then who and
+   when); a small ledger that fits stays a table (m-table). Each area's file
+   lays out its own cards; the shared part is here. A cell's label is its
+   data-label. */
+.tbl th { height: 36px; padding: 0 var(--m-pad); font-size: var(--m-fs-xs); letter-spacing: .04em; }
+.tbl td { padding: 8px var(--m-pad); font-size: var(--m-fs-sm); }
+.tbl tr.tbl-group td { height: 32px; font-size: var(--m-fs-xs); letter-spacing: .04em; }
+.row-actions { opacity: 1; }
+/* A table with none of the three classes is one no unit has converted yet: it
+   scrolls sideways inside its own box, which keeps its header on its own top. */
+:has(> .tbl:not(.m-cards, .m-rows, .m-table)) { overflow-x: auto; overscroll-behavior-x: contain; }
+:has(> .tbl:not(.m-cards, .m-rows, .m-table)) > .tbl th { top: 0; }
+.tbl-wrap:has(> :is(.m-cards, .m-rows, .m-table)) { overflow-x: visible; }
+.tbl-wrap > :is(.m-cards, .m-rows, .m-table) th { top: var(--strip-h); }
+:is(.m-cards, .m-rows, .m-table).fixed { min-width: 0; table-layout: auto; }
+/* Market names wrap in full: there is no hover to read a cut one. */
+:is(.m-cards, .m-rows) td.mkt { max-width: none; }
+:is(.m-cards, .m-rows) .mkt-title .name { overflow: visible; white-space: normal; overflow-wrap: anywhere; font-size: var(--m-fs-body); line-height: 1.35; }
+:is(.m-cards, .m-rows) tbody tr:hover td { background: none; }
+.m-cards, .m-cards > :is(thead, tbody, tfoot), .m-cards tr, .m-cards td, .m-cards th { display: block; }
+.m-cards colgroup, .m-cards thead th:not(:has(input)) { display: none; }
+.m-cards td { height: auto; padding: 0; border: 0; text-align: left; }
+.m-cards td.num { text-align: left; }
+.m-cards td[data-label]::before { content: attr(data-label); display: block; margin-bottom: 1px; color: var(--faint); font: 400 var(--m-fs-xs)/1.3 var(--sans); letter-spacing: 0; white-space: nowrap; }
+.m-cards .mkt-title .name { display: flex; align-items: center; min-height: var(--m-touch); }
+.m-rows, .m-rows > tbody, .m-rows td { display: block; }
+.m-rows colgroup, .m-rows thead { display: none; }
+.m-rows tbody tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 12px; padding: 9px var(--m-pad); border-bottom: 1px solid var(--line); }
+.m-rows tbody tr:last-child { border-bottom: 0; }
+.m-rows td { height: auto; padding: 0; border: 0; }
+.m-rows td.mkt { grid-column: 1; grid-row: 1; }
+.m-rows td.nowrap { grid-column: 2; grid-row: 2; text-align: right; }
+
+/* ── Feed rows (the bell, Recent activity, Activity) ─────────────────────── */
+.feed-row, .feed-fold-head { grid-template-columns: 8px minmax(0, 1fr) auto; gap: 2px 10px; padding: 12px var(--m-pad); }
+.feed-row > :nth-child(3), .feed-fold-head > :nth-child(3) { grid-column: 2 / -1; grid-row: 1; }
+.feed-row .feed-cat, .feed-fold-head .feed-cat { grid-column: 2; grid-row: 2; margin-top: 3px; }
+.feed-row .feed-time, .feed-fold-head .feed-time { grid-column: 3; grid-row: 2; align-self: center; }
+.feed.compact .feed-row, .feed.compact .feed-fold-head { grid-template-columns: 8px minmax(0, 1fr); padding: 12px var(--m-pad); }
+.feed.compact .feed-row > :nth-child(3), .feed.compact .feed-fold-head > :nth-child(3) { grid-column: 2; }
+.feed.compact .feed-row .feed-time, .feed.compact .feed-fold-head .feed-time { grid-column: 2; grid-row: 2; justify-self: start; }
+.feed-title { font-size: var(--m-fs-body); }
+/* A row whose title links to its market is one tap target: the link's own
+   box is a line or two of text. */
+.feed-row:has(.feed-title a) { position: relative; }
+.feed-title a::after { content: ""; position: absolute; inset: 0; }
+.feed-body, .feed-time { font-size: var(--m-fs-xs); }
+.feed-day { padding: 9px var(--m-pad) 7px; font-size: var(--m-fs-xs); letter-spacing: .04em; }
+.feed-fold-rows .feed-row, .feed.compact .feed-fold-rows .feed-row { padding-left: 24px; }
+.feed-more { flex-direction: column; gap: 8px; }
+
+/* ── Sheets: everything that pops comes up from the bottom ───────────────── */
+/* The bell's list, the status list and More have no scrim element of their
+   own: this one dims the page and takes the tap that closes them (app.js), so
+   that tap never reaches a button underneath. Under More it sits below the
+   tab bar, which is the sheet. */
+body:has(#pf-bell-pop:not([hidden]), #pf-strip-more:not([hidden]), #pf-nav-more[open])::after { content: ""; position: fixed; inset: 0; z-index: 890; background: var(--m-scrim); }
+body:has(#pf-nav-more[open])::after { z-index: 55; }
+
+.toasts { left: max(8px, var(--m-safe-l)); right: max(8px, var(--m-safe-r)); bottom: calc(var(--m-bottom) + 8px); width: auto; max-height: 50dvh; margin: 0; padding: 0; }
+/* A sheet is in the toasts' place: they go to the top while one is open. */
+body:has(#pf-drawer.open, .modal:not([hidden]), dialog[open], #pf-bell-pop:not([hidden]), #pf-strip-more:not([hidden]), .nav-more[open]) .toasts { top: calc(var(--m-safe-t) + 8px); bottom: auto; right: max(8px, var(--m-safe-r)); flex-direction: column-reverse; }
+.toast { padding: 12px 44px 12px 12px; }
+.toast .x { top: 0; right: 0; }
+.toast .b { font-size: var(--m-fs-sm); }
+
+/* "+N more" in the status row opens the Status sheet. !important beats the
+   top/left app.js writes inline for the desktop popover. */
+.strip-pop { position: fixed; z-index: 950; top: auto !important; left: 0 !important; right: 0; bottom: 0; max-width: none; max-height: var(--m-sheet-max); overflow-y: auto; overscroll-behavior: contain; padding: 10px 0 calc(10px + var(--m-safe-b)); border-radius: var(--m-sheet-r) var(--m-sheet-r) 0 0; }
+.strip-pop::before { content: "Status"; display: block; padding: 6px 16px 8px; color: var(--fg); font-size: var(--m-fs-lg); font-weight: 600; }
+.strip-pop .strip-item { align-items: center; min-height: var(--m-touch); padding: 0 16px; font-size: var(--m-fs-body); white-space: normal; border-top: 1px solid var(--line); }
+.strip-pop .strip-item .dot { order: -2; }
+
+/* The alerts bell. !important: app.js places the desktop popover inline. */
+.bell-pop { top: auto !important; right: 0 !important; left: 0; bottom: 0; width: auto; max-width: none; height: min(78dvh, 640px); max-height: none; padding-bottom: var(--m-safe-b); border-radius: var(--m-sheet-r) var(--m-sheet-r) 0 0; }
+.bell-head { padding: 6px 4px 2px 16px; }
+.bell-head h2 { font-size: var(--m-fs-lg); }
+.bell-tabs { gap: 8px; padding: 0 12px; }
+.bell-tabs [role="tab"] { min-width: var(--m-touch); height: var(--m-touch); padding: 0 6px; font-size: var(--m-fs-body); }
+.bell-tab-count { min-width: 18px; height: 18px; border-radius: 9px; font-size: var(--m-fs-xs); }
+.bell-foot { padding: 0; }
+.bell-foot a { display: flex; align-items: center; justify-content: center; height: 48px; font-size: var(--m-fs-body); }
+.bell-failed .btn { flex: none; }
+
+/* The edit-leg and Discord-alerts drawer. */
+.drawer { top: auto; left: 0; width: auto; max-height: var(--m-sheet-max); border-left: 0; border-radius: var(--m-sheet-r) var(--m-sheet-r) 0 0; transform: translateY(100%); }
+.drawer-head { padding: 14px 6px 12px 16px; }
+.drawer-head h3 { font-size: var(--m-fs-lg); overflow-wrap: anywhere; }
+.drawer-head > .btn { flex: none; }
+.drawer-head .muted, .drawer-kicker { font-size: var(--m-fs-xs); }
+.drawer-body { padding: 14px 16px; overscroll-behavior: contain; }
+.drawer-foot { flex-wrap: wrap; gap: 8px; padding: 10px 16px calc(10px + var(--m-safe-b)); }
+.drawer-foot > .btn.ghost { order: 2; flex: 1 1 100%; }
+.drawer-foot .btn-row { flex: 1 1 100%; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 8px; }
+.drawer-foot .btn-row .btn, .notify-drawer-foot .btn { height: var(--m-cta-h); font-size: var(--m-fs-input); }
+.notify-drawer-foot .btn { flex: 1; }
+/* The placeholder is as tall as the fields and buttons that replace it. */
+.drawer-skel-title { width: 78%; }
+.drawer-skel-title + br + .drawer-skel-title { width: 46%; }
+.drawer-skel-input { height: var(--m-input-h); }
+.drawer-skel-btn { flex: 1; height: var(--m-cta-h); }
+
+/* Confirm: the question, then the action across the sheet, then Cancel under
+   it at the bottom edge, where a stray thumb lands on the safe one. */
+.modal { place-items: end stretch; backdrop-filter: none; background: var(--m-scrim); }
+.modal-card, .modal-card.wide { width: auto; max-width: none; max-height: var(--m-sheet-max); overflow-y: auto; overscroll-behavior: contain; padding: 20px 16px calc(14px + var(--m-safe-b)); border-radius: var(--m-sheet-r) var(--m-sheet-r) 0 0; }
+.modal-card p { font-size: var(--m-fs-lg); line-height: 1.45; overflow-wrap: anywhere; }
+.modal-actions { flex-direction: column-reverse; gap: 8px; margin-top: 18px; }
+.modal-actions .btn { height: var(--m-cta-h); font-size: var(--m-fs-input); }
+.modal-title { font-size: 17px; }
+.modal-sub, .modal-card .modal-note, .modal-refused, .modal-details { font-size: var(--m-fs-sm); }
+.modal-details > summary { display: flex; align-items: center; min-height: var(--m-touch); }
+
+/* Share your rewards. */
+.share-dlg { width: 100%; max-width: 100%; max-height: var(--m-sheet-max); margin: auto 0 0; padding-bottom: var(--m-safe-b); border-radius: var(--m-sheet-r) var(--m-sheet-r) 0 0; }
+.share-dlg::backdrop { background: var(--m-scrim); backdrop-filter: none; }
+.share-head h2 { font-size: var(--m-fs-lg); }
+.share-dot { width: var(--m-touch); height: var(--m-touch); }
+.share-foot .btn.primary { flex: 1 1 100%; height: var(--m-cta-h); font-size: var(--m-fs-input); }
+
+/* ── Sign in, first run ──────────────────────────────────────────────────── */
+/* The card sits near the top, so the keyboard doesn't cover its button. */
+.card-wrap { min-height: 100dvh; place-items: start center; padding: calc(var(--m-safe-t) + 12vh) max(16px, var(--m-safe-r)) calc(var(--m-safe-b) + 24px) max(16px, var(--m-safe-l)); }
+.card { width: 100%; max-width: 420px; padding: 22px 18px; }
+.card h1 { font-size: var(--m-fs-h1); }
+.card .lead { font-size: var(--m-fs-body); }
+.launch > a { display: inline-flex; align-items: center; min-height: var(--m-touch); }
+
+/* ── Small tablets and landscape phones (700–1023px): same layout, more across ─ */
+@media (min-width: 700px) {
+  .kpis, #rewards-kpis .kpis { grid-template-columns: repeat(auto-fit, minmax(132px, 1fr)); }
+  .kpi:first-child:nth-last-child(odd) { display: block; grid-column: auto; }
+  .kpi:first-child:nth-last-child(odd) .v { margin-top: 3px; font-size: var(--m-fs-kpi); }
+  .sidebar { grid-template-columns: repeat(5, minmax(0, 132px)); justify-content: center; }
+  /* The market box lines up with the page column under it. */
+  .qbar { margin-inline: max(var(--m-edge-l), calc((100% - var(--m-page-max)) / 2 + var(--m-gutter))) max(var(--m-edge-r), calc((100% - var(--m-page-max)) / 2 + var(--m-gutter))); }
+  /* Sheets keep a phone's width, centred. */
+  .bell-pop, .drawer, .strip-pop { left: calc(50% - var(--m-sheet-w) / 2) !important; right: auto !important; width: var(--m-sheet-w); }
+  .modal { place-items: end center; }
+  .modal-card, .modal-card.wide { width: var(--m-sheet-w); }
+  .share-dlg { width: var(--m-sheet-w); margin-inline: auto; }
+}
+/* A phone on its side: every pixel of height counts. */
+@media (orientation: landscape) and (max-height: 480px) {
+  :root { --m-tab-h: 48px; }
+  .sidebar .nav > a .i, .nav-more-icon { width: 18px; height: 18px; }
+  /* The More sheet fits without its heading. */
+  .sidebar:has(.nav-more[open]) .brand { display: none; }
+  .sidebar:has(.nav-more[open]) :is(.nav-btn:not(.side-toggle), .nav > a:is([href="/positions"], [href="/activity"], [href="/setup"])) { height: var(--m-touch); }
+  .card-wrap { padding-top: calc(var(--m-safe-t) + 16px); }
+  /* Sheets may use the whole height, and the drawer's buttons share one row so its form keeps the rest. */
+  :root { --m-sheet-max: calc(100dvh - var(--m-safe-t) - 8px); }
+  .drawer-head { padding-top: 6px; padding-bottom: 6px; }
+  .drawer-head h3 { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .drawer-head > div { min-width: 0; }
+  .drawer-foot { flex-wrap: nowrap; padding-top: 8px; padding-bottom: calc(8px + var(--m-safe-b)); }
+  .drawer-foot > .btn.ghost { order: 0; flex: none; }
+  .drawer-foot .btn-row { flex: 1 1 auto; }
+  .drawer-foot .btn-row .btn, .notify-drawer-foot .btn { height: var(--m-touch); }
+}
