@@ -1,1 +1,95 @@
-/* polyfarmer phone layer (below 1024 px): Overview. Unit M1 fills this file; shared rules are in ../phone.css. */
+/* polyfarmer phone layer (below 1024 px): Overview. Shared rules are in ../phone.css. */
+
+/* ── Heading ─────────────────────────────────────────────────────────────── */
+/* The title and Find markets share the first line; the summary and the
+   "N legs paused" pill (index.html, kept current by the KPI refresh) share the
+   second. The title's wrapper is dissolved so the four are one wrapping row,
+   and an empty full-width item breaks it after the button whatever the width. */
+.page-head:has(#overview-summary) { justify-content: flex-start; row-gap: 0; }
+.page-head:has(#overview-summary) > div:first-child { display: contents; }
+.page-head:has(#overview-summary) h1 { flex: 1 1 0; min-width: 0; }
+.page-head:has(#overview-summary) .actions { order: 1; }
+.page-head:has(#overview-summary)::after { content: ""; order: 2; flex: 0 0 100%; }
+#overview-summary { order: 3; flex: 0 1 auto; min-width: 0; margin: 4px 0 0; }
+#ov-paused { order: 4; display: inline-flex; margin-top: 4px; }
+#ov-paused:empty { display: none; }
+
+/* ── KPI tiles ───────────────────────────────────────────────────────────── */
+/* A tile whose note links somewhere is one tap target: the link's own box is
+   a few words of 12px text. */
+#kpis .kpi:has(.s a) { position: relative; }
+#kpis .kpi .s a::after { content: ""; position: absolute; inset: 0; }
+/* "details →" wraps as one piece, never leaving its arrow alone on a line. */
+#kpis .kpi .s a { white-space: nowrap; }
+/* Placeholders as tall as the tiles that replace them: the first has its
+   figure beside its label and note; on a narrow phone the notes of the next
+   two ("yesterday: … · details →") take a second line. */
+#kpis .kpis:has(.skel) .kpi { min-height: 88px; }
+#kpis .kpis:has(.skel) .kpi:first-child { min-height: 61px; }
+@media (max-width: 429px) {
+  #kpis .kpis:has(.skel) .kpi:nth-child(2) { min-height: 106px; }
+}
+
+/* ── Your book ───────────────────────────────────────────────────────────── */
+/* It keeps its header row: five short columns under each market's name, which
+   takes a line of its own, in full. The whole table is one grid (its row
+   groups and rows dissolved), so every column lines up across markets and
+   under its heading, however long a side's name or a status is. The table
+   keeps the classes it has on desktop: a unit test pins them. */
+#overview-book .tbl-wrap { overflow-x: visible; }
+#overview-book .tbl.fixed { display: grid; grid-template-columns: fit-content(34%) minmax(min-content, 1fr) repeat(3, auto); min-width: 0; padding-bottom: 4px; }
+#overview-book colgroup { display: none; }
+#overview-book :is(thead, tbody, tr) { display: contents; }
+#overview-book .tbl.fixed :is(th, td) { position: static; display: flex; align-items: center; gap: 4px; height: auto; min-height: 34px; padding: 0 0 0 12px; border: 0; background: none; }
+#overview-book .tbl.fixed th { min-height: 36px; border-bottom: 1px solid var(--line); }
+#overview-book .tbl.fixed thead th:first-child { display: none; }
+#overview-book .tbl.fixed td:not(.mkt) { overflow-wrap: normal; }
+#overview-book .tbl.fixed :is(th:nth-child(2), td:has(> .leg-label)) { padding-left: var(--m-pad); }
+#overview-book .tbl.fixed :is(th, td):last-child { padding-right: var(--m-pad); }
+#overview-book .tbl.fixed :is(th, td).num { justify-content: flex-end; white-space: nowrap; }
+#overview-book .tbl.fixed td:has(> .pill) { flex-wrap: wrap; padding-block: 4px; }
+#overview-book .tbl.fixed td.mkt { grid-column: 1 / -1; display: block; max-width: none; padding: 0 var(--m-pad); }
+#overview-book tbody.group + tbody.group td.mkt { margin-top: 4px; border-top: 1px solid var(--line); }
+#overview-book .mkt-title .name { display: flex; align-items: center; min-height: var(--m-touch); padding: 8px 0 2px; overflow: visible; white-space: normal; overflow-wrap: anywhere; font-size: var(--m-fs-body); line-height: 1.35; }
+#overview-book .leg-label { overflow: visible; white-space: normal; overflow-wrap: anywhere; }
+
+/* ── Rewards (the chart card; these stay inside the Overview panel) ──────── */
+/* The period switch runs the card's width under the headline figure. */
+.ov-rewards .rc.mini > .rc-switch { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; grid-column: 1 / -1; grid-row: 2; justify-self: stretch; margin-top: 10px; }
+.ov-rewards .rc.mini .rc-hero { grid-column: 1 / -1; }
+.ov-rewards .rc.mini .rc-tools { justify-content: flex-start; margin: 12px 0 0; }
+.ov-rewards .rc.mini .rc-plot :is(text, .rc-axis, .rc-value) { font-size: var(--m-fs-xs); }
+.ov-rewards .rc.mini .rc-stats .k, .ov-rewards .rc-tip, .ov-rewards .rc-tip small, .ov-rewards .rc-empty { font-size: var(--m-fs-xs); }
+.ov-rewards .rc-table > summary { min-height: var(--m-touch); font-size: var(--m-fs-sm); }
+/* The table's first and last columns line up with the card's own edges. */
+.ov-rewards .rc-table .tbl :is(th, td):first-child { padding-left: 0; }
+.ov-rewards .rc-table .tbl :is(th, td):last-child { padding-right: 0; }
+.ov-rewards .kv-row { font-size: var(--m-fs-sm); }
+/* The placeholder is as tall as the chart card that replaces it. */
+.ov-rewards:has(> .skel-rows) { min-height: 543px; }
+
+/* ── Recent fills ────────────────────────────────────────────────────────── */
+/* Two lines a fill: the market in full with what it cost at its right; under
+   it the trade (side, shares, outcome, price) with when at its right. The
+   market cell is dissolved so its name and its trade line are placed apart;
+   the trade line says the price itself (phone-only words in the template), so
+   the Price column is not drawn. The row is one tap target for the market. */
+.m-rows.fills.compact tbody tr { position: relative; align-items: baseline; }
+.m-rows.fills.compact td.mkt { display: contents; }
+.m-rows.fills.compact .mkt-title { display: block; grid-column: 1; grid-row: 1; }
+.m-rows.fills.compact .mkt-title .tag { margin-right: 6px; vertical-align: 1px; }
+.m-rows.fills.compact .mkt-title .name { display: inline; }
+.m-rows.fills.compact .mkt-title .name::after { content: ""; position: absolute; inset: 0; }
+.m-rows.fills.compact td:last-child { grid-column: 2; grid-row: 1; font-size: var(--m-fs-body); }
+.m-rows.fills.compact .mkt-sub { grid-column: 1; grid-row: 2; margin: 0; }
+.m-rows.fills.compact .mkt-sub .phone-only { white-space: nowrap; }
+.m-rows.fills.compact td[data-label="Price"] { display: none; }
+/* The placeholder is as tall as "No trades yet" (two lines; one from 700px). */
+[hx-get="/overview/fills"]:has(> .skel-rows) { min-height: 98px; }
+
+/* ── Small tablets (700–1023px): the five tiles share one row, so every note wraps ─ */
+@media (min-width: 700px) {
+  #kpis .kpis:has(.skel) .kpi, #kpis .kpis:has(.skel) .kpi:first-child { min-height: 106px; }
+  .ov-rewards:has(> .skel-rows) { min-height: 544px; }
+  [hx-get="/overview/fills"]:has(> .skel-rows) { min-height: 77px; }
+}

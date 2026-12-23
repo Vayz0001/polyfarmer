@@ -1,0 +1,4 @@
+{#- "N legs paused" as a pill: the Overview heading on a phone (index.html), and the KPI refresh that keeps it current (_overview_kpis.html). Nothing when no leg is paused, so its wrapper stays empty. #}
+{% macro pill(n) -%}
+{% if n > 0 %}<span class="pill warn">{{ n }} leg{% if n != 1 %}s{% endif %} paused</span>{% endif %}
+{%- endmacro %}

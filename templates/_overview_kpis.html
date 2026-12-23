@@ -1,3 +1,4 @@
+{% import "_overview_paused.html" as paused %}
 <div class="kpis">
   <div class="kpi">
     <div class="k" title="Spendable pUSD in your Polymarket wallet">Available balance</div>
@@ -25,5 +26,7 @@
     <div class="s">{% if paused_legs > 0 %}{{ paused_legs }} leg{% if paused_legs != 1 %}s{% endif %} paused{% else if markets == 0 %}no legs{% else %}all legs active{% endif %}</div>
   </div>
 </div>
+{#- The heading's pill on a phone follows this refresh: swapped in by id. #}
+<span class="phone-only" id="ov-paused" hx-swap-oob="true">{% call paused::pill(paused_legs) %}{% endcall %}</span>
 {#- A tile waits for a new value: look again soon instead of at the next 30 s poll. #}
 {% if repoll %}<div hidden data-pf-repoll hx-get="/overview/kpis" hx-trigger="load delay:2s" hx-target="#kpis" hx-swap="innerHTML"></div>{% endif %}

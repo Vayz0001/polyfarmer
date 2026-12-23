@@ -1,10 +1,13 @@
 {% extends "base.html" %}
 {% import "_status_strip.html" as status %}
+{% import "_overview_paused.html" as paused %}
 {% block title %}Overview{% endblock %}
 {% block content %}
 <div class="page-head">
   <div>
     <h1>Overview</h1>
+    {#- Phones only (the Markets tile says it on desktop). In a wrapper: `.pill` sets its own display, so the pill itself can't be the phone-only element. #}
+    <span class="phone-only" id="ov-paused">{% call paused::pill(st.paused_legs) %}{% endcall %}</span>
     <div class="sub" id="overview-summary">{% call status::summary(st) %}{% endcall %}</div>
   </div>
   <div class="actions">
