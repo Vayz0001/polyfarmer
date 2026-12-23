@@ -31,6 +31,9 @@
    are app.js "find markets on a phone". */
 .browse-filters[open] > summary::before { content: ""; position: fixed; inset: 0; z-index: 990; background: var(--m-scrim); cursor: default; }
 .browse-filter-panel { position: fixed; z-index: 1000; top: auto; left: 0; right: 0; bottom: 0; width: auto; max-height: var(--m-sheet-max); overflow-y: auto; overscroll-behavior: contain; gap: 0; padding: 0 var(--m-pad); border-radius: var(--m-sheet-r) var(--m-sheet-r) 0 0; }
+/* The page behind the sheet stays where it is: a swipe or a wheel that starts on the dimmed part would scroll
+   it. The gutter is kept so a window with a classic scrollbar doesn't widen while the sheet is open. */
+html:has(#browse-filters[open]) { overflow: hidden; scrollbar-gutter: stable; }
 .bf-head { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; justify-content: space-between; margin-inline: calc(-1 * var(--m-pad)); padding: 6px 6px 2px 16px; background: var(--panel); }
 .bf-head h2 { font-size: var(--m-fs-lg); font-weight: 600; }
 /* A sheet is in the toasts' place: they go to the top, as for every other sheet. */

@@ -2982,16 +2982,31 @@
   // A tap on the dimmed page closes it without this (it lands on the Filters
   // button, whose pseudo-element the dimming is); its Close button and Esc
   // do the same here and hand focus back to the Filters button, and Tab stays
-  // inside it. The listeners live as long as the page: its filters do too.
+  // inside it. Open, the sheet is a modal dialog with focus on its Close
+  // button, so a screen reader starts in it and leaves the page behind it
+  // alone. It is one only while it is a sheet: at desktop width the panel
+  // stays the plain popover of the markup, with focus left on the Filters
+  // button. The listeners live as long as the page: its filters do too.
   function initBrowsePhone() {
     var filters = $("#browse-filters"), close = $("#browse-filters-close");
     if (!filters || !close) return;
+    var panel = $(".browse-filter-panel", filters);
+    var SHEET = { role: "dialog", "aria-modal": "true", "aria-label": "Filters" };
+    function asSheet() {
+      var sheet = PHONE.matches && filters.open;
+      Object.keys(SHEET).forEach(function (name) {
+        if (sheet) panel.setAttribute(name, SHEET[name]); else panel.removeAttribute(name);
+      });
+      return sheet;
+    }
     function shut() { filters.open = false; $("summary", filters).focus(); }
     close.addEventListener("click", shut);
+    filters.addEventListener("toggle", function () { if (asSheet()) close.focus(); });
+    PHONE.addEventListener("change", asSheet);
     document.addEventListener("keydown", function (e) {
       if (!PHONE.matches || !filters.open) return;
       if (e.key === "Escape") shut();
-      else if (e.key === "Tab") trapTab(e, $(".browse-filter-panel", filters));
+      else if (e.key === "Tab") trapTab(e, panel);
     });
   }
 
