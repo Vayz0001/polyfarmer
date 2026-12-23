@@ -4,7 +4,8 @@
 <div class="feed-empty">No trades yet. When one of your resting bids gets hit, it shows up here.</div>
 {% else %}
 <div class="tbl-wrap">
-<table class="tbl m-rows fills{% if compact %} compact{% endif %}">
+{#- Two-line rows on a phone for the short form (Overview) only: the long form (Positions) stays a table there. #}
+<table class="tbl fills{% if compact %} m-rows compact{% endif %}">
   <thead>
     <tr>
       <th>Time</th><th>Market</th>

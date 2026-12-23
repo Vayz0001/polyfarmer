@@ -4310,9 +4310,10 @@ async fn overview_heading_pill_counts_legs_in_the_plural() {
     assert!(page.contains(r#"id="ov-paused"><span class="pill warn">2 legs paused</span></span>"#), "{page}");
 }
 
-/// Fills on a phone are two-line rows: the table is marked `m-rows`, the short
-/// form (Overview) says so, and the cells the phone layout places by name
-/// carry it.
+/// Recent fills on a phone are two-line rows: the short form (Overview) is
+/// marked `m-rows`, and its trade line says the price. The long form
+/// (Positions) is not: it stays the table it is, header row and all. Both name
+/// the cells a phone layout places.
 #[tokio::test]
 async fn fills_tables_are_marked_as_two_line_rows_for_phones() {
     let wallet = "0x00000000000000000000000000000000000000de";
@@ -4327,7 +4328,7 @@ async fn fills_tables_are_marked_as_two_line_rows_for_phones() {
     let cookie = login(&app, &pw).await;
 
     let (_, recent, _) = get_authed(&app, &cookie, "/overview/fills").await;
-    assert!(recent.contains(r#"<table class="tbl m-rows fills compact">"#), "{recent}");
+    assert!(recent.contains(r#"<table class="tbl fills m-rows compact">"#), "{recent}");
     assert!(recent.contains(r#"<td class="nowrap" data-label="Time">"#), "{recent}");
     assert!(recent.contains(r#"<td class="mkt" data-label="Market">"#), "{recent}");
     assert!(recent.contains(r#"<td class="num" data-label="Price">25¢</td>"#), "{recent}");
@@ -4336,7 +4337,8 @@ async fn fills_tables_are_marked_as_two_line_rows_for_phones() {
     assert!(!recent.contains(r#"data-label="Side""#), "the short form says the side under the market: {recent}");
 
     let (_, all, _) = get_authed(&app, &cookie, "/positions/table?tab=trades").await;
-    assert!(all.contains(r#"<table class="tbl m-rows fills">"#), "{all}");
+    assert!(all.contains(r#"<table class="tbl fills">"#), "{all}");
+    assert!(!all.contains("m-rows"), "the long form keeps its header row and columns on a phone: {all}");
     assert!(!all.contains("phone-only"), "the long form has a Price column of its own: {all}");
     for label in ["Time", "Market", "Side", "Outcome", "Price"] {
         assert!(all.contains(&format!(r#"data-label="{label}""#)), "{label}: {all}");
