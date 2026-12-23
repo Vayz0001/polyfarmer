@@ -1,3 +1,9 @@
+{# Below 1024px this table is a card per market (assets/phone/farms.css): the
+   phone-only elements are the market's menu button, its line without the
+   group link, each leg's chevron and what the chevron opens. -#}
+{% macro market_facts(row) -%}
+{% if let Some(ms) = row.max_spread %}zone {{ ms }} · {% endif %}{{ row.legs.len() }} leg{% if row.legs.len() != 1 %}s{% endif %}
+{%- endmacro -%}
 <div class="panel-head">
   <h2>Tracked markets <span class="faint num">{{ rows.len() }}</span></h2>
   <span class="meta">live · updates as the engine acts</span>
@@ -29,10 +35,11 @@
     {% for leg in row.legs %}
     <tr>
       {% if loop.first %}
-      <td class="mkt" rowspan="{{ row.legs.len() }}">
+      <td class="mkt" rowspan="{{ row.legs.len() }}" data-name="{{ row.label }}">
         <div class="mkt-title">
           <input type="checkbox" class="bulk-pick" data-cid="{{ row.condition_id }}" data-label="{{ row.label }}" data-legs="{{ row.legs.len() }}" id="mkt-{{ row.condition_id }}-pick" aria-label="Select {{ row.label }}">
           <a class="name" id="mkt-{{ row.condition_id }}-name" href="/markets/view?slug={{ row.slug }}" title="{{ row.label }}">{{ row.label }}</a>
+          <button type="button" class="mkt-more phone-only" id="mkt-{{ row.condition_id }}-more" aria-expanded="false" aria-label="Actions for {{ row.label }}"><span class="nav-more-icon" aria-hidden="true"></span></button>
           <a class="ext" id="mkt-{{ row.condition_id }}-ext" href="{{ row.url }}" target="_blank" rel="noopener noreferrer" title="Open on Polymarket"><svg class="i sm"><use href="#i-ext"/></svg></a>
           <span class="copy-split">
             <button type="button" class="ext copy" id="mkt-{{ row.condition_id }}-copy" data-copy="{{ row.url }}" title="Copy Polymarket link" aria-label="Copy Polymarket link" data-copy-discord="{{ row.discord }}"><svg class="i sm"><use href="#i-globe"/></svg></button>
@@ -44,8 +51,9 @@
             <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-bell"/>{% if row.alerts_on() %}<circle cx="20" cy="4" r="3.5"/>{% endif %}</svg>
           </button>
         </div>
+        <div class="mkt-facts phone-only">{% call market_facts(row) %}{% endcall %}</div>
         <div class="mkt-sub">
-          {% if let Some(ms) = row.max_spread %}zone {{ ms }} · {% endif %}{{ row.legs.len() }} leg{% if row.legs.len() != 1 %}s{% endif %}
+          {% call market_facts(row) %}{% endcall %}
           {% if row.legs.len() > 1 %}·
             {% if row.all_paused %}
             <a href="#" id="mkt-{{ row.condition_id }}-group" hx-post="/markets/group/{{ row.condition_id }}/resume" hx-vals='{"csrf":"{{ csrf_token }}"}' hx-target="#markets-panel">Resume {% if row.legs.len() == 2 %}both{% else %}all {{ row.legs.len() }}{% endif %}</a>
@@ -56,11 +64,11 @@
         </div>
       </td>
       {% endif %}
-      <td><span class="leg-label side-{{ leg.side_class }}" title="{{ leg.side_label }}">{{ leg.side_label }}</span></td>
-      <td>{% if let Some(why) = leg.not_earning() %}<span class="pill warn" title="{{ leg.quote_tooltip() }}&#10;{{ why }}">Live · not earning</span>{% else %}<span class="pill {{ leg.status_class }}" title="{{ leg.quote_tooltip() }}">{{ leg.status_label }}</span>{% if leg.expired_paused() %} <span class="tag" title="Paused: it stays paused after Renew until you Resume">paused</span>{% endif %}{% endif %}</td>
-      <td class="num">{% if let Some(p) = leg.price %}{{ p }}¢{% else %}<span class="faint">—</span>{% endif %}</td>
-      <td class="num"><div class="cell-stack">{% if let Some(d) = leg.dmid %}<span>{{ d }}¢</span>{% else %}<span class="faint">—</span>{% endif %}{% if let Some(m) = leg.mid %}<small>mid {{ m }}¢</small>{% endif %}</div></td>
-      <td class="num">
+      <td data-label="Side"><span class="leg-label side-{{ leg.side_class }}" title="{{ leg.side_label }}">{{ leg.side_label }}</span></td>
+      <td data-label="Status">{% if let Some(why) = leg.not_earning() %}<span class="pill warn" title="{{ leg.quote_tooltip() }}&#10;{{ why }}">Live · not earning</span>{% else %}<span class="pill {{ leg.status_class }}" title="{{ leg.quote_tooltip() }}">{{ leg.status_label }}</span>{% if leg.expired_paused() %} <span class="tag" title="Paused: it stays paused after Renew until you Resume">paused</span>{% endif %}{% endif %}</td>
+      <td data-label="Bid" class="num">{% if let Some(p) = leg.price %}{{ p }}¢{% else %}<span class="faint">—</span>{% endif %}</td>
+      <td data-label="Δ mid" class="num"><div class="cell-stack">{% if let Some(d) = leg.dmid %}<span>{{ d }}¢</span>{% else %}<span class="faint">—</span>{% endif %}{% if let Some(m) = leg.mid %}<small>mid {{ m }}¢</small>{% endif %}</div></td>
+      <td data-label="Score" class="num">
         <span class="score-cell">
         {% if let Some(w) = leg.weight %}
           {% if leg.in_zone == Some(true) %}<span class="zone in" title="{{ leg.weight_note }}">{{ w }}</span>{% else %}<span class="zone out" title="Outside the reward zone — earning nothing right now">out</span>{% endif %}
@@ -68,10 +76,28 @@
         {% match leg.scoring %}{% when Some(true) %}<span class="check" title="Polymarket: scoring">✓</span>{% when Some(false) %}<span class="cross" title="Polymarket: not scoring">✗</span>{% when None %}{% endmatch %}
         </span>
       </td>
-      <td class="muted">{{ leg.peg }}{% if let Some((v, title)) = leg.auto_pause %} <span class="tag" title="{{ title }}">±{{ v }}</span>{% endif %}{% if row.zone_on %} <span class="tag" title="Reward-zone fallback enabled">zone</span>{% endif %}</td>
-      <td class="num"><div class="cell-stack"><span>{{ leg.size }}</span>{% if let Some(s) = leg.shares %}<small>{{ s }}</small>{% endif %}</div></td>
-      <td class="num depth">{{ leg.min_depth }}</td>
-      <td class="nowrap">{% if let Some(renew) = leg.renew %}<button class="btn sm" id="leg-{{ leg.id }}-renew" title="{{ renew.title }}" aria-label="{{ renew.title }}" hx-post="/markets/{{ leg.id }}/renew" hx-vals='{"csrf":"{{ csrf_token }}"}' hx-target="#markets-panel"><svg class="i sm"><use href="#i-refresh"/></svg>{{ renew.label }}</button>{% else %}<span class="{% if leg.status_class == "expired" %}neg{% else %}muted{% endif %}" title="{{ leg.expires_title }}">{{ leg.expires }}</span>{% endif %}</td>
+      <td data-label="Distance" class="muted">{{ leg.peg }}{% if let Some((v, title)) = leg.auto_pause %} <span class="tag" title="{{ title }}">±{{ v }}</span>{% endif %}{% if row.zone_on %} <span class="tag" title="Reward-zone fallback enabled">zone</span>{% endif %}</td>
+      <td data-label="Size" class="num"><div class="cell-stack"><span>{{ leg.size }}</span>{% if let Some(s) = leg.shares %}<small>{{ s }}</small>{% endif %}</div></td>
+      <td data-label="Min depth" class="num depth">{{ leg.min_depth }}</td>
+      <td class="leg-toggle phone-only"><button type="button" class="leg-more" id="leg-{{ leg.id }}-more" aria-expanded="false" aria-controls="leg-{{ leg.id }}-facts" aria-label="More about the {{ leg.side_label }} leg"><svg class="i sm" aria-hidden="true"><use href="#i-chev-down"/></svg></button></td>
+      <td class="leg-facts phone-only" id="leg-{{ leg.id }}-facts">
+        <dl>
+          <div><dt>Midpoint</dt><dd>{% if let Some(m) = leg.mid %}{{ m }}¢{% else %}—{% endif %}</dd></div>
+          <div><dt>Below midpoint</dt><dd>{% if let Some(d) = leg.dmid %}{{ d }}¢{% else %}—{% endif %}</dd></div>
+          <div><dt>Size in shares</dt><dd>{% if let Some(s) = leg.shares %}{{ s }}{% else %}—{% endif %}</dd></div>
+          <div><dt>Depth ahead, minimum</dt><dd>{{ leg.min_depth }}</dd></div>
+          <div><dt>Reward-zone fallback</dt><dd>{% if row.zone_on %}On{% else %}Off{% endif %}</dd></div>
+          <div><dt>Auto-pause</dt><dd>{% if let Some((v, _)) = leg.auto_pause %}±{{ v }}{% else %}Off{% endif %}</dd></div>
+          {% match leg.scoring %}{% when Some(true) %}<div><dt>Polymarket</dt><dd>scoring <span class="check">✓</span></dd></div>{% when Some(false) %}<div><dt>Polymarket</dt><dd>not scoring <span class="cross">✗</span></dd></div>{% when None %}{% endmatch %}
+          <div><dt>Expires</dt><dd>{{ leg.expires_title }}</dd></div>
+        </dl>
+        <p class="leg-note">{{ leg.quote_tooltip() }}</p>
+        {% if let Some(why) = leg.not_earning() %}<p class="leg-note">{{ why }}</p>{% else if !leg.weight_note.is_empty() %}<p class="leg-note">{{ leg.weight_note }}</p>{% endif %}
+        {% if let Some((_, title)) = leg.auto_pause %}<p class="leg-note">{{ title }}</p>{% endif %}
+        {% if let Some(renew) = leg.renew %}<p class="leg-note">{{ renew.title }}</p>{% endif %}
+        {% if !leg.paused %}<p class="leg-note">Pause cancels its order.</p>{% endif %}
+      </td>
+      <td data-label="Expires" class="nowrap">{% if let Some(renew) = leg.renew %}<button class="btn sm" id="leg-{{ leg.id }}-renew" title="{{ renew.title }}" aria-label="{{ renew.title }}" hx-post="/markets/{{ leg.id }}/renew" hx-vals='{"csrf":"{{ csrf_token }}"}' hx-target="#markets-panel"><svg class="i sm"><use href="#i-refresh"/></svg>{{ renew.label }}</button>{% else %}<span class="{% if leg.status_class == "expired" %}neg{% else %}muted{% endif %}" title="{{ leg.expires_title }}">{{ leg.expires }}</span>{% endif %}</td>
       <td class="actions-col">
         <div class="row-actions">
           {% if leg.paused %}

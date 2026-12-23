@@ -1408,6 +1408,74 @@
     });
   }
 
+  // ── Farms on a phone (below 1024 px) ────────────────────────────────────
+  // There (phone/farms.css) a leg is a two-line row whose chevron opens the
+  // rest of its figures and its actions, and a market's "…" button opens the
+  // market's own controls as a sheet. The table is re-rendered every few
+  // seconds: open legs are kept here by their chevron's id and opened again in
+  // the new rows, and while a sheet is open the table's refresh waits (as it
+  // does for the copy menu), so no row of the sheet is swapped away under a
+  // finger. The sheet closes on Esc, on any tap (one on a row does that row's
+  // own work first), when focus leaves its rows, and when the window grows to
+  // desktop width, where nothing draws it. Listeners live as long as the page.
+  function initFarmsPhone() {
+    var panel = $("#markets-panel"); if (!panel) return;
+    var openLegs = new Set(), menu = null;   // chevron ids; the open sheet's "…" button
+    function showLeg(btn, open) {
+      btn.setAttribute("aria-expanded", String(open));
+      btn.closest("tr").classList.toggle("is-open", open);
+    }
+    function closeMenu(returnFocus) {
+      var btn = menu; if (!btn) return;
+      menu = null;
+      btn.setAttribute("aria-expanded", "false");
+      btn.closest("td").classList.remove("menu-open");
+      if (returnFocus) btn.focus();
+    }
+    function inMenu(el) {
+      return el.closest && el.closest("td") === menu.closest("td") &&
+        !!el.closest(".mkt-more, .ext, [data-copy-as], .market-alerts, [id$='-group']");
+    }
+    function waits(d) { return menu && d.target === panel && isBackgroundRefresh(d.requestConfig); }
+    document.addEventListener("click", function (e) {
+      var was = menu;
+      closeMenu(false);
+      var btn = PHONE.matches && e.target.closest && e.target.closest(".leg-more, .mkt-more");
+      if (!btn || !panel.contains(btn)) return;
+      if (btn.matches(".leg-more")) {
+        var open = !openLegs.has(btn.id);
+        if (open) openLegs.add(btn.id); else openLegs.delete(btn.id);
+        showLeg(btn, open);
+      } else if (btn !== was) {
+        menu = btn;
+        btn.setAttribute("aria-expanded", "true");
+        btn.closest("td").classList.add("menu-open");
+      }
+    });
+    document.addEventListener("keydown", function (e) { if (e.key === "Escape") closeMenu(true); });
+    document.addEventListener("focusin", function (e) { if (menu && !inMenu(e.target)) closeMenu(false); });
+    document.addEventListener("htmx:beforeRequest", function (e) { if (waits(e.detail)) e.preventDefault(); });
+    document.addEventListener("htmx:beforeSwap", function (e) { if (waits(e.detail)) e.detail.shouldSwap = false; });
+    // The new rows come in closed and are opened again just below, in the
+    // same task. In between htmx puts the focus back, which lays the page out
+    // with the shorter table: a page scrolled to its end would be pulled up.
+    // So the panel keeps its height until that task is over.
+    panel.addEventListener("htmx:beforeSwap", function (e) {
+      if (e.detail.target !== panel || !openLegs.size || !PHONE.matches) return;
+      panel.style.minHeight = panel.offsetHeight + "px";
+      setTimeout(function () { panel.style.minHeight = ""; }, 0);
+    });
+    panel.addEventListener("htmx:afterSwap", function (e) {
+      if (e.target !== panel) return;
+      if (menu && !menu.isConnected) menu = null;
+      openLegs.forEach(function (id) {
+        var btn = document.getElementById(id);
+        if (btn) showLeg(btn, true); else openLegs.delete(id);
+      });
+    });
+    PHONE.addEventListener("change", function () { if (!PHONE.matches) closeMenu(false); });
+  }
+
   // ── Positions: close out resolved positions ───────────────────────────
   // The page decides once whether it offers close-out (the bar, or the note
   // in its place); the table decides again on every refresh (its picks), as
@@ -3724,6 +3792,7 @@
     initModal();
     initDrawer();
     initMarketsBulk();
+    initFarmsPhone();
     initPositionsCloseout();
     initCloseoutSync();
     initShare();
