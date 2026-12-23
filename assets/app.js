@@ -787,8 +787,10 @@
     // On a phone the dialog is a sheet at the foot of the screen, often right
     // under the button that opened it: the rest of a double tap must not press
     // its action or close it (as in the drawer and the close-out dialog).
+    // Only a press a pointer made: a click from the keyboard or an
+    // accessibility tool has detail 0 and is always meant.
     function dropDoubleTapRest(e) {
-      if (PHONE.matches && performance.now() - openedAt < MODAL_DOUBLE_TAP_MS) { e.preventDefault(); e.stopPropagation(); }
+      if (PHONE.matches && e.detail > 0 && performance.now() - openedAt < MODAL_DOUBLE_TAP_MS) { e.preventDefault(); e.stopPropagation(); }
     }
     m.addEventListener("mousedown", dropDoubleTapRest, true);
     m.addEventListener("click", dropDoubleTapRest, true);
@@ -3679,11 +3681,14 @@
   function initPhoneShell() {
     var more = $("#pf-nav-more"), side = $("#pf-sidebar"); if (!more || !side) return;
     document.addEventListener("click", function (e) {
-      if (more.open && !side.contains(e.target)) closeNavMore(false);
+      // Where the click was made, not where its target is by now: a control
+      // in a sheet may have replaced itself already (the alerts' Retry).
+      var path = e.composedPath();
+      if (more.open && path.indexOf(side) < 0) closeNavMore(false);
       // The dimmed page takes the tap (the bell itself is behind it), so a
       // click outside the alerts sheet is never on a control.
       var pop = bellPop(), bell = $("#pf-bell");
-      if (PHONE.matches && bellIsOpen() && pop && bell && !pop.contains(e.target) && !bell.contains(e.target)) closeBell(true);
+      if (PHONE.matches && bellIsOpen() && path.indexOf(pop) < 0 && path.indexOf(bell) < 0) closeBell(true);
     });
     document.addEventListener("keydown", function (e) {
       var modal = $("#pf-modal");
