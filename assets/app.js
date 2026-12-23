@@ -749,6 +749,10 @@
       selectBellTab(bellTab === "needs" ? "all" : "needs", true);
     });
     document.addEventListener("pointerdown", function (e) {
+      // Below 1024 px the list is a sheet over a dimmed page, and closing it
+      // on the press would hand the tap's click to whatever is under the
+      // finger: there it closes on the click instead (initPhoneShell).
+      if (PHONE.matches) return;
       if (bellIsOpen() && !pop.contains(e.target) && !btn.contains(e.target)) closeBell(true);
     });
     document.addEventListener("keydown", function (e) {
@@ -761,9 +765,11 @@
   }
 
   // ── confirm modal (replaces window.confirm for hx-confirm) ─────────────
+  // How long after it opens as a phone sheet a tap inside it is ignored.
+  var MODAL_DOUBLE_TAP_MS = 500;
   function initModal() {
     var m = $("#pf-modal"); if (!m) return;
-    var pending = null, ok = $("#pf-modal-ok");
+    var pending = null, ok = $("#pf-modal-ok"), openedAt = 0;
     // Back to the button that opened it (it's still on the page: swaps of its
     // panel are held while the dialog is open).
     function close() { var back = pending && pending.elt; m.hidden = true; pending = null; if (back && back.isConnected) back.focus(); }
@@ -776,7 +782,16 @@
       // Enter or Space never confirms by accident.
       ok.textContent = (e.detail.elt && e.detail.elt.getAttribute("data-confirm-label")) || "Confirm";
       pending = e.detail; m.hidden = false; $("#pf-modal-cancel").focus();
+      openedAt = performance.now();
     });
+    // On a phone the dialog is a sheet at the foot of the screen, often right
+    // under the button that opened it: the rest of a double tap must not press
+    // its action or close it (as in the drawer and the close-out dialog).
+    function dropDoubleTapRest(e) {
+      if (PHONE.matches && performance.now() - openedAt < MODAL_DOUBLE_TAP_MS) { e.preventDefault(); e.stopPropagation(); }
+    }
+    m.addEventListener("mousedown", dropDoubleTapRest, true);
+    m.addEventListener("click", dropDoubleTapRest, true);
     // Keep the table behind the dialog stable: a row opener must stay in the
     // DOM for Confirm to work, and bulk confirmation must match its selection.
     document.body.addEventListener("htmx:beforeSwap", function (e) {
@@ -3455,7 +3470,7 @@
     document.addEventListener("keydown", function (e) {
       if (e.key !== "/" || e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return;
       var modal = $("#pf-modal"), shareDlg = $("#pf-share");
-      if ((modal && !modal.hidden) || drawerIsOpen() || (shareDlg && shareDlg.open)) return;
+      if ((modal && !modal.hidden) || drawerIsOpen() || (shareDlg && shareDlg.open) || phoneSheetOpen()) return;
       var t = e.target;
       if (t.closest && t.closest("input, textarea, select, [contenteditable]:not([contenteditable=false])")) return;
       e.preventDefault();
@@ -3648,17 +3663,27 @@
   // left (Back must not bring the page back with it open) and when the window
   // grows to desktop width, where nothing draws it. Tab stays inside it. The
   // alerts list and the status list are sheets over a dimmed page there too:
-  // Tab stays inside the first and closes the second, which has no controls.
+  // a tap on the dimmed page only closes them, and Tab stays inside the first
+  // and closes the second, which has no controls.
   var PHONE = window.matchMedia("(max-width: 1023px)");
   function closeNavMore(returnFocus) {
     var more = $("#pf-nav-more"); if (!more || !more.open) return;
     more.open = false;
     if (returnFocus) $("summary", more).focus();
   }
+  // A sheet of the phone shell covers the page: nothing behind it takes a key.
+  function phoneSheetOpen() {
+    var more = $("#pf-nav-more");
+    return PHONE.matches && ((!!more && more.open) || bellIsOpen() || stripMoreOpen);
+  }
   function initPhoneShell() {
     var more = $("#pf-nav-more"), side = $("#pf-sidebar"); if (!more || !side) return;
     document.addEventListener("click", function (e) {
       if (more.open && !side.contains(e.target)) closeNavMore(false);
+      // The dimmed page takes the tap (the bell itself is behind it), so a
+      // click outside the alerts sheet is never on a control.
+      var pop = bellPop(), bell = $("#pf-bell");
+      if (PHONE.matches && bellIsOpen() && pop && bell && !pop.contains(e.target) && !bell.contains(e.target)) closeBell(true);
     });
     document.addEventListener("keydown", function (e) {
       var modal = $("#pf-modal");
