@@ -36,6 +36,8 @@
   /* app.css hangs every sticky header and scroll margin on --strip-h: on a
      phone that is the status row. */
   --strip-h: calc(var(--m-bar-h) + var(--m-safe-t));
+  /* The bell's column at the end of the status row. */
+  --m-bell-w: calc(var(--m-touch) + max(4px, var(--m-safe-r)));
   /* What the tab bar covers at the foot of the screen (its top border too). */
   --m-bottom: calc(var(--m-tab-h) + 1px + var(--m-safe-b));
 }
@@ -55,8 +57,10 @@ a, button, summary, label, input, select { -webkit-tap-highlight-color: transpar
 .app { display: block; min-width: 0; min-height: 100dvh; background: var(--bg); }
 .main { flex-flow: row wrap; align-content: flex-start; padding-bottom: var(--m-bottom); }
 .strip { display: contents; }
-#status-strip { order: 1; flex: 1 1 0; position: sticky; top: 0; z-index: 50; display: flex; align-items: center; height: var(--strip-h); padding: var(--m-safe-t) 0 0 var(--m-edge-l); background: var(--bg); border-bottom: 1px solid var(--line); }
-.bell { order: 2; position: sticky; top: 0; z-index: 50; width: calc(var(--m-touch) + max(4px, var(--m-safe-r))); height: var(--strip-h); padding: var(--m-safe-t) max(4px, var(--m-safe-r)) 0 0; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: var(--bg); color: var(--fg-2); }
+/* The status row and the bell fill their line between them, so the page can
+   never join it (Settings has no market box to break the line first). */
+#status-strip { order: 1; flex: 1 1 calc(100% - var(--m-bell-w)); min-width: 0; position: sticky; top: 0; z-index: 50; display: flex; align-items: center; height: var(--strip-h); padding: var(--m-safe-t) 0 0 var(--m-edge-l); background: var(--bg); border-bottom: 1px solid var(--line); }
+.bell { order: 2; position: sticky; top: 0; z-index: 50; flex: none; width: var(--m-bell-w); height: var(--strip-h); padding: var(--m-safe-t) max(4px, var(--m-safe-r)) 0 0; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: var(--bg); color: var(--fg-2); }
 .bell .i.sm { width: 19px; height: 19px; }
 .bell .badge-count { top: calc(var(--m-safe-t) + 5px); right: calc(max(4px, var(--m-safe-r)) + 2px); min-width: 18px; height: 18px; border-radius: 9px; font-size: var(--m-fs-xs); box-shadow: 0 0 0 2px var(--bg); }
 .bell.active { color: var(--accent-2); }
@@ -115,7 +119,7 @@ a, button, summary, label, input, select { -webkit-tap-highlight-color: transpar
 /* More, open: the rest of the sidebar as rows above the tabs, in the order
    links, theme and log out, the note. */
 .sidebar:has(.nav-more[open]) { max-height: 100dvh; overflow-y: auto; overscroll-behavior: contain; padding-top: 6px; border-top: 0; border-radius: var(--m-sheet-r) var(--m-sheet-r) 0 0; box-shadow: var(--pop); }
-.sidebar:has(.nav-more[open]) :is(.brand, .nav-btn:not(.side-toggle), .nav > a:is([href="/positions"], [href="/activity"], [href="/setup"])) { grid-column: 1 / -1; display: flex; flex-direction: row; align-items: center; gap: 14px; width: auto; height: var(--m-cta-h); padding: 0 18px; border-radius: 0; background: none; box-shadow: none; color: var(--fg); font-size: var(--m-fs-lg); font-weight: 500; }
+.sidebar:has(.nav-more[open]) .brand, .sidebar:has(.nav-more[open]) :is(.nav-btn:not(.side-toggle), .nav > a:is([href="/positions"], [href="/activity"], [href="/setup"])) { grid-column: 1 / -1; display: flex; flex-direction: row; align-items: center; gap: 14px; width: auto; height: var(--m-cta-h); padding: 0 18px; border-radius: 0; background: none; box-shadow: none; color: var(--fg); font-size: var(--m-fs-lg); font-weight: 500; }
 .sidebar:has(.nav-more[open]) .brand { order: -4; height: 48px; font-weight: 650; }
 .sidebar:has(.nav-more[open]) .nav > a:is([href="/positions"], [href="/activity"], [href="/setup"]) { order: -3; }
 .sidebar:has(.nav-more[open]) .nav-btn:not(.side-toggle) { order: -2; }
@@ -344,7 +348,11 @@ body:has(#pf-drawer.open, .modal:not([hidden]), dialog[open], #pf-bell-pop:not([
 .share-dlg::backdrop { background: var(--m-scrim); backdrop-filter: none; }
 .share-head h2 { font-size: var(--m-fs-lg); }
 .share-dot { width: var(--m-touch); height: var(--m-touch); }
+/* The styles, then the button on a row of its own, then what copying said:
+   app.css wraps the footer only up to 640px. */
+.share-foot { flex-wrap: wrap; gap: 8px; }
 .share-foot .btn.primary { flex: 1 1 100%; height: var(--m-cta-h); font-size: var(--m-fs-input); }
+.share-note { order: 3; flex-basis: 100%; }
 
 /* ── Sign in, first run ──────────────────────────────────────────────────── */
 /* The card sits near the top, so the keyboard doesn't cover its button. */
@@ -372,7 +380,8 @@ body:has(#pf-drawer.open, .modal:not([hidden]), dialog[open], #pf-bell-pop:not([
 @media (orientation: landscape) and (max-height: 480px) {
   :root { --m-tab-h: 48px; }
   .sidebar .nav > a .i, .nav-more-icon { width: 18px; height: 18px; }
-  /* The More sheet fits without its heading. */
+  /* The More sheet fits without its heading (its rule above names .brand on
+     its own, so this one can outrank it). */
   .sidebar:has(.nav-more[open]) .brand { display: none; }
   .sidebar:has(.nav-more[open]) :is(.nav-btn:not(.side-toggle), .nav > a:is([href="/positions"], [href="/activity"], [href="/setup"])) { height: var(--m-touch); }
   .card-wrap { padding-top: calc(var(--m-safe-t) + 16px); }
@@ -385,4 +394,8 @@ body:has(#pf-drawer.open, .modal:not([hidden]), dialog[open], #pf-bell-pop:not([
   .drawer-foot > .btn.ghost { order: 0; flex: none; }
   .drawer-foot .btn-row { flex: 1 1 auto; }
   .drawer-foot .btn-row .btn, .notify-drawer-foot .btn { height: var(--m-touch); }
+  /* The share dialog has no height to spare for a wrapped footer: one row, the note between. */
+  .share-foot { flex-wrap: nowrap; }
+  .share-foot .btn.primary { flex: none; height: var(--m-touch); }
+  .share-note { order: 0; flex: 1 1 0; }
 }
