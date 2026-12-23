@@ -94,8 +94,11 @@
 .ov-rewards .rc-table .tbl :is(th, td):first-child { padding-left: 0; }
 .ov-rewards .rc-table .tbl :is(th, td):last-child { padding-right: 0; }
 .ov-rewards .kv-row { font-size: var(--m-fs-sm); }
-/* The placeholder is as tall as the chart card that replaces it. */
-.ov-rewards:has(> .skel-rows) { min-height: 543px; }
+/* The card is as tall as the chart while it waits for it: under the
+   placeholder, and under the "—" figures the server sends while payouts are on
+   their way (they come with the re-poll marker). Its final short answers (no
+   payouts yet, an error) stay short. */
+.ov-rewards:is(:has(> .skel-rows), :has(> [data-pf-repoll])) { min-height: 543px; }
 
 /* ── Recent fills ────────────────────────────────────────────────────────── */
 /* Two lines a fill: the market in full with what it cost at its right; under
@@ -119,6 +122,6 @@
 /* ── Small tablets (700–1023px): the five tiles share one row, so every note wraps ─ */
 @media (min-width: 700px) {
   #kpis .kpis:has(.skel) .kpi, #kpis .kpis:has(.skel) .kpi:first-child { min-height: 106px; }
-  .ov-rewards:has(> .skel-rows) { min-height: 544px; }
+  .ov-rewards:is(:has(> .skel-rows), :has(> [data-pf-repoll])) { min-height: 544px; }
   [hx-get="/overview/fills"]:has(> .skel-rows) { min-height: 77px; }
 }
