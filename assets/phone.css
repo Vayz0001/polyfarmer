@@ -288,6 +288,9 @@ input:is(.bulk-all, .bulk-pick) { width: var(--m-touch); height: var(--m-touch);
    tab bar, which is the sheet. */
 body:has(#pf-bell-pop:not([hidden]), #pf-strip-more:not([hidden]), #pf-nav-more[open])::after { content: ""; position: fixed; inset: 0; z-index: 890; background: var(--m-scrim); }
 body:has(#pf-nav-more[open])::after { z-index: 55; }
+/* iOS Safari sends a tap's click only to an element it counts as clickable, and these three sheets close from a click on the dimmed body. */
+body:has(#pf-bell-pop:not([hidden]), #pf-strip-more:not([hidden]), #pf-nav-more[open]) { cursor: pointer; }
+body:has(#pf-bell-pop:not([hidden]), #pf-strip-more:not([hidden]), #pf-nav-more[open]) :is(.bell-pop, .strip-pop, .sidebar) { cursor: auto; }
 
 .toasts { left: max(8px, var(--m-safe-l)); right: max(8px, var(--m-safe-r)); bottom: calc(var(--m-bottom) + 8px); width: auto; max-height: 50dvh; margin: 0; padding: 0; }
 /* A sheet is in the toasts' place: they go to the top while one is open. */
