@@ -2977,6 +2977,24 @@
     document.body.addEventListener("pf-watch-count", function (e) { watchCount((e.detail || {}).count); });
   }
 
+  // ── find markets on a phone (below 1024 px) ─────────────────────────────
+  // There the filters are a bottom sheet over a dimmed page (phone/find.css).
+  // A tap on the dimmed page closes it without this (it lands on the Filters
+  // button, whose pseudo-element the dimming is); its Close button and Esc
+  // do the same here and hand focus back to the Filters button, and Tab stays
+  // inside it. The listeners live as long as the page: its filters do too.
+  function initBrowsePhone() {
+    var filters = $("#browse-filters"), close = $("#browse-filters-close");
+    if (!filters || !close) return;
+    function shut() { filters.open = false; $("summary", filters).focus(); }
+    close.addEventListener("click", shut);
+    document.addEventListener("keydown", function (e) {
+      if (!PHONE.matches || !filters.open) return;
+      if (e.key === "Escape") shut();
+      else if (e.key === "Tab") trapTab(e, $(".browse-filter-panel", filters));
+    });
+  }
+
   // A page with watchlist stars (Find Markets, a market's own page) has
   // #watch-live.
   function initWatch() {
@@ -3869,6 +3887,7 @@
     initSearch();
     initPasteSetup();
     initBrowse();
+    initBrowsePhone();
     initWatch();
     startedToast();
     $$(".pf-feed").forEach(function (f) { syncFeed(f, false); });

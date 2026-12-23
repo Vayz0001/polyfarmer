@@ -50,6 +50,9 @@
       <details class="browse-filters" id="browse-filters"{% if self.on_watchlist() %} hidden{% endif %}>
         <summary class="btn sm">Filters<span id="browse-filter-count" class="filter-count">{% if filter_count > 0 %}{{ filter_count }}{% endif %}</span><svg class="i sm" aria-hidden="true"><use href="#i-chev-down"/></svg></summary>
         <div class="browse-filter-panel">
+          {#- Below 1024 px the panel is a bottom sheet (phone/find.css): this is its title and its way out (app.js
+              "find markets on a phone"). Before the fields and outside their switch, so it carries none. -#}
+          <div class="bf-head phone-only"><h2>Filters</h2><button type="button" class="btn ghost icon" id="browse-filters-close" aria-label="Close filters"><svg class="i" aria-hidden="true"><use href="#i-x"/></svg></button></div>
           {#- Every filter field, and Apply. Off on the Watchlist tab (app.js "find markets"), where no filter
               applies: a field that is off is neither checked nor sent, so a value typed here and not applied
               can't stop or change that tab's requests. -#}
