@@ -31,27 +31,56 @@
 }
 
 /* ── Your book ───────────────────────────────────────────────────────────── */
-/* It keeps its header row: five short columns under each market's name, which
-   takes a line of its own, in full. The whole table is one grid (its row
-   groups and rows dissolved), so every column lines up across markets and
-   under its heading, however long a side's name or a status is. The table
+/* It keeps its header row, with each market's name in full on a line of its
+   own. The whole table is one grid (its row groups and rows dissolved), so the
+   figures line up across markets and under their headings. Every track but the
+   first has a fixed width, sized for the longest value it can hold ("55.25¢",
+   "100% ✓", "Live · not earning"), and a leg is as tall for one status as for
+   another: a re-quote (Live, Cancelling, Placing, Live) changes text in place
+   and moves nothing. The side's name takes the room that is left and wraps
+   between words only; its colour mark hangs beside its first line. The table
    keeps the classes it has on desktop: a unit test pins them. */
 #overview-book .tbl-wrap { overflow-x: visible; }
-#overview-book .tbl.fixed { display: grid; grid-template-columns: fit-content(34%) minmax(min-content, 1fr) repeat(3, auto); min-width: 0; padding-bottom: 4px; }
+#overview-book .tbl.fixed { display: grid; min-width: 0; padding-bottom: 4px; }
 #overview-book colgroup { display: none; }
 #overview-book :is(thead, tbody, tr) { display: contents; }
-#overview-book .tbl.fixed :is(th, td) { position: static; display: flex; align-items: center; gap: 4px; height: auto; min-height: 34px; padding: 0 0 0 12px; border: 0; background: none; }
+#overview-book .tbl.fixed :is(th, td) { position: static; display: flex; align-items: center; gap: 4px; height: auto; min-height: 34px; padding: 0 0 0 8px; border: 0; background: none; overflow-wrap: normal; }
 #overview-book .tbl.fixed th { min-height: 36px; border-bottom: 1px solid var(--line); }
 #overview-book .tbl.fixed thead th:first-child { display: none; }
-#overview-book .tbl.fixed td:not(.mkt) { overflow-wrap: normal; }
-#overview-book .tbl.fixed :is(th:nth-child(2), td:has(> .leg-label)) { padding-left: var(--m-pad); }
+#overview-book .tbl.fixed :is(th, td):nth-last-child(5) { padding-left: var(--m-pad); }
 #overview-book .tbl.fixed :is(th, td):last-child { padding-right: var(--m-pad); }
 #overview-book .tbl.fixed :is(th, td).num { justify-content: flex-end; white-space: nowrap; }
-#overview-book .tbl.fixed td:has(> .pill) { flex-wrap: wrap; padding-block: 4px; }
+#overview-book .tbl.fixed td:nth-last-child(4) { flex-wrap: wrap; }
 #overview-book .tbl.fixed td.mkt { grid-column: 1 / -1; display: block; max-width: none; padding: 0 var(--m-pad); }
 #overview-book tbody.group + tbody.group td.mkt { margin-top: 4px; border-top: 1px solid var(--line); }
 #overview-book .mkt-title .name { display: flex; align-items: center; min-height: var(--m-touch); padding: 8px 0 2px; overflow: visible; white-space: normal; overflow-wrap: anywhere; font-size: var(--m-fs-body); line-height: 1.35; }
-#overview-book .leg-label { overflow: visible; white-space: normal; overflow-wrap: anywhere; }
+#overview-book .leg-label { position: relative; padding-left: 12px; overflow: visible; white-space: normal; overflow-wrap: break-word; line-height: 20px; }
+#overview-book .leg-label::before { position: absolute; top: 7px; left: 0; margin: 0; }
+#overview-book .tbl.fixed .pill { white-space: nowrap; }
+/* A phone: a side's name can be one long word ("Timberwolves") and a status
+   five times the width of "Live", so the two can't share a line with three
+   figures. Each leg is two lines, as on Farms: the name with its figures, the
+   status under the name. The figures span both lines, so the next leg's can't
+   slip into the gap beside a status (the grid packs densely to get them back
+   up beside the name). */
+@media (max-width: 479px) {
+  #overview-book .tbl.fixed { grid-template-columns: minmax(0, 1fr) 56px 56px 72px; grid-auto-flow: dense; }
+  #overview-book .tbl.fixed thead th:nth-last-child(4) { display: none; }
+  #overview-book .tbl.fixed thead th:nth-last-child(5)::after { content: "· status"; }
+  #overview-book .tbl.fixed :is(th, td):nth-last-child(-n + 5) { grid-column: 1; }
+  #overview-book .tbl.fixed :is(th, td):nth-last-child(3) { grid-column: 2; }
+  #overview-book .tbl.fixed :is(th, td):nth-last-child(2) { grid-column: 3; }
+  #overview-book .tbl.fixed :is(th, td):last-child { grid-column: 4; }
+  #overview-book .tbl.fixed td.num { grid-row: span 2; align-items: flex-start; padding-top: 6px; line-height: 20px; }
+  #overview-book .tbl.fixed .score-cell { min-height: 20px; }
+  #overview-book .tbl.fixed td:nth-last-child(5) { align-items: flex-start; min-height: 0; padding-top: 6px; }
+  #overview-book .tbl.fixed td:nth-last-child(4) { min-height: 0; padding: 3px 0 8px var(--m-pad); }
+}
+/* From 480px the five columns fit on one line whatever they say. */
+@media (min-width: 480px) {
+  #overview-book .tbl.fixed { grid-template-columns: minmax(0, 1fr) 132px 56px 56px 72px; }
+  #overview-book .tbl.fixed td:nth-last-child(5) { padding-block: 7px; }
+}
 
 /* ── Rewards (the chart card; these stay inside the Overview panel) ──────── */
 /* The period switch runs the card's width under the headline figure. */
