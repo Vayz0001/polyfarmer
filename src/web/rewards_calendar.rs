@@ -89,6 +89,9 @@ pub(super) struct Tile {
     /// What it says when the page's amounts in full won't fit its tiles:
     /// [`short_amount`] from $1,000 ("$6.19k"), else `amount`.
     pub short: String,
+    /// What it says on a phone, where a tile is about 44 px wide:
+    /// [`rounded_amount`]. The exact amount is one tap away.
+    pub rounded: String,
     /// "Mon Dec 14, $32.58 paid".
     pub aria: String,
     pub paid: Paid,
@@ -245,6 +248,7 @@ pub(super) fn calendar(payouts: &[DailyPayout], last: NaiveDate, asked: Option<N
                 },
                 amount: full.clone(),
                 short,
+                rounded: receipt.map_or(NO_PAYOUT.to_string(), rounded_amount),
                 paid,
                 bar: scale.bar(*receipt),
                 weekday: weekday(*date),
@@ -389,27 +393,43 @@ impl Scale {
 /// ("$6.19k", "$12.3k", "$619k", "$1.23M"); `None` below, where the amount in
 /// full is short enough.
 pub(super) fn short_amount(v: Decimal) -> Option<String> {
+    let cents = v.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero);
+    (cents.abs() >= Decimal::ONE_THOUSAND).then(|| with_unit(cents, [2, 1, 0]))
+}
+
+/// A tile's amount on a phone, at most 5 characters (6 with a minus or under
+/// a cent): to the cent under $10, whole dollars under $1,000, then with a
+/// unit ("$3.52", "$26", "$1.2k", "$12k", "$1.2M").
+fn rounded_amount(v: Decimal) -> String {
     let away = RoundingStrategy::MidpointAwayFromZero;
-    let cents = v.round_dp_with_strategy(2, away);
-    let abs = cents.abs();
-    if abs < Decimal::ONE_THOUSAND {
-        return None;
+    if v.round_dp_with_strategy(2, away).abs() < Decimal::TEN {
+        return dollars(v);
     }
-    let sign = if cents.is_sign_negative() { "-" } else { "" };
+    let whole = v.round_dp_with_strategy(0, away);
+    if whole.abs() < Decimal::ONE_THOUSAND {
+        return dollars(whole).trim_end_matches(".00").to_string();
+    }
+    with_unit(whole, [1, 0, 0])
+}
+
+/// `v`, $1,000 or more either way, in k, M or B with `decimals` places under
+/// 10, under 100 and under 1,000 of the unit, moving up a unit when rounding
+/// reaches 1,000 ("$999.5k" is "$1.00M").
+fn with_unit(v: Decimal, decimals: [u32; 3]) -> String {
+    let away = RoundingStrategy::MidpointAwayFromZero;
+    let (sign, abs) = (if v.is_sign_negative() { "-" } else { "" }, v.abs());
     let mut unit = Decimal::ONE_THOUSAND;
     for suffix in ["k", "M", "B"] {
         let scaled = abs / unit;
-        // 2 decimals under 10, 1 under 100, none under 1,000: 3 digits,
-        // moving up a unit when rounding reaches 1,000 ("$999.5k" is "$1.00M").
-        for (dp, below) in [(2, 10), (1, 100), (0, 1000)] {
+        for (dp, below) in decimals.into_iter().zip([10, 100, 1000]) {
             let r = scaled.round_dp_with_strategy(dp, away);
             if r < Decimal::from(below) {
-                return Some(format!("{sign}${r:.prec$}{suffix}", prec = dp as usize));
+                return format!("{sign}${r:.prec$}{suffix}", prec = dp as usize);
             }
         }
         unit *= Decimal::ONE_THOUSAND;
     }
-    Some(format!("{sign}${}B", (abs / Decimal::from(1_000_000_000)).round_dp_with_strategy(0, away)))
+    format!("{sign}${}B", (abs / Decimal::from(1_000_000_000)).round_dp_with_strategy(0, away))
 }
 
 #[cfg(test)]
@@ -682,6 +702,38 @@ mod tests {
         assert_eq!(short(dec!(1234567.89)).as_deref(), Some("$1.23M"));
         assert_eq!(short(dec!(2500000000)).as_deref(), Some("$2.50B"));
         assert_eq!(short(dec!(-1234.5)).as_deref(), Some("-$1.23k"));
+    }
+
+    #[test]
+    fn on_a_phone_a_tile_says_a_rounded_amount_of_at_most_six_characters() {
+        for (paid, said) in [
+            (dec!(0), "$0.00"),
+            (dec!(0.004), "<$0.01"),
+            (dec!(3.524), "$3.52"),
+            (dec!(9.994), "$9.99"),
+            (dec!(9.995), "$10"),
+            (dec!(26.00), "$26"),
+            (dec!(32.58), "$33"),
+            (dec!(999.49), "$999"),
+            (dec!(999.5), "$1.0k"),
+            (dec!(1234.5), "$1.2k"),
+            (dec!(9950), "$10k"),
+            (dec!(12345.67), "$12k"),
+            (dec!(619400), "$619k"),
+            (dec!(999500), "$1.0M"),
+            (dec!(1234567.89), "$1.2M"),
+            (dec!(2500000000), "$2.5B"),
+            (dec!(-1.25), "-$1.25"),
+            (dec!(-12.5), "-$13"),
+            (dec!(-1234.5), "-$1.2k"),
+        ] {
+            assert_eq!(rounded_amount(paid), said, "{paid}");
+            assert!(said.len() <= 6, "{said}");
+        }
+        let c = cal(&days(d(2026, 11, 17), last(), &|i| Decimal::from(i) + dec!(20.4)), None);
+        let t = tile(&c, "2026-11-19");
+        assert_eq!((t.rounded.as_str(), t.full.as_str()), ("$22", "$22.40"), "the exact amount stays a tap away");
+        assert_eq!(t.aria, "Thu Nov 19, $22.40 paid", "and is what a screen reader hears");
     }
 
     #[test]

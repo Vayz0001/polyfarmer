@@ -8,7 +8,7 @@
   <details class="adv rc-table" style="margin-top:12px">
     <summary><svg class="i sm"><use href="#i-chev"/></svg>Show as table ({{ rows.len() }} day{% if rows.len() != 1 %}s{% endif %})</summary>
     <div class="tbl-scroll">
-      <table class="tbl">
+      <table class="tbl m-table">
         <thead><tr><th>Day earned (UTC)</th><th>Paid</th><th class="num">Amount</th></tr></thead>
         <tbody>
           {% for r in rows %}<tr><td>{{ r.day }}</td><td class="muted"><time class="pf-local" datetime="{{ r.paid_at.iso }}" data-date>{{ r.paid_at.utc }}</time></td><td class="num pos" title="{{ r.amount_exact }}">{{ r.amount }}</td></tr>{% endfor %}

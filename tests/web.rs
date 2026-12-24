@@ -7760,3 +7760,43 @@ fn the_close_out_list_stays_a_table_on_a_phone() {
     let dialog = market_template("_closeout_dialog.html");
     assert!(dialog.contains(r#"<table class="tbl modal-list m-table">"#), "{dialog}");
 }
+
+// ── Phone layer: the Rewards page ─────────────────────────────────────────────
+
+/// Below 1024 px "Today, by market" is a card per market whose figures carry
+/// their column's name (`data-label`), its placeholder is as many cards, and
+/// the payouts table stays a table.
+#[test]
+fn the_rewards_tables_say_how_a_phone_lays_them_out() {
+    let today = market_template("_rewards_table.html");
+    assert!(today.contains(r#"<table class="tbl m-cards">"#), "{today}");
+    let row = today.split_once("{% for row in rows %}").expect("a market's row").1.split_once("</tr>").unwrap().0;
+    let labels: Vec<&str> = row
+        .split("<td")
+        .skip(1)
+        .map(|td| td.split_once(r#"data-label=""#).map_or("", |(_, l)| l.split('"').next().unwrap_or("")))
+        .collect();
+    assert_eq!(labels, ["", "Status", "Your share now", "Earned today", "Daily rewards"], "{row}");
+    for label in &labels[1..] {
+        let column = [format!("<th>{label}</th>"), format!(r#"<th class="num">{label}</th>"#)];
+        assert!(column.iter().any(|th| today.contains(th)), "{label} is the column's own name: {today}");
+    }
+
+    let page = market_template("rewards.html");
+    assert!(page.contains(r#"<table class="tbl m-cards" aria-hidden="true">"#), "the placeholder: {page}");
+    let history = market_template("_rewards_history.html");
+    assert!(history.contains(r#"<table class="tbl m-table">"#), "{history}");
+}
+
+/// A calendar tile carries a rounded amount for a phone, which desktop never
+/// draws, next to the exact one; a day without a payout says so instead.
+#[test]
+fn a_calendar_tile_has_a_rounded_amount_only_a_phone_draws() {
+    let calendar = market_template("_rewards_calendar.html");
+    let tile = calendar.split_once(r#"<button type="button" class="cal-t"#).expect("a tile").1;
+    let tile = tile.split_once("</button>").unwrap().0;
+    let rounded = r#"{% if t.has_amount() %}<span class="cal-r phone-only">{{ t.rounded }}</span>{% endif %}"#;
+    assert_eq!(tile.matches(rounded).count(), 1, "{tile}");
+    assert!(tile.contains(r#"<span class="x">{{ t.amount }}</span>"#), "beside the exact amount: {tile}");
+    assert!(tile.contains(r#"data-full="{{ t.full }}""#), "which a tap shows: {tile}");
+}

@@ -3,16 +3,16 @@
 {% else if let Some(e) = error %}
 <div class="panel-body"><div class="alert err"><svg class="i"><use href="#i-warn"/></svg>{{ e }}</div></div>
 {% else %}
-<table class="tbl">
+<table class="tbl m-cards">
   <thead><tr><th>Market</th><th>Status</th><th class="num">Your share now</th><th class="num">Earned today</th><th class="num">Daily rewards</th></tr></thead>
   <tbody>
     {% for row in rows %}
     <tr>
       <td class="mkt"><div class="mkt-title">{% if row.slug.is_empty() %}<span class="name" title="{{ row.label }}">{{ row.label }}</span>{% else %}<a class="name" href="/markets/view?slug={{ row.slug }}" title="{{ row.label }}">{{ row.label }}</a>{% endif %}</div></td>
-      <td>{% if row.status == "farming" %}<span class="pill live" title="At least one of your orders is resting on the book">Farming</span>{% else if row.status == "placing" %}<span class="pill busy" title="An order is being placed or cancelled on Polymarket">Placing</span>{% else if row.status == "pausing" %}<span class="pill busy" title="Paused: cancelling the order, waiting for Polymarket to confirm the cancel">Pausing</span>{% else if row.status == "paused" %}<span class="pill paused" title="Paused in Farms: no order">Paused</span>{% else if row.status == "expired" %}<span class="pill expired" title="Past its expiry: no order">Expired</span>{% if row.paused_too %} <span class="tag" title="Paused: it stays paused after Renew until you Resume">paused</span>{% endif %}{% else if row.status == "removed" %}<span class="pill" title="No longer in your Farms list">Removed</span>{% else %}<span class="pill" title="No order right now: waiting until your depth and price conditions are met">Waiting</span>{% endif %}{% if row.unlisted %} <span class="tag" title="Polymarket no longer lists this market's rewards (it left the rewards program). Earned today as last listed; it still counts toward today's total.">No longer listed</span>{% endif %}</td>
-      <td class="num"><b>{{ row.share }}</b></td>
-      <td class="num pos" title="{{ row.earned_exact }}">{{ row.earned_today }}</td>
-      <td class="num muted">{{ row.pool_per_day }}</td>
+      <td data-label="Status">{% if row.status == "farming" %}<span class="pill live" title="At least one of your orders is resting on the book">Farming</span>{% else if row.status == "placing" %}<span class="pill busy" title="An order is being placed or cancelled on Polymarket">Placing</span>{% else if row.status == "pausing" %}<span class="pill busy" title="Paused: cancelling the order, waiting for Polymarket to confirm the cancel">Pausing</span>{% else if row.status == "paused" %}<span class="pill paused" title="Paused in Farms: no order">Paused</span>{% else if row.status == "expired" %}<span class="pill expired" title="Past its expiry: no order">Expired</span>{% if row.paused_too %} <span class="tag" title="Paused: it stays paused after Renew until you Resume">paused</span>{% endif %}{% else if row.status == "removed" %}<span class="pill" title="No longer in your Farms list">Removed</span>{% else %}<span class="pill" title="No order right now: waiting until your depth and price conditions are met">Waiting</span>{% endif %}{% if row.unlisted %} <span class="tag" title="Polymarket no longer lists this market's rewards (it left the rewards program). Earned today as last listed; it still counts toward today's total.">No longer listed</span>{% endif %}</td>
+      <td class="num" data-label="Your share now"><b>{{ row.share }}</b></td>
+      <td class="num pos" data-label="Earned today" title="{{ row.earned_exact }}">{{ row.earned_today }}</td>
+      <td class="num muted" data-label="Daily rewards">{{ row.pool_per_day }}</td>
     </tr>
     {% endfor %}
     {% if rows.is_empty() %}<tr><td colspan="5"><div class="feed-empty">{% if self.repoll() %}Today's rewards are on their way.{% else %}No markets yet. Start farming one from Find Markets; your share appears here once a qualifying order rests in the reward zone.{% endif %}</div></td></tr>{% endif %}
