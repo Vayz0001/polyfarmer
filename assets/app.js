@@ -2552,8 +2552,12 @@
     document.addEventListener("pointerleave", function (e) {
       if (pinned && e.target === pinned && e.isTrusted && e.pointerType !== "mouse") e.stopPropagation();
     }, true);
-    // The page took the gesture (a scroll that began on the chart).
-    document.addEventListener("pointercancel", function (e) { if (e.target === pinned) unpin(); }, true);
+    // The page took the gesture: a scroll, whichever part of the chart it began on.
+    document.addEventListener("pointercancel", unpin, true);
+    PHONE.addEventListener("change", unpin);
+    // Another range or outcome replaced the chart, and its readout with it.
+    var chart = $("#chart");
+    if (chart) new MutationObserver(function () { if (pinned && !pinned.isConnected) pinned = null; }).observe(chart, { childList: true });
 
     // The panel's next poll brings what this one would have. The answer to a
     // Pause, Resume or Remove is not a refresh and is always shown.
