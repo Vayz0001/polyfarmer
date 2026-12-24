@@ -1409,71 +1409,115 @@
   }
 
   // ── Farms on a phone (below 1024 px) ────────────────────────────────────
-  // There (phone/farms.css) a leg is a two-line row whose chevron opens the
-  // rest of its figures and its actions, and a market's "…" button opens the
+  // There (phone/farms.css) a leg is a two-line row whose chevron opens its
+  // actions and the rest of its figures, and a market's "…" button opens the
   // market's own controls as a sheet. The table is re-rendered every few
   // seconds: open legs are kept here by their chevron's id and opened again in
-  // the new rows, and while a sheet is open the table's refresh waits (as it
-  // does for the copy menu), so no row of the sheet is swapped away under a
-  // finger. The sheet closes on Esc, on any tap (one on a row does that row's
-  // own work first), when focus leaves its rows, and when the window grows to
-  // desktop width, where nothing draws it. Listeners live as long as the page.
+  // the new rows, with the focus put back on the action that had it. While a
+  // sheet is open the table's refresh waits (as it does for the copy menu), so
+  // no row of the sheet is swapped away under a finger; closing it lets the
+  // table catch up at once. The sheet closes on Esc, on any tap (one on a row
+  // does that row's own work first), when focus leaves its rows, when the tab
+  // is hidden or the page left, and when the window grows to desktop width,
+  // where nothing draws it. Listeners live as long as the page.
   function initFarmsPhone() {
-    var panel = $("#markets-panel"); if (!panel) return;
-    var openLegs = new Set(), menu = null;   // chevron ids; the open sheet's "…" button
+    var panel = $("#markets-panel"), bar = $("#markets-bulk"); if (!panel || !bar) return;
+    var openLegs = new Set();           // chevron ids
+    var menu = null, menuName = "";     // the open sheet's "…" button, and its name while closed
+    var missed = false;                 // a refresh was refused while the sheet was open
+    var focused = null;                 // id of the control in the table that had focus before a swap
+    // The tap that brings up the bulk bar or a sheet may be the first of two,
+    // and the second would land on what is now under the finger: Pause, Renew
+    // expired, Pause both, none of which asks first. So neither takes a
+    // pointer press for this long after it appears. A keyboard or assistive
+    // technology press (detail 0) is never part of that sequence.
+    var SETTLE_MS = 500, barAt = 0, menuAt = 0;
     function showLeg(btn, open) {
       btn.setAttribute("aria-expanded", String(open));
       btn.closest("tr").classList.toggle("is-open", open);
     }
-    function closeMenu(returnFocus) {
+    // leaving: the page is going away. No catch-up then (a request in flight
+    // can keep a page out of the back/forward cache); the next poll does it.
+    function closeMenu(returnFocus, leaving) {
       var btn = menu; if (!btn) return;
       menu = null;
       btn.setAttribute("aria-expanded", "false");
+      btn.setAttribute("aria-label", menuName);
       btn.closest("td").classList.remove("menu-open");
       if (returnFocus) btn.focus();
+      var catchUp = missed && !leaving;
+      missed = false;
+      if (catchUp) htmx.ajax("GET", panel.getAttribute("hx-get"), { source: panel }).catch(function () {});
     }
     function inMenu(el) {
-      return el.closest && el.closest("td") === menu.closest("td") &&
+      return el.closest("td") === menu.closest("td") &&
         !!el.closest(".mkt-more, .ext, [data-copy-as], .market-alerts, [id$='-group']");
     }
-    function waits(d) { return menu && d.target === panel && isBackgroundRefresh(d.requestConfig); }
+    // A toast is drawn over the page, not part of it: using one leaves the sheet as it is.
+    function outsideMenu(el) { return !!el.closest && !el.closest(".toasts") && !inMenu(el); }
+    function waits(d) {
+      if (!menu || d.target !== panel || !isBackgroundRefresh(d.requestConfig)) return false;
+      missed = true;
+      return true;
+    }
+    new MutationObserver(function () { if (!bar.hidden) barAt = performance.now(); }).observe(bar, { attributes: true, attributeFilter: ["hidden"] });
     document.addEventListener("click", function (e) {
+      if (!PHONE.matches || !e.detail || !e.target.closest) return;
+      var now = performance.now();
+      if ((bar.contains(e.target) && now - barAt < SETTLE_MS) || (menu && now - menuAt < SETTLE_MS)) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    }, true);
+    document.addEventListener("click", function (e) {
+      if (!e.target.closest || e.target.closest(".toasts")) return;
       var was = menu;
       closeMenu(false);
-      var btn = PHONE.matches && e.target.closest && e.target.closest(".leg-more, .mkt-more");
+      var btn = PHONE.matches && e.target.closest(".leg-more, .mkt-more");
       if (!btn || !panel.contains(btn)) return;
       if (btn.matches(".leg-more")) {
         var open = !openLegs.has(btn.id);
         if (open) openLegs.add(btn.id); else openLegs.delete(btn.id);
         showLeg(btn, open);
       } else if (btn !== was) {
-        menu = btn;
+        menu = btn; menuAt = performance.now();
+        menuName = btn.getAttribute("aria-label");
         btn.setAttribute("aria-expanded", "true");
+        btn.setAttribute("aria-label", "Close");
         btn.closest("td").classList.add("menu-open");
       }
     });
     document.addEventListener("keydown", function (e) { if (e.key === "Escape") closeMenu(true); });
-    document.addEventListener("focusin", function (e) { if (menu && !inMenu(e.target)) closeMenu(false); });
+    document.addEventListener("focusin", function (e) { if (menu && outsideMenu(e.target)) closeMenu(false); });
+    document.addEventListener("visibilitychange", function () { if (document.hidden) closeMenu(false); });
+    window.addEventListener("pagehide", function () { closeMenu(false, true); });
+    PHONE.addEventListener("change", function () { if (!PHONE.matches) closeMenu(false); });
     document.addEventListener("htmx:beforeRequest", function (e) { if (waits(e.detail)) e.preventDefault(); });
     document.addEventListener("htmx:beforeSwap", function (e) { if (waits(e.detail)) e.detail.shouldSwap = false; });
     // The new rows come in closed and are opened again just below, in the
     // same task. In between htmx puts the focus back, which lays the page out
-    // with the shorter table: a page scrolled to its end would be pulled up.
-    // So the panel keeps its height until that task is over.
+    // with the shorter table (a page scrolled to its end would be pulled up,
+    // so the panel keeps its height until that task is over) and finds an
+    // action of a closed leg not drawn, so it can't take the focus yet.
     panel.addEventListener("htmx:beforeSwap", function (e) {
-      if (e.detail.target !== panel || !openLegs.size || !PHONE.matches) return;
+      if (e.detail.target !== panel || !PHONE.matches) return;
+      var active = document.activeElement;
+      focused = active && active.id && panel.contains(active) ? active.id : null;
+      if (!openLegs.size) return;
       panel.style.minHeight = panel.offsetHeight + "px";
       setTimeout(function () { panel.style.minHeight = ""; }, 0);
     });
     panel.addEventListener("htmx:afterSwap", function (e) {
       if (e.target !== panel) return;
-      if (menu && !menu.isConnected) menu = null;
+      if (menu && !menu.isConnected) { menu = null; missed = false; }
       openLegs.forEach(function (id) {
         var btn = document.getElementById(id);
         if (btn) showLeg(btn, true); else openLegs.delete(id);
       });
+      var again = focused && document.getElementById(focused);
+      focused = null;
+      if (again && document.activeElement !== again) again.focus({ preventScroll: true });
     });
-    PHONE.addEventListener("change", function () { if (!PHONE.matches) closeMenu(false); });
   }
 
   // ── Positions: close out resolved positions ───────────────────────────

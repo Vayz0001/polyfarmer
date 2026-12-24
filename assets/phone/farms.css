@@ -108,21 +108,24 @@
 #markets-panel td[data-label="Expires"] { grid-area: 3 / 4; justify-self: end; }
 #markets-panel tr:not(.is-open) :is(td.leg-facts, td.actions-col, td[data-label="Expires"]:has(.btn)) { display: none; }
 
-/* Open: the figures, what the status and the score mean, then the actions:
-   Renew across the row when the leg has expired, then Pause or Resume and
-   Edit, and Remove apart at the far end. */
+/* Open: the actions first, right under the two lines, so that nothing which
+   arrives on a later refresh (a figure, a note, Renew when the leg expires)
+   moves them under a finger: Pause or Resume and Edit, Remove apart at the
+   far end, then Renew across the row when it is offered, then the figures
+   and what the status and the score mean. The outcome's name is in full. */
 #markets-panel tr.is-open { background: var(--bg-side); }
 #markets-panel tbody.group tr.is-open:last-child { border-radius: 0 0 9px 9px; }
 #markets-panel tr.is-open :is(td.leg-facts, td.actions-col, td[data-label="Expires"]:has(.btn)) { grid-column: 1 / -1; display: block; margin: 0 var(--m-pad) 0 0; contain: inline-size; }
-#markets-panel tr.is-open td.leg-facts { grid-row: 4; padding: 8px 0 12px; border-top: 1px solid var(--line); }
+#markets-panel tr.is-open td.leg-facts { grid-row: 6; padding: 8px 0 12px; border-top: 1px solid var(--line); }
+#markets-panel tr.is-open td[data-label="Side"], #markets-panel tr.is-open .leg-label { overflow: visible; white-space: normal; }
 #markets-panel .leg-facts dl { margin: 0; }
 #markets-panel .leg-facts dl > div { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; min-height: 26px; }
 #markets-panel .leg-facts dt { color: var(--muted); font-size: var(--m-fs-sm); }
 #markets-panel .leg-facts dd { margin: 0; color: var(--fg); font: 500 var(--m-fs-sm) var(--mono); text-align: right; }
 #markets-panel .leg-note { margin: 6px 0 0; color: var(--muted); font-size: var(--m-fs-xs); line-height: 1.45; white-space: pre-line; }
-#markets-panel tr.is-open td[data-label="Expires"]:has(.btn) { grid-row: 5; justify-self: stretch; padding: 0 0 8px; }
+#markets-panel tr.is-open td[data-label="Expires"]:has(.btn) { grid-row: 5; justify-self: stretch; padding: 0 0 12px; }
 #markets-panel tr.is-open td[data-label="Expires"] .btn { width: 100%; }
-#markets-panel tr.is-open td.actions-col { grid-row: 6; position: static; padding: 0 0 14px; background: none; box-shadow: none; }
+#markets-panel tr.is-open td.actions-col { grid-row: 4; position: static; padding: 0 0 12px; background: none; box-shadow: none; }
 #markets-panel .row-actions { justify-content: flex-start; gap: 8px; }
 #markets-panel :is(.row-actions .btn, td[data-label="Expires"] .btn) { gap: 7px; width: auto; padding: 0 12px; border: 1px solid var(--line-2); color: var(--fg); font-size: var(--m-fs-sm); font-weight: 550; }
 #markets-panel .row-actions .btn[id$="-remove"] { margin-left: auto; color: var(--ask); }
@@ -142,6 +145,9 @@
 /* Room to scroll the last card clear of the bar, and toasts above it. */
 .page:has(#markets-bulk:not([hidden])) { padding-bottom: 200px; }
 body:has(#markets-bulk:not([hidden])) .toasts { bottom: calc(var(--m-bottom) + 190px); }
+/* A market's sheet is in the toasts' place: they go to the top while it is
+   open, as ../phone.css does for the sheets it knows. */
+body:has(#markets-panel td.mkt.menu-open) .toasts { top: calc(var(--m-safe-t) + 8px); right: max(8px, var(--m-safe-r)); bottom: auto; flex-direction: column-reverse; }
 
 @media (min-width: 700px) {
   #markets-panel td.mkt.menu-open { --sheet-l: calc(50% - var(--m-sheet-w) / 2); --sheet-r: calc(50% - var(--m-sheet-w) / 2); }
