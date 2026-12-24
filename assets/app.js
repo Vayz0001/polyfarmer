@@ -341,10 +341,33 @@
     if (note && note.textContent !== text && !more.hasAttribute("data-failed")) note.textContent = text;
     if (more.hidden !== (n === 0)) more.hidden = n === 0;
   }
-  // On a phone, a row that arrives above the screen must not push down what is
-  // being read. A browser with scroll anchoring sees to it; Safari has none, so
-  // there the page is scrolled by as much as the row being read moved. Returns
-  // what to call once the new row is in.
+  // On a phone, what changes above the screen must not move what is being read.
+  // Scroll anchoring sees to it in most places; Safari has none. So the page is
+  // scrolled by as much as `edge()` (where the reading begins) has moved, which
+  // is nothing where the browser did it. Returns what to call after the change.
+  function holdPlace(edge) {
+    var was = edge();
+    return function () {
+      var moved = edge() - was;
+      if (moved) window.scrollBy(0, moved);
+    };
+  }
+  // A part that loads, fails or comes back while it is wholly above the screen.
+  function initHoldPlace() {
+    var line = $("#status-strip"); if (!line) return;
+    var holds = new WeakMap();   // the request → what to call once its answer is in
+    document.body.addEventListener("htmx:beforeSwap", function (e) {
+      var part = e.detail.target;
+      function foot() { return part.getBoundingClientRect().bottom; }
+      if (PHONE.matches && part.getClientRects().length && foot() <= line.getBoundingClientRect().bottom) holds.set(e.detail.xhr, holdPlace(foot));
+    });
+    document.body.addEventListener("htmx:afterSwap", function (e) {
+      var hold = holds.get(e.detail.xhr); if (!hold) return;
+      holds.delete(e.detail.xhr);
+      if (e.detail.target.isConnected) hold();
+    });
+  }
+  // The same for a row that arrives in the feed being read.
   function holdActivityPlace() {
     var feed = $("#activity-feed"), line = $("#status-strip");
     if (!feed || !line || !PHONE.matches || CSS.supports("overflow-anchor", "auto")) return function () {};
@@ -356,12 +379,11 @@
     // The first one in full view: a new row can go in right under one that is half covered.
     var read = seen.find(function (r) { return r.getBoundingClientRect().top >= line - 1; }) || seen[0];
     if (!read) return function () {};
-    var was = read.getBoundingClientRect().top;
-    return function () {
+    return holdPlace(function () {
       // It may have gone into a closed fold: then the fold's line is in its place.
-      var fold = read.closest(".feed-fold:not([open])"), now = fold ? fold.firstElementChild : read;
-      window.scrollBy(0, now.getBoundingClientRect().top - was);
-    };
+      var fold = read.closest(".feed-fold:not([open])");
+      return (fold ? fold.firstElementChild : read).getBoundingClientRect().top;
+    });
   }
   function prependFeeds(a) {
     var hold = holdActivityPlace();
@@ -3050,26 +3072,21 @@
   }
 
   // ── Rewards on a phone (below 1024 px) ──────────────────────────────────
-  // There (phone.css) today by market is above the chart and the
-  // calendar, and the calendar ends the page. A shorter answer in either would
-  // move what is being read or tapped: an error in place of the rows pulls the
-  // rest up, and fewer weeks at the foot of the page make the browser scroll
-  // back, the arrows with it. So a loaded calendar never gets shorter, nor the
-  // table while it is out of sight above, until the screen is turned.
+  // There (phone.css) the calendar ends the page: fewer weeks would make the
+  // browser scroll back, the arrows under the finger with it. So a loaded
+  // calendar never gets shorter until the screen is turned.
   function initRewardsPhone() {
-    var today = $("#rewards-today"), cal = $("#rewards-calendar"); if (!today || !cal) return;
+    var cal = $("#rewards-calendar"); if (!cal) return;
     var width = window.innerWidth;
-    function outOfSight() { return today.getBoundingClientRect().bottom <= $("#status-strip").getBoundingClientRect().bottom; }
-    document.body.addEventListener("htmx:beforeSwap", function (e) {
-      var box = e.detail.target;
-      if (box !== today && box !== cal) return;
-      var keep = PHONE.matches && (box === cal ? $(".cal", cal) : outOfSight());
-      box.style.minHeight = keep ? box.getBoundingClientRect().height + "px" : "";
+    cal.addEventListener("htmx:beforeSwap", function (e) {
+      if (e.detail.target !== cal) return;
+      var keep = PHONE.matches && $(".cal", cal);
+      cal.style.minHeight = keep ? cal.getBoundingClientRect().height + "px" : "";
     });
     window.addEventListener("resize", function () {
       if (window.innerWidth === width) return;
       width = window.innerWidth;
-      today.style.minHeight = cal.style.minHeight = "";
+      cal.style.minHeight = "";
     });
   }
 
@@ -4106,6 +4123,8 @@
       if (loadedOlder(e)) return;
       normaliseRows(e.target); PF.relTime(e.target); PF.localTimes(e.target); applyActivityFilter(); syncExpiry(e.target); chartHover(e.target); initRewardsCharts(e.target); syncCopyButtons(e.target);
     });
+    // After the listener above: it still changes the heights of what came in.
+    initHoldPlace();
     syncCollapseButtons(); chartHover(document); initRewardsCharts(document); syncCopyButtons(document);
     watchStripWidth();
   }
