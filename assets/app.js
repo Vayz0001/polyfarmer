@@ -2490,7 +2490,9 @@
   // 2. A finger on the price chart reads the point under it (chartHover draws
   //    it), and the readout stays when the finger lifts, until a touch
   //    elsewhere or a scroll, as on the rewards chart.
-  // 3. The trades' filter rail keeps its sideways scroll when a filter reloads
+  // 3. A refresh of "You're farming this", which sits above the book here and
+  //    can grow, waits while a finger holds the book.
+  // 4. The trades' filter rail keeps its sideways scroll when a filter reloads
   //    the list, which redraws the rail.
   function initMarketPhone() {
     if (!MV) return;
@@ -2552,6 +2554,13 @@
     }, true);
     // The page took the gesture (a scroll that began on the chart).
     document.addEventListener("pointercancel", function (e) { if (e.target === pinned) unpin(); }, true);
+
+    // The panel's next poll brings what this one would have. The answer to a
+    // Pause, Resume or Remove is not a refresh and is always shown.
+    document.body.addEventListener("htmx:beforeSwap", function (e) {
+      var d = e.detail;
+      if (PHONE.matches && d.target.id === "your-position" && MV.bookPointers.size && isBackgroundRefresh(d.requestConfig)) d.shouldSwap = false;
+    });
 
     var railLeft = 0;
     document.body.addEventListener("htmx:beforeSwap", function (e) {
