@@ -4,7 +4,7 @@
    value and P&L over average, price now and P&L percent. Recent trades are
    rows in one panel on the same three columns. The bulk bar is Farms' one
    (farms.css) with its own order, and the close-out dialog a sheet whose list
-   scrolls while its total and buttons stay in view. Every file of the layer
+   scrolls while its buttons stay in view. Every file of the layer
    is loaded on every page, so each rule here names something only Positions
    has. */
 
@@ -137,7 +137,7 @@ body:has(#positions-bulk:not([hidden])):not(:has(#pf-closeout:not([hidden]))) .t
 html:has(#pf-closeout:not([hidden])) { overflow: hidden; scrollbar-gutter: stable; }
 /* The list scrolls and the rest keeps its height; when the rest alone is too
    tall (the checks opened on a small phone) the whole sheet scrolls under its
-   total and buttons. */
+   buttons. */
 #pf-closeout .modal-card { display: flex; padding: 0; overflow: hidden; }
 #pf-closeout-body { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow-y: auto; overscroll-behavior: contain; padding: 20px 16px 0; }
 #pf-closeout-body > * { flex: none; }
