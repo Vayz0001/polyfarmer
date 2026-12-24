@@ -745,7 +745,7 @@
     var load = bellLoad; bellLoad = null;
     if (load) load.abort();
     bellLoaded = false; bellHeld = []; bellCut = null;
-    pop.hidden = true;
+    pop.hidden = true; sheetGone();
     $$(".pf-feed", pop).forEach(function (f) { f.replaceChildren(); });
     btn.setAttribute("aria-expanded", "false"); btn.classList.remove("active");
     renderBadge();
@@ -797,25 +797,28 @@
   var SETTLE_MS = 500;
   function tapTooSoon(e, shownAt) { return PHONE.matches && e.detail > 0 && performance.now() - shownAt < SETTLE_MS; }
   function dropTap(e) { e.preventDefault(); e.stopPropagation(); }
+  // A sheet's way out (Cancel, its X, the dimmed page) lies over the tab bar or
+  // the page's own buttons: once a sheet has gone, whatever it uncovered.
+  var sheetGoneAt = -SETTLE_MS;
+  function sheetGone() { sheetGoneAt = performance.now(); }
+  function dropTapAfterSheet(e) { if (tapTooSoon(e, sheetGoneAt)) dropTap(e); }
+  document.addEventListener("mousedown", dropTapAfterSheet, true);
+  document.addEventListener("click", dropTapAfterSheet, true);
   // A page's bulk bar once it has appeared, and the table (`panel`) once the
-  // bar has gone, its tick boxes aside: they only select. The page says when a
-  // sheet of its own has uncovered them: gone() the table, shown() the bar.
+  // bar has gone, its tick boxes aside: they only select.
   function guardBulkBar(bar, panel) {
     var shownAt = -SETTLE_MS, goneAt = -SETTLE_MS, wasHidden = bar.hidden;
     var ticks = ".bulk-pick, .bulk-all, .bulk-heading label";
-    function shown() { shownAt = performance.now(); }
-    function gone() { goneAt = performance.now(); }
     // initBulk writes `hidden` on every refresh of the table, changed or not.
     new MutationObserver(function () {
       if (bar.hidden === wasHidden) return;
       wasHidden = bar.hidden;
-      if (wasHidden) gone(); else shown();
+      if (wasHidden) goneAt = performance.now(); else shownAt = performance.now();
     }).observe(bar, { attributes: true, attributeFilter: ["hidden"] });
     document.addEventListener("click", function (e) {
       var el = e.target;
       if (bar.contains(el) ? tapTooSoon(e, shownAt) : panel.contains(el) && !el.matches(ticks) && tapTooSoon(e, goneAt)) dropTap(e);
     }, true);
-    return { shown: shown, gone: gone };
   }
 
   // ── confirm modal (replaces window.confirm for hx-confirm) ─────────────
@@ -824,7 +827,7 @@
     var pending = null, ok = $("#pf-modal-ok"), openedAt = 0;
     // Back to the button that opened it (it's still on the page: swaps of its
     // panel are held while the dialog is open).
-    function close() { var back = pending && pending.elt; m.hidden = true; pending = null; if (back && back.isConnected) back.focus(); }
+    function close() { var back = pending && pending.elt; m.hidden = true; sheetGone(); pending = null; if (back && back.isConnected) back.focus(); }
     document.addEventListener("htmx:confirm", function (e) {
       if (!e.detail.question) return;
       e.preventDefault();
@@ -850,7 +853,7 @@
     });
     ok.onclick = function () {
       if (!pending) return;
-      var d = pending; pending = null; m.hidden = true;
+      var d = pending; pending = null; m.hidden = true; sheetGone();
       // The row may disappear with the response: park focus on its panel.
       var home = d.elt.closest("[tabindex='-1']") || d.target.closest("[tabindex='-1']");
       if (home) home.focus({ preventScroll: true });
@@ -957,6 +960,7 @@
     if (load) load.abort();
     d.removeAttribute("aria-busy");
     d.classList.remove("open"); d.setAttribute("aria-hidden", "true"); d.setAttribute("inert", "");
+    sheetGone();
     $("#pf-drawer-scrim").hidden = true;
     var back = drawerOpener && document.getElementById(drawerOpener); drawerOpener = null;
     if (!back) return;
@@ -1160,6 +1164,7 @@
   }
   function closeStripMore(returnFocus) {
     var pop = $("#pf-strip-more"), more = $("#status-strip .strip-more");
+    if (stripMoreOpen) sheetGone();   // not on every refresh of the row
     stripMoreOpen = false;
     if (pop) pop.hidden = true;
     if (more) { more.setAttribute("aria-expanded", "false"); if (returnFocus) more.focus(); }
@@ -1483,7 +1488,8 @@
     // The tap that brings up the bulk bar or a sheet, or closes one, may be the
     // first of two, and the second would land on what is now under the finger:
     // Pause, Renew expired, Pause both, none of which asks first.
-    var menuAt = 0, guard = guardBulkBar(bar, panel);
+    var menuAt = 0;
+    guardBulkBar(bar, panel);
     function showLeg(btn, open) {
       btn.setAttribute("aria-expanded", String(open));
       btn.closest("tr").classList.toggle("is-open", open);
@@ -1492,7 +1498,7 @@
     // can keep a page out of the back/forward cache); the next poll does it.
     function closeMenu(returnFocus, leaving) {
       var btn = menu; if (!btn) return;
-      menu = null; guard.gone();
+      menu = null; sheetGone();
       btn.setAttribute("aria-expanded", "false");
       btn.setAttribute("aria-label", menuName);
       btn.closest("td").classList.remove("menu-open");
@@ -1553,7 +1559,7 @@
     });
     panel.addEventListener("htmx:afterSwap", function (e) {
       if (e.target !== panel) return;
-      if (menu && !menu.isConnected) { menu = null; missed = false; guard.gone(); }
+      if (menu && !menu.isConnected) { menu = null; missed = false; sheetGone(); }
       openLegs.forEach(function (id) {
         var btn = document.getElementById(id);
         if (btn) showLeg(btn, true); else openLegs.delete(id);
@@ -1604,7 +1610,7 @@
     // older one is dropped. Dry runs still on their way are aborted on close.
     var gen = 0, genOf = new WeakMap(), dryRuns = new Set(), openedAt = 0;
     var filledAt = 0;   // when the dialog last got an answer
-    var guard = guardBulkBar(bar, $("#pos-body"));
+    guardBulkBar(bar, $("#pos-body"));
     // Requests whose answer was swapped in.
     var answered = new WeakSet();
     // Time limits (ms). The run re-plans (up to 45 s) and may create the
@@ -1695,7 +1701,7 @@
     function close() {
       if (!isOpen() || starting) return;
       gen++; abortDryRuns();
-      dlg.hidden = true; guard.shown(); guard.gone();
+      dlg.hidden = true; sheetGone();
       syncBusy();
       if (!bar.hidden && !controls.disabled) go.focus();
       else panel.focus({ preventScroll: true });
@@ -3154,7 +3160,7 @@
     }
     function shut() { filters.open = false; $("summary", filters).focus(); }
     close.addEventListener("click", shut);
-    filters.addEventListener("toggle", function () { if (asSheet()) close.focus(); });
+    filters.addEventListener("toggle", function () { if (asSheet()) close.focus(); else sheetGone(); });
     PHONE.addEventListener("change", asSheet);
     document.addEventListener("keydown", function (e) {
       if (!PHONE.matches || !filters.open) return;
@@ -3431,6 +3437,7 @@
       if (e.key === "ArrowLeft" || e.key === "ArrowRight") { e.preventDefault(); shareStep(e.key === "ArrowLeft" ? -1 : 1); }
     });
     d.addEventListener("close", function () {
+      sheetGone();
       clearTimeout(share.noteTimer);
       share.gen++; share.loaded = false; shareSyncCopy();
       $("#pf-share-img").removeAttribute("src");
@@ -4016,7 +4023,7 @@
   var PHONE = window.matchMedia("(max-width: 1023px)");
   function closeNavMore(returnFocus) {
     var more = $("#pf-nav-more"); if (!more || !more.open) return;
-    more.open = false;
+    more.open = false; sheetGone();
     if (returnFocus) $("summary", more).focus();
   }
   // A sheet of the phone shell covers the page: nothing behind it takes a key.
