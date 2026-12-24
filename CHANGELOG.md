@@ -49,6 +49,10 @@ anything may change between releases.
 - **A phone layout, part 7: Rewards.** Below 1024 px the page reads down: the figures, today by market as a card each,
   the daily payouts chart, then the payout calendar. A calendar day shows a rounded amount ("$26"), and a tap shows the
   exact one. Nothing changes at 1024 px and wider.
+- **A phone layout, part 8: Activity and Settings.** Below 1024 px the activity filters are a switch over a rail of types,
+  and a new event no longer moves the one you are reading. Settings starts with a jump to each of its six panels, the
+  alerts per market are five thumb-high boxes under headings that stay in view, and what a save says shows as a toast
+  when its panel's top is off screen. Nothing changes at 1024 px and wider, nor in what any form sends.
 - **A watchlist on Find Markets.** Every row has a star beside Open: click it (or press Space or Enter on it) to keep
   the market on your watchlist, click again to take it off. A filled amber star is a watched market; its tooltip says
   "Add to watchlist" or "Remove from watchlist". Above the table, an "All markets | Watchlist N" switch shows either
