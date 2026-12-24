@@ -41,7 +41,7 @@
   <section class="panel">
     <div class="panel-head"><h2 id="rewards-today-title">Today, by market</h2><span class="meta">your live share of each market's daily rewards · refreshes every 30s</span></div>
     <div id="rewards-today" role="region" aria-labelledby="rewards-today-title" hx-get="/rewards/table" hx-trigger="load, every 30s" hx-swap="innerHTML">
-      <table class="tbl" aria-hidden="true">
+      <table class="tbl m-cards" aria-hidden="true">
         <thead><tr><th><span class="skel" style="width: 25%"></span></th></tr></thead>
         <tbody>
           {% for _ in 0..skeleton_rows %}

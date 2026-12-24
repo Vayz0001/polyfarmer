@@ -46,6 +46,9 @@ anything may change between releases.
   only says on hover is written out: why a position can't be closed out, and when its cost isn't known. "Select all
   resolved" is a labelled tick box. The close-out dialog is a sheet whose buttons stay in view while its list scrolls,
   and a double tap can't press its confirm. Nothing changes at 1024 px and wider, nor in what a close-out sends.
+- **A phone layout, part 7: Rewards.** Below 1024 px the page reads down: the figures, today by market as a card each,
+  the daily payouts chart, then the payout calendar. A calendar day shows a rounded amount ("$26"), and a tap shows the
+  exact one. Nothing changes at 1024 px and wider.
 - **A watchlist on Find Markets.** Every row has a star beside Open: click it (or press Space or Enter on it) to keep
   the market on your watchlist, click again to take it off. A filled amber star is a watched market; its tooltip says
   "Add to watchlist" or "Remove from watchlist". Above the table, an "All markets | Watchlist N" switch shows either
