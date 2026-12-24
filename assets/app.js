@@ -3034,7 +3034,7 @@
       var box = e.detail.target;
       if (box !== today && box !== cal) return;
       var keep = PHONE.matches && (box === cal ? $(".cal", cal) : outOfSight());
-      box.style.minHeight = keep ? box.offsetHeight + "px" : "";
+      box.style.minHeight = keep ? box.getBoundingClientRect().height + "px" : "";
     });
     window.addEventListener("resize", function () {
       if (window.innerWidth === width) return;
