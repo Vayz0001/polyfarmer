@@ -1,8 +1,8 @@
 /* polyfarmer phone layer: the shell and the parts every page shares.
    Linked after app.css with media="(max-width: 1023px)" (base.html,
    base_card.html), so every rule here overrides app.css on the same markup
-   and desktop never applies one. Each area of the app adds its own layout in
-   assets/phone/<area>.css, linked after this file. */
+   and desktop never applies one. The shared part comes first; each area of the
+   app follows under a double-ruled heading of its own. */
 
 /* ── Tokens ──────────────────────────────────────────────────────────────── */
 :root {
@@ -231,7 +231,7 @@ input:is(.bulk-all, .bulk-pick) { width: var(--m-touch); height: var(--m-touch);
    The page never scrolls sideways. A table of things you open or act on
    becomes cards (class m-cards: a title, labelled figures, actions); a table
    of records becomes two-line rows (m-rows: what and how much, then who and
-   when); a small ledger that fits stays a table (m-table). Each area's file
+   when); a small ledger that fits stays a table (m-table). Each area
    lays out its own cards; the shared part is here. A cell's label is its
    data-label. */
 .tbl th { height: 36px; padding: 0 var(--m-pad); font-size: var(--m-fs-xs); letter-spacing: .04em; }
@@ -401,4 +401,1118 @@ body:has(#pf-drawer.open, .modal:not([hidden]), dialog[open], #pf-bell-pop:not([
   .share-foot { flex-wrap: nowrap; }
   .share-foot .btn.primary { flex: none; height: var(--m-touch); }
   .share-note { order: 0; flex: 1 1 0; }
+}
+
+/* ══ Overview ══════════════════════════════════════════════════════════════ */
+
+/* ── Heading ─────────────────────────────────────────────────────────────── */
+/* The title and Find markets share the first line; the summary and the
+   "N legs paused" pill (index.html, kept current by the KPI refresh) share the
+   second. The title's wrapper is dissolved so the four are one wrapping row,
+   and an empty full-width item breaks it after the button whatever the width. */
+.page-head:has(#overview-summary) { justify-content: flex-start; row-gap: 0; }
+.page-head:has(#overview-summary) > div:first-child { display: contents; }
+.page-head:has(#overview-summary) h1 { flex: 1 1 0; min-width: 0; }
+.page-head:has(#overview-summary) .actions { order: 1; }
+.page-head:has(#overview-summary)::after { content: ""; order: 2; flex: 0 0 100%; }
+#overview-summary { order: 3; flex: 0 1 auto; min-width: 0; margin: 4px 0 0; }
+#ov-paused { order: 4; display: inline-flex; margin-top: 4px; }
+#ov-paused:empty { display: none; }
+
+/* ── KPI tiles ───────────────────────────────────────────────────────────── */
+/* A tile whose note links somewhere is one tap target: the link's own box is
+   a few words of 12px text. */
+#kpis .kpi:has(.s a) { position: relative; }
+#kpis .kpi .s a::after { content: ""; position: absolute; inset: 0; }
+/* "details →" wraps as one piece, never leaving its arrow alone on a line. */
+#kpis .kpi .s a { white-space: nowrap; }
+/* Placeholders as tall as the tiles that replace them: the first has its
+   figure beside its label and note; on a narrow phone the notes of the next
+   two ("yesterday: … · details →") take a second line. */
+#kpis .kpis:has(.skel) .kpi { min-height: 88px; }
+#kpis .kpis:has(.skel) .kpi:first-child { min-height: 61px; }
+@media (max-width: 429px) {
+  #kpis .kpis:has(.skel) .kpi:nth-child(2) { min-height: 106px; }
+}
+
+/* ── Your book ───────────────────────────────────────────────────────────── */
+/* It keeps its header row, with each market's name in full on a line of its
+   own. The whole table is one grid (its row groups and rows dissolved), so the
+   figures line up across markets and under their headings. Every track but the
+   first has a fixed width, sized for the longest value it can hold ("55.25¢",
+   "100% ✓", "Live · not earning"), and a leg is as tall for one status as for
+   another: a re-quote (Live, Cancelling, Placing, Live) changes text in place
+   and moves nothing. The side's name takes the room that is left and wraps
+   between words (inside one only when it is longer than the column); its colour
+   mark hangs beside its first line. The table keeps the classes it has on
+   desktop: a unit test pins them. */
+#overview-book .tbl-wrap { overflow-x: visible; }
+#overview-book .tbl.fixed { display: grid; min-width: 0; padding-bottom: 4px; }
+#overview-book colgroup { display: none; }
+#overview-book :is(thead, tbody, tr) { display: contents; }
+#overview-book .tbl.fixed :is(th, td) { position: static; display: flex; align-items: center; gap: 4px; height: auto; min-height: 34px; padding: 0 0 0 8px; border: 0; background: none; overflow-wrap: normal; }
+#overview-book .tbl.fixed th { min-height: 36px; border-bottom: 1px solid var(--line); }
+/* Headings that aren't drawn stay for screen readers, both of them: without
+   Market the headings that follow would each name the cell before theirs. */
+#overview-book .tbl.fixed thead th:is(:first-child, :nth-last-child(4)) { position: absolute; clip-path: inset(50%); }
+#overview-book .tbl.fixed :is(th, td):nth-last-child(5) { padding-left: var(--m-pad); }
+#overview-book .tbl.fixed :is(th, td):last-child { padding-right: var(--m-pad); }
+#overview-book .tbl.fixed :is(th, td).num { justify-content: flex-end; white-space: nowrap; }
+#overview-book .tbl.fixed td:nth-last-child(4) { flex-wrap: wrap; }
+#overview-book .tbl.fixed td.mkt { grid-column: 1 / -1; display: block; max-width: none; padding: 0 var(--m-pad); }
+#overview-book tbody.group + tbody.group td.mkt { margin-top: 4px; border-top: 1px solid var(--line); }
+#overview-book .mkt-title .name { display: flex; align-items: center; min-height: var(--m-touch); padding: 8px 0 2px; overflow: visible; white-space: normal; overflow-wrap: anywhere; font-size: var(--m-fs-body); line-height: 1.35; }
+#overview-book .leg-label { position: relative; min-width: 0; padding-left: 12px; overflow: visible; white-space: normal; overflow-wrap: break-word; line-height: 20px; }
+#overview-book .leg-label::before { position: absolute; top: 7px; left: 0; margin: 0; }
+#overview-book .tbl.fixed .pill { white-space: nowrap; }
+/* A phone: a side's name can be one long word ("Timberwolves") and a status
+   five times the width of "Live", so the two can't share a line with three
+   figures. Each leg is two lines, as on Farms: the name with its figures, the
+   status under the name. The figures span both lines, so the next leg's can't
+   slip into the gap beside a status (the grid packs densely to get them back
+   up beside the name). The Side heading's "· status" is drawn, not read out
+   (an older browser takes the plain form and reads it). */
+#overview-book .tbl.fixed { grid-template-columns: [side status] minmax(0, 1fr) [bid] 56px [dmid] 56px [score] 72px; grid-auto-flow: dense; }
+#overview-book .tbl.fixed thead th:nth-last-child(5)::after { content: "· status"; content: "· status" / ""; }
+#overview-book .tbl.fixed :is(th, td):nth-last-child(5) { grid-column-start: side; }
+#overview-book .tbl.fixed :is(th, td):nth-last-child(4) { grid-column-start: status; }
+#overview-book .tbl.fixed :is(th, td):nth-last-child(3) { grid-column-start: bid; }
+#overview-book .tbl.fixed :is(th, td):nth-last-child(2) { grid-column-start: dmid; }
+#overview-book .tbl.fixed :is(th, td):last-child { grid-column-start: score; }
+#overview-book .tbl.fixed td.num { grid-row: span 2; align-items: flex-start; padding-top: 6px; line-height: 20px; }
+#overview-book .tbl.fixed .score-cell { min-height: 20px; }
+#overview-book .tbl.fixed td:nth-last-child(5) { align-items: flex-start; min-height: 0; padding-top: 6px; }
+#overview-book .tbl.fixed td:nth-last-child(4) { min-height: 0; padding: 3px 0 8px var(--m-pad); }
+/* From 480px the five columns fit on one line whatever they say. */
+@media (min-width: 480px) {
+  #overview-book .tbl.fixed { grid-template-columns: [side] minmax(0, 1fr) [status] 132px [bid] 56px [dmid] 56px [score] 72px; }
+  #overview-book .tbl.fixed thead th:nth-last-child(4) { position: static; clip-path: none; }
+  #overview-book .tbl.fixed thead th:nth-last-child(5)::after { content: none; }
+  #overview-book .tbl.fixed td.num { grid-row: auto; align-items: center; padding-top: 0; }
+  #overview-book .tbl.fixed td:nth-last-child(5) { align-items: center; padding-block: 7px; }
+  #overview-book .tbl.fixed td:nth-last-child(4) { padding: 0 0 0 8px; }
+}
+
+/* ── Rewards (the chart card; these stay inside the Overview panel) ──────── */
+/* The period switch runs the card's width under the headline figure. */
+.ov-rewards .rc.mini > .rc-switch { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; grid-column: 1 / -1; grid-row: 2; justify-self: stretch; margin-top: 10px; }
+.ov-rewards .rc.mini .rc-hero { grid-column: 1 / -1; }
+.ov-rewards .rc.mini .rc-tools { justify-content: flex-start; margin: 12px 0 0; }
+.ov-rewards .rc.mini .rc-plot :is(text, .rc-axis, .rc-value) { font-size: var(--m-fs-xs); }
+.ov-rewards .rc.mini .rc-stats .k, .ov-rewards .rc-tip, .ov-rewards .rc-tip small, .ov-rewards .rc-empty { font-size: var(--m-fs-xs); }
+.ov-rewards .rc-table > summary { min-height: var(--m-touch); font-size: var(--m-fs-sm); }
+/* The table's first and last columns line up with the card's own edges. */
+.ov-rewards .rc-table .tbl :is(th, td):first-child { padding-left: 0; }
+.ov-rewards .rc-table .tbl :is(th, td):last-child { padding-right: 0; }
+.ov-rewards .kv-row { font-size: var(--m-fs-sm); }
+/* The card is as tall as the chart while it waits for it: under the
+   placeholder, and under the "—" figures the server sends while payouts are on
+   their way (they come with the re-poll marker). Its final short answers (no
+   payouts yet, an error) stay short. */
+.ov-rewards:is(:has(> .skel-rows), :has(> [data-pf-repoll])) { min-height: 543px; }
+
+/* ── Recent fills ────────────────────────────────────────────────────────── */
+/* Two lines a fill: the market in full with what it cost at its right; under
+   it the trade (side, shares, outcome, price) with when at its right. The
+   market cell is dissolved so its name and its trade line are placed apart;
+   the trade line says the price itself (phone-only words in the template), so
+   the Price column is not drawn. The row is one tap target for the market. */
+.m-rows.fills.compact tbody tr { position: relative; align-items: baseline; }
+.m-rows.fills.compact td.mkt { display: contents; }
+.m-rows.fills.compact .mkt-title { display: block; grid-column: 1; grid-row: 1; }
+.m-rows.fills.compact .mkt-title .tag { margin-right: 6px; vertical-align: 1px; }
+.m-rows.fills.compact .mkt-title .name { display: inline; }
+.m-rows.fills.compact .mkt-title .name::after { content: ""; position: absolute; inset: 0; }
+.m-rows.fills.compact td:last-child { grid-column: 2; grid-row: 1; font-size: var(--m-fs-body); }
+.m-rows.fills.compact .mkt-sub { grid-column: 1; grid-row: 2; margin: 0; }
+.m-rows.fills.compact .mkt-sub .phone-only { white-space: nowrap; }
+.m-rows.fills.compact td[data-label="Price"] { display: none; }
+/* The placeholder is as tall as "No trades yet" (two lines; one from 700px). */
+[hx-get="/overview/fills"]:has(> .skel-rows) { min-height: 98px; }
+
+/* ── Small tablets (700–1023px): the five tiles share one row, so every note wraps ─ */
+@media (min-width: 700px) {
+  #kpis .kpis:has(.skel) .kpi, #kpis .kpis:has(.skel) .kpi:first-child { min-height: 106px; }
+  .ov-rewards:is(:has(> .skel-rows), :has(> [data-pf-repoll])) { min-height: 544px; }
+  [hx-get="/overview/fills"]:has(> .skel-rows) { min-height: 77px; }
+}
+
+/* ══ Farms ═════════════════════════════════════════════════════════════════ */
+/* A card per market. In it each leg is a two-line row (side, status, bid,
+   size / distance, score, expiry) whose chevron opens the rest of its figures
+   and its worded actions; the market's own controls (Polymarket link, copy,
+   alerts, pause or resume all) sit behind one "…" button, as a sheet.
+   app.js initFarmsPhone keeps open legs open across the table's refreshes
+   and holds the refresh while a sheet is open. Every file of the layer is
+   loaded on every page, so each rule here names something only Farms has. */
+
+/* The page's own link box says what the market box at the top says. */
+.page:has(#markets-panel) .url-form { display: none; }
+
+/* ── The table as cards ───────────────────────────────────────────────────── */
+/* What the shared part does for a table with class m-cards, written out for
+   this one: its <table> tag is pinned by a test (src/web/dashboard.rs,
+   farms_and_book_tables_have_a_fixed_width_for_every_column), so it can't
+   take the class. app.css gives the table a 980px floor, by id. */
+#markets-panel .tbl-wrap { overflow-x: visible; }
+#markets-panel .tbl.fixed { min-width: 0; table-layout: auto; }
+#markets-panel .tbl, #markets-panel .tbl > :is(thead, tbody), #markets-panel .tbl :is(tr, td, th) { display: block; }
+#markets-panel .tbl colgroup, #markets-panel .tbl thead th:not(:has(input)) { display: none; }
+#markets-panel .tbl td { height: auto; padding: 0; border: 0; text-align: left; }
+#markets-panel .tbl tbody tr:hover :is(td, td.actions-col) { background: none; }
+#markets-panel .tbl td.mkt { max-width: none; }
+/* The name wraps in full: there is no hover to read a cut one. */
+#markets-panel .mkt-title .name { display: flex; align-items: center; min-height: var(--m-touch); overflow: visible; white-space: normal; overflow-wrap: anywhere; font-size: var(--m-fs-body); line-height: 1.35; }
+
+/* ── The list: the panel's frame goes, each market gets its own ───────────── */
+#markets-panel:has(.tbl) { border: 0; border-radius: 0; background: none; }
+#markets-panel:has(.tbl) > .panel-head { min-height: var(--m-touch); padding: 0 2px; border-bottom: 0; }
+/* Select all: a row above the cards, not a header that follows the scroll. */
+#markets-panel .tbl thead th:has(input) { position: static; display: flex; align-items: center; height: var(--m-touch); padding: 0 0 0 4px; border: 0; background: none; }
+#markets-panel .bulk-heading { gap: 2px; }
+#markets-panel .bulk-heading::after { content: "\00b7\00a0 select all"; margin-left: 6px; letter-spacing: 0; text-transform: none; }
+#markets-panel .tbl tbody.group { margin-bottom: 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); overflow-x: clip; }
+#markets-panel .tbl tbody.group:last-child { margin-bottom: 0; }
+#markets-panel .tbl tbody.group:has(.bulk-pick:checked) { border-color: var(--accent-line); }
+
+/* ── A market's head: tick box, the name in full, the menu button ─────────── */
+#markets-panel .tbl td.mkt { grid-area: 1 / 1 / auto / -1; margin-left: calc(-1 * var(--m-pad)); padding: 4px 4px 10px 3px; border-bottom: 1px solid var(--line); border-radius: 9px 9px 0 0; background: var(--panel); }
+#markets-panel .mkt-title { display: grid; grid-template-columns: var(--m-touch) minmax(0, 1fr) var(--m-touch); align-items: start; gap: 0; }
+#markets-panel .mkt-title .bulk-pick { grid-area: 1 / 1; }
+#markets-panel .mkt-title .name { grid-area: 1 / 2; padding: 6px 0; font-weight: 600; }
+#markets-panel .mkt-more { grid-area: 1 / 3; display: grid; place-items: center; width: var(--m-touch); height: var(--m-touch); padding: 0; border: 0; border-radius: var(--r); background: none; color: var(--muted); font: inherit; cursor: pointer; }
+#markets-panel :is(.mkt-more, .leg-more):focus-visible { outline: 2px solid var(--accent-line); outline-offset: -5px; }
+#markets-panel .mkt-facts { margin: -3px var(--m-touch) 0; color: var(--faint); font-size: var(--m-fs-xs); }
+/* The desktop's line under the name ends in the group link, which is in the
+   menu here: .mkt-facts above is that line without it. The line itself keeps
+   no room and is not drawn, but stays in the page for the link. */
+#markets-panel .mkt-sub { visibility: hidden; height: 0; margin: 0; }
+#markets-panel .copy-split { display: contents; }
+#markets-panel td.mkt:not(.menu-open) :is(.mkt-title > .ext, .market-alerts), #markets-panel .copy-split :is(.copy:not([data-note]), .copy-more) { display: none; }
+/* "Copied", where a toast would be: the button that carries the note is not
+   drawn on a phone. */
+#markets-panel .copy-split .copy[data-note] { position: fixed; z-index: 901; left: 50%; bottom: calc(var(--m-bottom) + 14px); display: block; width: 0; height: 0; }
+#markets-panel .copy-split .copy[data-note] > .i { display: none; }
+#markets-panel .copy-split .copy[data-note]::after { bottom: 0; padding: 8px 14px; border-radius: var(--r); box-shadow: var(--pop); font-size: var(--m-fs-sm); }
+
+/* ── The market's menu, a sheet ───────────────────────────────────────────── */
+/* Its rows are the desktop's own controls, each fixed to the foot of the
+   screen at its place in the list (--n, counted from the bottom); the sheet
+   behind them is the cell's ::after, titled with the market's name, and the
+   scrim its ::before. --g is 1 when the market has a group link. */
+/* The pointer cursor is for iOS Safari: as for the sheets in the shared part, a tap
+   on the dimmed page sends it no click otherwise. */
+#markets-panel td.mkt.menu-open { --g: 0; --row: var(--m-cta-h); --sheet-l: 0px; --sheet-r: 0px; cursor: pointer; }
+#markets-panel td.mkt.menu-open:has([id$="-group"]) { --g: 1; }
+#markets-panel td.mkt.menu-open::before { content: ""; position: fixed; inset: 0; z-index: 890; background: var(--m-scrim); }
+#markets-panel td.mkt.menu-open::after { content: attr(data-name); position: fixed; z-index: 900; left: var(--sheet-l); right: var(--sheet-r); bottom: 0; padding: 18px 18px calc((5 + var(--g)) * var(--row) + 14px + var(--m-safe-b)); border-radius: var(--m-sheet-r) var(--m-sheet-r) 0 0; background: var(--panel); box-shadow: var(--pop); color: var(--fg); font: 600 var(--m-fs-lg)/1.35 var(--sans); overflow-wrap: anywhere; }
+#markets-panel td.mkt.menu-open .copy-menu { display: contents !important; }
+#markets-panel td.mkt.menu-open :is(.mkt-more, [id$="-ext"], [data-copy-as], .market-alerts, [id$="-group"]) { position: fixed; z-index: 901; left: var(--sheet-l); right: var(--sheet-r); bottom: calc(var(--n) * var(--row) + var(--m-safe-b)); display: flex; align-items: center; justify-content: flex-start; gap: 14px; width: auto; height: var(--row); padding: 0 18px; border: 0; border-top: 1px solid var(--line); border-radius: 0; background: none; color: var(--fg); font: 500 var(--m-fs-lg)/1.25 var(--sans); text-align: left; visibility: visible; }
+#markets-panel td.mkt.menu-open .mkt-more { --n: 0; justify-content: center; color: var(--muted); }
+#markets-panel td.mkt.menu-open [id$="-group"] { --n: 1; padding-left: 50px; color: var(--accent-2); }
+#markets-panel td.mkt.menu-open .market-alerts { --n: calc(1 + var(--g)); }
+#markets-panel td.mkt.menu-open [data-copy-as="discord"] { --n: calc(2 + var(--g)); }
+#markets-panel td.mkt.menu-open [data-copy-as="web"] { --n: calc(3 + var(--g)); }
+#markets-panel td.mkt.menu-open [id$="-ext"] { --n: calc(4 + var(--g)); }
+#markets-panel td.mkt.menu-open :is([id$="-ext"], [data-copy-as], .market-alerts) .i { flex: none; width: 18px; height: 18px; color: var(--muted); }
+#markets-panel td.mkt.menu-open .market-alerts.is-on .i { color: var(--accent); }
+#markets-panel td.mkt.menu-open :is([id$="-ext"], [data-copy-as], .market-alerts)::after { content: attr(title); min-width: 0; }
+#markets-panel td.mkt.menu-open .mkt-more::after { content: "Close"; }
+#markets-panel td.mkt.menu-open .mkt-more > .nav-more-icon { display: none; }
+#markets-panel td.mkt.menu-open :is(.mkt-more, [id$="-ext"], [data-copy-as], .market-alerts, [id$="-group"]):focus-visible { outline: 2px solid var(--accent-line); outline-offset: -4px; }
+
+/* ── A leg: two lines, then what its chevron opens ────────────────────────── */
+/* A grid, so nothing wraps: the bid and the size take what they need, the
+   outcome's name at most 26% (it ends in an ellipsis, as on desktop) and the
+   status the rest, never less than its longest word. Rows: the market's head
+   (in a market's first row only), the two lines, then the open part, whose
+   cells span the row and must not size its columns (contain). */
+#markets-panel .tbl tbody tr { position: relative; display: grid; grid-template-columns: fit-content(26%) minmax(min-content, 1fr) auto auto var(--m-touch); align-items: center; padding-left: var(--m-pad); }
+#markets-panel .tbl tbody tr + tr { border-top: 1px solid var(--line); }
+#markets-panel td[data-label="Side"] { grid-area: 2 / 1; min-width: 0; padding-right: 10px; overflow: hidden; }
+#markets-panel td[data-label="Status"] { grid-area: 2 / 2; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; overflow-wrap: normal; }
+#markets-panel td[data-label="Bid"] { grid-area: 2 / 3; padding-left: 10px; overflow-wrap: normal; white-space: nowrap; text-align: right; color: var(--fg); font-size: var(--m-fs-body); font-weight: 600; }
+#markets-panel td[data-label="Size"] { grid-area: 2 / 4; padding-left: 14px; overflow-wrap: normal; white-space: nowrap; text-align: right; }
+#markets-panel td[data-label="Size"] small, #markets-panel td:is([data-label="Δ mid"], [data-label="Min depth"]), #markets-panel td[data-label="Distance"] .tag { display: none; }
+#markets-panel .leg-label { font-size: var(--m-fs-body); }
+#markets-panel td.leg-toggle { grid-area: 2 / 5; display: block; }
+/* The whole two-line row answers the tap, not just the chevron. */
+#markets-panel .leg-more { position: relative; display: grid; place-items: center; width: var(--m-touch); height: var(--m-touch); padding: 0; border: 0; border-radius: var(--r); background: none; color: var(--muted); cursor: pointer; }
+#markets-panel .leg-more::before { content: ""; position: absolute; top: 0; right: 0; bottom: -26px; left: -100vw; }
+#markets-panel .leg-more[aria-expanded="true"] .i { transform: rotate(180deg); }
+/* Line two: the distance at the left, the score under the bid, the expiry under the size. */
+#markets-panel td:is([data-label="Distance"], [data-label="Score"], [data-label="Expires"]) { margin-top: -4px; padding-bottom: 12px; font-size: var(--m-fs-xs); }
+#markets-panel td[data-label="Distance"] { grid-area: 3 / 1 / auto / 3; }
+#markets-panel td[data-label="Score"] { grid-area: 3 / 2 / auto / 4; justify-self: end; }
+#markets-panel td[data-label="Score"]::before { content: "Score\00a0"; color: var(--muted); font-family: var(--sans); }
+#markets-panel td[data-label="Score"] .score-cell { gap: 4px; }
+#markets-panel td[data-label="Expires"] { grid-area: 3 / 4; justify-self: end; }
+#markets-panel tr:not(.is-open) :is(td.leg-facts, td.actions-col, td[data-label="Expires"]:has(.btn)) { display: none; }
+
+/* Open: the actions first, right under the two lines, so that nothing which
+   arrives on a later refresh (a figure, a note, Renew when the leg expires)
+   moves them under a finger: Pause or Resume and Edit, Remove apart at the
+   far end, then Renew across the row when it is offered, then the figures
+   and what the status and the score mean. The outcome's name is in full. */
+#markets-panel tr.is-open { background: var(--bg-side); }
+#markets-panel tbody.group tr.is-open:last-child { border-radius: 0 0 9px 9px; }
+#markets-panel tr.is-open :is(td.leg-facts, td.actions-col, td[data-label="Expires"]:has(.btn)) { grid-column: 1 / -1; display: block; margin: 0 var(--m-pad) 0 0; contain: inline-size; }
+#markets-panel tr.is-open td.leg-facts { grid-row: 6; padding: 8px 0 12px; border-top: 1px solid var(--line); }
+#markets-panel tr.is-open td[data-label="Side"], #markets-panel tr.is-open .leg-label { overflow: visible; white-space: normal; }
+#markets-panel .leg-facts dl { margin: 0; }
+#markets-panel .leg-facts dl > div { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; min-height: 26px; }
+#markets-panel .leg-facts dt { color: var(--muted); font-size: var(--m-fs-sm); }
+#markets-panel .leg-facts dd { margin: 0; color: var(--fg); font: 500 var(--m-fs-sm) var(--mono); text-align: right; }
+#markets-panel .leg-note { margin: 6px 0 0; color: var(--muted); font-size: var(--m-fs-xs); line-height: 1.45; white-space: pre-line; }
+#markets-panel tr.is-open td[data-label="Expires"]:has(.btn) { grid-row: 5; justify-self: stretch; padding: 0 0 12px; }
+#markets-panel tr.is-open td[data-label="Expires"] .btn { width: 100%; }
+#markets-panel tr.is-open td.actions-col { grid-row: 4; position: static; padding: 0 0 12px; background: none; box-shadow: none; }
+#markets-panel .row-actions { justify-content: flex-start; gap: 8px; }
+#markets-panel :is(.row-actions .btn, td[data-label="Expires"] .btn) { gap: 7px; width: auto; padding: 0 12px; border: 1px solid var(--line-2); color: var(--fg); font-size: var(--m-fs-sm); font-weight: 550; }
+#markets-panel .row-actions .btn[id$="-remove"] { margin-left: auto; color: var(--ask); }
+/* The action's word beside its icon: the buttons carry only a title. */
+#markets-panel .row-actions .btn[id$="-toggle"]::after { content: "Pause"; }
+#markets-panel .row-actions .btn[id$="-toggle"][title="Resume"]::after { content: "Resume"; }
+#markets-panel .row-actions .btn[id$="-edit"]::after { content: "Edit"; }
+#markets-panel .row-actions .btn[id$="-remove"]::after { content: "Remove"; }
+#markets-panel td[data-label="Expires"] .btn::before { content: "Renew"; }
+#markets-panel td[data-label="Expires"] .btn .i { order: -1; }
+
+/* ── The bulk bar: fixed above the tabs, so a tick never pushes the list ──── */
+#markets-bulk { position: fixed; z-index: 55; left: max(8px, var(--m-safe-l)); right: max(8px, var(--m-safe-r)); bottom: calc(var(--m-bottom) + 8px); max-width: none; margin: 0; border-color: var(--line-2); box-shadow: var(--pop); }
+#markets-bulk .bulk-controls { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; padding: 10px; }
+#markets-bulk .bulk-count { grid-area: 1 / 1; align-self: center; margin: 0 0 0 4px; font-size: var(--m-fs-body); }
+#markets-bulk .btn.ghost { grid-area: 1 / 2; justify-self: end; }
+/* Room to scroll the last card clear of the bar, and toasts above it. */
+.page:has(#markets-bulk:not([hidden])) { padding-bottom: 200px; }
+body:has(#markets-bulk:not([hidden])) .toasts { bottom: calc(var(--m-bottom) + 190px); }
+/* A market's sheet is in the toasts' place: they go to the top while it is
+   open, as the shared part does for the sheets it knows. */
+body:has(#markets-panel td.mkt.menu-open) .toasts { top: calc(var(--m-safe-t) + 8px); right: max(8px, var(--m-safe-r)); bottom: auto; flex-direction: column-reverse; }
+
+@media (min-width: 700px) {
+  #markets-panel td.mkt.menu-open { --sheet-l: calc(50% - var(--m-sheet-w) / 2); --sheet-r: calc(50% - var(--m-sheet-w) / 2); }
+  #markets-bulk { left: calc(50% - var(--m-sheet-w) / 2); right: calc(50% - var(--m-sheet-w) / 2); }
+  #markets-bulk .bulk-controls { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  #markets-bulk .bulk-count { grid-column: 1 / 4; }
+  #markets-bulk .btn.ghost { grid-column: 4; }
+  .page:has(#markets-bulk:not([hidden])) { padding-bottom: 150px; }
+  body:has(#markets-bulk:not([hidden])) .toasts { bottom: calc(var(--m-bottom) + 136px); }
+}
+@media (orientation: landscape) and (max-height: 480px) {
+  #markets-panel td.mkt.menu-open { --row: var(--m-touch); }
+  #markets-panel td.mkt.menu-open::after { padding-top: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+}
+
+/* ══ Find Markets, the Watchlist, the market picker ════════════════════════ */
+
+/* ── Paste setup: one line (the box, its button), the note under it ──────── */
+.paste-setup { margin-bottom: var(--m-gap); }
+.paste-setup .panel-head { min-height: 40px; }
+#paste-setup-form { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+#paste-setup-form > label { grid-column: 1 / -1; order: 2; }
+#paste-setup-form textarea { height: var(--m-input-h); min-height: var(--m-input-h); padding: 12px; line-height: 22px; resize: none; }
+/* The example wraps in a box this low: it stays on the one line until something is typed. */
+#paste-setup-form textarea:placeholder-shown { overflow: hidden; white-space: nowrap; }
+#paste-setup-form textarea::placeholder { font-size: var(--m-fs-sm); }
+#paste-setup-form .btn { height: var(--m-input-h); }
+
+/* ── The list's controls: which list; search with Filters beside it; the two sort menus ── */
+.panel-head:has(> #browse-form) { padding-block: 10px; }
+.browse-toolbar { min-width: 0; }
+.browse-tabs { flex: 1 1 100%; display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; }
+/* The search box leaves room for Filters and for nothing wider, so the sort menus start their own row on the
+   Watchlist tab too, where there is no Filters button. */
+.browse-search { order: 1; flex: 1 1 calc(100% - 140px); min-width: 0; max-width: none; }
+.browse-filters { order: 2; flex: none; position: static; margin-left: 0; }
+.browse-filters > summary { height: var(--m-touch); }
+/* !important: the template sets these heights and widths inline. */
+#browse-q { height: var(--m-touch) !important; text-overflow: ellipsis; }
+.browse-toolbar > select.input { order: 3; flex: 1 1 calc(50% - 4px); width: auto !important; min-width: 0; height: var(--m-touch) !important; }
+.filter-count:not(:empty) { min-width: 18px; height: 18px; border-radius: 9px; font-size: var(--m-fs-xs); }
+
+/* ── Filters: a bottom sheet ─────────────────────────────────────────────── */
+/* The scrim is the Filters button's own pseudo-element, so a tap outside the
+   sheet closes it (the <details> toggles). The sheet's Close button and Esc
+   are app.js "find markets on a phone". */
+.browse-filters[open] > summary::before { content: ""; position: fixed; inset: 0; z-index: 990; background: var(--m-scrim); cursor: default; }
+.browse-filter-panel { position: fixed; z-index: 1000; top: auto; left: 0; right: 0; bottom: 0; width: auto; max-height: var(--m-sheet-max); overflow-y: auto; overscroll-behavior: contain; gap: 0; padding: 0 var(--m-pad); border-radius: var(--m-sheet-r) var(--m-sheet-r) 0 0; }
+/* The page behind the sheet stays where it is: a swipe or a wheel that starts on the dimmed part would scroll
+   it. The gutter is kept so a window with a classic scrollbar doesn't widen while the sheet is open. */
+html:has(#browse-filters[open]) { overflow: hidden; scrollbar-gutter: stable; }
+.bf-head { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; justify-content: space-between; margin-inline: calc(-1 * var(--m-pad)); padding: 6px 6px 2px 16px; background: var(--panel); }
+.bf-head h2 { font-size: var(--m-fs-lg); font-weight: 600; }
+/* A sheet is in the toasts' place: they go to the top, as for every other sheet. */
+body:has(#browse-filters[open]) .toasts { top: calc(var(--m-safe-t) + 8px); bottom: auto; flex-direction: column-reverse; }
+/* Top to bottom: presets, categories, ranges, toggles, then Clear filters and
+   Apply as the foot. The presets and Clear are one box in the markup, next to
+   Apply: both boxes are dissolved so their children can be placed on their own
+   (the presets first, the two buttons last). */
+.bf-fields { flex-flow: row wrap; gap: 16px 8px; padding: 6px 0 calc(10px + var(--m-safe-b)); }
+.bf-fields > * { flex: 0 0 100%; }
+.bf-foot, .browse-presets { display: contents; }
+.browse-presets > .faint { order: -2; flex: 0 0 100%; margin-bottom: -8px; color: var(--fg-2); font-size: var(--m-fs-sm); font-weight: 550; }
+/* -6px: a chip's 44px box is 6px larger all round than the pill drawn in it. */
+.browse-presets > .chip { order: -1; flex: none; margin: -6px; }
+.bf-group { gap: 2px; }
+.bf-group legend { margin-bottom: 2px; }
+.bf-group .filters { flex-wrap: wrap; overflow: visible; }
+/* A category is a pill that fills when picked: its tick box is kept for the keyboard and screen readers only. */
+.bf-chip { position: relative; }
+.bf-chip input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+/* background-clip: app.css fills a picked chip with the background shorthand, which would fill its 44px box. */
+.bf-chip:has(input:checked) { border-color: transparent; background-clip: padding-box; box-shadow: none; }
+.bf-chip:has(input:focus-visible) { outline-offset: -5px; }
+.bf-grid { gap: 14px 10px; }
+.bf-grid .input { height: var(--m-input-h); }
+/* The info dot's tap area, a little past the 44px the shared rule gives it: it sits at the label's end, alone. */
+.bf-grid .tip::after { inset: -14px; }
+.bf-toggles { flex-flow: column; gap: 0; }
+.bf-check { gap: 10px; min-height: var(--m-touch); font-size: var(--m-fs-body); }
+/* The foot stays at the sheet's bottom edge while the fields scroll under it:
+   the two buttons stick, and so does the bar drawn behind them. */
+.browse-presets > .btn, .bf-foot > .btn.primary { order: 1; position: sticky; z-index: 1; bottom: calc(10px + var(--m-safe-b)); height: var(--m-cta-h); font-size: var(--m-fs-input); }
+.browse-presets > .btn { flex: none; padding: 0 14px; font-size: var(--m-fs-body); }
+.bf-foot > .btn.primary { flex: 1 1 0; }
+.browse-filter-panel::after { content: ""; flex: none; position: sticky; bottom: 0; height: calc(var(--m-cta-h) + 20px + var(--m-safe-b)); margin: calc(-1 * (var(--m-cta-h) + 20px + var(--m-safe-b))) calc(-1 * var(--m-pad)) 0; background: var(--panel); border-top: 1px solid var(--line); }
+
+/* ── The filters in use: removable chips on one rail ─────────────────────── */
+.browse-bar { flex-wrap: nowrap; gap: 0; padding: 2px 8px; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; }
+.browse-bar::-webkit-scrollbar { display: none; }
+.browse-bar > * { flex: none; }
+.browse-bar > .help { padding: 0 6px; }
+
+/* ── A card per market (Find Markets, the Watchlist, the picker) ─────────────
+   These two tables carry no m-cards class and no data-label: the tests of
+   their handlers pin the tables' and the cells' markup. The cards hang on the
+   tables' ids instead, and a figure's label on its cell's place in the row
+   (the same tests pin the nine cells and their order). */
+#browse-results, .panel:has(> #picker-table) { overflow-x: visible; }
+:is(#browse-table, #picker-table), :is(#browse-table, #picker-table) > tbody, :is(#browse-table, #picker-table) td { display: block; }
+:is(#browse-table, #picker-table) thead { display: none; }
+:is(#browse-table, #picker-table) td { height: auto; max-width: none; padding: 0; border: 0; text-align: left; white-space: normal; }
+:is(#browse-table, #picker-table) tbody tr { position: relative; display: grid; gap: 10px 8px; padding: 12px var(--m-pad); border-bottom: 1px solid var(--line); }
+:is(#browse-table, #picker-table) tbody tr:last-child { border-bottom: 0; }
+:is(#browse-table, #picker-table) tbody tr:hover td { background: none; }
+/* The name in full (there is no hover to read a cut one), beside a larger picture. max-width: app.css caps
+   the title at laptop widths and below. */
+#browse-table td.mkt > * { max-width: none; }
+:is(#browse-table, #picker-table) .mkt-title { align-items: flex-start; gap: 10px; }
+:is(#browse-table, #picker-table) .mkt-title > div { flex: 1; }
+:is(#browse-table, #picker-table) .thumb { width: 40px; height: 40px; margin-top: 2px; border-radius: 7px; }
+:is(#browse-table, #picker-table) .mkt-title .name { display: flex; align-items: center; min-height: var(--m-touch); overflow: visible; white-space: normal; overflow-wrap: anywhere; font-size: var(--m-fs-body); font-weight: 600; line-height: 1.35; }
+:is(#browse-table, #picker-table) td > .btn.sm, :is(#browse-table, #picker-table) .browse-actions > .btn.sm { padding: 0 8px 0 14px; }
+
+/* Find Markets and the Watchlist: the name with the star at its right; Daily
+   rewards first and heaviest; Open at the bottom right. */
+#browse-table tr[data-condition-id] { grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.2fr); grid-template-areas: "mkt mkt mkt mkt" "pool zone min spread" "vol liq ends act"; }
+#browse-table tr[data-condition-id] > td:nth-child(1) { grid-area: mkt; padding-right: 36px; }
+#browse-table tr[data-condition-id] > td:nth-child(2) { grid-area: pool; }
+#browse-table tr[data-condition-id] > td:nth-child(3) { grid-area: zone; }
+#browse-table tr[data-condition-id] > td:nth-child(4) { grid-area: min; }
+#browse-table tr[data-condition-id] > td:nth-child(5) { grid-area: spread; }
+#browse-table tr[data-condition-id] > td:nth-child(6) { grid-area: vol; }
+#browse-table tr[data-condition-id] > td:nth-child(7) { grid-area: liq; }
+#browse-table tr[data-condition-id] > td:nth-child(8) { grid-area: ends; color: var(--fg-2); }
+#browse-table tr[data-condition-id] > td:nth-child(9) { grid-area: act; align-self: end; justify-self: end; }
+:is(#browse-table tr[data-condition-id] > td:nth-child(n+2):nth-child(-n+8), #picker-table td:nth-child(3))::before { display: block; margin-bottom: 1px; color: var(--faint); font: 400 var(--m-fs-xs)/1.3 var(--sans); letter-spacing: 0; white-space: nowrap; }
+#browse-table tr[data-condition-id] > td:nth-child(2)::before, #picker-table td:nth-child(3)::before { content: "Daily rewards"; }
+#browse-table tr[data-condition-id] > td:nth-child(3)::before { content: "Zone"; }
+#browse-table tr[data-condition-id] > td:nth-child(4)::before { content: "Min size"; }
+#browse-table tr[data-condition-id] > td:nth-child(5)::before { content: "Spread now"; }
+#browse-table tr[data-condition-id] > td:nth-child(6)::before { content: "24h vol"; }
+#browse-table tr[data-condition-id] > td:nth-child(7)::before { content: "Liquidity"; }
+#browse-table tr[data-condition-id] > td:nth-child(8)::before { content: "Ends"; }
+#browse-table tr[data-condition-id] > td:nth-child(2) b { color: var(--fg); font-size: var(--m-fs-input); font-weight: 650; line-height: 1.2; }
+#browse-table .mkt-sub { margin-top: 0; line-height: 1.7; }
+#browse-table .browse-actions { display: flex; }
+#browse-table .star { position: absolute; top: 6px; right: 4px; width: var(--m-touch); height: var(--m-touch); }
+#browse-table .star .i { width: 20px; height: 20px; }
+/* A touch screen keeps :hover on the star last tapped: its hover fill would stay behind as a square. */
+@media (hover: none) { #browse-table .star:hover { background: none; } }
+/* Open is 44px high in a row of two-line figures: it reaches into the card's padding instead of making the row taller. */
+#browse-table .browse-actions > .btn.sm { margin: -4px -4px -6px 0; }
+/* A market whose rewards ended stays dimmed, but what says so, its star and Open stay at full strength. */
+#browse-table tr.dim > td:nth-child(n+8) { opacity: 1; }
+#browse-table tr.dim .ended { color: var(--warn); }
+#browse-table :is(#browse-more, .browse-note) > td { padding: 0; }
+#browse-table .browse-note { padding-bottom: 0; border-bottom: 0; }
+.browse-foot { gap: 8px 14px; font-size: var(--m-fs-sm); }
+.browse-foot > button.btn { order: 1; flex: 1 1 100%; }
+#browse-more .empty { padding: 20px 0 24px; }
+.browse-alert { padding: 10px var(--m-pad) 0; }
+
+/* The picker: the same card with the prices on their own line and one figure. */
+#picker-table tbody tr { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "mkt mkt" "prices prices" "pool act"; row-gap: 0; }
+#picker-table td:nth-child(1) { grid-area: mkt; }
+#picker-table td:nth-child(2) { grid-area: prices; color: var(--faint); font: var(--m-fs-xs)/1.7 var(--sans); letter-spacing: 0; }
+/* Under the name, not under the picture. */
+#picker-table tr:has(.thumb) > td:nth-child(2) { padding-left: 50px; }
+#picker-table td:nth-child(3) { grid-area: pool; margin-top: 10px; }
+#picker-table td:nth-child(4) { grid-area: act; align-self: end; }
+#picker-table td:nth-child(4) > .btn.sm { margin: 0 -4px -6px 0; }
+#picker-table tr.dim > td:nth-child(n+3) { opacity: 1; }
+.picker-more { padding: 8px var(--m-pad); }
+
+/* ── Small tablets and landscape phones (700–1023px) ─────────────────────── */
+@media (min-width: 700px) {
+  /* Every figure fits on one line under the name. */
+  #browse-table tr[data-condition-id] { grid-template-columns: minmax(0, 1.3fr) repeat(6, minmax(0, 1fr)) auto; grid-template-areas: "mkt mkt mkt mkt mkt mkt mkt mkt" "pool zone min spread vol liq ends act"; }
+  .browse-filter-panel { left: calc(50% - var(--m-sheet-w) / 2); right: auto; width: var(--m-sheet-w); }
+  /* The two ranges take a row each; the four single fields pair up. */
+  .bf-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: end; }
+  .bf-grid > div.field { grid-column: 1 / -1; }
+}
+
+/* ══ The market page ═══════════════════════════════════════════════════════ */
+
+/* ── Order of content ────────────────────────────────────────────────────── */
+/* The two desktop columns are dissolved and their panels put in the order a
+   thumb wants: your farm here, the book, the order form, the price, then the
+   records. Keyboard order stays the desktop's (the markup's). */
+#mv, #mv > .stack-lg { display: contents; }
+.page:has(> #mv) { display: flex; flex-direction: column; }
+.page:has(> #mv) > .crumb { align-self: flex-start; }
+#your-position { order: 1; }
+#your-position:has(> section) { margin-bottom: var(--m-gap); }
+.book-panel { order: 2; margin-bottom: var(--m-gap); }
+#order-panel { order: 3; margin-bottom: var(--m-gap); scroll-margin-top: calc(var(--strip-h) + 8px); }
+#mv > .stack-lg > section:has(> #chart) { order: 4; margin-bottom: var(--m-gap); }
+#trades-panel { order: 5; margin-bottom: var(--m-gap); }
+#holders-panel { order: 6; }
+
+/* ── Header ──────────────────────────────────────────────────────────────── */
+/* Picture and question side by side, the facts under both. Star, Polymarket
+   and Copy sit on the breadcrumb's line above. */
+.mv-head { position: relative; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px 12px; margin-bottom: 14px; }
+.mv-head > div:not(.btn-row) { display: contents; }
+.mv-head .thumb { grid-column: 1; width: var(--m-touch); height: var(--m-touch); }
+.mv-head h1 { grid-column: 2; align-self: center; font-size: 17px; line-height: 1.3; overflow-wrap: anywhere; }
+.mv-head:not(:has(> .thumb)) h1 { grid-column: 1 / -1; }
+/* A fact stays whole on its line; one too long for a line (a long group name)
+   takes a line of its own and wraps there as text, not a word a line. */
+.mv-meta { grid-column: 1 / -1; gap: 6px 14px; margin-top: 2px; font-size: var(--m-fs-sm); }
+.mv-meta > .mi { flex-wrap: wrap; max-width: 100%; }
+.mv-head .btn-row { position: absolute; right: 0; bottom: 100%; gap: 4px; }
+.mv-head .btn-row > a.btn { padding: 0 10px; }
+.mv-head .btn-row .copy-split { gap: 0; }
+.mv-head .btn.copy-more { width: var(--m-touch); }
+.mv-head .copy-menu { padding: 4px; border-radius: var(--r); }
+.mv-head .copy-menu button { width: var(--m-touch); height: var(--m-touch); }
+
+/* ── You're farming this ─────────────────────────────────────────────────── */
+/* What it earns, then each leg: side, status and bid on a line, where it is
+   pegged, and its actions in words, Remove apart at the far end. */
+#position-panel .panel-head h2 { gap: 2px; }
+#position-panel .panel-body { padding-bottom: 0; }
+#position-panel .market-alerts { width: var(--m-touch); height: var(--m-touch); }
+#position-panel .market-alerts .i { width: 18px; height: 18px; }
+#position-panel .kv-row { font-size: var(--m-fs-body); }
+.pos-leg { gap: 4px; padding: 10px 0 0; font-size: var(--m-fs-body); }
+.pos-leg-head { flex-wrap: wrap; row-gap: 4px; min-height: 28px; }
+.pos-leg-head .leg-label { min-width: 0; overflow-wrap: anywhere; }
+.pos-leg-facts { font-size: var(--m-fs-lg); font-weight: 600; }
+.pos-leg-foot { flex-direction: column; align-items: stretch; gap: 6px; font-size: var(--m-fs-xs); }
+.pos-actions { flex-wrap: wrap; gap: 0; margin: 0 -10px; border-top: 1px solid var(--line); }
+.pos-actions .btn { width: auto; gap: 7px; padding: 0 10px; color: var(--fg-2); font-size: var(--m-fs-sm); font-weight: 550; }
+.pos-actions .btn.danger { margin-left: auto; color: var(--ask); }
+.pos-foot { padding-block: 0; }
+.pos-foot a { display: inline-flex; align-items: center; min-height: var(--m-touch); }
+
+/* ── Order book ──────────────────────────────────────────────────────────── */
+/* Four aligned columns from 380px, three under it (the running share count
+   gives way: the running dollars are what Depth ahead is set in). Ask rows are
+   slim; bid rows are thumb-high because a bid row is a button. */
+/* The head is as tall in every state, or the ladder under it would move below
+   a held finger: the grouping switch sets its height, the title and the live
+   badge are a line each beside it. A title too long for its line is cut (the
+   outcome buttons in the form have the full name). The 4px at the left are
+   room for the badge dot's halo, which the cut would clip. */
+.book-panel .panel-head { flex-wrap: nowrap; }
+.book-panel .panel-head h2 { display: block; flex: 1; min-width: 0; margin-left: -4px; padding-left: 4px; overflow: hidden; line-height: 1.4; white-space: nowrap; text-overflow: ellipsis; }
+.book-panel .panel-head .seg { flex: none; }
+.book-panel .book-info { flex-wrap: wrap; gap: 2px 14px; padding: 8px var(--m-pad); font-size: var(--m-fs-xs); }
+/* The pick bar under the book says this in a phone's words. */
+.book-panel .book-info :is(.spacer, .faint) { display: none; }
+.book-cols, .book-row { grid-template-columns: minmax(0, .7fr) minmax(0, 1.35fr) minmax(0, .9fr) minmax(0, 1fr); gap: 6px; padding: 0 var(--m-pad); }
+.book-cols { height: 30px; font-size: var(--m-fs-xs); letter-spacing: .04em; }
+.book-cols span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+/* The book scrolls inside its own box; at either end the page takes over.
+   Its height leaves the panel's head and the pick bar on the same screen. */
+#book { height: min(54dvh, 472px); overscroll-behavior: auto; }
+.book-row { height: 30px; font-size: var(--m-fs-xs); }
+.book-row.bid { height: var(--m-touch); font-size: var(--m-fs-sm); border-top: 1px solid var(--line); }
+.book-row.bid .bar { top: 0; bottom: 0; }
+.book-row.empty-row { font-size: var(--m-fs-sm); }
+/* A row that carries a tag (your order, its mirror, your pick) is two lines:
+   the figures on the first, in their columns, the tag under them. */
+.book-row:has(.mine-tag), .book-row.picked { grid-template-rows: auto auto; align-content: center; row-gap: 1px; height: var(--m-touch); }
+.book-row:has(.mine-tag) .px, .book-row.picked .px { display: contents; }
+.book-row .mine-tag, .book-row.picked:not(.live-mine) .px::after { grid-column: 1 / -1; grid-row: 2; justify-self: start; margin: 0; padding: 0 5px; font-size: var(--m-fs-xs); line-height: 16px; letter-spacing: 0; white-space: nowrap; }
+.book-row.pick-line { height: 34px; }
+.book-row.pick-line .pick-tag { font-size: var(--m-fs-xs); }
+.book-spread { padding: 6px var(--m-pad); }
+.book-spread .k { font-size: var(--m-fs-xs); letter-spacing: 0; text-transform: none; white-space: nowrap; }
+.book-spread .v { font-size: var(--m-fs-lg); }
+.book-panel .live-badge { display: flex; font-size: var(--m-fs-xs); }
+@media (max-width: 379px) {
+  .book-cols, .book-row { grid-template-columns: minmax(0, .8fr) minmax(0, 1.3fr) minmax(0, 1fr); gap: 8px; }
+  .book-cols > :nth-child(3), .book-row .tot { display: none; }
+}
+
+/* The pick bar (market_view.html #book-pick, filled by app.js initMarketPhone):
+   the bid in the form and what it would earn, at the foot of the book, and a
+   link to the form. It is as tall with a bid as without one, so picking moves
+   nothing, and it is not pinned: the panel fits a screen with it. */
+.book-pick { display: flex; align-items: center; gap: 16px; min-height: 60px; padding: 8px 8px 8px var(--m-pad); border-top: 1px solid var(--line); border-radius: 0 0 9px 9px; background: var(--panel-2); }
+.book-pick-none { color: var(--muted); font-size: var(--m-fs-sm); }
+.book-pick-fig, .book-pick.has-bid .book-pick-none { display: none; }
+.book-pick.has-bid .book-pick-fig { display: block; min-width: 0; }
+.book-pick .k { display: block; color: var(--muted); font-size: var(--m-fs-xs); white-space: nowrap; }
+.book-pick .v { display: block; overflow: hidden; font: 600 var(--m-fs-lg)/1.3 var(--mono); white-space: nowrap; text-overflow: ellipsis; }
+.book-pick.ok #book-pick-weight { color: var(--bid); }
+.book-pick.warn #book-pick-weight { color: var(--warn); }
+.book-pick.bad #book-pick-weight { color: var(--ask); }
+.book-pick .btn { flex: none; gap: 4px; margin-left: auto; padding: 0 10px 0 12px; }
+
+/* ── New farming order ───────────────────────────────────────────────────── */
+/* One column. Start farming is the last thing in the form and never sticky:
+   placing takes a scroll and a press. */
+.order-form { gap: 16px; padding: var(--m-pad); }
+/* Outcome names can be long: both halves keep to their half and wrap. */
+.order-form .seg.full { grid-auto-columns: minmax(0, 1fr); }
+.order-form .seg.full button { height: auto; min-height: var(--m-touch); padding: 4px 8px; flex-wrap: wrap; gap: 0 6px; line-height: 1.25; overflow-wrap: anywhere; }
+.order-form .label { flex-wrap: wrap; gap: 2px 8px; }
+.order-form .dual { grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); gap: 6px; }
+.order-form .dual .affix .input { padding-right: 46px; }
+.order-form .dual .affix .suf { max-width: 60%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+/* Both sides: the shares box says whose shares ("Yes shares"), so each box
+   takes a line of its own and the name has room. */
+.order-form .field:has(#split-note:not([hidden])) .dual { grid-template-columns: minmax(0, 1fr); }
+.order-form .field:has(#split-note:not([hidden])) .dual .eq { display: none; }
+.order-form .field:has(#split-note:not([hidden])) #order_shares { padding-right: 62%; }
+.order-form .score-top .lbl { font-size: var(--m-fs-xs); letter-spacing: .04em; }
+.order-form .score-top .val { font-size: 18px; }
+/* Room for two lines of reasons, so a book update that changes them doesn't
+   move the fields below. */
+.order-form .score .why { min-height: 2.8em; font-size: var(--m-fs-xs); }
+/* The server's check comes after the page and after every change: its place
+   is held, and until there is a check the place shows as an empty slot (with
+   "Pick a bid…" in it while no bid is picked). Both sides adds the other leg's
+   line and a longer note, and narrow screens wrap more of its lines. */
+#placement-preview { min-height: 171px; }
+@media (max-width: 479px) {
+  .field:has(#split-note:not([hidden])) ~ #placement-preview { min-height: 208px; }
+}
+@media (max-width: 429px) {
+  #placement-preview { min-height: 184px; }
+  .field:has(#split-note:not([hidden])) ~ #placement-preview { min-height: 227px; }
+}
+#placement-preview:not(:has(> .kv, > .alert)) { display: flex; align-items: center; justify-content: center; padding: 12px; border: 1px dashed var(--line-2); border-radius: var(--r); text-align: center; }
+.order-form .kv-row { font-size: var(--m-fs-sm); }
+.order-form .kv-row .v { flex: none; max-width: 62%; overflow-wrap: anywhere; }
+.order-form .paste-note { font-size: var(--m-fs-sm); }
+.order-form :is(.paste-filled span, .paste-notes) { font-size: var(--m-fs-xs); }
+.order-form details.adv { padding-top: 4px; }
+.order-form details.adv summary { min-height: var(--m-touch); font-size: var(--m-fs-body); }
+.order-form .adv-body { margin-top: 6px; }
+.order-form .exp-custom select.input { flex: 0 0 116px; }
+.order-form .save-defaults .btn { flex: 1 1 100%; }
+.order-form .dup-note { font-size: var(--m-fs-sm); }
+#start-result { padding-top: 4px; }
+
+/* ── Price chart ─────────────────────────────────────────────────────────── */
+/* The panel is as tall loading as drawn. The readout of a touched point sits
+   in the chart's top left corner, clear of the finger (!important: app.js
+   places it beside the point for a mouse). */
+#chart { min-height: 204px; }
+.chart-svg { height: 150px; }
+.chart-ax { font-size: var(--m-fs-xs); }
+.chart-tip { top: 0 !important; left: 0 !important; font-size: var(--m-fs-xs); }
+
+/* ── Trades ──────────────────────────────────────────────────────────────── */
+/* The four filter groups ride one rail that scrolls sideways. The rail is the
+   containing block of the hidden radios, or they would widen the page from
+   outside its clip. */
+#mv-trades, #mv-holders { min-height: 148px; }
+#trade-filters { position: relative; flex-wrap: nowrap; gap: 8px; padding: 8px var(--m-pad); overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; }
+#trade-filters::-webkit-scrollbar { display: none; }
+#trade-filters .seg { flex: none; }
+.trade-options label > span { display: flex; align-items: center; justify-content: center; min-width: var(--m-touch); height: var(--m-touch); padding: 0 11px; border-radius: var(--r-sm); font-size: var(--m-fs-sm); white-space: nowrap; }
+/* A trade is two lines: side, outcome and value, then the fill, who and when.
+   Each row says what its figures are ("564 sh at 88¢"), so the column heads
+   go. The side has a column of its own, so outcomes line up down the list. */
+.trades-tbl tbody tr[data-usd] { grid-template-columns: 38px auto auto minmax(0, 1fr) auto; grid-template-areas: "side outcome outcome outcome usd" ". fill px who time"; align-items: baseline; gap: 2px 6px; }
+.trades-tbl td[data-label="Side"] { grid-area: side; font-weight: 600; }
+.trades-tbl td[data-label="Outcome"] { grid-area: outcome; min-width: 0; overflow-wrap: anywhere; }
+.trades-tbl td[data-label="Value"] { grid-area: usd; font-weight: 600; }
+.trades-tbl td[data-label="Shares"] { grid-area: fill; color: var(--fg-2); font-size: var(--m-fs-xs); }
+.trades-tbl td[data-label="Shares"]::after { content: " sh at"; color: var(--faint); font-family: var(--sans); }
+.trades-tbl td[data-label="Price"] { grid-area: px; color: var(--fg-2); font-size: var(--m-fs-xs); }
+.trades-tbl td[data-label="Time"] { grid-area: time; }
+/* The trader's link is thumb-high without making the row taller: its box
+   reaches over the line above and the row's padding. */
+.trades-tbl td.who { grid-area: who; width: auto; max-width: none; margin-block: -13px; padding-left: 4px; font-size: var(--m-fs-xs); line-height: var(--m-touch); }
+.trades-tbl td.who a { display: inline-block; min-width: var(--m-touch); max-width: 100%; height: var(--m-touch); overflow: hidden; color: var(--muted); text-overflow: ellipsis; vertical-align: top; }
+.trades-tbl td.who > span { color: var(--muted); }
+.trades-tbl .trades-empty, .trades-tbl .trades-empty td { display: block; padding: 0; }
+#trades-body:has(tr[data-usd]) .trades-empty { display: none; }
+#trades-more, #trades-more td { display: block; height: auto; padding: 6px var(--m-pad); border: 0; text-align: center; }
+#trades-more .btn { min-width: 132px; }
+.collapse-btn { width: var(--m-touch); height: var(--m-touch); margin: 0 0 0 -12px; }
+
+/* ── Top holders ─────────────────────────────────────────────────────────── */
+/* Two small ledgers, one under the other, four short columns each. */
+.holders-grid { grid-template-columns: minmax(0, 1fr); }
+.holders-col + .holders-col { border-left: 0; border-top: 1px solid var(--line); }
+.holders-head { flex-wrap: wrap; padding: 10px var(--m-pad); font-size: var(--m-fs-sm); }
+.holders-head .leg-label { min-width: 0; overflow-wrap: anywhere; }
+.holders-tbl th, .holders-tbl td { padding-inline: 6px; }
+.holders-tbl td { height: var(--m-touch); padding-block: 0; }
+.holders-tbl th:first-child, .holders-tbl td:first-child { padding-left: var(--m-pad); }
+.holders-tbl th:last-child, .holders-tbl td:last-child { padding-right: var(--m-pad); }
+.holders-tbl td.who a { display: inline-block; min-width: var(--m-touch); max-width: 100%; height: var(--m-touch); overflow: hidden; line-height: var(--m-touch); text-overflow: ellipsis; vertical-align: middle; }
+
+/* ── A link that can't be opened (market_view_error.html) ────────────────── */
+.stack:has(> .url-form) > .muted > a[href="/markets/browse"] { display: inline-flex; align-items: center; min-height: var(--m-touch); }
+
+/* A phone on its side: the book keeps most of the little height there is. */
+@media (orientation: landscape) and (max-height: 480px) {
+  #book { height: 70dvh; }
+}
+
+/* ══ Positions ═════════════════════════════════════════════════════════════ */
+/* A card per position: the tick box at its left where it can be closed out,
+   the market's name in full, its outcome and state on one line, then shares,
+   value and P&L over average, price now and P&L percent. Recent trades are
+   rows in one panel on the same three columns. The bulk bar is Farms' one
+   (above) with its own order, and the close-out dialog a sheet whose list
+   scrolls while its buttons stay in view. This file
+   is loaded on every page, so each rule here names something only Positions
+   has. */
+
+/* ── The page's frame ─────────────────────────────────────────────────────── */
+/* The wallet's 42 characters fit one line at 360px at this size, and wrap if a
+   larger text size makes them longer. */
+.page:has(#positions-panel) > .page-head .actions .num { font-size: var(--m-fs-xs); overflow-wrap: anywhere; }
+#positions-closeout-off { max-width: none; }
+
+/* The panel's frame goes, each card gets its own. */
+#positions-panel { border: 0; border-radius: 0; background: none; }
+#positions-panel:focus-visible { outline-offset: 2px; }
+#positions-panel > .panel-head { display: block; padding: 0; border-bottom: 0; }
+#pos-tabs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+#pos-tabs button { justify-content: center; font-size: var(--m-fs-body); }
+#positions-panel > .panel-head .meta { display: block; margin: 8px 2px 10px; }
+#pos-body > :is(.skel-rows, .empty, .feed-empty, .panel-body, .tbl-wrap, .book-info) { border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+#pos-body > .panel-body { padding: 0; border: 0; background: none; }
+#pos-body > .panel-body + .book-info, #pos-body > .book-info + .empty { margin-top: 10px; }
+/* As tall as the figures and the first cards that replace it. */
+#pos-body > .skel-rows { min-height: 240px; }
+
+/* ── Value, unrealized P&L, to collect ────────────────────────────────────── */
+#pos-body > .book-info { flex-wrap: wrap; gap: 8px 10px; padding: 11px var(--m-pad) 12px; font-size: var(--m-fs-xs); }
+.book-info[data-closeout] > span:not(.tag) { flex: 1 1 28%; min-width: max-content; }
+.book-info[data-closeout] b { display: block; margin-top: 2px; font-size: var(--m-fs-input); font-weight: 600; }
+.book-info[data-closeout] b { color: var(--fg); }
+.book-info[data-closeout] b.pos { color: var(--bid); }
+.book-info[data-closeout] b.neg { color: var(--ask); }
+/* The box above the cards does the same, and its label has the same count. */
+#positions-select-resolved { display: none; }
+
+/* ── Select all, the groups ───────────────────────────────────────────────── */
+#pos-body .m-cards thead th:has(input) { position: static; height: auto; padding: 6px 0 0 3px; border: 0; background: none; }
+#pos-body .m-cards thead th:has(input:disabled) { display: none; }
+/* The label covers the column's own heading ("Market"). */
+#pos-body .bulk-heading { position: relative; color: transparent; }
+#pos-body .bulk-heading > label { position: absolute; inset: 0 0 0 46px; display: flex; align-items: center; background: var(--bg); color: var(--fg-2); font-size: var(--m-fs-sm); font-weight: 550; letter-spacing: 0; text-transform: none; cursor: pointer; }
+#pos-body .m-cards tr.tbl-group td { height: auto; padding: 14px 2px 8px; border: 0; background: none; }
+#pos-body .m-cards thead:has(input:enabled) + tbody tr.tbl-group td { padding-top: 6px; }
+#pos-body .m-cards tr.tbl-group .phone-only { margin-left: 3px; font-weight: 400; letter-spacing: 0; text-transform: none; }
+
+/* ── A position ───────────────────────────────────────────────────────────── */
+/* One wrapping line of boxes, three to a row under a full-width rule; the
+   name's cell is dissolved so its tags sit on the outcome's line. */
+#pos-body .m-cards tbody.group > tr:not(.tbl-group) { position: relative; display: flex; flex-wrap: wrap; align-items: center; column-gap: 8px; margin-bottom: 8px; padding: 4px var(--m-pad) 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+#pos-body .m-cards tbody.group > tr:last-child { margin-bottom: 0; }
+#pos-body .m-cards tr:has(.bulk-pick:checked) { border-color: var(--accent-line); }
+#pos-body .m-cards td.mkt, #pos-body .m-cards .mkt-title { display: contents; }
+/* The name's box is 44px high for the finger; the outcome moves up into its foot. */
+#pos-body .m-cards .name { flex: 1 1 100%; order: 1; margin-bottom: -8px; padding-block: 6px 10px; font-weight: 600; }
+#pos-body .m-cards td[data-label="Outcome"] { order: 2; min-width: 0; color: var(--fg); font-size: var(--m-fs-body); font-weight: 550; overflow-wrap: anywhere; }
+#pos-body .m-cards td[data-label="Outcome"]::before { display: none; }
+#pos-body .m-cards .mkt-title > :is(.tag, .pill) { order: 3; flex: none; }
+#pos-body .m-cards .mkt-sub { order: 4; min-width: 0; margin: 0; overflow-wrap: anywhere; }
+/* What became of a close-out, and an event's name: a line of their own. */
+#pos-body .m-cards .mkt-sub:has(> :is(.neg, .faint)), #pos-body .m-cards [data-pos-group] .mkt-sub { flex: 1 1 100%; margin-top: 4px; padding-left: var(--box, 0px); }
+#pos-body .m-cards .pos-note { order: 5; flex: 1 1 100%; margin-top: 4px; color: var(--muted); font-size: var(--m-fs-xs); }
+/* A row that can be ticked, or is being closed, has its box at the left and
+   its words clear of it. */
+#pos-body .m-cards tr:has(.bulk-pick:is(:enabled, :checked)) { --box: 34px; }
+#pos-body .m-cards .bulk-pick { position: absolute; top: 4px; left: 3px; }
+#pos-body .m-cards .bulk-pick:disabled:not(:checked) { display: none; }
+#pos-body .m-cards :is(.name, .pos-note) { padding-left: var(--box, 0px); }
+#pos-body .m-cards td[data-label="Outcome"], #pos-body .m-cards [data-pos-group] .mkt-title > :is(.tag, .pill) { margin-left: var(--box, 0px); }
+/* The figures. */
+#pos-body .m-cards tr:not(.tbl-group)::before { content: ""; order: 6; flex: 1 1 100%; height: 1px; margin: 10px 0; background: var(--line); }
+#pos-body .m-cards td.num { position: relative; order: 7; flex: 0 0 calc((100% - 16px) / 3); color: var(--fg); white-space: nowrap; }
+#pos-body .m-cards td.num:is(.pos) { color: var(--bid); }
+#pos-body .m-cards td.num:is(.neg) { color: var(--ask); }
+#pos-body .m-cards td[data-label="Value"] { order: 8; }
+#pos-body .m-cards td[data-label="P&L"] { order: 9; }
+/* Average, without a data-label: a test pins its cell when the cost is unknown. */
+#pos-body .m-cards tr[data-pos] > td:nth-child(4) { order: 10; margin-top: 8px; }
+#pos-body .m-cards tr[data-pos] > td:nth-child(4)::before { content: "Avg"; display: block; margin-bottom: 1px; color: var(--faint); font: 400 var(--m-fs-xs)/1.3 var(--sans); }
+#pos-body .m-cards tr[data-pos] > td[data-label="Now"] { order: 11; margin-top: 8px; }
+/* The percent is the P&L cell's second line, level with the row under it. */
+#pos-body .m-cards td[data-label="P&L"] small { position: absolute; top: calc(100% + 8px); left: 0; color: inherit; font-size: inherit; }
+#pos-body .m-cards td[data-label="P&L"] small::before { content: "P&L %"; display: block; margin-bottom: 1px; color: var(--faint); font: 400 var(--m-fs-xs)/1.3 var(--sans); }
+/* An event's lost rows behind one line: its figures, then the button. */
+#pos-body .m-cards td:empty { display: none; }
+#pos-body .m-cards td:has(> [data-action="lost-expand"]) { order: 12; flex: 1 1 100%; margin-top: 12px; }
+#pos-body .m-cards [data-action="lost-expand"] { width: 100%; border-color: var(--line-2); color: var(--fg); font-family: var(--sans); }
+#pos-body .m-cards tr[data-pos][id] { margin-left: 12px; }
+/* Lost: quieter by colour, as fading the whole card would take its small
+   text under a readable contrast. */
+#pos-body .m-cards tr.dim td { opacity: 1; }
+#pos-body .m-cards tr.dim :is(.name, td[data-label="Outcome"], td.num:not(.neg)) { color: var(--muted); }
+
+/* ── Recent trades ────────────────────────────────────────────────────────── */
+/* Its <table> tag is pinned by a test, so what m-cards does is written out. */
+#pos-body > .tbl-wrap:has(> .fills) { overflow-x: clip; }
+#pos-body .fills, #pos-body .fills > tbody, #pos-body .fills td { display: block; }
+#pos-body .fills thead { display: none; }
+#pos-body .fills tbody tr { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; padding: 4px var(--m-pad) 12px; border-bottom: 1px solid var(--line); }
+#pos-body .fills tbody tr:last-child { border-bottom: 0; }
+#pos-body .fills tbody tr:hover td { background: none; }
+#pos-body .fills td { height: auto; min-width: 0; padding: 0; border: 0; text-align: left; }
+#pos-body .fills td.mkt { grid-column: 1 / -1; order: -1; max-width: none; }
+#pos-body .fills .mkt-title { position: relative; display: block; min-height: 40px; padding: 11px 0 6px; font-size: var(--m-fs-body); line-height: 1.35; }
+#pos-body .fills .mkt-title .tag { margin-right: 6px; vertical-align: 1px; }
+#pos-body .fills .name { display: inline; white-space: normal; overflow-wrap: anywhere; font-weight: 600; }
+/* The whole line answers the tap, not just the words. */
+#pos-body .fills .name::after { content: ""; position: absolute; inset: -4px 0 0; }
+#pos-body .fills td:not(.mkt)::before { content: attr(data-label); display: block; margin-bottom: 1px; color: var(--faint); font: 400 var(--m-fs-xs)/1.3 var(--sans); }
+/* These two have no data-label: tests pin their cells. */
+#pos-body .fills td:nth-last-child(3)::before { content: "Shares"; }
+#pos-body .fills td:last-child::before { content: "USDC"; }
+#pos-body .fills td[data-label="Outcome"] { overflow-wrap: anywhere; }
+#pos-body .fills .feed-time { font-size: var(--m-fs-xs); }
+/* Side, outcome, time; then shares, price, USDC. */
+#pos-body .fills td[data-label="Time"] { order: 1; }
+#pos-body .fills td.num { order: 2; }
+
+/* ── The bulk bar: fixed above the tabs, so a tick never pushes the list ──── */
+/* Close out is on the first line and Clear under it, the other way round from
+   Farms: the sheet it opens has its confirm lower than that (its own rule
+   below), so the finger that opened it is never on the confirm. */
+#positions-bulk { position: fixed; z-index: 55; left: max(8px, var(--m-safe-l)); right: max(8px, var(--m-safe-r)); bottom: calc(var(--m-bottom) + 8px); max-width: none; margin: 0; border-color: var(--line-2); box-shadow: var(--pop); }
+#positions-bulk .bulk-controls { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; padding: 10px; }
+#positions-bulk .bulk-count { grid-area: 1 / 1; align-self: center; margin: 0 0 0 4px; font-size: var(--m-fs-body); }
+#positions-closeout { grid-area: 1 / 2; }
+#positions-bulk .bulk-note { grid-area: 2 / 1 / auto / 3; align-self: center; margin: 0 76px 0 4px; color: var(--muted); font-size: var(--m-fs-xs); }
+#positions-bulk-clear { grid-area: 2 / 2; justify-self: end; }
+/* Room to scroll the last card clear of the bar, and toasts above it. */
+.page:has(#positions-bulk:not([hidden])) { padding-bottom: 150px; }
+body:has(#positions-bulk:not([hidden])):not(:has(#pf-closeout:not([hidden]))) .toasts { bottom: calc(var(--m-bottom) + 136px); }
+
+/* ── The close-out sheet ──────────────────────────────────────────────────── */
+html:has(#pf-closeout:not([hidden])) { overflow: hidden; scrollbar-gutter: stable; }
+/* The list scrolls and the rest keeps its height; when the rest alone is too
+   tall (the checks opened on a small phone) the whole sheet scrolls under its
+   buttons. */
+#pf-closeout .modal-card { display: flex; padding: 0; overflow: hidden; }
+#pf-closeout-body { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow-y: auto; overscroll-behavior: contain; padding: 20px 16px 0; }
+#pf-closeout-body > * { flex: none; }
+#pf-closeout-body > .modal-sub { overflow-wrap: anywhere; }
+#pf-closeout-body > .tbl-scroll { flex: 0 1 auto; min-height: min(160px, 30dvh); max-height: none; margin: 10px -16px 0; overscroll-behavior: contain; border-top: 1px solid var(--line); }
+/* Up to three rows need no scrolling. */
+#pf-closeout-body > .tbl-scroll:not(:has(tbody tr:nth-child(4))) { flex: none; min-height: 0; }
+/* A shadow at the lower edge while there is more to scroll to: the panel-coloured
+   layer moves with the rows and covers it at the end of the list. */
+#pf-closeout-body > .tbl-scroll { background: linear-gradient(transparent, var(--panel) 60%) bottom / 100% 36px no-repeat local, linear-gradient(transparent, color-mix(in srgb, var(--fg) 18%, transparent)) bottom / 100% 14px no-repeat scroll, var(--panel); }
+#pf-closeout .modal-list :is(th, td) { padding-inline: 6px; }
+#pf-closeout .modal-list :is(th, td):first-child { padding-left: 16px; overflow-wrap: anywhere; }
+#pf-closeout .modal-list :is(th, td):last-child { padding-right: 16px; }
+#pf-closeout .modal-list td { height: 34px; }
+#pf-closeout .modal-list td.num { white-space: nowrap; }
+#pf-closeout .modal-list tr.tbl-group td { height: auto; padding: 8px 16px; line-height: 1.35; text-transform: none; letter-spacing: 0; overflow-wrap: anywhere; }
+#pf-closeout .modal-total { margin-top: 0; padding: 12px 0 0; font-size: var(--m-fs-lg); }
+#pf-closeout .modal-details > .kv-row { padding: 5px 0; font-size: var(--m-fs-sm); }
+/* The shared part lays the summary out as a row, which drops its marker. */
+#pf-closeout .modal-details > summary::after { content: "\25be"; margin-left: 6px; }
+#pf-closeout .modal-details[open] > summary::after { content: "\25b4"; }
+#pf-closeout .modal-refused > div { padding-top: 2px; overflow-wrap: anywhere; }
+#pf-closeout .alert { margin-top: 12px; }
+#pf-closeout .skel-rows { padding-inline: 0; }
+#pf-closeout .modal-actions { position: sticky; bottom: 0; margin: 10px -16px 0; padding: 10px 16px calc(14px + var(--m-safe-b)); background: var(--panel); }
+/* Why it can't go on, above its two buttons (they are stacked upwards). */
+#pf-closeout .modal-actions > .alert { order: 1; margin: 0; }
+
+@media (min-width: 700px) {
+  #positions-bulk { left: calc(50% - var(--m-sheet-w) / 2); right: calc(50% - var(--m-sheet-w) / 2); }
+}
+/* A phone on its side has a lower tab bar: the bar's first line keeps its height above the sheet's confirm. */
+@media (orientation: landscape) and (max-height: 480px) {
+  #positions-bulk .bulk-controls { row-gap: 16px; }
+}
+
+/* ══ Rewards ═══════════════════════════════════════════════════════════════ */
+/* This file is loaded on every page, and the chart is drawn on
+   the Overview too (styled under Overview), so each rule here
+   names something only this page has. */
+
+/* ── Order ────────────────────────────────────────────────────────────────── */
+/* The figures, today by market, the chart, then the calendar: it loads last,
+   so nothing being read moves when it lands. The Tab key follows what is seen
+   where the browser can (reading-flow). */
+.stack-lg:has(> #rewards-kpis) { reading-flow: flex-visual; }
+.stack-lg > section:has(> #rewards-today) { order: 1; }
+.rw-row { order: 2; gap: var(--m-gap); reading-flow: grid-order; }
+.rw-row > .cal-panel { order: 1; }
+
+/* The browser keeps what is read in place by the first thing in view, in the
+   page's own order: the calendar, which is drawn last. It would scroll the
+   page when ‹, or a range of the chart above it, changes a height. */
+.cal-panel { overflow-anchor: none; }
+
+/* ── The figures ──────────────────────────────────────────────────────────── */
+/* Two across, then the rank on a line of its own: its label, its tier and its
+   link don't fit half a phone. This undoes the wide first tile the shared part
+   gives an odd count. */
+#rewards-kpis .kpi:first-child { display: block; grid-column: auto; }
+#rewards-kpis .kpi:first-child .v { margin-top: 3px; font-size: var(--m-fs-kpi); }
+#rewards-kpis .kpi:last-child { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; column-gap: 12px; padding-bottom: 14px; }
+#rewards-kpis .kpi:last-child .v { grid-column: 2; grid-row: 1 / span 2; margin: 0; }
+@media (min-width: 700px) {
+  #rewards-kpis .kpis { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+/* The link's tap area is taller than its words, inside the tile. */
+#rewards-kpis .rank-sub { gap: 0 4px; }
+#rewards-kpis .rank-sub span { overflow: visible; }
+#rewards-kpis .rank-sub a { position: relative; }
+#rewards-kpis .rank-sub a::after { content: ""; position: absolute; inset: -14px -8px; }
+
+/* ── Today, by market ─────────────────────────────────────────────────────── */
+/* A card a market: its name in full with what it earned at the right, then
+   its status, your share and the market's pool. */
+.panel-head:has(> #rewards-today-title) { display: block; padding-block: 11px 10px; }
+.panel-head:has(> #rewards-today-title) .meta { display: block; margin-top: 2px; }
+#rewards-today tbody tr { padding: 6px var(--m-pad) 12px; border-bottom: 1px solid var(--line); }
+#rewards-today tbody tr:has(> .mkt) { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr) minmax(min-content, 1fr); gap: 4px 10px; }
+#rewards-today td.mkt { grid-area: 1 / 1 / auto / span 2; }
+#rewards-today td[data-label="Earned today"] { grid-area: 1 / 3; padding-top: 5px; text-align: right; font-size: var(--m-fs-lg); font-weight: 600; }
+#rewards-today td[data-label="Daily rewards"] { grid-column: 3; text-align: right; }
+#rewards-today td[data-label="Status"]::before { margin-bottom: 3px; }
+#rewards-today td[data-label="Status"] .tag { margin-top: 4px; }
+#rewards-today tfoot tr { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 13px var(--m-pad); }
+#rewards-today tfoot td:last-child:not(:first-child) { display: none; }
+#rewards-today tfoot td.num { font-size: var(--m-fs-lg); }
+
+/* ── Daily payouts ────────────────────────────────────────────────────────── */
+/* The headline, the figures under it, the switches, the plot (220 px of it
+   drawn), its key and its table. All text is 12 px, so the plot takes the
+   gutter its dollar labels need at that size: the wide one. */
+.rw-history .rc-tools { justify-content: flex-start; }
+/* At the right, so it stays under the finger when Bars hides the other switch. */
+.rw-history .rc-styles { margin-left: auto; }
+.rw-history .rc-tools .seg button { height: var(--m-touch); }
+.rw-history .rc-plot { padding-left: var(--rc-axis, 43px); }
+.rw-history .rc-plot :is(text, .rc-axis, .rc-value) { font-size: var(--m-fs-xs); }
+.rw-history :is(.rc-tip, .rc-tip small, .rc-keys) { font-size: var(--m-fs-xs); }
+/* The keys that come and go sit after the "Weeks back" switch, so a tap on it
+   never moves it. */
+.rw-history .rc-back { order: 1; }
+.rw-history .rc-key:is([data-prior-key], [data-rc-gap-priors], [data-rc-now-key], [data-rc-today-now]) { order: 2; }
+/* While a new figure for today redraws the chart, app.js takes "Now" away for
+   a moment: here it leaves its line, or everything below would jump twice. */
+.rw-history .rc-key:is([data-rc-now-key], [data-rc-today-now]).rc-off { display: inline-flex !important; visibility: hidden; }
+.rw-history .rc-statline.rc-off { display: flex !important; visibility: hidden; }
+/* As wide as the dashes drawn in it: they would touch the words. */
+.rw-history .rc-sw { width: 26px; }
+.rw-history .rc-compare { min-height: var(--m-touch); }
+.rw-history .rc-back .seg button { height: var(--m-touch); min-width: var(--m-touch); }
+.rw-history .rc-table { padding-top: 4px; }
+.rw-history .rc-table > summary { min-height: var(--m-touch); font-size: var(--m-fs-sm); }
+.rw-history .rc-table .tbl-scroll { margin-top: 0; }
+.rw-history .rc-table .tbl :is(th, td) { padding-inline: 0 10px; }
+.rw-history .rc-table .tbl :is(th, td):last-child { padding-right: 0; }
+@media (max-width: 699px) {
+  .rw-history .panel-head:has(.rc-switch) { padding-bottom: 8px; }
+  .rw-history .panel-head h2 { line-height: 40px; }
+  .rw-history .rc-switch { flex: 1 1 100%; display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; }
+}
+
+/* ── Payout calendar ──────────────────────────────────────────────────────── */
+/* The page shown is named under the title, so ‹ and › never move. */
+.cal > .panel-head:has(> .cal-nav) { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; grid-template-rows: 1fr 1fr; gap: 0 8px; align-content: center; padding-block: 5px; }
+.cal-nav { display: contents; }
+.cal-nav .btn { grid-row: 1 / span 2; }
+.cal-nav [data-cal-step="prev"] { grid-column: 2; }
+.cal-nav [data-cal-step="next"] { grid-column: 3; }
+.cal > .panel-head:has(> .cal-nav) h2 { grid-area: 1 / 1; align-self: end; line-height: 20px; }
+.cal-nav .meta { grid-area: 2 / 1; line-height: 18px; }
+/* Seven tiles across a phone are about 45 px each: the day and a rounded
+   amount. The exact one is in the line under the grid once a tile is tapped. */
+.cal-body { padding-inline: 8px; }
+.cal-body > :not(.cal-grid) { margin-inline: 6px; }
+.cal-body .cal-stats .v { font-size: 17px; }
+.cal-body .cal-grid { --gap: 3px; --pad: 3px; }
+.cal-body .cal-h { font-size: var(--m-fs-xs); }
+/* As tall as "no payout" on two lines, so every week is. */
+.cal-body .cal-t { min-height: 57px; gap: 1px; }
+.cal-body :is(.cal-d, .cal-v .x, .cal-v .s) { font-size: var(--m-fs-xs); }
+.cal-body .cal-d { letter-spacing: -.02em; }
+.cal-r { font: 600 var(--m-fs-xs)/1.3 var(--mono); letter-spacing: -.04em; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.cal-t:not(.none) .cal-v { display: none; }
+.cal-body .cal-t.none .cal-v { font-size: var(--m-fs-xs); letter-spacing: -.02em; }
+.cal-body :is(.cal-leg, .cal-lens-k, .cal-pick em) { font-size: var(--m-fs-xs); }
+.cal-body .cal-lr { min-height: 28px; font-size: var(--m-fs-sm); }
+/* The picked day over its weekday's average, and five rows for a weekday with
+   four too: a tap on another day, at the foot of the page, doesn't scroll the
+   days away. */
+.cal-body .cal-lens-head { flex-direction: column; }
+.cal-body .cal-rows { min-height: 140px; }
+/* A tablet's tiles have room for the exact amount, up to "$9,999.99". */
+@container cal (width >= 600px) {
+  .cal-body .cal-lens-head { flex-direction: row; }
+  .cal-body .cal-grid { --gap: 5px; --pad: 7px; }
+  .cal-grid:is(:not([data-cal-x]), [data-cal-x="9"]) .cal-t .cal-v { display: block; }
+  .cal-grid:is(:not([data-cal-x]), [data-cal-x="9"]) .cal-r { display: none; }
+}
+/* 360 px: the sides give up their padding so seven tiles stay 44 px. */
+@media (max-width: 374px) {
+  .cal-body { padding-inline: 4px; }
+  .cal-body > :not(.cal-grid) { margin-inline: 10px; }
+}
+
+/* ── Placeholders, as tall as what replaces them ──────────────────────────── */
+#rewards-kpis .kpis:has(.skel) .kpi { min-height: 88px; }
+#rewards-kpis .kpis:has(.skel) .kpi:nth-child(n + 3) { min-height: 106px; }
+#rewards-kpis .kpis:has(.skel) .kpi:last-child { min-height: 65px; }
+#rewards-today [aria-hidden] tbody tr { height: 114px; padding-top: 18px; }
+#rewards-today [aria-hidden] tfoot tr { height: 49px; }
+.rw-history:has(> .skel-rows) { min-height: 819px; }
+#rewards-calendar:has(> .skel-rows) { min-height: 768px; }
+@media (min-width: 430px) {
+  #rewards-today [aria-hidden] tbody tr { height: 108px; }
+  #rewards-calendar:has(> .skel-rows) { min-height: 712px; }
+}
+/* From here the chart is wide enough for its headline and figures to share a line. */
+@media (min-width: 546px) {
+  #rewards-kpis .kpis:has(.skel) .kpi:not(:last-child) { min-height: 88px; }
+  .rw-history:has(> .skel-rows) { min-height: 779px; }
+}
+@media (min-width: 700px) {
+  #rewards-kpis .kpis:has(.skel) .kpi:not(:last-child) { min-height: 106px; }
+  .rw-history:has(> .skel-rows) { min-height: 685px; }
+}
+
+/* ══ Activity ══════════════════════════════════════════════════════════════ */
+/* The feed's rows, day
+   headings and folds are shared with the bell and Overview, so they are laid
+   out in the shared part; here is what only this page has. */
+
+/* ── Filters: how much on the first line, the type under it ──────────────── */
+.panel-head:has(> #act-level) { display: block; padding: 10px 0 4px; }
+/* All | Needs attention | Errors: one of three, drawn as the app's switches. */
+#act-level { display: grid; grid-template-columns: 3fr 5fr 3fr; gap: 2px; margin: 0 var(--m-pad); padding: 2px; border: 1px solid var(--line); border-radius: var(--r); background: var(--bg); overflow: visible; }
+#act-level .chip { padding: 0 4px; border: 0; border-radius: var(--r-sm); box-shadow: none; }
+#act-level .chip.selected { background: var(--panel-2); color: var(--fg); box-shadow: 0 0 0 1px var(--line-2); }
+/* The types run off the panel's edge, which says there are more. */
+#act-cat { margin: 2px 0 0; padding: 0 calc(var(--m-pad) - 4px); }
+#act-cat .chip { flex: none; padding: 0 11px; border-inline-width: 4px; }
+/* app.css fills a picked chip with the background shorthand, which would fill
+   its whole 44px box. */
+#act-cat .chip.selected { background-clip: padding-box; }
+#act-cat .chip:focus-visible { outline: 2px solid var(--accent-line); outline-offset: -5px; }
+
+/* A tap leaves :hover behind on a touch screen. */
+#activity-feed .feed-fold-head:hover { background: none; }
+#activity-feed .feed-title a:hover { color: inherit; text-decoration: none; }
+
+/* "No activity matches this filter" comes last in the markup, after the count. */
+#activity-feed .feed-nomatch { order: -1; }
+#activity-more { padding: 14px var(--m-pad); }
+#activity-more .btn { width: 100%; }
+
+/* ══ Settings ══════════════════════════════════════════════════════════════ */
+/* One column of panels; what each form sends is the desktop's. */
+
+/* ── Jumps to the panels ─────────────────────────────────────────────────── */
+.set-jump { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1px; margin-bottom: var(--m-gap); overflow: hidden; border: 1px solid var(--line); border-radius: 10px; background: var(--line); }
+.set-jump a { display: grid; place-items: center; min-height: var(--m-touch); background: var(--panel); color: var(--fg-2); font-size: var(--m-fs-sm); font-weight: 550; text-decoration: none; }
+.set-jump a:focus-visible { outline: 2px solid var(--accent-line); outline-offset: -4px; border-radius: var(--r); }
+:is(#wallet-panel, #password-panel, #display-panel) { scroll-margin-top: calc(var(--strip-h) + 14px); }
+
+/* ── Panels and forms ────────────────────────────────────────────────────── */
+.settings-grid, .password-form { max-width: none; }
+/* A save replaces its panel: the new one goes in above the old one, scroll
+   anchoring scrolls past it to keep the old one still, and the page ends up at
+   its foot. Without anchoring it stays at the button that was pressed. */
+.settings { overflow-anchor: none; }
+/* A form's own button is its width and height; the ones beside it stay 44px. */
+.settings .panel-body .btn:not(.icon) { width: 100%; }
+.settings .panel-body .btn[type="submit"] { height: var(--m-cta-h); font-size: var(--m-fs-input); }
+.settings .stack { gap: 14px; }
+.settings .wallet-box { padding: 12px; font-size: var(--m-fs-sm); }
+/* The wallet's warning comes before the field it is about. */
+.settings .wallet-note { padding: 11px 12px; border-left: 3px solid var(--warn); border-radius: var(--r-sm); background: var(--warn-bg); color: var(--fg-2); font-size: var(--m-fs-sm); line-height: 1.5; }
+.settings .wallet-note b { color: var(--fg); }
+/* The info dot ends its label's line, alone. The line is 44px high for its tap
+   area, taken from the gaps around it: the field below has a button there. */
+.settings .label:has(.tip) { align-items: center; min-height: var(--m-touch); margin-block: -12px -7px; }
+.settings .label .tip::after { inset: -14px; }
+/* Addresses found for the key: an address is wider than the panel, so it wraps. */
+.settings .cand-list .btn { height: auto; min-height: var(--m-touch); padding: 10px 12px; white-space: normal; overflow-wrap: anywhere; line-height: 1.4; }
+
+/* ── Display: a label, then its switch across the panel ──────────────────── */
+.settings .kv-row { font-size: var(--m-fs-sm); }
+.settings .kv-row:has(> .seg) { flex-direction: column; align-items: stretch; gap: 7px; }
+.settings .kv-row > .seg { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); }
+#pref-toasts { grid-template-columns: 5fr 4fr 2fr; }
+#pref-toasts button { padding: 0 6px; line-height: 1.25; }
+
+/* ── Discord ─────────────────────────────────────────────────────────────── */
+/* Remove acts at once: it sits at the far end of the row, never where Send
+   test message was, whatever the panel says above them. */
+#notify-panel .actions { flex-wrap: nowrap; gap: 16px; }
+#notify-panel #notify-test { flex: 1; width: auto; min-width: 0; }
+#notify-panel #notify-remove { flex: none; width: auto; }
+#notify-panel details.adv { padding-top: 0; }
+#notify-panel details.adv summary { min-height: var(--m-touch); font-size: var(--m-fs-body); }
+#notify-panel .adv-body { margin-top: 4px; }
+
+/* Alerts per market: five boxes under five headings, each market's name in
+   full on a line of its own above its boxes. The headings (with their
+   tick-the-column boxes) stay under the status row while the list scrolls. */
+#notify-panel .tbl-wrap { margin-inline: calc(-1 * var(--m-pad)); border-block: 1px solid var(--line); }
+#notify-panel .tbl-wrap + .help { margin-top: 5px; }
+#notify-markets, #notify-markets tbody { display: block; }
+#notify-markets thead { display: block; position: sticky; top: var(--strip-h); z-index: 2; background: var(--panel-2); border-bottom: 1px solid var(--line); }
+#notify-markets tr { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); padding: 0 6px; }
+#notify-markets th { position: static; display: flex; flex-direction: column-reverse; align-items: center; height: auto; padding: 8px 0 0; border: 0; background: none; color: var(--fg-2); font-size: var(--m-fs-xs); letter-spacing: 0; line-height: 1.25; text-align: center; text-transform: none; white-space: normal; }
+/* "Market" heads no column here; it stays for screen readers. */
+#notify-markets th:first-child { position: absolute; clip-path: inset(50%); }
+#notify-markets td { display: grid; place-items: center; height: auto; padding: 0; border: 0; }
+#notify-markets td.mkt { grid-column: 1 / -1; display: block; max-width: none; padding: 11px 8px 0; font-size: var(--m-fs-body); font-weight: 550; line-height: 1.35; overflow-wrap: anywhere; }
+/* All ticks the other four: a line sets it apart from them. */
+#notify-markets :is(th, td):nth-child(2) { box-shadow: 1px 0 0 var(--line); }
+#notify-markets tbody tr + tr { border-top: 1px solid var(--line); }
+#notify-markets input[type="checkbox"] { width: var(--m-touch); height: var(--m-touch); border: 11px solid transparent; border-radius: 17px; background-clip: padding-box; }
+#notify-markets input[type="checkbox"]:focus-visible { outline-offset: -8px; }
+/* A tap leaves :hover behind, and a market no longer farmed can still be
+   changed: only its name is dimmed. */
+#notify-markets tbody tr:hover td { background: none; }
+#notify-markets tr.dim td { opacity: 1; }
+#notify-markets tr.dim td.mkt { color: var(--muted); }
+
+/* ── Top bar ─────────────────────────────────────────────────────────────── */
+.strip-prefs legend { font-size: var(--m-fs-xs); letter-spacing: .04em; }
+.strip-pref { min-height: var(--m-touch); padding: 4px 0; font-size: var(--m-fs-body); }
+.strip-pref > span:not(.hint) { flex: none; }
+.strip-pref .hint { min-width: 0; font-size: var(--m-fs-xs); line-height: 1.35; }
+
+@media (min-width: 700px) {
+  .set-jump { grid-template-columns: repeat(6, minmax(0, 1fr)); }
 }

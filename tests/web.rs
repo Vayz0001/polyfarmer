@@ -5843,8 +5843,6 @@ async fn folded_sidebar_state_is_restored_before_first_paint() {
 
 // ── Phone layer: the shell below 1024 px ────────────────────────────────────────
 
-/// One stylesheet per area of the app, in the order base.html links them.
-const PHONE_AREAS: [&str; 8] = ["overview", "farms", "find", "market", "positions", "rewards", "activity", "settings"];
 /// The phone layer loads only below the desktop widths, so desktop never applies a rule of it.
 const PHONE_MEDIA: &str = r#"media="(max-width: 1023px)""#;
 
@@ -5856,27 +5854,24 @@ fn stylesheet_link<'a>(html: &'a str, path: &str) -> Option<(usize, &'a str)> {
     Some((start, &html[start..=end]))
 }
 
-/// Every page inside the shell links the phone stylesheet and each area's, after
-/// app.css (they override it) and each with the media query that keeps desktop out.
+/// Every page inside the shell links the one phone stylesheet, once, after app.css
+/// (it overrides it) and with the media query that keeps desktop out.
 #[tokio::test]
-async fn shell_pages_link_every_phone_stylesheet_below_1024_px_only() {
+async fn shell_pages_link_the_one_phone_stylesheet_below_1024_px_only() {
     let (app, pw) = test_app();
     let cookie = login(&app, &pw).await;
     for uri in ["/", "/setup"] {
         let (status, html, _) = get_authed(&app, &cookie, uri).await;
         assert_eq!(status, StatusCode::OK, "{uri}");
-        let (mut last, app_css) = stylesheet_link(&html, "/assets/app.css").expect("app.css");
+        let (app_at, app_css) = stylesheet_link(&html, "/assets/app.css").expect("app.css");
         assert!(!app_css.contains("media="), "{uri}: app.css is for every width: {app_css}");
-        let sheets = std::iter::once("/assets/phone.css".to_string())
-            .chain(PHONE_AREAS.iter().map(|area| format!("/assets/phone/{area}.css")));
-        for path in sheets {
-            let (at, link) =
-                stylesheet_link(&html, &path).unwrap_or_else(|| panic!("{uri}: no versioned link to {path}"));
-            assert!(link.starts_with(r#"<link rel="stylesheet""#), "{uri}: {link}");
-            assert!(link.contains(PHONE_MEDIA), "{uri}: {path} must load below 1024 px only: {link}");
-            assert!(at > last, "{uri}: {path} is out of order");
-            last = at;
-        }
+        let (at, link) = stylesheet_link(&html, "/assets/phone.css")
+            .unwrap_or_else(|| panic!("{uri}: no versioned link to phone.css"));
+        assert!(link.starts_with(r#"<link rel="stylesheet""#), "{uri}: {link}");
+        assert!(link.contains(PHONE_MEDIA), "{uri}: phone.css must load below 1024 px only: {link}");
+        assert!(at > app_at, "{uri}: phone.css overrides app.css, so it comes after it");
+        assert_eq!(html.matches("/assets/phone.css").count(), 1, "{uri}: phone.css is linked once");
+        assert!(!html.contains("/assets/phone/"), "{uri}: no area has a stylesheet of its own");
         assert!(
             html.contains(
                 r#"<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />"#
@@ -5906,16 +5901,12 @@ async fn card_pages_link_the_phone_stylesheet_but_no_page_area() {
 }
 
 #[tokio::test]
-async fn phone_stylesheets_are_served_as_css() {
+async fn the_phone_stylesheet_is_served_as_css() {
     let (app, _) = test_app();
-    let sheets = std::iter::once("/assets/phone.css".to_string())
-        .chain(PHONE_AREAS.iter().map(|area| format!("/assets/phone/{area}.css")));
-    for path in sheets {
-        let res = app.clone().oneshot(Request::builder().uri(&path).body(Body::empty()).unwrap()).await.unwrap();
-        assert_eq!(res.status(), StatusCode::OK, "{path}");
-        assert!(header_str(&res, "content-type").unwrap().contains("css"), "{path}");
-        assert!(!body_string(res).await.trim().is_empty(), "{path}: an empty file would get no cache version");
-    }
+    let res = app.oneshot(Request::builder().uri("/assets/phone.css").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(header_str(&res, "content-type").unwrap().contains("css"));
+    assert!(!body_string(res).await.trim().is_empty(), "an empty file would get no cache version");
 }
 
 /// The bottom tab bar's fifth tab: a real disclosure in the sidebar, last so
@@ -7427,7 +7418,7 @@ async fn the_filter_fields_are_switched_off_on_the_watchlist_tab_only() {
     }
 }
 
-// ── Farms on a phone (assets/phone/farms.css) ─────────────────────────────────
+// ── Farms on a phone (assets/phone.css) ─────────────────────────────────
 
 /// The opening tag that carries `id`, whole, and where it starts in `html`.
 fn tag_at_id<'a>(html: &'a str, id: &str) -> (usize, &'a str) {

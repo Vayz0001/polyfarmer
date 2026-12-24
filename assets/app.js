@@ -1463,7 +1463,7 @@
   }
 
   // ── Farms on a phone (below 1024 px) ────────────────────────────────────
-  // There (phone/farms.css) a leg is a two-line row whose chevron opens its
+  // There (phone.css) a leg is a two-line row whose chevron opens its
   // actions and the rest of its figures, and a market's "…" button opens the
   // market's own controls as a sheet. The table is re-rendered every few
   // seconds: open legs are kept here by their chevron's id and opened again in
@@ -2512,7 +2512,7 @@
   });
 
   // ── market page on a phone (below 1024 px) ──────────────────────────────
-  // What the phone layout (assets/phone/market.css) can't do in CSS. None of
+  // What the phone layout (assets/phone.css) can't do in CSS. None of
   // it sends a request or changes what the order form holds, and every
   // listener lives as long as the page it is on.
   // 1. The pick bar under the book repeats the bid in the form and its reward
@@ -3044,7 +3044,7 @@
   }
 
   // ── Rewards on a phone (below 1024 px) ──────────────────────────────────
-  // There (phone/rewards.css) today by market is above the chart and the
+  // There (phone.css) today by market is above the chart and the
   // calendar, and the calendar ends the page. A shorter answer in either would
   // move what is being read or tapped: an error in place of the rows pulls the
   // rest up, and fewer weeks at the foot of the page make the browser scroll
@@ -3131,7 +3131,7 @@
   }
 
   // ── find markets on a phone (below 1024 px) ─────────────────────────────
-  // There the filters are a bottom sheet over a dimmed page (phone/find.css).
+  // There the filters are a bottom sheet over a dimmed page (phone.css).
   // A tap on the dimmed page closes it without this (it lands on the Filters
   // button, whose pseudo-element the dimming is); its Close button and Esc
   // do the same here and hand focus back to the Filters button, and Tab stays
