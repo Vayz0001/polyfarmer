@@ -20,7 +20,7 @@
 #markets-panel .tbl, #markets-panel .tbl > :is(thead, tbody), #markets-panel .tbl :is(tr, td, th) { display: block; }
 #markets-panel .tbl colgroup, #markets-panel .tbl thead th:not(:has(input)) { display: none; }
 #markets-panel .tbl td { height: auto; padding: 0; border: 0; text-align: left; }
-#markets-panel .tbl tbody tr:hover td { background: none; }
+#markets-panel .tbl tbody tr:hover :is(td, td.actions-col) { background: none; }
 #markets-panel .tbl td.mkt { max-width: none; }
 /* The name wraps in full: there is no hover to read a cut one. */
 #markets-panel .mkt-title .name { display: flex; align-items: center; min-height: var(--m-touch); overflow: visible; white-space: normal; overflow-wrap: anywhere; font-size: var(--m-fs-body); line-height: 1.35; }
