@@ -26,6 +26,12 @@ anything may change between releases.
   (the side with its bid, distance to mid and score, then its status) on fixed columns, so a status change moves
   nothing; from 480 px it is one line. The Rewards card fits the width and keeps its height while payouts load, and
   recent fills are two-line rows. Nothing changes at 1024 px and wider.
+- **A phone layout, part 3: Farms.** Below 1024 px each market is a card with its legs as two-line rows. A leg's chevron
+  opens its actions (Pause or Resume, Edit, Remove, Renew when it has expired) and the rest of its figures; the
+  market's "..." button opens Pause both, Discord alerts, copy and the Polymarket link as a sheet. Open legs stay open
+  across refreshes. Ticking markets brings the bulk bar up above the tab bar, and Clear keeps your place in the list.
+  The bar, the sheet and the rows under them ignore taps for half a second after the bar or the sheet comes or goes,
+  so the second tap of a double tap never pauses or renews anything. Nothing changes at 1024 px and wider.
 - **A watchlist on Find Markets.** Every row has a star beside Open: click it (or press Space or Enter on it) to keep
   the market on your watchlist, click again to take it off. A filled amber star is a watched market; its tooltip says
   "Add to watchlist" or "Remove from watchlist". Above the table, an "All markets | Watchlist N" switch shows either

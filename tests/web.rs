@@ -7426,3 +7426,110 @@ async fn the_filter_fields_are_switched_off_on_the_watchlist_tab_only() {
         assert!(!filters[..open].contains("name=") && !filters[close..].contains("name="), "{url}: {filters}");
     }
 }
+
+// ── Farms on a phone (assets/phone/farms.css) ─────────────────────────────────
+
+/// The opening tag that carries `id`, whole, and where it starts in `html`.
+fn tag_at_id<'a>(html: &'a str, id: &str) -> (usize, &'a str) {
+    let at = html.find(&format!(r#"id="{id}""#)).unwrap_or_else(|| panic!("no #{id}"));
+    let start = html[..at].rfind('<').unwrap();
+    let end = at + html[at..].find('>').unwrap();
+    (start, &html[start..=end])
+}
+
+/// What leg `id`'s chevron opens on a phone: its figures and notes.
+fn farms_leg_facts<'a>(table: &'a str, id: &str) -> &'a str {
+    let (start, _) = tag_at_id(table, &format!("leg-{id}-facts"));
+    let end = table[start..].find("</td>").unwrap();
+    &table[start..start + end]
+}
+
+/// The markup the Farms phone layout hangs on: a label on every leg cell, the
+/// market's name on its cell, one menu button per market and one chevron per leg that
+/// names what it opens (app.js keeps open legs by that id across refreshes).
+/// All of it is phone-only, placed before the controls it reveals so the Tab
+/// order follows the screen, and the desktop controls stay as they were.
+#[tokio::test]
+async fn farms_table_has_the_markup_its_phone_layout_needs() {
+    let (app, pw, ..) = app_with_legs(bulk_market(0, true));
+    let cookie = login(&app, &pw).await;
+    let (status, table, _) = get_authed(&app, &cookie, "/markets/table").await;
+    assert_eq!(status, StatusCode::OK);
+
+    for label in ["Side", "Status", "Bid", "Δ mid", "Score", "Distance", "Size", "Min depth", "Expires"] {
+        assert_eq!(table.matches(&format!(r#"<td data-label="{label}""#)).count(), 2, "{label}: once per leg");
+    }
+
+    assert!(table.contains(r#"<td class="mkt" rowspan="2" data-name="Market 0">"#), "the sheet's title");
+
+    let (menu_at, menu) = tag_at_id(&table, "mkt-0xb000-more");
+    assert!(menu.starts_with(r#"<button type="button" class="mkt-more phone-only""#), "{menu}");
+    assert!(menu.contains(r#"aria-expanded="false""#), "{menu}");
+    assert!(menu.contains(r#"aria-label="Actions for Market 0""#), "{menu}");
+    for revealed in ["mkt-0xb000-ext", "mkt-0xb000-copy", "mkt-0xb000-alerts", "mkt-0xb000-group"] {
+        assert!(menu_at < tag_at_id(&table, revealed).0, "the menu button comes before #{revealed}");
+    }
+    assert!(tag_at_id(&table, "mkt-0xb000-name").0 < menu_at, "and after the market's name");
+    let (_, facts) =
+        table.split_once(r#"<div class="mkt-facts phone-only">"#).expect("the market's line without its link");
+    let (facts, _) = facts.split_once("</div>").unwrap();
+    assert!(facts.trim().ends_with("2 legs") && !facts.contains('<'), "{facts}");
+
+    for leg in ["m0-yes", "m0-no"] {
+        let (more_at, more) = tag_at_id(&table, &format!("leg-{leg}-more"));
+        assert!(more.starts_with(r#"<button type="button" class="leg-more""#), "{more}");
+        assert!(more.contains(r#"aria-expanded="false""#), "{more}");
+        assert!(more.contains(&format!(r#"aria-controls="leg-{leg}-facts""#)), "{more}");
+        let side = if leg == "m0-yes" { "Yes" } else { "No" };
+        assert!(more.contains(&format!(r#"aria-label="More about the {side} leg""#)), "{more}");
+        assert!(
+            table[..more_at].ends_with(r#"<td class="leg-toggle phone-only">"#),
+            "the chevron's cell is phone-only"
+        );
+        let (facts_at, facts) = tag_at_id(&table, &format!("leg-{leg}-facts"));
+        assert_eq!(facts, format!(r#"<td class="leg-facts phone-only" id="leg-{leg}-facts">"#));
+        assert!(more_at < facts_at, "the chevron, then what it opens");
+        for action in ["toggle", "edit", "remove"] {
+            let id = format!("leg-{leg}-{action}");
+            assert_eq!(table.matches(&format!(r#"id="{id}""#)).count(), 1, "exactly one #{id}");
+            assert!(facts_at < tag_at_id(&table, &id).0, "then #{id}");
+        }
+    }
+}
+
+/// A phone has no hover, so an open leg spells out what the desktop table
+/// keeps in tags and hover text: the midpoint, the shares, the depth ahead,
+/// the fallback and auto-pause settings, what the status means and what
+/// Renew will do.
+#[tokio::test]
+async fn farms_phone_leg_details_say_what_desktop_shows_on_hover() {
+    let mut legs = with_expired(bulk_market(0, true), &["m0-yes"]);
+    legs[0].paused = true;
+    legs[0].max_volatility = Some(rust_decimal_macros::dec!(0.05));
+    let (app, pw, ..) = app_with_legs(legs);
+    let cookie = login(&app, &pw).await;
+    let (_, table, _) = get_authed(&app, &cookie, "/markets/table").await;
+
+    let yes = farms_leg_facts(&table, "m0-yes");
+    for (name, value) in [
+        ("Midpoint", "—"),
+        ("Below midpoint", "—"),
+        ("Depth ahead, minimum", "$500.00"),
+        ("Reward-zone fallback", "Off"),
+        ("Auto-pause", "±5¢"),
+    ] {
+        let row = format!("<dt>{name}</dt><dd>{value}</dd>");
+        assert!(yes.contains(&row), "{row} in {yes}");
+    }
+    assert!(yes.contains("<dt>Size in shares</dt><dd>") && yes.contains("<dt>Expires</dt><dd>"), "{yes}");
+    assert!(yes.contains(r#"<p class="leg-note">Expired and paused: no order."#), "the status, explained: {yes}");
+    assert!(yes.contains(r#"<p class="leg-note">Auto-pauses if the best bid moves 5¢ either way</p>"#), "{yes}");
+    let renew = "Renew: expires 7 days from now (your default in Settings); it stays paused until you Resume";
+    assert!(yes.contains(&format!(r#"<p class="leg-note">{renew}</p>"#)), "{yes}");
+    assert!(!yes.contains("Pause cancels"), "a paused leg has no order to cancel: {yes}");
+
+    let no = farms_leg_facts(&table, "m0-no");
+    assert!(no.contains("<dt>Auto-pause</dt><dd>Off</dd>"), "{no}");
+    assert!(no.contains(r#"<p class="leg-note">Pause cancels its order.</p>"#), "{no}");
+    assert!(!no.contains("Renew") && !no.contains("Auto-pauses if"), "{no}");
+}
