@@ -350,7 +350,8 @@
     if (!feed || !line || !PHONE.matches || CSS.supports("overflow-anchor", "auto")) return function () {};
     line = line.getBoundingClientRect().bottom;
     if (feed.getBoundingClientRect().top >= line) return function () {};   // its first row is in view
-    var read = $$(".feed-row, .feed-fold-head", feed).find(function (r) { return r.getBoundingClientRect().bottom > line; });
+    // Rows in a closed fold are not drawn, but still have a place under its line.
+    var read = $$(".feed-fold-head, .feed-row:not(.feed-fold:not([open]) *)", feed).find(function (r) { return r.getBoundingClientRect().bottom > line; });
     if (!read) return function () {};
     var was = read.getBoundingClientRect().top;
     return function () {
@@ -3703,7 +3704,8 @@
       var said = PHONE.matches && $$(e.target.id === "save-region" ? ".alert" : ".alert[role]", e.target).pop(); if (!said) return;
       var at = said.getBoundingClientRect(), failed = said.classList.contains("err");
       var top = $("#status-strip").getBoundingClientRect().bottom, end = $("#pf-sidebar").getBoundingClientRect().top;
-      if (at.top < top || at.bottom > end) toast(said.textContent.trim(), "", failed ? "err" : "pos", failed ? -1 : 6000);
+      var text = said.textContent.trim();
+      if (at.top < top || at.bottom > end) toast(text, "", failed ? "err" : "pos", failed ? -1 : 6000, null, text);
     });
     // The info dot by Private key is inside its label: a tap would go on to the
     // field, which opens the keyboard and puts the warning away.
