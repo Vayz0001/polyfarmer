@@ -1413,6 +1413,10 @@
     });
   }
 
+  // How long what a tap has just put under the finger takes no pointer press
+  // (initFarmsPhone, initMarketPhone).
+  var SETTLE_MS = 500;
+
   // ── Farms on a phone (below 1024 px) ────────────────────────────────────
   // There (phone/farms.css) a leg is a two-line row whose chevron opens its
   // actions and the rest of its figures, and a market's "…" button opens the
@@ -1437,7 +1441,7 @@
     // takes a pointer press for this long after it appears, nor does the table
     // (its tick boxes aside, they only select) after one has gone. A keyboard
     // or assistive technology press (detail 0) is never part of that sequence.
-    var SETTLE_MS = 500, barAt = 0, menuAt = 0, goneAt = 0;
+    var barAt = 0, menuAt = 0, goneAt = 0;
     function showLeg(btn, open) {
       btn.setAttribute("aria-expanded", String(open));
       btn.closest("tr").classList.toggle("is-open", open);
@@ -2506,14 +2510,24 @@
       new MutationObserver(syncPick).observe(score, { childList: true, subtree: true });
       PHONE.addEventListener("change", syncPick);
       syncPick();
+      var panel = $("#order-panel"), jumpedAt = -SETTLE_MS;
       bar.addEventListener("click", function (e) {
-        var panel = e.target.closest("a") && $("#order-panel"); if (!panel) return;
+        if (!e.target.closest("a")) return;
         // Scrolled to here, not followed: a #hash would make Back take two presses.
         e.preventDefault();
         panel.setAttribute("tabindex", "-1");
         panel.focus({ preventScroll: true });
         panel.scrollIntoView({ block: "start" });
+        jumpedAt = performance.now();
       });
+      // The jump puts the form under the finger that made it, and the second
+      // tap of two could land on Start farming, which asks nothing first. The
+      // keyboard (detail 0) is never part of that sequence.
+      panel.addEventListener("click", function (e) {
+        if (!PHONE.matches || !e.detail || performance.now() - jumpedAt >= SETTLE_MS) return;
+        e.preventDefault();
+        e.stopPropagation();
+      }, true);
     }
 
     // chartHover shows a point on pointermove and hides it on pointerleave,
