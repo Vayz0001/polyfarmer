@@ -3680,15 +3680,24 @@
   }
   function initPhoneShell() {
     var more = $("#pf-nav-more"), side = $("#pf-sidebar"); if (!more || !side) return;
+    // A mouse drag from a sheet to the dimmed page (selecting an alert's text)
+    // ends in a click on what holds both: the press says it began inside.
+    var pressedMore = false, pressedBell = false;
+    document.addEventListener("pointerdown", function (e) {
+      var path = e.composedPath();
+      pressedMore = path.indexOf(side) >= 0;
+      pressedBell = path.indexOf(bellPop()) >= 0;
+    }, true);
     document.addEventListener("click", function (e) {
       // Where the click was made, not where its target is by now: a control
       // in a sheet may have replaced itself already (the alerts' Retry).
-      var path = e.composedPath();
-      if (more.open && path.indexOf(side) < 0) closeNavMore(false);
+      // A keyboard click (detail 0) has no press of its own.
+      var path = e.composedPath(), pointer = e.detail > 0;
+      if (more.open && path.indexOf(side) < 0 && !(pointer && pressedMore)) closeNavMore(false);
       // The dimmed page takes the tap (the bell itself is behind it), so a
       // click outside the alerts sheet is never on a control.
       var pop = bellPop(), bell = $("#pf-bell");
-      if (PHONE.matches && bellIsOpen() && path.indexOf(pop) < 0 && path.indexOf(bell) < 0) closeBell(true);
+      if (PHONE.matches && bellIsOpen() && path.indexOf(pop) < 0 && path.indexOf(bell) < 0 && !(pointer && pressedBell)) closeBell(true);
     });
     document.addEventListener("keydown", function (e) {
       var modal = $("#pf-modal");
