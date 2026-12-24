@@ -21,6 +21,11 @@ anything may change between releases.
   setup and launching pages fit a phone too. The pages' own content (tables, the order book, charts) is laid out for
   phones in the parts that follow; until then a wide table scrolls inside its panel. Nothing changes at 1024 px and
   wider, and nothing changes in what the dashboard sends to the bot.
+- **A phone layout, part 2: the Overview.** Below 1024 px a pill in the page heading says how many legs are
+  paused, and "Your book" shows each market's name in full with its legs under it. On a phone a leg takes two lines
+  (the side with its bid, distance to mid and score, then its status) on fixed columns, so a status change moves
+  nothing; from 480 px it is one line. The Rewards card fits the width and keeps its height while payouts load, and
+  recent fills are two-line rows. Nothing changes at 1024 px and wider.
 - **A watchlist on Find Markets.** Every row has a star beside Open: click it (or press Space or Enter on it) to keep
   the market on your watchlist, click again to take it off. A filled amber star is a watched market; its tooltip says
   "Add to watchlist" or "Remove from watchlist". Above the table, an "All markets | Watchlist N" switch shows either
