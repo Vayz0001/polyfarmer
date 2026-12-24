@@ -4275,6 +4275,76 @@ async fn steady_layout_overview_summary_follows_the_status_strip() {
     assert!(strip.contains("Farming 1 market · 0 live orders"), "refresh must supply the updated heading: {strip}");
 }
 
+/// Overview on a phone: the paused-legs figure is a pill in the page heading.
+/// It sits in a wrapper desktop never draws (a bare `.pill.phone-only` would
+/// be drawn there: `.pill` sets its own display), the wrapper is empty when no
+/// leg is paused, and the KPI refresh brings the current figure with it.
+#[tokio::test]
+async fn overview_heading_has_a_paused_legs_pill_that_the_kpi_refresh_keeps_current() {
+    let (app, pw, engine, _) = app_with_leg(polyfarmer::types::OrderStatus::Idle);
+    let cookie = login(&app, &pw).await;
+    let (_, page, _) = get_authed(&app, &cookie, "/").await;
+    assert!(page.contains(r#"<span class="phone-only" id="ov-paused"></span>"#), "no leg paused: {page}");
+    let (_, kpis, _) = get_authed(&app, &cookie, "/overview/kpis").await;
+    let none = r#"<span class="phone-only" id="ov-paused" hx-swap-oob="true"></span>"#;
+    assert!(kpis.contains(none), "a refresh must clear the pill: {kpis}");
+
+    engine.write().await.configs[0].paused = true;
+    let pill = r#"<span class="pill warn">1 leg paused</span></span>"#;
+    let (_, page, _) = get_authed(&app, &cookie, "/").await;
+    let (head, _) = page.split_once(r#"id="overview-summary""#).expect("the heading's summary line");
+    assert!(head.contains(&format!(r#"<span class="phone-only" id="ov-paused">{pill}"#)), "{head}");
+    assert!(head.find("</h1>").unwrap() < head.find(r#"id="ov-paused""#).unwrap(), "after the title, not in it");
+    let (_, kpis, _) = get_authed(&app, &cookie, "/overview/kpis").await;
+    assert!(kpis.contains(&format!(r#"<span class="phone-only" id="ov-paused" hx-swap-oob="true">{pill}"#)), "{kpis}");
+    assert!(kpis.contains("1 leg paused</div>"), "the Markets tile keeps its own line: {kpis}");
+}
+
+#[tokio::test]
+async fn overview_heading_pill_counts_legs_in_the_plural() {
+    let mut legs = bulk_market(0, true);
+    legs.iter_mut().for_each(|leg| leg.paused = true);
+    let (app, pw, ..) = app_with_legs(legs);
+    let cookie = login(&app, &pw).await;
+    let (_, page, _) = get_authed(&app, &cookie, "/").await;
+    assert!(page.contains(r#"id="ov-paused"><span class="pill warn">2 legs paused</span></span>"#), "{page}");
+}
+
+/// Recent fills on a phone are two-line rows: the short form (Overview) is
+/// marked `m-rows`, and its trade line says the price. The long form
+/// (Positions) is not: it stays the table it is, header row and all. Both name
+/// the cells a phone layout places.
+#[tokio::test]
+async fn fills_tables_are_marked_as_two_line_rows_for_phones() {
+    let wallet = "0x00000000000000000000000000000000000000de";
+    let (app, pw, _, _, state) = app_state_with_leg(polyfarmer::types::OrderStatus::Idle);
+    state.set_wallet_address(Some(wallet.into()));
+    let fill = serde_json::from_value(serde_json::json!({
+        "type": "TRADE", "side": "BUY", "outcome": "Yes", "price": "0.25", "size": "40", "usdc_size": "10",
+        "title": "Will the test pass?", "slug": "test-market",
+    }))
+    .unwrap();
+    state.caches.activity.put(wallet, vec![fill]);
+    let cookie = login(&app, &pw).await;
+
+    let (_, recent, _) = get_authed(&app, &cookie, "/overview/fills").await;
+    assert!(recent.contains(r#"<table class="tbl fills m-rows compact">"#), "{recent}");
+    assert!(recent.contains(r#"<td class="nowrap" data-label="Time">"#), "{recent}");
+    assert!(recent.contains(r#"<td class="mkt" data-label="Market">"#), "{recent}");
+    assert!(recent.contains(r#"<td class="num" data-label="Price">25¢</td>"#), "{recent}");
+    let trade = r#"<span class="pos">BUY</span> 40.00 Yes <span class="phone-only">at 25¢</span></div>"#;
+    assert!(recent.contains(trade), "the short form's trade line says the price on a phone: {recent}");
+    assert!(!recent.contains(r#"data-label="Side""#), "the short form says the side under the market: {recent}");
+
+    let (_, all, _) = get_authed(&app, &cookie, "/positions/table?tab=trades").await;
+    assert!(all.contains(r#"<table class="tbl fills">"#), "{all}");
+    assert!(!all.contains("m-rows"), "the long form keeps its header row and columns on a phone: {all}");
+    assert!(!all.contains("phone-only"), "the long form has a Price column of its own: {all}");
+    for label in ["Time", "Market", "Side", "Outcome", "Price"] {
+        assert!(all.contains(&format!(r#"data-label="{label}""#)), "{label}: {all}");
+    }
+}
+
 /// Logged in, with the CSRF token from Settings: unlike /markets, Settings
 /// starts no market lookup, so nothing reaches the network.
 async fn authed_on_settings(app: &Router, pw: &str) -> (String, String) {

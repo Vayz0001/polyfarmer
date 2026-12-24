@@ -4,7 +4,8 @@
 <div class="feed-empty">No trades yet. When one of your resting bids gets hit, it shows up here.</div>
 {% else %}
 <div class="tbl-wrap">
-<table class="tbl">
+{#- Two-line rows on a phone for the short form (Overview) only: the long form (Positions) stays a table there. #}
+<table class="tbl fills{% if compact %} m-rows compact{% endif %}">
   <thead>
     <tr>
       <th>Time</th><th>Market</th>
@@ -15,17 +16,17 @@
   <tbody>
     {% for f in rows %}
     <tr>
-      <td class="nowrap"><span class="feed-time" data-ts="{{ f.ts_iso }}">{{ f.time }}</span></td>
-      <td class="mkt">
+      <td class="nowrap" data-label="Time"><span class="feed-time" data-ts="{{ f.ts_iso }}">{{ f.time }}</span></td>
+      <td class="mkt" data-label="Market">
         <div class="mkt-title">{% if f.tracked %}<span class="tag accent" title="A market you farm — likely one of your resting bids filled">farmed</span>{% endif %}<a class="name" href="/markets/view?slug={{ f.slug }}" title="{{ f.title }}">{{ f.title }}</a></div>
-        {% if compact %}<div class="mkt-sub"><span class="{% if f.side == "BUY" %}pos{% else %}neg{% endif %}">{{ f.side }}</span> {{ f.size }} {{ f.outcome }}</div>{% endif %}
+        {% if compact %}<div class="mkt-sub"><span class="{% if f.side == "BUY" %}pos{% else %}neg{% endif %}">{{ f.side }}</span> {{ f.size }} {{ f.outcome }} <span class="phone-only">at {{ f.price }}¢</span></div>{% endif %}
       </td>
       {% if !compact %}
-      <td><span class="{% if f.side == "BUY" %}pos{% else %}neg{% endif %}">{{ f.side }}</span></td>
-      <td>{{ f.outcome }}</td>
+      <td data-label="Side"><span class="{% if f.side == "BUY" %}pos{% else %}neg{% endif %}">{{ f.side }}</span></td>
+      <td data-label="Outcome">{{ f.outcome }}</td>
       <td class="num">{{ f.size }}</td>
       {% endif %}
-      <td class="num">{{ f.price }}¢</td>
+      <td class="num" data-label="Price">{{ f.price }}¢</td>
       <td class="num">{{ f.usdc }}</td>
     </tr>
     {% endfor %}
