@@ -8,7 +8,7 @@
     {% if c.rows.is_empty() %}
     <p class="feed-empty">No holders yet.</p>
     {% else %}
-    <table class="tbl holders-tbl">
+    <table class="tbl holders-tbl m-table">
       <thead><tr><th class="num">#</th><th>Trader</th><th class="num">Shares</th><th class="num">Value</th></tr></thead>
       <tbody>
         {% for h in c.rows %}

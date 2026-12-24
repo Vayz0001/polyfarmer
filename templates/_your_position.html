@@ -29,13 +29,13 @@
           <button class="btn sm" id="pos-{{ leg.id }}-extend" hx-get="/markets/{{ leg.id }}/edit?focus=expires" hx-target="#pf-drawer">Extend</button>
           {% endif %}
           {% if leg.paused %}
-          <button class="btn ghost icon" id="pos-{{ leg.id }}-toggle" title="Resume" hx-post="/markets/{{ leg.id }}/resume" hx-vals="{{ vals }}" hx-target="#your-position"><svg class="i sm"><use href="#i-play"/></svg></button>
+          <button class="btn ghost icon" id="pos-{{ leg.id }}-toggle" title="Resume" hx-post="/markets/{{ leg.id }}/resume" hx-vals="{{ vals }}" hx-target="#your-position"><svg class="i sm"><use href="#i-play"/></svg><span class="phone-only">Resume</span></button>
           {% else %}
-          <button class="btn ghost icon" id="pos-{{ leg.id }}-toggle" title="Pause (cancels its order)" hx-post="/markets/{{ leg.id }}/pause" hx-vals="{{ vals }}" hx-target="#your-position"><svg class="i sm"><use href="#i-pause"/></svg></button>
+          <button class="btn ghost icon" id="pos-{{ leg.id }}-toggle" title="Pause (cancels its order)" hx-post="/markets/{{ leg.id }}/pause" hx-vals="{{ vals }}" hx-target="#your-position"><svg class="i sm"><use href="#i-pause"/></svg><span class="phone-only">Pause</span></button>
           {% endif %}
-          <button class="btn ghost icon" id="pos-{{ leg.id }}-edit" title="Edit" hx-get="/markets/{{ leg.id }}/edit" hx-target="#pf-drawer"><svg class="i sm"><use href="#i-edit"/></svg></button>
+          <button class="btn ghost icon" id="pos-{{ leg.id }}-edit" title="Edit" hx-get="/markets/{{ leg.id }}/edit" hx-target="#pf-drawer"><svg class="i sm"><use href="#i-edit"/></svg><span class="phone-only">Edit</span></button>
           <button class="btn ghost icon danger" id="pos-{{ leg.id }}-remove" title="Remove" hx-post="/markets/{{ leg.id }}/remove" hx-vals="{{ vals }}" hx-target="#your-position"
-                  data-confirm-label="Remove" hx-confirm="Remove the {{ leg.side_label }} leg ({{ leg.size }}, {{ leg.peg }}) of “{{ row.label }}”? Its resting order is cancelled."><svg class="i sm"><use href="#i-trash"/></svg></button>
+                  data-confirm-label="Remove" hx-confirm="Remove the {{ leg.side_label }} leg ({{ leg.size }}, {{ leg.peg }}) of “{{ row.label }}”? Its resting order is cancelled."><svg class="i sm"><use href="#i-trash"/></svg><span class="phone-only">Remove</span></button>
         </span>
       </div>
     </div>

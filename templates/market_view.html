@@ -48,6 +48,13 @@
       </div>
       <div class="book-cols"><span>Price</span><span>Shares</span><span>Total</span><span title="Cumulative USD depth from the best level">Total $</span></div>
       <div id="book">{% include "_book_ladder.html" %}</div>
+      {#- Phones only (assets/phone/market.css): the bid in the form and its reward weight, under the book it was picked from, and a link to the form. app.js initMarketPhone copies both from the form; the bar itself sends nothing. -#}
+      <div class="book-pick phone-only" id="book-pick">
+        <span class="book-pick-none">Tap a bid to set your price</span>
+        <span class="book-pick-fig"><span class="k">Your bid</span><b class="v" id="book-pick-bid"></b></span>
+        <span class="book-pick-fig"><span class="k">Reward weight</span><b class="v" id="book-pick-weight"></b></span>
+        <a class="btn" href="#order-panel">Order form<svg class="i sm" aria-hidden="true"><use href="#i-chev-down"/></svg></a>
+      </div>
     </section>
 
     <section class="panel collapsible" id="trades-panel" data-key="trades">
@@ -92,7 +99,7 @@
   <div class="stack-lg">
     <div id="your-position" tabindex="-1" hx-get="/markets/view/position?cid={{ condition_id }}&amp;slug={{ slug }}" hx-include="#f-side,#f-sides" hx-trigger="every 5s, pf:state from:body, click delay:100ms from:#side-toggle, click delay:100ms from:#mode-toggle" hx-swap="innerHTML">{{ position_html|safe }}</div>
 
-    <section class="panel">
+    <section class="panel" id="order-panel">
       <div class="panel-head"><h2>New farming order</h2>{% if !has_rewards %}<span class="pill warn">no rewards</span>{% endif %}</div>
       <form id="order-form" class="order-form" method="post" action="/markets/start" hx-post="/markets/start" hx-target="#start-result" hx-swap="innerHTML">
         <input type="hidden" name="csrf" value="{{ csrf_token }}" />

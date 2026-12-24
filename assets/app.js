@@ -2477,6 +2477,80 @@
     }
   });
 
+  // ── market page on a phone (below 1024 px) ──────────────────────────────
+  // What the phone layout (assets/phone/market.css) can't do in CSS. None of
+  // it sends a request or changes what the order form holds, and every
+  // listener lives as long as the page it is on.
+  // 1. The pick bar under the book repeats the bid in the form and its reward
+  //    weight, as mvUpdate last wrote them, and its link goes to the form.
+  // 2. A finger on the price chart reads the point under it (chartHover draws
+  //    it), and the readout stays when the finger lifts, until a touch
+  //    elsewhere or a scroll, as on the rewards chart.
+  // 3. The trades' filter rail keeps its sideways scroll when a filter reloads
+  //    the list, which redraws the rail.
+  function initMarketPhone() {
+    if (!MV) return;
+    var bar = $("#book-pick"), score = $("#score"), price = $("#price");
+    if (bar && score && price) {
+      var bid = $("#book-pick-bid"), weight = $("#book-pick-weight");
+      var syncPick = function () {
+        if (!PHONE.matches) return;
+        var has = price.value !== "";
+        bar.classList.toggle("has-bid", has);
+        ["ok", "warn", "bad"].forEach(function (tone) { bar.classList.toggle(tone, has && score.classList.contains(tone)); });
+        bid.textContent = has ? price.value + "¢" : "";
+        weight.textContent = has ? $("#score-val").textContent : "";
+      };
+      // mvUpdate writes the weight on every change of the bid, the size, the
+      // mode and the book, also when a tapped bid sets the price (no input event).
+      new MutationObserver(syncPick).observe(score, { childList: true, subtree: true });
+      PHONE.addEventListener("change", syncPick);
+      syncPick();
+      bar.addEventListener("click", function (e) {
+        var panel = e.target.closest("a") && $("#order-panel"); if (!panel) return;
+        // Scrolled to here, not followed: a #hash would make Back take two presses.
+        e.preventDefault();
+        panel.setAttribute("tabindex", "-1");
+        panel.focus({ preventScroll: true });
+        panel.scrollIntoView({ block: "start" });
+      });
+    }
+
+    // chartHover shows a point on pointermove and hides it on pointerleave,
+    // which a finger sends the moment it lifts: the touch is passed on as a
+    // move, and the chart is kept from hearing that leave.
+    var pinned = null;
+    function unpin() {
+      if (!pinned) return;
+      var svg = pinned; pinned = null;
+      svg.dispatchEvent(new PointerEvent("pointerleave"));
+    }
+    document.addEventListener("pointerdown", function (e) {
+      if (!PHONE.matches) return;
+      var svg = e.target.closest ? e.target.closest(".chart-svg[data-pts]") : null;
+      if (pinned !== svg) unpin();
+      if (!svg || e.pointerType === "mouse") return;
+      pinned = svg;
+      svg.dispatchEvent(new PointerEvent("pointermove", { clientX: e.clientX, clientY: e.clientY }));
+    });
+    document.addEventListener("pointerleave", function (e) {
+      if (pinned && e.target === pinned && e.isTrusted && e.pointerType !== "mouse") e.stopPropagation();
+    }, true);
+    // The page took the gesture (a scroll that began on the chart).
+    document.addEventListener("pointercancel", function (e) { if (e.target === pinned) unpin(); }, true);
+
+    var railLeft = 0;
+    document.body.addEventListener("htmx:beforeSwap", function (e) {
+      if (e.target.id !== "mv-trades") return;
+      var rail = PHONE.matches && $("#trade-filters");
+      railLeft = rail ? rail.scrollLeft : 0;
+    });
+    document.body.addEventListener("htmx:afterSwap", function (e) {
+      var rail = e.target.id === "mv-trades" && railLeft && $("#trade-filters");
+      if (rail) rail.scrollLeft = railLeft;
+    });
+  }
+
   // ── price chart hover readout ─────────────────────────────────────────────
   // The server embeds each plotted point ("unix,cents") on the SVG; pointer or
   // arrow keys pick the nearest one and show a line, a dot and its price/time.
@@ -3894,6 +3968,7 @@
     initBell();
     initPhoneShell();
     mvInit();
+    initMarketPhone();
     initStreams();
     syncExpiry();
     initAlertsSummary();

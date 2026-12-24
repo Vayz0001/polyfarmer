@@ -1,1 +1,202 @@
-/* polyfarmer phone layer (below 1024 px): the market page. Unit M4 fills this file; shared rules are in ../phone.css. */
+/* polyfarmer phone layer: the market page (templates/market_view.html and its
+   fragments). Linked after phone.css below 1024px only. */
+
+/* ── Order of content ────────────────────────────────────────────────────── */
+/* The two desktop columns are dissolved and their panels put in the order a
+   thumb wants: your farm here, the book, the order form, the price, then the
+   records. Keyboard order stays the desktop's (the markup's). */
+#mv, #mv > .stack-lg { display: contents; }
+.page:has(> #mv) { display: flex; flex-direction: column; }
+.page:has(> #mv) > .crumb { align-self: flex-start; }
+#your-position { order: 1; }
+#your-position:has(> section) { margin-bottom: var(--m-gap); }
+.book-panel { order: 2; margin-bottom: var(--m-gap); }
+#order-panel { order: 3; margin-bottom: var(--m-gap); scroll-margin-top: calc(var(--strip-h) + 8px); }
+#mv > .stack-lg > section:has(> #chart) { order: 4; margin-bottom: var(--m-gap); }
+#trades-panel { order: 5; margin-bottom: var(--m-gap); }
+#holders-panel { order: 6; }
+
+/* ── Header ──────────────────────────────────────────────────────────────── */
+/* Picture and question side by side, the facts under both. Star, Polymarket
+   and Copy sit on the breadcrumb's line above. */
+.mv-head { position: relative; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px 12px; margin-bottom: 14px; }
+.mv-head > div:not(.btn-row) { display: contents; }
+.mv-head .thumb { grid-column: 1; width: var(--m-touch); height: var(--m-touch); }
+.mv-head h1 { grid-column: 2; align-self: center; font-size: 17px; line-height: 1.3; overflow-wrap: anywhere; }
+.mv-head:not(:has(> .thumb)) h1 { grid-column: 1 / -1; }
+/* A fact stays whole on its line; one too long for a line (a long group name)
+   takes a line of its own and wraps there as text, not a word a line. */
+.mv-meta { grid-column: 1 / -1; gap: 6px 14px; margin-top: 2px; font-size: var(--m-fs-sm); }
+.mv-meta > .mi { flex-wrap: wrap; max-width: 100%; }
+.mv-head .btn-row { position: absolute; right: 0; bottom: 100%; gap: 4px; }
+.mv-head .btn-row > a.btn { padding: 0 10px; }
+.mv-head .btn-row .copy-split { gap: 0; }
+.mv-head .btn.copy-more { width: var(--m-touch); }
+.mv-head .copy-menu { padding: 4px; border-radius: var(--r); }
+.mv-head .copy-menu button { width: var(--m-touch); height: var(--m-touch); }
+
+/* ── You're farming this ─────────────────────────────────────────────────── */
+/* What it earns, then each leg: side, status and bid on a line, where it is
+   pegged, and its actions in words, Remove apart at the far end. */
+#position-panel .panel-head h2 { gap: 2px; }
+#position-panel .panel-body { padding-bottom: 0; }
+#position-panel .market-alerts { width: var(--m-touch); height: var(--m-touch); }
+#position-panel .market-alerts .i { width: 18px; height: 18px; }
+#position-panel .kv-row { font-size: var(--m-fs-body); }
+.pos-leg { gap: 4px; padding: 10px 0 0; font-size: var(--m-fs-body); }
+.pos-leg-head { flex-wrap: wrap; row-gap: 4px; min-height: 28px; }
+.pos-leg-head .leg-label { min-width: 0; overflow-wrap: anywhere; }
+.pos-leg-facts { font-size: var(--m-fs-lg); font-weight: 600; }
+.pos-leg-foot { flex-direction: column; align-items: stretch; gap: 6px; font-size: var(--m-fs-xs); }
+.pos-actions { flex-wrap: wrap; gap: 0; margin: 0 -10px; border-top: 1px solid var(--line); }
+.pos-actions .btn { width: auto; gap: 7px; padding: 0 10px; color: var(--fg-2); font-size: var(--m-fs-sm); font-weight: 550; }
+.pos-actions .btn.danger { margin-left: auto; color: var(--ask); }
+.pos-foot { padding-block: 0; }
+.pos-foot a { display: inline-flex; align-items: center; min-height: var(--m-touch); }
+
+/* ── Order book ──────────────────────────────────────────────────────────── */
+/* Four aligned columns from 380px, three under it (the running share count
+   gives way: the running dollars are what Depth ahead is set in). Ask rows are
+   slim; bid rows are thumb-high because a bid row is a button. */
+.book-panel .panel-head h2 { flex-wrap: wrap; gap: 2px 8px; overflow-wrap: anywhere; }
+.book-panel .book-info { flex-wrap: wrap; gap: 2px 14px; padding: 8px var(--m-pad); font-size: var(--m-fs-xs); }
+/* The pick bar under the book says this in a phone's words. */
+.book-panel .book-info :is(.spacer, .faint) { display: none; }
+.book-cols, .book-row { grid-template-columns: minmax(0, .7fr) minmax(0, 1.35fr) minmax(0, .9fr) minmax(0, 1fr); gap: 6px; padding: 0 var(--m-pad); }
+.book-cols { height: 30px; font-size: var(--m-fs-xs); letter-spacing: .04em; }
+.book-cols span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+/* The book scrolls inside its own box; at either end the page takes over.
+   Its height leaves the panel's head and the pick bar on the same screen. */
+#book { height: min(54dvh, 472px); overscroll-behavior: auto; }
+.book-row { height: 30px; font-size: var(--m-fs-xs); }
+.book-row.bid { height: var(--m-touch); font-size: var(--m-fs-sm); border-top: 1px solid var(--line); }
+.book-row.bid .bar { top: 0; bottom: 0; }
+.book-row.empty-row { font-size: var(--m-fs-sm); }
+/* A row that carries a tag (your order, its mirror, your pick) is two lines:
+   the figures on the first, in their columns, the tag under them. */
+.book-row:has(.mine-tag), .book-row.picked { grid-template-rows: auto auto; align-content: center; row-gap: 1px; height: var(--m-touch); }
+.book-row:has(.mine-tag) .px, .book-row.picked .px { display: contents; }
+.book-row .mine-tag, .book-row.picked:not(.live-mine) .px::after { grid-column: 1 / -1; grid-row: 2; justify-self: start; margin: 0; padding: 0 5px; font-size: var(--m-fs-xs); line-height: 16px; letter-spacing: 0; white-space: nowrap; }
+.book-row.pick-line { height: 34px; }
+.book-row.pick-line .pick-tag { font-size: var(--m-fs-xs); }
+.book-spread { padding: 6px var(--m-pad); }
+.book-spread .k { font-size: var(--m-fs-xs); letter-spacing: 0; text-transform: none; white-space: nowrap; }
+.book-spread .v { font-size: var(--m-fs-lg); }
+.book-panel .live-badge { font-size: var(--m-fs-xs); white-space: nowrap; }
+@media (max-width: 379px) {
+  .book-cols, .book-row { grid-template-columns: minmax(0, .8fr) minmax(0, 1.3fr) minmax(0, 1fr); gap: 8px; }
+  .book-cols > :nth-child(3), .book-row .tot { display: none; }
+}
+
+/* The pick bar (market_view.html #book-pick, filled by app.js initMarketPhone):
+   the bid in the form and what it would earn, at the foot of the book, and a
+   link to the form. It is as tall with a bid as without one, so picking moves
+   nothing, and it is not pinned: the panel fits a screen with it. */
+.book-pick { display: flex; align-items: center; gap: 16px; min-height: 60px; padding: 8px 8px 8px var(--m-pad); border-top: 1px solid var(--line); border-radius: 0 0 9px 9px; background: var(--panel-2); }
+.book-pick-none { color: var(--muted); font-size: var(--m-fs-sm); }
+.book-pick-fig, .book-pick.has-bid .book-pick-none { display: none; }
+.book-pick.has-bid .book-pick-fig { display: block; min-width: 0; }
+.book-pick .k { display: block; color: var(--muted); font-size: var(--m-fs-xs); white-space: nowrap; }
+.book-pick .v { display: block; overflow: hidden; font: 600 var(--m-fs-lg)/1.3 var(--mono); white-space: nowrap; text-overflow: ellipsis; }
+.book-pick.ok #book-pick-weight { color: var(--bid); }
+.book-pick.warn #book-pick-weight { color: var(--warn); }
+.book-pick.bad #book-pick-weight { color: var(--ask); }
+.book-pick .btn { flex: none; gap: 4px; margin-left: auto; padding: 0 10px 0 12px; }
+
+/* ── New farming order ───────────────────────────────────────────────────── */
+/* One column. Start farming is the last thing in the form and never sticky:
+   placing takes a scroll and a press. */
+.order-form { gap: 16px; padding: var(--m-pad); }
+/* Outcome names can be long: both halves keep to their half and wrap. */
+.order-form .seg.full { grid-auto-columns: minmax(0, 1fr); }
+.order-form .seg.full button { height: auto; min-height: var(--m-touch); padding: 4px 8px; flex-wrap: wrap; gap: 0 6px; line-height: 1.25; overflow-wrap: anywhere; }
+.order-form .label { flex-wrap: wrap; gap: 2px 8px; }
+.order-form .dual { grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); gap: 6px; }
+.order-form .dual .affix .input { padding-right: 46px; }
+.order-form .dual .affix .suf { max-width: 60%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+/* Both sides: the shares box says whose shares ("Yes shares"), so each box
+   takes a line of its own and the name has room. */
+.order-form .field:has(#split-note:not([hidden])) .dual { grid-template-columns: minmax(0, 1fr); }
+.order-form .field:has(#split-note:not([hidden])) .dual .eq { display: none; }
+.order-form .field:has(#split-note:not([hidden])) #order_shares { padding-right: 62%; }
+.order-form .score-top .lbl { font-size: var(--m-fs-xs); letter-spacing: .04em; }
+.order-form .score-top .val { font-size: 18px; }
+/* Room for two lines of reasons, so a book update that changes them doesn't
+   move the fields below. */
+.order-form .score .why { min-height: 2.8em; font-size: var(--m-fs-xs); }
+/* The server's check comes after the page and after every change: its place
+   is held, and until there is a check the place shows as an empty slot (with
+   "Pick a bid…" in it while no bid is picked). */
+#placement-preview { min-height: 164px; }
+#placement-preview:not(:has(> .kv, > .alert)) { display: flex; align-items: center; justify-content: center; padding: 12px; border: 1px dashed var(--line-2); border-radius: var(--r); text-align: center; }
+.order-form .kv-row { font-size: var(--m-fs-sm); }
+.order-form .kv-row .v { flex: none; max-width: 62%; overflow-wrap: anywhere; }
+.order-form .paste-note { font-size: var(--m-fs-sm); }
+.order-form :is(.paste-filled span, .paste-notes) { font-size: var(--m-fs-xs); }
+.order-form details.adv { padding-top: 4px; }
+.order-form details.adv summary { min-height: var(--m-touch); font-size: var(--m-fs-body); }
+.order-form .adv-body { margin-top: 6px; }
+.order-form .exp-custom select.input { flex: 0 0 116px; }
+.order-form .save-defaults .btn { flex: 1 1 100%; }
+.order-form .dup-note { font-size: var(--m-fs-sm); }
+#start-result { padding-top: 4px; }
+
+/* ── Price chart ─────────────────────────────────────────────────────────── */
+/* The panel is as tall loading as drawn. The readout of a touched point sits
+   in the chart's top left corner, clear of the finger (!important: app.js
+   places it beside the point for a mouse). */
+#chart { min-height: 204px; }
+.chart-svg { height: 150px; }
+.chart-ax { font-size: var(--m-fs-xs); }
+.chart-tip { top: 0 !important; left: 0 !important; font-size: var(--m-fs-xs); }
+
+/* ── Trades ──────────────────────────────────────────────────────────────── */
+/* The four filter groups ride one rail that scrolls sideways. The rail is the
+   containing block of the hidden radios, or they would widen the page from
+   outside its clip. */
+#mv-trades, #mv-holders { min-height: 148px; }
+#trade-filters { position: relative; flex-wrap: nowrap; gap: 8px; padding: 8px var(--m-pad); overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; }
+#trade-filters::-webkit-scrollbar { display: none; }
+#trade-filters .seg { flex: none; }
+.trade-options label > span { display: flex; align-items: center; justify-content: center; min-width: var(--m-touch); height: var(--m-touch); padding: 0 11px; border-radius: var(--r-sm); font-size: var(--m-fs-sm); white-space: nowrap; }
+/* A trade is two lines: side, outcome and value, then the fill, who and when.
+   Each row says what its figures are ("564 sh at 88¢"), so the column heads
+   go. The side has a column of its own, so outcomes line up down the list. */
+.trades-tbl tbody tr[data-usd] { grid-template-columns: 38px auto auto minmax(0, 1fr) auto; grid-template-areas: "side outcome outcome outcome usd" ". fill px who time"; align-items: baseline; gap: 2px 6px; }
+.trades-tbl td[data-label="Side"] { grid-area: side; font-weight: 600; }
+.trades-tbl td[data-label="Outcome"] { grid-area: outcome; min-width: 0; overflow-wrap: anywhere; }
+.trades-tbl td[data-label="Value"] { grid-area: usd; font-weight: 600; }
+.trades-tbl td[data-label="Shares"] { grid-area: fill; color: var(--fg-2); font-size: var(--m-fs-xs); }
+.trades-tbl td[data-label="Shares"]::after { content: " sh at"; color: var(--faint); font-family: var(--sans); }
+.trades-tbl td[data-label="Price"] { grid-area: px; color: var(--fg-2); font-size: var(--m-fs-xs); }
+.trades-tbl td[data-label="Time"] { grid-area: time; }
+/* The trader's link is thumb-high without making the row taller: its box
+   reaches over the line above and the row's padding. */
+.trades-tbl td.who { grid-area: who; width: auto; max-width: none; margin-block: -13px; padding-left: 4px; font-size: var(--m-fs-xs); line-height: var(--m-touch); }
+.trades-tbl td.who a { display: inline-block; min-width: var(--m-touch); max-width: 100%; height: var(--m-touch); overflow: hidden; color: var(--muted); text-overflow: ellipsis; vertical-align: top; }
+.trades-tbl td.who > span { color: var(--muted); }
+.trades-tbl .trades-empty, .trades-tbl .trades-empty td { display: block; padding: 0; }
+#trades-body:has(tr[data-usd]) .trades-empty { display: none; }
+#trades-more, #trades-more td { display: block; height: auto; padding: 6px var(--m-pad); border: 0; text-align: center; }
+#trades-more .btn { min-width: 132px; }
+.collapse-btn { width: var(--m-touch); height: var(--m-touch); margin: 0 0 0 -12px; }
+
+/* ── Top holders ─────────────────────────────────────────────────────────── */
+/* Two small ledgers, one under the other, four short columns each. */
+.holders-grid { grid-template-columns: minmax(0, 1fr); }
+.holders-col + .holders-col { border-left: 0; border-top: 1px solid var(--line); }
+.holders-head { flex-wrap: wrap; padding: 10px var(--m-pad); font-size: var(--m-fs-sm); }
+.holders-head .leg-label { min-width: 0; overflow-wrap: anywhere; }
+.holders-tbl th, .holders-tbl td { padding-inline: 6px; }
+.holders-tbl td { height: var(--m-touch); padding-block: 0; }
+.holders-tbl th:first-child, .holders-tbl td:first-child { padding-left: var(--m-pad); }
+.holders-tbl th:last-child, .holders-tbl td:last-child { padding-right: var(--m-pad); }
+.holders-tbl td.who a { display: inline-block; min-width: var(--m-touch); max-width: 100%; height: var(--m-touch); overflow: hidden; line-height: var(--m-touch); text-overflow: ellipsis; vertical-align: middle; }
+
+/* ── A link that can't be opened (market_view_error.html) ────────────────── */
+.stack:has(> .url-form) > .muted > a[href="/markets/browse"] { display: inline-flex; align-items: center; min-height: var(--m-touch); }
+
+/* A phone on its side: the book keeps most of the little height there is. */
+@media (orientation: landscape) and (max-height: 480px) {
+  #book { height: 70dvh; }
+}
