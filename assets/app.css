@@ -92,6 +92,8 @@ button, input, select { font: inherit; color: inherit; }
 .pos { color: var(--bid); } .neg { color: var(--ask); } .flat { color: var(--muted); }
 .side-a { color: var(--side-a); } .side-b { color: var(--side-b); }
 [hidden] { display: none !important; }
+/* Markup only the phone layer draws (phone.css, loaded below 1024px, shows it). */
+.phone-only { display: none; }
 
 /* icons (inline SVG sprite, see _icons.html) */
 .i { width: 15px; height: 15px; flex: none; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }

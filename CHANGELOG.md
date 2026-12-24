@@ -9,6 +9,18 @@ anything may change between releases.
 
 ### Added
 
+- **A phone layout, part 1: the shell.** Below 1024 px wide (phones, small tablets, a narrow browser window) the
+  dashboard no longer shows the desktop page zoomed out. The engine and feed status stay in a row at the top with
+  the alerts bell ("+N more" opens the rest as a sheet); the market box sits under it and scrolls away; the sidebar
+  becomes a tab bar at the bottom (Overview, Farms, Find Markets, Rewards, More), and More opens Positions,
+  Activity, Settings, the theme toggle and Log out. Everything that pops up comes up from the bottom as a sheet over
+  a dimmed page: alerts, the edit-leg and Discord-alert drawers, confirmations, the share and close-out dialogs. A
+  tap on the dimmed page only closes the sheet, and a confirmation ignores taps for half a second after it opens, so
+  the second tap of a double tap can never confirm it. Buttons, inputs and tabs are at least 44 px high, inputs use
+  16 px text (no zoom on focus on iOS), and the layout respects the notch and home-indicator areas. The sign-in,
+  setup and launching pages fit a phone too. The pages' own content (tables, the order book, charts) is laid out for
+  phones in the parts that follow; until then a wide table scrolls inside its panel. Nothing changes at 1024 px and
+  wider, and nothing changes in what the dashboard sends to the bot.
 - **A watchlist on Find Markets.** Every row has a star beside Open: click it (or press Space or Enter on it) to keep
   the market on your watchlist, click again to take it off. A filled amber star is a watched market; its tooltip says
   "Add to watchlist" or "Remove from watchlist". Above the table, an "All markets | Watchlist N" switch shows either

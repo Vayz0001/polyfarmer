@@ -2,13 +2,24 @@
 <html lang="en" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml" />
   <link rel="apple-touch-icon" href="/assets/apple-touch-icon.png" />
   <title>{% block title %}{% endblock %} · Polyfarmer</title>
   <meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false}' />
   <script src="{{ crate::web::assets::url("/assets/theme.js") }}"></script>
   <link rel="stylesheet" href="{{ crate::web::assets::url("/assets/app.css") }}" />
+  {#- The phone layer: one switch at 1024 px, so desktop never applies a rule of it. phone.css is the shell and
+      the shared parts; each area of the app has its own file. #}
+  <link rel="stylesheet" href="{{ crate::web::assets::url("/assets/phone.css") }}" media="(max-width: 1023px)" />
+  <link rel="stylesheet" href="{{ crate::web::assets::url("/assets/phone/overview.css") }}" media="(max-width: 1023px)" />
+  <link rel="stylesheet" href="{{ crate::web::assets::url("/assets/phone/farms.css") }}" media="(max-width: 1023px)" />
+  <link rel="stylesheet" href="{{ crate::web::assets::url("/assets/phone/find.css") }}" media="(max-width: 1023px)" />
+  <link rel="stylesheet" href="{{ crate::web::assets::url("/assets/phone/market.css") }}" media="(max-width: 1023px)" />
+  <link rel="stylesheet" href="{{ crate::web::assets::url("/assets/phone/positions.css") }}" media="(max-width: 1023px)" />
+  <link rel="stylesheet" href="{{ crate::web::assets::url("/assets/phone/rewards.css") }}" media="(max-width: 1023px)" />
+  <link rel="stylesheet" href="{{ crate::web::assets::url("/assets/phone/activity.css") }}" media="(max-width: 1023px)" />
+  <link rel="stylesheet" href="{{ crate::web::assets::url("/assets/phone/settings.css") }}" media="(max-width: 1023px)" />
   <script src="{{ crate::web::assets::url("/assets/htmx.min.js") }}" defer></script>
   <script src="{{ crate::web::assets::url("/assets/app.js") }}" defer></script>
 </head>
@@ -38,6 +49,10 @@
         <button type="button" class="nav-btn" data-action="theme"><svg class="i"><use href="#i-sun"/></svg><span>Toggle theme</span></button>
         <form method="post" action="/logout"><input type="hidden" name="csrf" value="{{ shell.csrf }}" /><button class="nav-btn" type="submit"><svg class="i"><use href="#i-logout"/></svg>Log out</button></form>
       </div>
+      {#- Below 1024 px the sidebar is the bottom tab bar and this is its fifth tab: open, the entries that are not
+          tabs show above the bar (phone.css). Last, so focus reaches it after the tabs. Desktop never draws it.
+      tabindex: app.js trapTab counts Tab stops by attribute, and this one closes the open sheet's round. #}
+      <details class="nav-more phone-only" id="pf-nav-more"><summary tabindex="0"><span class="nav-more-icon" aria-hidden="true"></span>More</summary></details>
     </aside>
 
     <div class="main">

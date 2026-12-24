@@ -5771,6 +5771,109 @@ async fn folded_sidebar_state_is_restored_before_first_paint() {
     assert!(js.contains(r#"localStorage.getItem("pf-collapsed")"#) && js.contains("dataset.collapsed"), "{js}");
 }
 
+// ── Phone layer: the shell below 1024 px ────────────────────────────────────────
+
+/// One stylesheet per area of the app, in the order base.html links them.
+const PHONE_AREAS: [&str; 8] = ["overview", "farms", "find", "market", "positions", "rewards", "activity", "settings"];
+/// The phone layer loads only below the desktop widths, so desktop never applies a rule of it.
+const PHONE_MEDIA: &str = r#"media="(max-width: 1023px)""#;
+
+/// Where the `<link>` to the versioned stylesheet `path` starts in `html`, and the tag itself.
+fn stylesheet_link<'a>(html: &'a str, path: &str) -> Option<(usize, &'a str)> {
+    let href = html.find(&format!(r#"href="{path}?v="#))?;
+    let start = html[..href].rfind('<')?;
+    let end = href + html[href..].find('>')?;
+    Some((start, &html[start..=end]))
+}
+
+/// Every page inside the shell links the phone stylesheet and each area's, after
+/// app.css (they override it) and each with the media query that keeps desktop out.
+#[tokio::test]
+async fn shell_pages_link_every_phone_stylesheet_below_1024_px_only() {
+    let (app, pw) = test_app();
+    let cookie = login(&app, &pw).await;
+    for uri in ["/", "/setup"] {
+        let (status, html, _) = get_authed(&app, &cookie, uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        let (mut last, app_css) = stylesheet_link(&html, "/assets/app.css").expect("app.css");
+        assert!(!app_css.contains("media="), "{uri}: app.css is for every width: {app_css}");
+        let sheets = std::iter::once("/assets/phone.css".to_string())
+            .chain(PHONE_AREAS.iter().map(|area| format!("/assets/phone/{area}.css")));
+        for path in sheets {
+            let (at, link) =
+                stylesheet_link(&html, &path).unwrap_or_else(|| panic!("{uri}: no versioned link to {path}"));
+            assert!(link.starts_with(r#"<link rel="stylesheet""#), "{uri}: {link}");
+            assert!(link.contains(PHONE_MEDIA), "{uri}: {path} must load below 1024 px only: {link}");
+            assert!(at > last, "{uri}: {path} is out of order");
+            last = at;
+        }
+        assert!(
+            html.contains(
+                r#"<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />"#
+            ),
+            "{uri}: safe-area insets need viewport-fit=cover"
+        );
+    }
+}
+
+/// Sign in and first run have no shell: they take the shared phone stylesheet
+/// and none of the page areas.
+#[tokio::test]
+async fn card_pages_link_the_phone_stylesheet_but_no_page_area() {
+    let (app, _) = test_app();
+    let res = app.oneshot(Request::builder().uri("/login").body(Body::empty()).unwrap()).await.unwrap();
+    let login = body_string(res).await;
+    let (fresh, _) = test_app_uninit_with_code();
+    let (_, _, welcome) = welcome_page(&fresh, "/welcome").await;
+    for (name, html) in [("/login", login), ("/welcome", welcome)] {
+        let (app_css, _) = stylesheet_link(&html, "/assets/app.css").expect("app.css");
+        let (at, link) = stylesheet_link(&html, "/assets/phone.css").unwrap_or_else(|| panic!("{name}: no phone.css"));
+        assert!(link.contains(PHONE_MEDIA), "{name}: {link}");
+        assert!(at > app_css, "{name}: phone.css overrides app.css, so it comes after it");
+        assert!(!html.contains("/assets/phone/"), "{name}: a card page has no page area");
+        assert!(html.contains("viewport-fit=cover"), "{name}: safe-area insets need viewport-fit=cover");
+    }
+}
+
+#[tokio::test]
+async fn phone_stylesheets_are_served_as_css() {
+    let (app, _) = test_app();
+    let sheets = std::iter::once("/assets/phone.css".to_string())
+        .chain(PHONE_AREAS.iter().map(|area| format!("/assets/phone/{area}.css")));
+    for path in sheets {
+        let res = app.clone().oneshot(Request::builder().uri(&path).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{path}");
+        assert!(header_str(&res, "content-type").unwrap().contains("css"), "{path}");
+        assert!(!body_string(res).await.trim().is_empty(), "{path}: an empty file would get no cache version");
+    }
+}
+
+/// The bottom tab bar's fifth tab: a real disclosure in the sidebar, last so
+/// keyboard focus reaches it after the four tabs before it, named by its text,
+/// and never drawn on desktop (the one phone-only rule app.css carries).
+#[tokio::test]
+async fn the_sidebar_has_a_more_toggle_that_desktop_never_draws() {
+    let (app, pw) = test_app();
+    let cookie = login(&app, &pw).await;
+    let (_, html, _) = get_authed(&app, &cookie, "/").await;
+    let start = html.find(r#"<aside class="sidebar" id="pf-sidebar">"#).expect("sidebar");
+    let side = &html[start..start + html[start..].find("</aside>").unwrap()];
+
+    let at =
+        side.find(r#"<details class="nav-more phone-only" id="pf-nav-more">"#).expect("More toggle in the sidebar");
+    let more = &side[at..at + side[at..].find("</details>").expect("closed details")];
+    assert!(!more.contains(" open"), "closed until tapped: {more}");
+    let (_, summary) = more.split_once(r#"<summary tabindex="0">"#).expect("a summary the Tab trap counts");
+    let (summary, _) = summary.split_once("</summary>").unwrap();
+    assert!(summary.trim_end().ends_with("More"), "named by its visible text: {summary}");
+    assert!(summary.contains(r#"aria-hidden="true""#), "its icon is decoration: {summary}");
+    assert!(at > side.find(r#"action="/logout""#).unwrap(), "after every other entry, as in the tab bar");
+
+    let res = app.oneshot(Request::builder().uri("/assets/app.css").body(Body::empty()).unwrap()).await.unwrap();
+    let css = body_string(res).await;
+    assert!(css.contains(".phone-only { display: none; }"), "desktop hides phone-only markup");
+}
+
 // ── Customisable status strip (Settings → Top bar) ─────────────────────────────
 
 /// The strip's items found in `body`, in the strip's order.
