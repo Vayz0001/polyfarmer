@@ -353,7 +353,11 @@
     var read = $$(".feed-row, .feed-fold-head", feed).find(function (r) { return r.getBoundingClientRect().bottom > line; });
     if (!read) return function () {};
     var was = read.getBoundingClientRect().top;
-    return function () { window.scrollBy(0, read.getBoundingClientRect().top - was); };
+    return function () {
+      // It may have gone into a closed fold: then the fold's line is in its place.
+      var fold = read.closest(".feed-fold:not([open])"), now = fold ? fold.firstElementChild : read;
+      window.scrollBy(0, now.getBoundingClientRect().top - was);
+    };
   }
   function prependFeeds(a) {
     var hold = holdActivityPlace();
@@ -3685,15 +3689,21 @@
     var root = $(".settings"); if (!root) return;
     var movedAt = -SETTLE_MS;
     function moved() { movedAt = performance.now(); }
-    root.addEventListener("click", function (e) { if (tapTooSoon(e, movedAt)) dropTap(e); }, true);
+    root.addEventListener("click", function (e) {
+      // Hiding a key that is shown always works.
+      if (tapTooSoon(e, movedAt) && !e.target.closest('[data-action="reveal"][aria-pressed="true"]')) dropTap(e);
+    }, true);
     root.parentElement.addEventListener("click", function (e) { if (e.target.closest('a[href*="#"]')) moved(); });
     root.addEventListener("htmx:afterSwap", function (e) {
       moved();
       // A panel says at its top what a save did, and on a phone the button that
-      // sent it can be screens below: then a toast says it too.
-      var said = PHONE.matches && $(".alert[role]", e.target); if (!said) return;
+      // sent it can be screens below: then a toast says it too. The answer is the
+      // last one (a warning that stands comes first); the wallet look-up's notes
+      // have no role and need no toast.
+      var said = PHONE.matches && $$(e.target.id === "save-region" ? ".alert" : ".alert[role]", e.target).pop(); if (!said) return;
       var at = said.getBoundingClientRect(), failed = said.classList.contains("err");
-      if (at.top < $("#status-strip").getBoundingClientRect().bottom || at.bottom > innerHeight) toast(said.textContent, "", failed ? "err" : "pos", failed ? -1 : 6000);
+      var top = $("#status-strip").getBoundingClientRect().bottom, end = $("#pf-sidebar").getBoundingClientRect().top;
+      if (at.top < top || at.bottom > end) toast(said.textContent.trim(), "", failed ? "err" : "pos", failed ? -1 : 6000);
     });
     // The info dot by Private key is inside its label: a tap would go on to the
     // field, which opens the keyboard and puts the warning away.
