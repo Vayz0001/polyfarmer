@@ -185,7 +185,10 @@ html[data-collapsed~="sidebar"] .sidebar:has(.nav-more[open]) :is(.brand, .nav-b
 .seg button, .seg.sm button, .seg.full button { height: var(--m-touch); min-width: var(--m-touch); padding: 0 12px; font-size: var(--m-fs-sm); border-radius: var(--r-sm); }
 .seg button .num { font-size: var(--m-fs-xs); }
 .chip { height: var(--m-touch); padding: 0 12px; border: 6px solid transparent; border-radius: 22px; background-clip: padding-box; box-shadow: inset 0 0 0 1px var(--line-2); font-size: var(--m-fs-sm); white-space: nowrap; }
-.chip.selected { border-color: transparent; box-shadow: none; }
+/* app.css fills a picked chip with the background shorthand, which would fill
+   the whole box, and a tap leaves :hover, which colours the border, behind. */
+.chip:is(.selected, :has(input:checked)) { background-clip: padding-box; box-shadow: none; }
+.chip:is(.selected, :hover, :has(input:checked)) { border-color: transparent; }
 /* A row of chips is the one thing that scrolls sideways: a single rail. */
 .filters { flex-wrap: nowrap; gap: 0; margin-inline: -6px; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; }
 .filters::-webkit-scrollbar { display: none; }
@@ -770,8 +773,6 @@ body:has(#browse-filters[open]) .toasts { top: calc(var(--m-safe-t) + 8px); bott
 /* A category is a pill that fills when picked: its tick box is kept for the keyboard and screen readers only. */
 .bf-chip { position: relative; }
 .bf-chip input { position: absolute; width: 1px; height: 1px; opacity: 0; }
-/* background-clip: app.css fills a picked chip with the background shorthand, which would fill its 44px box. */
-.bf-chip:has(input:checked) { border-color: transparent; background-clip: padding-box; box-shadow: none; }
 .bf-chip:has(input:focus-visible) { outline-offset: -5px; }
 .bf-grid { gap: 14px 10px; }
 .bf-grid .input { height: var(--m-input-h); }
@@ -1433,9 +1434,6 @@ html:has(#pf-closeout:not([hidden])) { overflow: hidden; scrollbar-gutter: stabl
 /* The types run off the panel's edge, which says there are more. */
 #act-cat { margin: 2px 0 0; padding: 0 calc(var(--m-pad) - 4px); }
 #act-cat .chip { flex: none; padding: 0 11px; border-inline-width: 4px; }
-/* app.css fills a picked chip with the background shorthand, which would fill
-   its whole 44px box. */
-#act-cat .chip.selected { background-clip: padding-box; }
 #act-cat .chip:focus-visible { outline: 2px solid var(--accent-line); outline-offset: -5px; }
 
 /* A tap leaves :hover behind on a touch screen. */
