@@ -911,7 +911,11 @@
     d.classList.remove("open"); d.setAttribute("aria-hidden", "true"); d.setAttribute("inert", "");
     $("#pf-drawer-scrim").hidden = true;
     var back = drawerOpener && document.getElementById(drawerOpener); drawerOpener = null;
-    if (back) back.focus();
+    if (!back) return;
+    // On a phone a market's bell is drawn only in its sheet, closed by now
+    // (initFarmsPhone): the button that opens the sheet stands in for it.
+    var cell = back.getClientRects().length ? null : back.closest("td.mkt");
+    (cell ? $(".mkt-more", cell) : back).focus();
   }
   function initDrawer() {
     if (!$("#pf-drawer")) return;
@@ -1361,7 +1365,8 @@
     panel.addEventListener("htmx:afterSwap", function (e) { if (e.target === panel) readRows(); });
     cfg.clear.addEventListener("click", function () {
       clear();
-      if (all) all.focus();
+      // On a phone the bar is always on screen, the select-all box is not.
+      if (all) all.focus({ preventScroll: PHONE.matches });
     });
     if (cfg.question) {
       bar.addEventListener("htmx:confirm", function (e) {
@@ -1426,12 +1431,13 @@
     var menu = null, menuName = "";     // the open sheet's "…" button, and its name while closed
     var missed = false;                 // a refresh was refused while the sheet was open
     var focused = null;                 // id of the control in the table that had focus before a swap
-    // The tap that brings up the bulk bar or a sheet may be the first of two,
-    // and the second would land on what is now under the finger: Pause, Renew
-    // expired, Pause both, none of which asks first. So neither takes a
-    // pointer press for this long after it appears. A keyboard or assistive
-    // technology press (detail 0) is never part of that sequence.
-    var SETTLE_MS = 500, barAt = 0, menuAt = 0;
+    // The tap that brings up the bulk bar or a sheet, or closes one, may be the
+    // first of two, and the second would land on what is now under the finger:
+    // Pause, Renew expired, Pause both, none of which asks first. So neither
+    // takes a pointer press for this long after it appears, nor does the table
+    // (its tick boxes aside, they only select) after one has gone. A keyboard
+    // or assistive technology press (detail 0) is never part of that sequence.
+    var SETTLE_MS = 500, barAt = 0, menuAt = 0, goneAt = 0;
     function showLeg(btn, open) {
       btn.setAttribute("aria-expanded", String(open));
       btn.closest("tr").classList.toggle("is-open", open);
@@ -1440,7 +1446,7 @@
     // can keep a page out of the back/forward cache); the next poll does it.
     function closeMenu(returnFocus, leaving) {
       var btn = menu; if (!btn) return;
-      menu = null;
+      menu = null; goneAt = performance.now();
       btn.setAttribute("aria-expanded", "false");
       btn.setAttribute("aria-label", menuName);
       btn.closest("td").classList.remove("menu-open");
@@ -1460,11 +1466,18 @@
       missed = true;
       return true;
     }
-    new MutationObserver(function () { if (!bar.hidden) barAt = performance.now(); }).observe(bar, { attributes: true, attributeFilter: ["hidden"] });
+    function settling(el) {
+      var now = performance.now();
+      if (menu) return now - menuAt < SETTLE_MS;
+      if (bar.contains(el)) return now - barAt < SETTLE_MS;
+      return now - goneAt < SETTLE_MS && panel.contains(el) && !el.matches(".bulk-pick");
+    }
+    new MutationObserver(function () {
+      if (bar.hidden) goneAt = performance.now(); else barAt = performance.now();
+    }).observe(bar, { attributes: true, attributeFilter: ["hidden"] });
     document.addEventListener("click", function (e) {
       if (!PHONE.matches || !e.detail || !e.target.closest) return;
-      var now = performance.now();
-      if ((bar.contains(e.target) && now - barAt < SETTLE_MS) || (menu && now - menuAt < SETTLE_MS)) {
+      if (settling(e.target)) {
         e.preventDefault();
         e.stopPropagation();
       }
@@ -1509,7 +1522,7 @@
     });
     panel.addEventListener("htmx:afterSwap", function (e) {
       if (e.target !== panel) return;
-      if (menu && !menu.isConnected) { menu = null; missed = false; }
+      if (menu && !menu.isConnected) { menu = null; missed = false; goneAt = performance.now(); }
       openLegs.forEach(function (id) {
         var btn = document.getElementById(id);
         if (btn) showLeg(btn, true); else openLegs.delete(id);

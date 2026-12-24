@@ -61,7 +61,9 @@
    screen at its place in the list (--n, counted from the bottom); the sheet
    behind them is the cell's ::after, titled with the market's name, and the
    scrim its ::before. --g is 1 when the market has a group link. */
-#markets-panel td.mkt.menu-open { --g: 0; --row: var(--m-cta-h); --sheet-l: 0px; --sheet-r: 0px; }
+/* The pointer cursor is for iOS Safari: as for the sheets in ../phone.css, a tap
+   on the dimmed page sends it no click otherwise. */
+#markets-panel td.mkt.menu-open { --g: 0; --row: var(--m-cta-h); --sheet-l: 0px; --sheet-r: 0px; cursor: pointer; }
 #markets-panel td.mkt.menu-open:has([id$="-group"]) { --g: 1; }
 #markets-panel td.mkt.menu-open::before { content: ""; position: fixed; inset: 0; z-index: 890; background: var(--m-scrim); }
 #markets-panel td.mkt.menu-open::after { content: attr(data-name); position: fixed; z-index: 900; left: var(--sheet-l); right: var(--sheet-r); bottom: 0; padding: 18px 18px calc((5 + var(--g)) * var(--row) + 14px + var(--m-safe-b)); border-radius: var(--m-sheet-r) var(--m-sheet-r) 0 0; background: var(--panel); box-shadow: var(--pop); color: var(--fg); font: 600 var(--m-fs-lg)/1.35 var(--sans); overflow-wrap: anywhere; }
