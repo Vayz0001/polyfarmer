@@ -40,10 +40,15 @@
   --m-bell-w: calc(var(--m-touch) + max(4px, var(--m-safe-r)));
   /* What the tab bar covers at the foot of the screen (its top border too). */
   --m-bottom: calc(var(--m-tab-h) + 1px + var(--m-safe-b));
+  /* The same with a page's bulk bar on top of it, while one is shown. */
+  --m-covered: var(--m-bottom);
 }
 :root[data-theme="light"] { --m-scrim: rgba(18, 22, 28, .38); }
 
 html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+/* What the page scrolls to (a focused control, a jump) stops clear of the
+   status row and of the bars at the foot. */
+html { scroll-padding-block: calc(var(--strip-h) + 8px) calc(var(--m-covered) + 8px); }
 body { font-size: var(--m-fs-body); }
 a, button, summary, label, input, select { -webkit-tap-highlight-color: transparent; }
 /* app.css hides phone-only markup; here it takes its element's own display
@@ -294,7 +299,7 @@ body:has(#pf-nav-more[open])::after { z-index: 55; }
 body:has(#pf-bell-pop:not([hidden]), #pf-strip-more:not([hidden]), #pf-nav-more[open]) { cursor: pointer; }
 body:has(#pf-bell-pop:not([hidden]), #pf-strip-more:not([hidden]), #pf-nav-more[open]) :is(.bell-pop, .strip-pop, .sidebar) { cursor: auto; }
 
-.toasts { left: max(8px, var(--m-safe-l)); right: max(8px, var(--m-safe-r)); bottom: calc(var(--m-bottom) + 8px); width: auto; max-height: 50dvh; margin: 0; padding: 0; }
+.toasts { left: max(8px, var(--m-safe-l)); right: max(8px, var(--m-safe-r)); bottom: calc(var(--m-covered) + 8px); width: auto; max-height: 50dvh; margin: 0; padding: 0; }
 /* A sheet is in the toasts' place: they go to the top while one is open. */
 body:has(#pf-drawer.open, .modal:not([hidden]), dialog[open], #pf-bell-pop:not([hidden]), #pf-strip-more:not([hidden]), .nav-more[open]) .toasts { top: calc(var(--m-safe-t) + 8px); bottom: auto; right: max(8px, var(--m-safe-r)); flex-direction: column-reverse; }
 .toast { padding: 12px 44px 12px 12px; }
@@ -688,9 +693,9 @@ body:has(#pf-drawer.open, .modal:not([hidden]), dialog[open], #pf-bell-pop:not([
 #markets-bulk .bulk-controls { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; padding: 10px; }
 #markets-bulk .bulk-count { grid-area: 1 / 1; align-self: center; margin: 0 0 0 4px; font-size: var(--m-fs-body); }
 #markets-bulk .btn.ghost { grid-area: 1 / 2; justify-self: end; }
-/* Room to scroll the last card clear of the bar, and toasts above it. */
+/* Room to scroll the last card clear of the bar. */
 .page:has(#markets-bulk:not([hidden])) { padding-bottom: 200px; }
-body:has(#markets-bulk:not([hidden])) .toasts { bottom: calc(var(--m-bottom) + 190px); }
+html:has(#markets-bulk:not([hidden])) { --m-covered: calc(var(--m-bottom) + 182px); }
 /* A market's sheet is in the toasts' place: they go to the top while it is
    open, as the shared part does for the sheets it knows. */
 body:has(#markets-panel td.mkt.menu-open) .toasts { top: calc(var(--m-safe-t) + 8px); right: max(8px, var(--m-safe-r)); bottom: auto; flex-direction: column-reverse; }
@@ -702,7 +707,7 @@ body:has(#markets-panel td.mkt.menu-open) .toasts { top: calc(var(--m-safe-t) + 
   #markets-bulk .bulk-count { grid-column: 1 / 4; }
   #markets-bulk .btn.ghost { grid-column: 4; }
   .page:has(#markets-bulk:not([hidden])) { padding-bottom: 150px; }
-  body:has(#markets-bulk:not([hidden])) .toasts { bottom: calc(var(--m-bottom) + 136px); }
+  html:has(#markets-bulk:not([hidden])) { --m-covered: calc(var(--m-bottom) + 128px); }
 }
 @media (orientation: landscape) and (max-height: 480px) {
   #markets-panel td.mkt.menu-open { --row: var(--m-touch); }
@@ -881,7 +886,7 @@ body:has(#browse-filters[open]) .toasts { top: calc(var(--m-safe-t) + 8px); bott
 #your-position { order: 1; }
 #your-position:has(> section) { margin-bottom: var(--m-gap); }
 .book-panel { order: 2; margin-bottom: var(--m-gap); }
-#order-panel { order: 3; margin-bottom: var(--m-gap); scroll-margin-top: calc(var(--strip-h) + 8px); }
+#order-panel { order: 3; margin-bottom: var(--m-gap); }
 #mv > .stack-lg > section:has(> #chart) { order: 4; margin-bottom: var(--m-gap); }
 #trades-panel { order: 5; margin-bottom: var(--m-gap); }
 #holders-panel { order: 6; }
@@ -1218,9 +1223,9 @@ body:has(#browse-filters[open]) .toasts { top: calc(var(--m-safe-t) + 8px); bott
 #positions-closeout { grid-area: 1 / 2; }
 #positions-bulk .bulk-note { grid-area: 2 / 1 / auto / 3; align-self: center; margin: 0 76px 0 4px; color: var(--muted); font-size: var(--m-fs-xs); }
 #positions-bulk-clear { grid-area: 2 / 2; justify-self: end; }
-/* Room to scroll the last card clear of the bar, and toasts above it. */
+/* Room to scroll the last card clear of the bar. */
 .page:has(#positions-bulk:not([hidden])) { padding-bottom: 150px; }
-body:has(#positions-bulk:not([hidden])):not(:has(#pf-closeout:not([hidden]))) .toasts { bottom: calc(var(--m-bottom) + 136px); }
+html:has(#positions-bulk:not([hidden])) { --m-covered: calc(var(--m-bottom) + 128px); }
 
 /* ── The close-out sheet ──────────────────────────────────────────────────── */
 html:has(#pf-closeout:not([hidden])) { overflow: hidden; scrollbar-gutter: stable; }
@@ -1449,7 +1454,7 @@ html:has(#pf-closeout:not([hidden])) { overflow: hidden; scrollbar-gutter: stabl
 .set-jump { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1px; margin-bottom: var(--m-gap); overflow: hidden; border: 1px solid var(--line); border-radius: 10px; background: var(--line); }
 .set-jump a { display: grid; place-items: center; min-height: var(--m-touch); background: var(--panel); color: var(--fg-2); font-size: var(--m-fs-sm); font-weight: 550; text-decoration: none; }
 .set-jump a:focus-visible { outline: 2px solid var(--accent-line); outline-offset: -4px; border-radius: var(--r); }
-:is(#wallet-panel, #password-panel, #display-panel) { scroll-margin-top: calc(var(--strip-h) + 14px); }
+:is(#wallet-panel, #defaults-panel, #notify-panel, #password-panel, #display-panel, #top-bar) { scroll-margin-top: 6px; }
 
 /* ── Panels and forms ────────────────────────────────────────────────────── */
 .settings-grid, .password-form { max-width: none; }
