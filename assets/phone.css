@@ -1495,6 +1495,8 @@ html:has(#positions-bulk:not([hidden])) { --m-covered: calc(var(--m-bottom) + 12
 #notify-markets :is(th, td):nth-child(2) { box-shadow: 1px 0 0 var(--line); }
 #notify-markets tbody tr + tr { border-top: 1px solid var(--line); }
 #notify-markets input[type="checkbox"]:focus-visible { outline-offset: -8px; }
+/* A box the keyboard reaches stops below the headings, which are up to 83px high. */
+#notify-markets tbody input { scroll-margin-top: 84px; }
 /* A market no longer farmed can still be changed: only its name is dimmed. */
 #notify-markets tr.dim td { opacity: 1; }
 #notify-markets tr.dim td.mkt { color: var(--muted); }

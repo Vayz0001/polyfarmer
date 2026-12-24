@@ -343,28 +343,43 @@
   }
   // On a phone, what changes above the screen must not move what is being read.
   // Scroll anchoring sees to it in most places; Safari has none. So the page is
-  // scrolled by as much as `edge()` (where the reading begins) has moved, which
-  // is nothing where the browser did it. Returns what to call after the change.
-  function holdPlace(edge) {
-    var was = edge();
+  // scrolled by as much as `seen()` (what the reading begins with) has moved,
+  // which is nothing where the browser did it. Returns what to call after the
+  // change; calling it again does no harm.
+  function holdPlace(seen) {
+    var was = seen().getBoundingClientRect().top;
     return function () {
-      var moved = edge() - was;
+      var now = seen(); if (!drawn(now)) return;
+      var moved = now.getBoundingClientRect().top - was;
       if (moved) window.scrollBy(0, moved);
     };
   }
-  // A part that loads, fails or comes back while it is wholly above the screen.
+  function drawn(el) { return el.getClientRects().length > 0; }
+  // The first thing drawn on the page after `part`, from `foot` down: what is
+  // beside a part doesn't move with it, nor does what is fixed to the screen.
+  function firstAfter(part, foot) {
+    for (var el = part; el && !el.matches("main"); el = el.parentElement) {
+      for (var next = el.nextElementSibling; next; next = next.nextElementSibling) {
+        if (drawn(next) && next.getBoundingClientRect().top >= foot - 1 && !/fixed|sticky/.test(getComputedStyle(next).position)) return next;
+      }
+    }
+    return null;
+  }
+  // A part that loads, fails, comes or goes while it is wholly above the
+  // screen. One that is empty may not be drawn: then its place is at the top
+  // of what comes after it.
   function initHoldPlace() {
     var line = $("#status-strip"); if (!line) return;
     var holds = new WeakMap();   // the request → what to call once its answer is in
     document.body.addEventListener("htmx:beforeSwap", function (e) {
-      var part = e.detail.target;
-      function foot() { return part.getBoundingClientRect().bottom; }
-      if (PHONE.matches && part.getClientRects().length && foot() <= line.getBoundingClientRect().bottom) holds.set(e.detail.xhr, holdPlace(foot));
+      var part = e.detail.target; if (!PHONE.matches || !part.closest("main")) return;
+      var foot = drawn(part) ? part.getBoundingClientRect().bottom : -Infinity;
+      var next = firstAfter(part, foot); if (!next) return;
+      if (foot === -Infinity) foot = next.getBoundingClientRect().top;
+      if (foot <= line.getBoundingClientRect().bottom) holds.set(e.detail.xhr, holdPlace(function () { return next; }));
     });
     document.body.addEventListener("htmx:afterSwap", function (e) {
-      var hold = holds.get(e.detail.xhr); if (!hold) return;
-      holds.delete(e.detail.xhr);
-      if (e.detail.target.isConnected) hold();
+      var hold = holds.get(e.detail.xhr); if (hold) hold();
     });
   }
   // The same for a row that arrives in the feed being read.
@@ -382,7 +397,7 @@
     return holdPlace(function () {
       // It may have gone into a closed fold: then the fold's line is in its place.
       var fold = read.closest(".feed-fold:not([open])");
-      return (fold ? fold.firstElementChild : read).getBoundingClientRect().top;
+      return fold ? fold.firstElementChild : read;
     });
   }
   function prependFeeds(a) {
@@ -820,16 +835,23 @@
   function tapTooSoon(e, shownAt) { return PHONE.matches && e.detail > 0 && performance.now() - shownAt < SETTLE_MS; }
   function dropTap(e) { e.preventDefault(); e.stopPropagation(); }
   // A sheet's way out (Cancel, its X, the dimmed page) lies over the tab bar or
-  // the page's own buttons: once a sheet has gone, whatever it uncovered there.
-  // A tap anywhere else is a new one, and counts.
-  var sheetGoneAt = -SETTLE_MS, sheetTap = null, lastTap = null, SAME_SPOT_PX = 48;
-  function sheetGone() { sheetGoneAt = performance.now(); sheetTap = lastTap; }
+  // the page's own buttons. After a tap has closed a sheet, one on the same spot
+  // is the rest of a double tap; one anywhere else is new, and counts. A sheet
+  // that goes by itself (an answer came in, its row is gone) leaves the page
+  // under a tap that was meant for the sheet: then none counts, wherever it is.
+  var SAME_SPOT_PX = 48, BY_PRESS_MS = 100;
+  var lastPress = { at: -SETTLE_MS }, sheetGoneAt = -SETTLE_MS, sheetGoneBy = null;
+  function sheetGone() {
+    sheetGoneAt = performance.now();
+    sheetGoneBy = sheetGoneAt - lastPress.at < BY_PRESS_MS ? lastPress : null;
+  }
+  function pressed(x, y) { lastPress = { at: performance.now(), x: x, y: y }; }
   function dropTapAfterSheet(e) {
-    if (tapTooSoon(e, sheetGoneAt) && sheetTap && Math.hypot(e.clientX - sheetTap.x, e.clientY - sheetTap.y) < SAME_SPOT_PX) dropTap(e);
-    else if (e.detail > 0) lastTap = { x: e.clientX, y: e.clientY };
+    if (tapTooSoon(e, sheetGoneAt) && (!sheetGoneBy || Math.hypot(e.clientX - sheetGoneBy.x, e.clientY - sheetGoneBy.y) < SAME_SPOT_PX)) dropTap(e);
+    else if (e.detail > 0) pressed(e.clientX, e.clientY);
   }
   document.addEventListener("mousedown", dropTapAfterSheet, true);
-  document.addEventListener("keydown", function () { lastTap = null; }, true);   // Esc closes with no tap to repeat
+  document.addEventListener("keydown", function () { pressed(Infinity, Infinity); }, true);   // Esc: no spot to tap again
   document.addEventListener("click", dropTapAfterSheet, true);
   // A page's bulk bar once it has appeared, and the table (`panel`) once the
   // bar has gone, its tick boxes aside: they only select.
