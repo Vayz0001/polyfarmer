@@ -109,6 +109,9 @@
 .cal-body .cal-t.none .cal-v { font-size: var(--m-fs-xs); letter-spacing: -.02em; }
 .cal-body :is(.cal-leg, .cal-lens-k, .cal-pick em) { font-size: var(--m-fs-xs); }
 .cal-body .cal-lr { min-height: 28px; font-size: var(--m-fs-sm); }
+/* Five rows, for a weekday with four too: a tap on another day, at the foot of
+   the page, doesn't scroll the days away. */
+.cal-body .cal-rows { min-height: 140px; }
 /* A tablet's tiles have room for the exact amount, up to "$9,999.99". */
 @container cal (width >= 600px) {
   .cal-body .cal-grid { --gap: 5px; --pad: 7px; }
@@ -128,10 +131,10 @@
 #rewards-today [aria-hidden] tbody tr { height: 114px; padding-top: 18px; }
 #rewards-today [aria-hidden] tfoot tr { height: 49px; }
 .rw-history:has(> .skel-rows) { min-height: 819px; }
-#rewards-calendar:has(> .skel-rows) { min-height: 740px; }
+#rewards-calendar:has(> .skel-rows) { min-height: 768px; }
 @media (min-width: 430px) {
   #rewards-today [aria-hidden] tbody tr { height: 108px; }
-  #rewards-calendar:has(> .skel-rows) { min-height: 684px; }
+  #rewards-calendar:has(> .skel-rows) { min-height: 712px; }
 }
 /* From here the chart is wide enough for its headline and figures to share a line. */
 @media (min-width: 546px) {

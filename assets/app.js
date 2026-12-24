@@ -3019,6 +3019,30 @@
     htmx.ajax("GET", box.getAttribute("hx-get"), { source: box, target: box, swap: "innerHTML" }).catch(function () {});
   }
 
+  // ── Rewards on a phone (below 1024 px) ──────────────────────────────────
+  // There (phone/rewards.css) today by market is above the chart and the
+  // calendar, and the calendar ends the page. A shorter answer in either would
+  // move what is being read or tapped: an error in place of the rows pulls the
+  // rest up, and fewer weeks at the foot of the page make the browser scroll
+  // back, the arrows with it. So a loaded calendar never gets shorter, nor the
+  // table while it is out of sight above, until the screen is turned.
+  function initRewardsPhone() {
+    var today = $("#rewards-today"), cal = $("#rewards-calendar"); if (!today || !cal) return;
+    var width = window.innerWidth;
+    function outOfSight() { return today.getBoundingClientRect().bottom <= $("#status-strip").getBoundingClientRect().bottom; }
+    document.body.addEventListener("htmx:beforeSwap", function (e) {
+      var box = e.detail.target;
+      if (box !== today && box !== cal) return;
+      var keep = PHONE.matches && (box === cal ? $(".cal", cal) : outOfSight());
+      box.style.minHeight = keep ? box.offsetHeight + "px" : "";
+    });
+    window.addEventListener("resize", function () {
+      if (window.innerWidth === width) return;
+      width = window.innerWidth;
+      today.style.minHeight = cal.style.minHeight = "";
+    });
+  }
+
   function initBrowse() {
     var form = $("#browse-form");
     if (!form || !window.htmx) return;
@@ -4009,6 +4033,7 @@
     initPasteSetup();
     initBrowse();
     initBrowsePhone();
+    initRewardsPhone();
     initWatch();
     startedToast();
     $$(".pf-feed").forEach(function (f) { syncFeed(f, false); });

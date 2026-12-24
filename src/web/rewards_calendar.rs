@@ -409,10 +409,10 @@ fn rounded_amount(v: Decimal) -> String {
     if whole.abs() < Decimal::ONE_THOUSAND {
         return dollars(whole).trim_end_matches(".00").to_string();
     }
-    with_unit(whole, [1, 0, 0])
+    with_unit(v, [1, 0, 0])
 }
 
-/// `v`, $1,000 or more either way, in k, M or B with `decimals` places under
+/// `v`, $1,000 or about that either way, in k, M or B with `decimals` places under
 /// 10, under 100 and under 1,000 of the unit, moving up a unit when rounding
 /// reaches 1,000 ("$999.5k" is "$1.00M").
 fn with_unit(v: Decimal, decimals: [u32; 3]) -> String {
@@ -716,7 +716,10 @@ mod tests {
             (dec!(32.58), "$33"),
             (dec!(999.49), "$999"),
             (dec!(999.5), "$1.0k"),
+            (dec!(1049.99), "$1.0k"),
+            (dec!(1050), "$1.1k"),
             (dec!(1234.5), "$1.2k"),
+            (dec!(9949.99), "$9.9k"),
             (dec!(9950), "$10k"),
             (dec!(12345.67), "$12k"),
             (dec!(619400), "$619k"),
@@ -725,6 +728,7 @@ mod tests {
             (dec!(2500000000), "$2.5B"),
             (dec!(-1.25), "-$1.25"),
             (dec!(-12.5), "-$13"),
+            (dec!(-1049.99), "-$1.0k"),
             (dec!(-1234.5), "-$1.2k"),
         ] {
             assert_eq!(rounded_amount(paid), said, "{paid}");
