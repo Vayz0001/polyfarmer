@@ -109,11 +109,14 @@
 .cal-body .cal-t.none .cal-v { font-size: var(--m-fs-xs); letter-spacing: -.02em; }
 .cal-body :is(.cal-leg, .cal-lens-k, .cal-pick em) { font-size: var(--m-fs-xs); }
 .cal-body .cal-lr { min-height: 28px; font-size: var(--m-fs-sm); }
-/* Five rows, for a weekday with four too: a tap on another day, at the foot of
-   the page, doesn't scroll the days away. */
+/* The picked day over its weekday's average, and five rows for a weekday with
+   four too: a tap on another day, at the foot of the page, doesn't scroll the
+   days away. */
+.cal-body .cal-lens-head { flex-direction: column; }
 .cal-body .cal-rows { min-height: 140px; }
 /* A tablet's tiles have room for the exact amount, up to "$9,999.99". */
 @container cal (width >= 600px) {
+  .cal-body .cal-lens-head { flex-direction: row; }
   .cal-body .cal-grid { --gap: 5px; --pad: 7px; }
   .cal-grid:is(:not([data-cal-x]), [data-cal-x="9"]) .cal-t .cal-v { display: block; }
   .cal-grid:is(:not([data-cal-x]), [data-cal-x="9"]) .cal-r { display: none; }
