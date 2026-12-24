@@ -820,11 +820,16 @@
   function tapTooSoon(e, shownAt) { return PHONE.matches && e.detail > 0 && performance.now() - shownAt < SETTLE_MS; }
   function dropTap(e) { e.preventDefault(); e.stopPropagation(); }
   // A sheet's way out (Cancel, its X, the dimmed page) lies over the tab bar or
-  // the page's own buttons: once a sheet has gone, whatever it uncovered.
-  var sheetGoneAt = -SETTLE_MS;
-  function sheetGone() { sheetGoneAt = performance.now(); }
-  function dropTapAfterSheet(e) { if (tapTooSoon(e, sheetGoneAt)) dropTap(e); }
+  // the page's own buttons: once a sheet has gone, whatever it uncovered there.
+  // A tap anywhere else is a new one, and counts.
+  var sheetGoneAt = -SETTLE_MS, sheetTap = null, lastTap = null, SAME_SPOT_PX = 48;
+  function sheetGone() { sheetGoneAt = performance.now(); sheetTap = lastTap; }
+  function dropTapAfterSheet(e) {
+    if (tapTooSoon(e, sheetGoneAt) && sheetTap && Math.hypot(e.clientX - sheetTap.x, e.clientY - sheetTap.y) < SAME_SPOT_PX) dropTap(e);
+    else if (e.detail > 0) lastTap = { x: e.clientX, y: e.clientY };
+  }
   document.addEventListener("mousedown", dropTapAfterSheet, true);
+  document.addEventListener("keydown", function () { lastTap = null; }, true);   // Esc closes with no tap to repeat
   document.addEventListener("click", dropTapAfterSheet, true);
   // A page's bulk bar once it has appeared, and the table (`panel`) once the
   // bar has gone, its tick boxes aside: they only select.
