@@ -7663,3 +7663,100 @@ fn a_market_s_trades_and_holders_say_how_a_phone_lays_them_out() {
     let holders = market_template("_market_holders.html");
     assert!(holders.contains(r#"<table class="tbl holders-tbl m-table">"#), "{holders}");
 }
+
+// ── Phone layer: Positions ────────────────────────────────────────────────────
+
+const POSITIONS_WALLET: &str = "0x00000000000000000000000000000000000000de";
+
+/// The open positions table for `rows`, as the Data API would send them.
+async fn positions_table(rows: Vec<serde_json::Value>) -> String {
+    let (app, pw, _, _, state) = app_state_with_leg(polyfarmer::types::OrderStatus::Idle);
+    state.set_wallet_address(Some(POSITIONS_WALLET.into()));
+    let rows = rows.into_iter().map(|row| serde_json::from_value(row).unwrap()).collect();
+    state.caches.positions.put(POSITIONS_WALLET, rows);
+    let cookie = login(&app, &pw).await;
+    let (status, table, _) = get_authed(&app, &cookie, "/positions/table?tab=open").await;
+    assert_eq!(status, StatusCode::OK);
+    table
+}
+
+/// A position of 40 "Yes" shares bought at 25¢; `extra` sets or replaces fields.
+fn held(token: &str, extra: serde_json::Value) -> serde_json::Value {
+    let mut row = serde_json::json!({
+        "token_id": token, "condition_id": format!("0x{token}"), "title": format!("Market {token}"),
+        "slug": "test-market", "event_slug": format!("event-{token}"), "event_title": format!("Event {token}"),
+        "outcome": "Yes", "status": "OPEN", "current_size": "40", "avg_price": "0.25", "total_cost_usdc": "10",
+        "current_price": "0.3", "current_value": "12", "unrealized_pnl": "2", "percent_pnl": "20",
+    });
+    row.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    row
+}
+
+/// The `data-label` of each cell of the first row whose tag contains `marker`, "" for a cell without one.
+fn cell_labels<'a>(table: &'a str, marker: &str) -> Vec<&'a str> {
+    let row = table.split("<tr").find(|row| row.split('>').next().is_some_and(|tag| tag.contains(marker)));
+    let row = row.unwrap_or_else(|| panic!("no row with {marker}: {table}"));
+    let cells = row.split("<td").skip(1);
+    cells
+        .map(|td| {
+            td.split('>')
+                .next()
+                .unwrap()
+                .split_once(r#"data-label=""#)
+                .map_or("", |(_, l)| l.split('"').next().unwrap())
+        })
+        .collect()
+}
+
+/// On a phone the positions table is a card per position, whose figures are named by their cells. The average has no
+/// name of its own (the fourth cell, placed by the stylesheet), whether or not the cost is known.
+#[tokio::test]
+async fn positions_are_cards_whose_cells_name_their_figures_for_phones() {
+    let lost =
+        serde_json::json!({ "redeemable": true, "status": "REDEEMABLE", "current_value": "0", "event_slug": "ev" });
+    let table = positions_table(vec![
+        held("1", serde_json::json!({})),
+        held("2", serde_json::json!({ "avg_price": "0", "total_cost_usdc": "0" })),
+        held("3", lost.clone()),
+        held("4", lost),
+    ])
+    .await;
+    assert!(table.contains(r#"<table class="tbl m-cards">"#), "{table}");
+    let labels = ["", "Outcome", "Shares", "", "Now", "Value", "P&amp;L"];
+    assert_eq!(cell_labels(&table, r#"data-pos="1""#), labels, "{table}");
+    assert_eq!(cell_labels(&table, r#"data-pos="2""#), labels, "cost unknown: {table}");
+    assert_eq!(cell_labels(&table, r#"data-pos-group="ev""#), ["", "", "Shares", "", "Now", "Value", ""], "{table}");
+}
+
+/// A disabled tick box says why in its title, which a phone can't show, and so does an unknown cost. There a resolved
+/// position that can't be closed out says it in words, the open ones (one reason for all) in their heading, and the
+/// box that ticks them all has a label with their number. All of it is phone-only.
+#[tokio::test]
+async fn positions_say_on_a_phone_what_can_be_closed_out_and_why_not() {
+    let resolved = |module: u8| {
+        serde_json::json!({
+            "redeemable": true, "status": "REDEEMABLE", "current_value": "12", "outcome_index": 0,
+            "metadata": { "module": "neg_risk", "module_id": module },
+        })
+    };
+    let no_cost = serde_json::json!({ "avg_price": "0", "total_cost_usdc": "0" });
+    let table =
+        positions_table(vec![held("1", serde_json::json!({})), held("2", resolved(0)), held("3", no_cost)]).await;
+    let why = r#"<div class="pos-note phone-only">Not supported yet: a legacy (pre-V2) position</div>"#;
+    assert_eq!(table.matches(why).count(), 1, "{table}");
+    let cost = r#"<div class="pos-note phone-only">Cost unknown: Polymarket has no entry price for these shares</div>"#;
+    assert_eq!(table.matches(cost).count(), 1, "{table}");
+    assert_eq!(table.matches("pos-note").count(), 2, "an open position doesn't repeat its heading: {table}");
+    let heading =
+        r#"Open <span class="num">2</span><span class="phone-only"> · can be closed out once resolved</span>"#;
+    assert!(table.contains(heading), "{table}");
+    let all = r#"<label class="phone-only" for="positions-bulk-all">Select all resolved (0)</label>"#;
+    assert!(table.contains(all), "{table}");
+}
+
+/// The close-out sheet's list is a short ledger: it stays a table on a phone.
+#[test]
+fn the_close_out_list_stays_a_table_on_a_phone() {
+    let dialog = market_template("_closeout_dialog.html");
+    assert!(dialog.contains(r#"<table class="tbl modal-list m-table">"#), "{dialog}");
+}

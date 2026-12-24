@@ -4,7 +4,7 @@
 <h2 class="modal-title" id="pf-closeout-title">{{ p.title }}</h2>
 {% if !p.subtitle.is_empty() %}<div class="modal-sub">{{ p.subtitle }}</div>{% endif %}
 <div class="tbl-scroll">
-  <table class="tbl modal-list">
+  <table class="tbl modal-list m-table">
     <thead><tr><th>Bucket</th><th>Outcome</th><th class="num">Shares</th><th class="num">You receive</th></tr></thead>
     <tbody>
     {% for g in p.groups %}

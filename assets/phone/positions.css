@@ -1,1 +1,175 @@
-/* polyfarmer phone layer (below 1024 px): Positions. Unit M5 fills this file; shared rules are in ../phone.css. */
+/* polyfarmer phone layer (below 1024 px): Positions. Shared rules are in ../phone.css.
+   A card per position: the tick box at its left where it can be closed out,
+   the market's name in full, its outcome and state on one line, then shares,
+   value and P&L over average, price now and P&L percent. Recent trades are
+   rows in one panel on the same three columns. The bulk bar is Farms' one
+   (farms.css) with its own order, and the close-out dialog a sheet whose list
+   scrolls while its buttons stay in view. Every file of the layer
+   is loaded on every page, so each rule here names something only Positions
+   has. */
+
+/* ── The page's frame ─────────────────────────────────────────────────────── */
+/* The wallet's 42 characters fit one line at 360px at this size, and wrap if a
+   larger text size makes them longer. */
+.page:has(#positions-panel) > .page-head .actions .num { font-size: var(--m-fs-xs); overflow-wrap: anywhere; }
+#positions-closeout-off { max-width: none; }
+
+/* The panel's frame goes, each card gets its own. */
+#positions-panel { border: 0; border-radius: 0; background: none; }
+#positions-panel:focus-visible { outline-offset: 2px; }
+#positions-panel > .panel-head { display: block; padding: 0; border-bottom: 0; }
+#pos-tabs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+#pos-tabs button { justify-content: center; font-size: var(--m-fs-body); }
+#positions-panel > .panel-head .meta { display: block; margin: 8px 2px 10px; }
+#pos-body > :is(.skel-rows, .empty, .feed-empty, .panel-body, .tbl-wrap, .book-info) { border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+#pos-body > .panel-body { padding: 0; border: 0; background: none; }
+#pos-body > .panel-body + .book-info, #pos-body > .book-info + .empty { margin-top: 10px; }
+/* As tall as the figures and the first cards that replace it. */
+#pos-body > .skel-rows { min-height: 240px; }
+
+/* ── Value, unrealized P&L, to collect ────────────────────────────────────── */
+#pos-body > .book-info { flex-wrap: wrap; gap: 8px 10px; padding: 11px var(--m-pad) 12px; font-size: var(--m-fs-xs); }
+.book-info[data-closeout] > span:not(.tag) { flex: 1 1 28%; min-width: max-content; }
+.book-info[data-closeout] b { display: block; margin-top: 2px; font-size: var(--m-fs-input); font-weight: 600; }
+.book-info[data-closeout] b { color: var(--fg); }
+.book-info[data-closeout] b.pos { color: var(--bid); }
+.book-info[data-closeout] b.neg { color: var(--ask); }
+/* The box above the cards does the same, and its label has the same count. */
+#positions-select-resolved { display: none; }
+
+/* ── Select all, the groups ───────────────────────────────────────────────── */
+#pos-body .m-cards thead th:has(input) { position: static; height: auto; padding: 6px 0 0 3px; border: 0; background: none; }
+#pos-body .m-cards thead th:has(input:disabled) { display: none; }
+/* The label covers the column's own heading ("Market"). */
+#pos-body .bulk-heading { position: relative; color: transparent; }
+#pos-body .bulk-heading > label { position: absolute; inset: 0 0 0 46px; display: flex; align-items: center; background: var(--bg); color: var(--fg-2); font-size: var(--m-fs-sm); font-weight: 550; letter-spacing: 0; text-transform: none; cursor: pointer; }
+#pos-body .m-cards tr.tbl-group td { height: auto; padding: 14px 2px 8px; border: 0; background: none; }
+#pos-body .m-cards thead:has(input:enabled) + tbody tr.tbl-group td { padding-top: 6px; }
+#pos-body .m-cards tr.tbl-group .phone-only { margin-left: 3px; font-weight: 400; letter-spacing: 0; text-transform: none; }
+
+/* ── A position ───────────────────────────────────────────────────────────── */
+/* One wrapping line of boxes, three to a row under a full-width rule; the
+   name's cell is dissolved so its tags sit on the outcome's line. */
+#pos-body .m-cards tbody.group > tr:not(.tbl-group) { position: relative; display: flex; flex-wrap: wrap; align-items: center; column-gap: 8px; margin-bottom: 8px; padding: 4px var(--m-pad) 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+#pos-body .m-cards tbody.group > tr:last-child { margin-bottom: 0; }
+#pos-body .m-cards tr:has(.bulk-pick:checked) { border-color: var(--accent-line); }
+#pos-body .m-cards td.mkt, #pos-body .m-cards .mkt-title { display: contents; }
+/* The name's box is 44px high for the finger; the outcome moves up into its foot. */
+#pos-body .m-cards .name { flex: 1 1 100%; order: 1; margin-bottom: -8px; padding-block: 6px 10px; font-weight: 600; }
+#pos-body .m-cards td[data-label="Outcome"] { order: 2; min-width: 0; color: var(--fg); font-size: var(--m-fs-body); font-weight: 550; overflow-wrap: anywhere; }
+#pos-body .m-cards td[data-label="Outcome"]::before { display: none; }
+#pos-body .m-cards .mkt-title > :is(.tag, .pill) { order: 3; flex: none; }
+#pos-body .m-cards .mkt-sub { order: 4; min-width: 0; margin: 0; overflow-wrap: anywhere; }
+/* What became of a close-out, and an event's name: a line of their own. */
+#pos-body .m-cards .mkt-sub:has(> :is(.neg, .faint)), #pos-body .m-cards [data-pos-group] .mkt-sub { flex: 1 1 100%; margin-top: 4px; padding-left: var(--box, 0px); }
+#pos-body .m-cards .pos-note { order: 5; flex: 1 1 100%; margin-top: 4px; color: var(--muted); font-size: var(--m-fs-xs); }
+/* A row that can be ticked, or is being closed, has its box at the left and
+   its words clear of it. */
+#pos-body .m-cards tr:has(.bulk-pick:is(:enabled, :checked)) { --box: 34px; }
+#pos-body .m-cards .bulk-pick { position: absolute; top: 4px; left: 3px; }
+#pos-body .m-cards .bulk-pick:disabled:not(:checked) { display: none; }
+#pos-body .m-cards :is(.name, .pos-note) { padding-left: var(--box, 0px); }
+#pos-body .m-cards td[data-label="Outcome"], #pos-body .m-cards [data-pos-group] .mkt-title > :is(.tag, .pill) { margin-left: var(--box, 0px); }
+/* The figures. */
+#pos-body .m-cards tr:not(.tbl-group)::before { content: ""; order: 6; flex: 1 1 100%; height: 1px; margin: 10px 0; background: var(--line); }
+#pos-body .m-cards td.num { position: relative; order: 7; flex: 0 0 calc((100% - 16px) / 3); color: var(--fg); white-space: nowrap; }
+#pos-body .m-cards td.num:is(.pos) { color: var(--bid); }
+#pos-body .m-cards td.num:is(.neg) { color: var(--ask); }
+#pos-body .m-cards td[data-label="Value"] { order: 8; }
+#pos-body .m-cards td[data-label="P&L"] { order: 9; }
+/* Average, without a data-label: a test pins its cell when the cost is unknown. */
+#pos-body .m-cards tr[data-pos] > td:nth-child(4) { order: 10; margin-top: 8px; }
+#pos-body .m-cards tr[data-pos] > td:nth-child(4)::before { content: "Avg"; display: block; margin-bottom: 1px; color: var(--faint); font: 400 var(--m-fs-xs)/1.3 var(--sans); }
+#pos-body .m-cards tr[data-pos] > td[data-label="Now"] { order: 11; margin-top: 8px; }
+/* The percent is the P&L cell's second line, level with the row under it. */
+#pos-body .m-cards td[data-label="P&L"] small { position: absolute; top: calc(100% + 8px); left: 0; color: inherit; font-size: inherit; }
+#pos-body .m-cards td[data-label="P&L"] small::before { content: "P&L %"; display: block; margin-bottom: 1px; color: var(--faint); font: 400 var(--m-fs-xs)/1.3 var(--sans); }
+/* An event's lost rows behind one line: its figures, then the button. */
+#pos-body .m-cards td:empty { display: none; }
+#pos-body .m-cards td:has(> [data-action="lost-expand"]) { order: 12; flex: 1 1 100%; margin-top: 12px; }
+#pos-body .m-cards [data-action="lost-expand"] { width: 100%; border-color: var(--line-2); color: var(--fg); font-family: var(--sans); }
+#pos-body .m-cards tr[data-pos][id] { margin-left: 12px; }
+/* Lost: quieter by colour, as fading the whole card would take its small
+   text under a readable contrast. */
+#pos-body .m-cards tr.dim td { opacity: 1; }
+#pos-body .m-cards tr.dim :is(.name, td[data-label="Outcome"], td.num:not(.neg)) { color: var(--muted); }
+
+/* ── Recent trades ────────────────────────────────────────────────────────── */
+/* Its <table> tag is pinned by a test, so what m-cards does is written out. */
+#pos-body > .tbl-wrap:has(> .fills) { overflow-x: clip; }
+#pos-body .fills, #pos-body .fills > tbody, #pos-body .fills td { display: block; }
+#pos-body .fills thead { display: none; }
+#pos-body .fills tbody tr { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; padding: 4px var(--m-pad) 12px; border-bottom: 1px solid var(--line); }
+#pos-body .fills tbody tr:last-child { border-bottom: 0; }
+#pos-body .fills tbody tr:hover td { background: none; }
+#pos-body .fills td { height: auto; min-width: 0; padding: 0; border: 0; text-align: left; }
+#pos-body .fills td.mkt { grid-column: 1 / -1; order: -1; max-width: none; }
+#pos-body .fills .mkt-title { position: relative; display: block; min-height: 40px; padding: 11px 0 6px; font-size: var(--m-fs-body); line-height: 1.35; }
+#pos-body .fills .mkt-title .tag { margin-right: 6px; vertical-align: 1px; }
+#pos-body .fills .name { display: inline; white-space: normal; overflow-wrap: anywhere; font-weight: 600; }
+/* The whole line answers the tap, not just the words. */
+#pos-body .fills .name::after { content: ""; position: absolute; inset: -4px 0 0; }
+#pos-body .fills td:not(.mkt)::before { content: attr(data-label); display: block; margin-bottom: 1px; color: var(--faint); font: 400 var(--m-fs-xs)/1.3 var(--sans); }
+/* These two have no data-label: tests pin their cells. */
+#pos-body .fills td:nth-last-child(3)::before { content: "Shares"; }
+#pos-body .fills td:last-child::before { content: "USDC"; }
+#pos-body .fills td[data-label="Outcome"] { overflow-wrap: anywhere; }
+#pos-body .fills .feed-time { font-size: var(--m-fs-xs); }
+/* Side, outcome, time; then shares, price, USDC. */
+#pos-body .fills td[data-label="Time"] { order: 1; }
+#pos-body .fills td.num { order: 2; }
+
+/* ── The bulk bar: fixed above the tabs, so a tick never pushes the list ──── */
+/* Close out is on the first line and Clear under it, the other way round from
+   Farms: the sheet it opens has its confirm lower than that (its own rule
+   below), so the finger that opened it is never on the confirm. */
+#positions-bulk { position: fixed; z-index: 55; left: max(8px, var(--m-safe-l)); right: max(8px, var(--m-safe-r)); bottom: calc(var(--m-bottom) + 8px); max-width: none; margin: 0; border-color: var(--line-2); box-shadow: var(--pop); }
+#positions-bulk .bulk-controls { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; padding: 10px; }
+#positions-bulk .bulk-count { grid-area: 1 / 1; align-self: center; margin: 0 0 0 4px; font-size: var(--m-fs-body); }
+#positions-closeout { grid-area: 1 / 2; }
+#positions-bulk .bulk-note { grid-area: 2 / 1 / auto / 3; align-self: center; margin: 0 76px 0 4px; color: var(--muted); font-size: var(--m-fs-xs); }
+#positions-bulk-clear { grid-area: 2 / 2; justify-self: end; }
+/* Room to scroll the last card clear of the bar, and toasts above it. */
+.page:has(#positions-bulk:not([hidden])) { padding-bottom: 150px; }
+body:has(#positions-bulk:not([hidden])):not(:has(#pf-closeout:not([hidden]))) .toasts { bottom: calc(var(--m-bottom) + 136px); }
+
+/* ── The close-out sheet ──────────────────────────────────────────────────── */
+html:has(#pf-closeout:not([hidden])) { overflow: hidden; scrollbar-gutter: stable; }
+/* The list scrolls and the rest keeps its height; when the rest alone is too
+   tall (the checks opened on a small phone) the whole sheet scrolls under its
+   buttons. */
+#pf-closeout .modal-card { display: flex; padding: 0; overflow: hidden; }
+#pf-closeout-body { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow-y: auto; overscroll-behavior: contain; padding: 20px 16px 0; }
+#pf-closeout-body > * { flex: none; }
+#pf-closeout-body > .modal-sub { overflow-wrap: anywhere; }
+#pf-closeout-body > .tbl-scroll { flex: 0 1 auto; min-height: min(160px, 30dvh); max-height: none; margin: 10px -16px 0; overscroll-behavior: contain; border-top: 1px solid var(--line); }
+/* Up to three rows need no scrolling. */
+#pf-closeout-body > .tbl-scroll:not(:has(tbody tr:nth-child(4))) { flex: none; min-height: 0; }
+/* A shadow at the lower edge while there is more to scroll to: the panel-coloured
+   layer moves with the rows and covers it at the end of the list. */
+#pf-closeout-body > .tbl-scroll { background: linear-gradient(transparent, var(--panel) 60%) bottom / 100% 36px no-repeat local, linear-gradient(transparent, color-mix(in srgb, var(--fg) 18%, transparent)) bottom / 100% 14px no-repeat scroll, var(--panel); }
+#pf-closeout .modal-list :is(th, td) { padding-inline: 6px; }
+#pf-closeout .modal-list :is(th, td):first-child { padding-left: 16px; overflow-wrap: anywhere; }
+#pf-closeout .modal-list :is(th, td):last-child { padding-right: 16px; }
+#pf-closeout .modal-list td { height: 34px; }
+#pf-closeout .modal-list td.num { white-space: nowrap; }
+#pf-closeout .modal-list tr.tbl-group td { height: auto; padding: 8px 16px; line-height: 1.35; text-transform: none; letter-spacing: 0; overflow-wrap: anywhere; }
+#pf-closeout .modal-total { margin-top: 0; padding: 12px 0 0; font-size: var(--m-fs-lg); }
+#pf-closeout .modal-details > .kv-row { padding: 5px 0; font-size: var(--m-fs-sm); }
+/* ../phone.css lays the summary out as a row, which drops its marker. */
+#pf-closeout .modal-details > summary::after { content: "\25be"; margin-left: 6px; }
+#pf-closeout .modal-details[open] > summary::after { content: "\25b4"; }
+#pf-closeout .modal-refused > div { padding-top: 2px; overflow-wrap: anywhere; }
+#pf-closeout .alert { margin-top: 12px; }
+#pf-closeout .skel-rows { padding-inline: 0; }
+#pf-closeout .modal-actions { position: sticky; bottom: 0; margin: 10px -16px 0; padding: 10px 16px calc(14px + var(--m-safe-b)); background: var(--panel); }
+/* Why it can't go on, above its two buttons (they are stacked upwards). */
+#pf-closeout .modal-actions > .alert { order: 1; margin: 0; }
+
+@media (min-width: 700px) {
+  #positions-bulk { left: calc(50% - var(--m-sheet-w) / 2); right: calc(50% - var(--m-sheet-w) / 2); }
+}
+/* A phone on its side has a lower tab bar: the bar's first line keeps its height above the sheet's confirm. */
+@media (orientation: landscape) and (max-height: 480px) {
+  #positions-bulk .bulk-controls { row-gap: 16px; }
+}

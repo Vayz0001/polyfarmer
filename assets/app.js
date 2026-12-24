@@ -764,9 +764,37 @@
     window.addEventListener("resize", function () { if (bellIsOpen()) placeBell(); });
   }
 
+  // ── Taps on what a tap has just brought under the finger (phones) ───────
+  // On a phone a sheet or the bulk bar comes up right where the finger is, and
+  // leaves the table there when it goes: the rest of a double tap would press
+  // an action nobody has read yet. So for this long after that, what is there
+  // takes no press a pointer made. One from the keyboard or an accessibility
+  // tool has detail 0 and always counts.
+  var SETTLE_MS = 500;
+  function tapTooSoon(e, shownAt) { return PHONE.matches && e.detail > 0 && performance.now() - shownAt < SETTLE_MS; }
+  function dropTap(e) { e.preventDefault(); e.stopPropagation(); }
+  // A page's bulk bar once it has appeared, and the table (`panel`) once the
+  // bar has gone, its tick boxes aside: they only select. The page says when a
+  // sheet of its own has uncovered them: gone() the table, shown() the bar.
+  function guardBulkBar(bar, panel) {
+    var shownAt = -SETTLE_MS, goneAt = -SETTLE_MS, wasHidden = bar.hidden;
+    var ticks = ".bulk-pick, .bulk-all, .bulk-heading label";
+    function shown() { shownAt = performance.now(); }
+    function gone() { goneAt = performance.now(); }
+    // initBulk writes `hidden` on every refresh of the table, changed or not.
+    new MutationObserver(function () {
+      if (bar.hidden === wasHidden) return;
+      wasHidden = bar.hidden;
+      if (wasHidden) gone(); else shown();
+    }).observe(bar, { attributes: true, attributeFilter: ["hidden"] });
+    document.addEventListener("click", function (e) {
+      var el = e.target;
+      if (bar.contains(el) ? tapTooSoon(e, shownAt) : panel.contains(el) && !el.matches(ticks) && tapTooSoon(e, goneAt)) dropTap(e);
+    }, true);
+    return { shown: shown, gone: gone };
+  }
+
   // ── confirm modal (replaces window.confirm for hx-confirm) ─────────────
-  // How long after it opens as a phone sheet a tap inside it is ignored.
-  var MODAL_DOUBLE_TAP_MS = 500;
   function initModal() {
     var m = $("#pf-modal"); if (!m) return;
     var pending = null, ok = $("#pf-modal-ok"), openedAt = 0;
@@ -787,11 +815,7 @@
     // On a phone the dialog is a sheet at the foot of the screen, often right
     // under the button that opened it: the rest of a double tap must not press
     // its action or close it (as in the drawer and the close-out dialog).
-    // Only a press a pointer made: a click from the keyboard or an
-    // accessibility tool has detail 0 and is always meant.
-    function dropDoubleTapRest(e) {
-      if (PHONE.matches && e.detail > 0 && performance.now() - openedAt < MODAL_DOUBLE_TAP_MS) { e.preventDefault(); e.stopPropagation(); }
-    }
+    function dropDoubleTapRest(e) { if (tapTooSoon(e, openedAt)) dropTap(e); }
     m.addEventListener("mousedown", dropDoubleTapRest, true);
     m.addEventListener("click", dropDoubleTapRest, true);
     // Keep the table behind the dialog stable: a row opener must stay in the
@@ -1363,10 +1387,11 @@
       }
     });
     panel.addEventListener("htmx:afterSwap", function (e) { if (e.target === panel) readRows(); });
-    cfg.clear.addEventListener("click", function () {
+    cfg.clear.addEventListener("click", function (e) {
       clear();
-      // On a phone the bar is always on screen, the select-all box is not.
-      if (all) all.focus({ preventScroll: PHONE.matches });
+      // On a phone the bar is always on screen, the select-all box is not: a
+      // tap leaves the page where it is, a key press shows where the focus went.
+      if (all) all.focus({ preventScroll: PHONE.matches && e.detail > 0 });
     });
     if (cfg.question) {
       bar.addEventListener("htmx:confirm", function (e) {
@@ -1413,10 +1438,6 @@
     });
   }
 
-  // How long what a tap has just put under the finger takes no pointer press
-  // (initFarmsPhone, initMarketPhone).
-  var SETTLE_MS = 500;
-
   // ── Farms on a phone (below 1024 px) ────────────────────────────────────
   // There (phone/farms.css) a leg is a two-line row whose chevron opens its
   // actions and the rest of its figures, and a market's "…" button opens the
@@ -1437,11 +1458,8 @@
     var focused = null;                 // id of the control in the table that had focus before a swap
     // The tap that brings up the bulk bar or a sheet, or closes one, may be the
     // first of two, and the second would land on what is now under the finger:
-    // Pause, Renew expired, Pause both, none of which asks first. So neither
-    // takes a pointer press for this long after it appears, nor does the table
-    // (its tick boxes aside, they only select) after one has gone. A keyboard
-    // or assistive technology press (detail 0) is never part of that sequence.
-    var barAt = 0, menuAt = 0, goneAt = 0;
+    // Pause, Renew expired, Pause both, none of which asks first.
+    var menuAt = 0, guard = guardBulkBar(bar, panel);
     function showLeg(btn, open) {
       btn.setAttribute("aria-expanded", String(open));
       btn.closest("tr").classList.toggle("is-open", open);
@@ -1450,7 +1468,7 @@
     // can keep a page out of the back/forward cache); the next poll does it.
     function closeMenu(returnFocus, leaving) {
       var btn = menu; if (!btn) return;
-      menu = null; goneAt = performance.now();
+      menu = null; guard.gone();
       btn.setAttribute("aria-expanded", "false");
       btn.setAttribute("aria-label", menuName);
       btn.closest("td").classList.remove("menu-open");
@@ -1470,27 +1488,7 @@
       missed = true;
       return true;
     }
-    function settling(el) {
-      var now = performance.now();
-      if (menu) return now - menuAt < SETTLE_MS;
-      if (bar.contains(el)) return now - barAt < SETTLE_MS;
-      return now - goneAt < SETTLE_MS && panel.contains(el) && !el.matches(".bulk-pick");
-    }
-    // Every table refresh writes the bar's hidden attribute again (initBulk):
-    // only a real change is the bar coming or going.
-    var barHidden = bar.hidden;
-    new MutationObserver(function () {
-      if (bar.hidden === barHidden) return;
-      barHidden = bar.hidden;
-      if (barHidden) goneAt = performance.now(); else barAt = performance.now();
-    }).observe(bar, { attributes: true, attributeFilter: ["hidden"] });
-    document.addEventListener("click", function (e) {
-      if (!PHONE.matches || !e.detail || !e.target.closest) return;
-      if (settling(e.target)) {
-        e.preventDefault();
-        e.stopPropagation();
-      }
-    }, true);
+    document.addEventListener("click", function (e) { if (menu && tapTooSoon(e, menuAt)) dropTap(e); }, true);
     document.addEventListener("click", function (e) {
       if (!e.target.closest || e.target.closest(".toasts")) return;
       var was = menu;
@@ -1531,7 +1529,7 @@
     });
     panel.addEventListener("htmx:afterSwap", function (e) {
       if (e.target !== panel) return;
-      if (menu && !menu.isConnected) { menu = null; missed = false; goneAt = performance.now(); }
+      if (menu && !menu.isConnected) { menu = null; missed = false; guard.gone(); }
       openLegs.forEach(function (id) {
         var btn = document.getElementById(id);
         if (btn) showLeg(btn, true); else openLegs.delete(id);
@@ -1581,6 +1579,8 @@
     // Each opening of the dialog is a generation; an answer to a request of an
     // older one is dropped. Dry runs still on their way are aborted on close.
     var gen = 0, genOf = new WeakMap(), dryRuns = new Set(), openedAt = 0;
+    var filledAt = 0;   // when the dialog last got an answer
+    var guard = guardBulkBar(bar, $("#pos-body"));
     // Requests whose answer was swapped in.
     var answered = new WeakSet();
     // Time limits (ms). The run re-plans (up to 45 s) and may create the
@@ -1671,7 +1671,7 @@
     function close() {
       if (!isOpen() || starting) return;
       gen++; abortDryRuns();
-      dlg.hidden = true;
+      dlg.hidden = true; guard.shown(); guard.gone();
       syncBusy();
       if (!bar.hidden && !controls.disabled) go.focus();
       else panel.focus({ preventScroll: true });
@@ -1722,14 +1722,20 @@
     document.body.addEventListener("htmx:afterSwap", function (e) {
       var d = e.detail;
       if (d.xhr) answered.add(d.xhr);
-      if (d.target === body) focusCancel();
+      if (d.target === body) { filledAt = performance.now(); focusCancel(); }
       // The run started: its poller went into #closeout-status.
       else if (d.target === status && d.xhr && d.xhr === starting) { starting = null; close(); }
     });
     // The second click of a double-click on "Close out" lands in the dialog
     // its first click opened: it must not close it or press a button there.
-    function doubleClickRest(e) { return e.detail > 1 && performance.now() - openedAt < DOUBLE_CLICK_MS; }
-    function dropDoubleClickRest(e) { if (doubleClickRest(e)) { e.preventDefault(); e.stopPropagation(); } }
+    // On a phone the dialog is a sheet: it takes no tap at all that soon, and
+    // its confirm none right after the answer that brought it, which can put it
+    // under a finger tapping the greyed button (or "Check again") in its place.
+    function doubleClickRest(e) {
+      return (e.detail > 1 && performance.now() - openedAt < DOUBLE_CLICK_MS) || tapTooSoon(e, openedAt) ||
+        (!!e.target.closest("#pf-closeout-ok") && tapTooSoon(e, filledAt));
+    }
+    function dropDoubleClickRest(e) { if (doubleClickRest(e)) dropTap(e); }
     dlg.addEventListener("mousedown", dropDoubleClickRest, true);
     dlg.addEventListener("click", dropDoubleClickRest, true);
     dlg.addEventListener("click", function (e) {
@@ -2526,9 +2532,7 @@
       // tap of two could land on Start farming, which asks nothing first. The
       // keyboard (detail 0) is never part of that sequence.
       panel.addEventListener("click", function (e) {
-        if (!PHONE.matches || !e.detail || performance.now() - jumpedAt >= SETTLE_MS) return;
-        e.preventDefault();
-        e.stopPropagation();
+        if (tapTooSoon(e, jumpedAt)) dropTap(e);
       }, true);
     }
 

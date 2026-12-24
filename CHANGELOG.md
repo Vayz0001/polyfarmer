@@ -42,6 +42,10 @@ anything may change between releases.
   move the row under a held finger. Each leg's Pause or Resume, Edit and Remove say so in words, the price chart reads
   out the point you touch, and trades are two-line rows. Nothing changes at 1024 px and wider, nor in what an order
   sends.
+- **A phone layout, part 6: Positions.** Below 1024 px each position is a card with its figures named, and what desktop
+  only says on hover is written out: why a position can't be closed out, and when its cost isn't known. "Select all
+  resolved" is a labelled tick box. The close-out dialog is a sheet whose buttons stay in view while its list scrolls,
+  and a double tap can't press its confirm. Nothing changes at 1024 px and wider, nor in what a close-out sends.
 - **A watchlist on Find Markets.** Every row has a star beside Open: click it (or press Space or Enter on it) to keep
   the market on your watchlist, click again to take it off. A filled amber star is a watched market; its tooltip says
   "Add to watchlist" or "Remove from watchlist". Above the table, an "All markets | Watchlist N" switch shows either
