@@ -9,14 +9,18 @@
     </div>
     {% if let Some((note, tone)) = p.job_note() %}<div class="mkt-sub"><span class="{{ tone }}">{{ note }}</span></div>
     {% else %}{% match p.kind %}{% when RowKind::Open %}{% when RowKind::Won %}<div class="mkt-sub"><span class="pos">{{ p.value }} to collect</span></div>{% when RowKind::Lost %}<div class="mkt-sub">nothing to collect</div>{% endmatch %}{% endif %}
+    {#- A phone has no hover to read a title by: why a pick is disabled (open rows share one reason, said in their
+        heading) and why there is no cost. #}
+    {% if picks && p.kind != RowKind::Open && !p.closing() %}{% if let Some(why) = p.refusal() %}<div class="pos-note phone-only">{{ why }}</div>{% endif %}{% endif %}
+    {% if !p.cost_known %}<div class="pos-note phone-only">Cost unknown: Polymarket has no entry price for these shares</div>{% endif %}
   </td>
-  <td>{{ p.outcome }}</td>
-  <td class="num">{{ p.size }}</td>
+  <td data-label="Outcome">{{ p.outcome }}</td>
+  <td class="num" data-label="Shares">{{ p.size }}</td>
   {% if p.cost_known %}<td class="num">{{ p.avg }}¢</td>{% else %}<td class="num"><span class="faint">—</span></td>{% endif %}
-  <td class="num">{{ p.current }}¢</td>
-  <td class="num">{{ p.value }}</td>
-  {% if p.cost_known %}<td class="num {{ p.pnl_tone }}">{{ p.pnl }} <small class="faint">{{ p.pnl_pct }}</small></td>
-  {% else %}<td class="num" title="Cost unknown: Polymarket has no entry price for these shares"><span class="faint">—</span> <small class="faint">—</small></td>{% endif %}
+  <td class="num" data-label="Now">{{ p.current }}¢</td>
+  <td class="num" data-label="Value">{{ p.value }}</td>
+  {% if p.cost_known %}<td class="num {{ p.pnl_tone }}" data-label="P&amp;L">{{ p.pnl }} <small class="faint">{{ p.pnl_pct }}</small></td>
+  {% else %}<td class="num" data-label="P&amp;L" title="Cost unknown: Polymarket has no entry price for these shares"><span class="faint">—</span> <small class="faint">—</small></td>{% endif %}
 </tr>
 {%- endmacro %}
 {% if let Some(e) = error %}
@@ -33,11 +37,11 @@
 {% if open.is_empty() && won.is_empty() && lost.is_empty() %}
 <div class="empty"><p class="empty-title">No open positions</p><div>Clean book — none of your farming bids are currently filled.</div></div>
 {% else %}
-<table class="tbl">
-  <thead><tr>{% if picks %}<th><div class="bulk-heading"><input type="checkbox" class="bulk-all" id="positions-bulk-all" aria-label="Select all resolved positions"{% if selectable_count == 0 %} disabled{% endif %}> Market</div></th>{% else %}<th>Market</th>{% endif %}<th>Outcome</th><th class="num">Shares</th><th class="num">Avg</th><th class="num">Now</th><th class="num">Value</th><th class="num">P&amp;L</th></tr></thead>
+<table class="tbl m-cards">
+  <thead><tr>{% if picks %}<th><div class="bulk-heading"><input type="checkbox" class="bulk-all" id="positions-bulk-all" aria-label="Select all resolved positions"{% if selectable_count == 0 %} disabled{% endif %}> Market<label class="phone-only" for="positions-bulk-all">Select all resolved ({{ selectable_count }})</label></div></th>{% else %}<th>Market</th>{% endif %}<th>Outcome</th><th class="num">Shares</th><th class="num">Avg</th><th class="num">Now</th><th class="num">Value</th><th class="num">P&amp;L</th></tr></thead>
   {% if !open.is_empty() %}
   <tbody class="group">
-    <tr class="tbl-group"><td colspan="7">Open <span class="num">{{ open.len() }}</span></td></tr>
+    <tr class="tbl-group"><td colspan="7">Open <span class="num">{{ open.len() }}</span>{% if picks %}<span class="phone-only"> · can be closed out once resolved</span>{% endif %}</td></tr>
     {% for p in open %}{% call pos_row(p, false, picks) %}{% endcall %}{% endfor %}
   </tbody>
   {% endif %}
@@ -58,12 +62,13 @@
       <td class="mkt">
         <div class="mkt-title">{% if !picks %}{% else if e.pick_ids.is_empty() %}<input type="checkbox" class="bulk-pick"{% if e.closing %} checked{% endif %} disabled title="{{ e.pick_refusal }}" aria-label="{{ e.event_title }}: {{ e.pick_refusal }}">{% else %}<input type="checkbox" class="bulk-pick" data-pos="{{ e.pick_ids }}" aria-label="Select all {{ e.pick_count }} lost positions in {{ e.event_title }}">{% endif %}<span class="name">{{ e.rows.len() }} lost positions</span>{% if e.closing %}<span class="pill busy">Closing…</span>{% else %}<span class="tag" title="These outcomes lost">Lost</span>{% endif %}</div>
         <div class="mkt-sub">nothing to collect · {{ e.event_title }}</div>
+        {% if picks && e.pick_ids.is_empty() && !e.closing %}<div class="pos-note phone-only">{{ e.pick_refusal }}</div>{% endif %}
       </td>
       <td></td>
-      <td class="num">{{ e.shares }}</td>
+      <td class="num" data-label="Shares">{{ e.shares }}</td>
       <td class="num"></td>
-      <td class="num">0¢</td>
-      <td class="num">{{ e.value }}</td>
+      <td class="num" data-label="Now">0¢</td>
+      <td class="num" data-label="Value">{{ e.value }}</td>
       <td class="num"><button type="button" class="btn ghost sm" data-action="lost-expand" data-event="{{ e.event_slug }}" aria-expanded="false" aria-controls="{{ e.row_ids }}">Show {{ e.rows.len() }} ▾</button></td>
     </tr>
     {% for p in e.rows %}{% call pos_row(p, true, picks) %}{% endcall %}{% endfor %}
