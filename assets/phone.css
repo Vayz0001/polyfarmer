@@ -207,17 +207,18 @@ select.input { padding-right: 34px; background-position: right 14px center; }
 .affix .act { right: 2px; }
 .form-grid, .defaults-form { grid-template-columns: minmax(0, 1fr); }
 /* Checkboxes are drawn (22px, the product's blue) so a ticked one reads at
-   arm's length in both themes. One that stands alone, outside a label
-   (.bulk-all, .bulk-pick), sits in a 44px box of its own. */
+   arm's length in both themes. One that stands alone, outside a label, sits
+   in a 44px box of its own. */
 input[type="checkbox"], .field.checks input, .strip-pref input { appearance: none; -webkit-appearance: none; flex: none; width: 22px; height: 22px; margin: 0; border-radius: 6px; background: var(--bg) center / 14px no-repeat; box-shadow: inset 0 0 0 1.5px var(--faint); cursor: pointer; }
 input[type="checkbox"]:checked { background-color: var(--accent-solid); background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 14 14' fill='none' stroke='%23fff' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 7.5l3 3 6-7'/%3E%3C/svg%3E"); box-shadow: none; }
 input[type="checkbox"]:indeterminate { background-color: var(--accent-solid); background-image: linear-gradient(#fff, #fff); background-size: 10px 2px; box-shadow: none; }
 input[type="checkbox"]:focus-visible { outline: 2px solid var(--accent-line); outline-offset: 2px; }
 input[type="checkbox"]:disabled { opacity: .5; }
-input:is(.bulk-all, .bulk-pick) { width: var(--m-touch); height: var(--m-touch); border: 11px solid transparent; border-radius: 17px; background-clip: padding-box; }
+input:is(.bulk-all, .bulk-pick), #notify-markets input[type="checkbox"] { width: var(--m-touch); height: var(--m-touch); border: 11px solid transparent; border-radius: 17px; background-clip: padding-box; }
 .field > label:not(.label), .field.checks > label, label.label:has(input[type="checkbox"]) { display: flex; align-items: center; justify-content: flex-start; gap: 10px; min-height: var(--m-touch); font-size: var(--m-fs-body); }
 .field.checks { flex-flow: column; gap: 0; }
 .field.checks > .label { margin-bottom: 2px; }
+:is(.order-form, #notify-panel) details.adv summary { min-height: var(--m-touch); font-size: var(--m-fs-body); }
 .actions { flex-wrap: wrap; }
 
 /* KPI tiles: two across, the first across both when the count is odd (label
@@ -241,7 +242,8 @@ input:is(.bulk-all, .bulk-pick) { width: var(--m-touch); height: var(--m-touch);
    of records becomes two-line rows (m-rows: what and how much, then who and
    when); a small ledger that fits stays a table (m-table). Each area
    lays out its own cards; the shared part is here. A cell's label is its
-   data-label. */
+   data-label. The tables named by id are ones whose tags a test pins, so they
+   can't take a class. */
 .tbl th { height: 36px; padding: 0 var(--m-pad); font-size: var(--m-fs-xs); letter-spacing: .04em; }
 .tbl td { padding: 8px var(--m-pad); font-size: var(--m-fs-sm); }
 .tbl tr.tbl-group td { height: 32px; font-size: var(--m-fs-xs); letter-spacing: .04em; }
@@ -252,17 +254,22 @@ input:is(.bulk-all, .bulk-pick) { width: var(--m-touch); height: var(--m-touch);
 :has(> .tbl:not(.m-cards, .m-rows, .m-table)) > .tbl th { top: 0; }
 .tbl-wrap:has(> :is(.m-cards, .m-rows, .m-table)) { overflow-x: visible; }
 .tbl-wrap > :is(.m-cards, .m-rows, .m-table) th { top: var(--strip-h); }
-:is(.m-cards, .m-rows, .m-table).fixed { min-width: 0; table-layout: auto; }
+#markets-panel .tbl-wrap, #overview-book .tbl-wrap { overflow-x: visible; }
+:is(.m-cards, .m-rows, .m-table).fixed, #markets-panel .tbl.fixed { min-width: 0; table-layout: auto; }
 /* Market names wrap in full: there is no hover to read a cut one. */
-:is(.m-cards, .m-rows) td.mkt { max-width: none; }
-:is(.m-cards, .m-rows) .mkt-title .name { overflow: visible; white-space: normal; overflow-wrap: anywhere; font-size: var(--m-fs-body); line-height: 1.35; }
-:is(.m-cards, .m-rows) tbody tr:hover td { background: none; }
+:is(.m-cards, .m-rows) td.mkt, #markets-panel .tbl td.mkt { max-width: none; }
+:is(.m-cards, .m-rows) .mkt-title .name, :is(#markets-panel, #overview-book, #browse-table, #picker-table) .mkt-title .name { overflow: visible; white-space: normal; overflow-wrap: anywhere; font-size: var(--m-fs-body); line-height: 1.35; }
+.m-cards .mkt-title .name, :is(#markets-panel, #overview-book, #browse-table, #picker-table) .mkt-title .name { display: flex; align-items: center; min-height: var(--m-touch); }
+/* A tap leaves :hover behind on a touch screen. */
+:is(.m-cards, .m-rows) tbody tr:hover td, :is(#browse-table, #picker-table, #notify-markets, #pos-body .fills) tbody tr:hover td, #markets-panel .tbl tbody tr:hover :is(td, td.actions-col) { background: none; }
 .m-cards, .m-cards > :is(thead, tbody, tfoot), .m-cards tr, .m-cards td, .m-cards th { display: block; }
-.m-cards colgroup, .m-cards thead th:not(:has(input)) { display: none; }
-.m-cards td { height: auto; padding: 0; border: 0; text-align: left; }
+.m-cards colgroup, .m-cards thead th:not(:has(input)), #markets-panel .tbl :is(colgroup, thead th:not(:has(input))) { display: none; }
+.m-cards td, #markets-panel .tbl td { height: auto; padding: 0; border: 0; text-align: left; }
 .m-cards td.num { text-align: left; }
-.m-cards td[data-label]::before { content: attr(data-label); display: block; margin-bottom: 1px; color: var(--faint); font: 400 var(--m-fs-xs)/1.3 var(--sans); letter-spacing: 0; white-space: nowrap; }
-.m-cards .mkt-title .name { display: flex; align-items: center; min-height: var(--m-touch); }
+.m-cards td[data-label]::before { content: attr(data-label); }
+.m-cards td[data-label]::before, #browse-table tr[data-condition-id] > td:nth-child(n+2):nth-child(-n+8)::before, #picker-table td:nth-child(3)::before { letter-spacing: 0; white-space: nowrap; }
+.m-cards td[data-label]::before, #browse-table tr[data-condition-id] > td:nth-child(n+2):nth-child(-n+8)::before, #picker-table td:nth-child(3)::before,
+#pos-body .fills td:not(.mkt)::before, #pos-body .m-cards tr[data-pos] > td:nth-child(4)::before, #pos-body .m-cards td[data-label="P&L"] small::before { display: block; margin-bottom: 1px; color: var(--faint); font: 400 var(--m-fs-xs)/1.3 var(--sans); }
 .m-rows, .m-rows > tbody, .m-rows td { display: block; }
 .m-rows colgroup { display: none; }
 /* A row's figures carry no label, so the headings stay for screen readers. */
@@ -291,6 +298,16 @@ input:is(.bulk-all, .bulk-pick) { width: var(--m-touch); height: var(--m-touch);
 .feed-fold-rows .feed-row, .feed.compact .feed-fold-rows .feed-row { padding-left: 24px; }
 .feed-more { flex-direction: column; gap: 8px; }
 
+/* ── The rewards chart (Overview, Rewards) ───────────────────────────────── */
+.ov-rewards .rc.mini .rc-plot :is(text, .rc-axis, .rc-value), .rw-history .rc-plot :is(text, .rc-axis, .rc-value) { font-size: var(--m-fs-xs); }
+:is(.ov-rewards, .rw-history) .rc-table > summary { min-height: var(--m-touch); font-size: var(--m-fs-sm); }
+
+/* ── The bulk bar (Farms, Positions) ─────────────────────────────────────── */
+/* Fixed above the tabs, so a tick never pushes the list. */
+:is(#markets-bulk, #positions-bulk) { position: fixed; z-index: 55; left: max(8px, var(--m-safe-l)); right: max(8px, var(--m-safe-r)); bottom: calc(var(--m-bottom) + 8px); max-width: none; margin: 0; border-color: var(--line-2); box-shadow: var(--pop); }
+:is(#markets-bulk, #positions-bulk) .bulk-controls { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; padding: 10px; }
+:is(#markets-bulk, #positions-bulk) .bulk-count { grid-area: 1 / 1; align-self: center; margin: 0 0 0 4px; font-size: var(--m-fs-body); }
+
 /* ── Sheets: everything that pops comes up from the bottom ───────────────── */
 /* The bell's list, the status list and More have no scrim element of their
    own: this one dims the page and takes the tap that closes them (app.js), so
@@ -304,7 +321,11 @@ body:has(#pf-bell-pop:not([hidden]), #pf-strip-more:not([hidden]), #pf-nav-more[
 
 .toasts { left: max(8px, var(--m-safe-l)); right: max(8px, var(--m-safe-r)); bottom: calc(var(--m-covered) + 8px); width: auto; max-height: 50dvh; margin: 0; padding: 0; }
 /* A sheet is in the toasts' place: they go to the top while one is open. */
-body:has(#pf-drawer.open, .modal:not([hidden]), dialog[open], #pf-bell-pop:not([hidden]), #pf-strip-more:not([hidden]), .nav-more[open]) .toasts { top: calc(var(--m-safe-t) + 8px); bottom: auto; right: max(8px, var(--m-safe-r)); flex-direction: column-reverse; }
+body:has(#pf-drawer.open, .modal:not([hidden]), dialog[open], #pf-bell-pop:not([hidden]), #pf-strip-more:not([hidden]), .nav-more[open], #browse-filters[open], #markets-panel td.mkt.menu-open) .toasts { top: calc(var(--m-safe-t) + 8px); bottom: auto; right: max(8px, var(--m-safe-r)); flex-direction: column-reverse; }
+/* The page behind these two stays where it is: a swipe or a wheel that starts
+   on the dimmed part would scroll it. The gutter is kept so a window with a
+   classic scrollbar doesn't widen while the sheet is open. */
+html:has(#browse-filters[open], #pf-closeout:not([hidden])) { overflow: hidden; scrollbar-gutter: stable; }
 .toast { padding: 12px 44px 12px 12px; }
 .toast .x { top: 0; right: 0; }
 .toast .b { font-size: var(--m-fs-sm); }
@@ -385,6 +406,7 @@ body:has(#pf-drawer.open, .modal:not([hidden]), dialog[open], #pf-bell-pop:not([
   .qbar { margin-inline: max(var(--m-edge-l), calc((100% - var(--m-page-max)) / 2 + var(--m-gutter))) max(var(--m-edge-r), calc((100% - var(--m-page-max)) / 2 + var(--m-gutter))); }
   /* Sheets keep a phone's width, centred. */
   .bell-pop, .drawer, .strip-pop { left: calc(50% - var(--m-sheet-w) / 2) !important; right: auto !important; width: var(--m-sheet-w); }
+  :is(#markets-bulk, #positions-bulk) { left: calc(50% - var(--m-sheet-w) / 2); right: calc(50% - var(--m-sheet-w) / 2); }
   .modal { place-items: end center; }
   .modal-card, .modal-card.wide { width: var(--m-sheet-w); }
   .share-dlg { width: var(--m-sheet-w); margin-inline: auto; }
@@ -456,7 +478,6 @@ body:has(#pf-drawer.open, .modal:not([hidden]), dialog[open], #pf-bell-pop:not([
    between words (inside one only when it is longer than the column); its colour
    mark hangs beside its first line. The table keeps the classes it has on
    desktop: a unit test pins them. */
-#overview-book .tbl-wrap { overflow-x: visible; }
 #overview-book .tbl.fixed { display: grid; min-width: 0; padding-bottom: 4px; }
 #overview-book colgroup { display: none; }
 #overview-book :is(thead, tbody, tr) { display: contents; }
@@ -471,7 +492,7 @@ body:has(#pf-drawer.open, .modal:not([hidden]), dialog[open], #pf-bell-pop:not([
 #overview-book .tbl.fixed td:nth-last-child(4) { flex-wrap: wrap; }
 #overview-book .tbl.fixed td.mkt { grid-column: 1 / -1; display: block; max-width: none; padding: 0 var(--m-pad); }
 #overview-book tbody.group + tbody.group td.mkt { margin-top: 4px; border-top: 1px solid var(--line); }
-#overview-book .mkt-title .name { display: flex; align-items: center; min-height: var(--m-touch); padding: 8px 0 2px; overflow: visible; white-space: normal; overflow-wrap: anywhere; font-size: var(--m-fs-body); line-height: 1.35; }
+#overview-book .mkt-title .name { padding: 8px 0 2px; }
 #overview-book .leg-label { position: relative; min-width: 0; padding-left: 12px; overflow: visible; white-space: normal; overflow-wrap: break-word; line-height: 20px; }
 #overview-book .leg-label::before { position: absolute; top: 7px; left: 0; margin: 0; }
 #overview-book .tbl.fixed .pill { white-space: nowrap; }
@@ -508,9 +529,7 @@ body:has(#pf-drawer.open, .modal:not([hidden]), dialog[open], #pf-bell-pop:not([
 .ov-rewards .rc.mini > .rc-switch { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; grid-column: 1 / -1; grid-row: 2; justify-self: stretch; margin-top: 10px; }
 .ov-rewards .rc.mini .rc-hero { grid-column: 1 / -1; }
 .ov-rewards .rc.mini .rc-tools { justify-content: flex-start; margin: 12px 0 0; }
-.ov-rewards .rc.mini .rc-plot :is(text, .rc-axis, .rc-value) { font-size: var(--m-fs-xs); }
 .ov-rewards .rc.mini .rc-stats .k, .ov-rewards .rc-tip, .ov-rewards .rc-tip small, .ov-rewards .rc-empty { font-size: var(--m-fs-xs); }
-.ov-rewards .rc-table > summary { min-height: var(--m-touch); font-size: var(--m-fs-sm); }
 /* The table's first and last columns line up with the card's own edges. */
 .ov-rewards .rc-table .tbl :is(th, td):first-child { padding-left: 0; }
 .ov-rewards .rc-table .tbl :is(th, td):last-child { padding-right: 0; }
@@ -553,29 +572,20 @@ body:has(#pf-drawer.open, .modal:not([hidden]), dialog[open], #pf-bell-pop:not([
    and its worded actions; the market's own controls (Polymarket link, copy,
    alerts, pause or resume all) sit behind one "…" button, as a sheet.
    app.js initFarmsPhone keeps open legs open across the table's refreshes
-   and holds the refresh while a sheet is open. Every file of the layer is
-   loaded on every page, so each rule here names something only Farms has. */
+   and holds the refresh while a sheet is open. This file is loaded on every
+   page, so each rule here names something only Farms has. */
 
 /* The page's own link box says what the market box at the top says. */
 .page:has(#markets-panel) .url-form { display: none; }
 
 /* ── The table as cards ───────────────────────────────────────────────────── */
-/* What the shared part does for a table with class m-cards, written out for
-   this one: its <table> tag is pinned by a test (src/web/dashboard.rs,
-   farms_and_book_tables_have_a_fixed_width_for_every_column), so it can't
-   take the class. app.css gives the table a 980px floor, by id. */
-#markets-panel .tbl-wrap { overflow-x: visible; }
-#markets-panel .tbl.fixed { min-width: 0; table-layout: auto; }
+/* Its <table> tag is pinned by a test (src/web/dashboard.rs,
+   farms_and_book_tables_have_a_fixed_width_for_every_column), so it can't take
+   the class m-cards: the shared rules name it by id. */
 #markets-panel .tbl, #markets-panel .tbl > :is(thead, tbody), #markets-panel .tbl :is(tr, td, th) { display: block; }
-#markets-panel .tbl colgroup, #markets-panel .tbl thead th:not(:has(input)) { display: none; }
-#markets-panel .tbl td { height: auto; padding: 0; border: 0; text-align: left; }
 /* The two lines have no labels to see; a screen reader still gets each figure's
    name (the score's is drawn). */
 #markets-panel td[data-label]:not([data-label="Score"])::before { content: attr(data-label) " "; position: absolute; clip-path: inset(50%); }
-#markets-panel .tbl tbody tr:hover :is(td, td.actions-col) { background: none; }
-#markets-panel .tbl td.mkt { max-width: none; }
-/* The name wraps in full: there is no hover to read a cut one. */
-#markets-panel .mkt-title .name { display: flex; align-items: center; min-height: var(--m-touch); overflow: visible; white-space: normal; overflow-wrap: anywhere; font-size: var(--m-fs-body); line-height: 1.35; }
 
 /* ── The list: the panel's frame goes, each market gets its own ───────────── */
 #markets-panel:has(.tbl) { border: 0; border-radius: 0; background: none; }
@@ -691,21 +701,14 @@ body:has(#pf-drawer.open, .modal:not([hidden]), dialog[open], #pf-bell-pop:not([
 #markets-panel td[data-label="Expires"] .btn::before { content: "Renew"; }
 #markets-panel td[data-label="Expires"] .btn .i { order: -1; }
 
-/* ── The bulk bar: fixed above the tabs, so a tick never pushes the list ──── */
-#markets-bulk { position: fixed; z-index: 55; left: max(8px, var(--m-safe-l)); right: max(8px, var(--m-safe-r)); bottom: calc(var(--m-bottom) + 8px); max-width: none; margin: 0; border-color: var(--line-2); box-shadow: var(--pop); }
-#markets-bulk .bulk-controls { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; padding: 10px; }
-#markets-bulk .bulk-count { grid-area: 1 / 1; align-self: center; margin: 0 0 0 4px; font-size: var(--m-fs-body); }
+/* ── The bulk bar ─────────────────────────────────────────────────────────── */
 #markets-bulk .btn.ghost { grid-area: 1 / 2; justify-self: end; }
 /* Room to scroll the last card clear of the bar. */
 .page:has(#markets-bulk:not([hidden])) { padding-bottom: 200px; }
 html:has(#markets-bulk:not([hidden])) { --m-covered: calc(var(--m-bottom) + 182px); }
-/* A market's sheet is in the toasts' place: they go to the top while it is
-   open, as the shared part does for the sheets it knows. */
-body:has(#markets-panel td.mkt.menu-open) .toasts { top: calc(var(--m-safe-t) + 8px); right: max(8px, var(--m-safe-r)); bottom: auto; flex-direction: column-reverse; }
 
 @media (min-width: 700px) {
   #markets-panel td.mkt.menu-open { --sheet-l: calc(50% - var(--m-sheet-w) / 2); --sheet-r: calc(50% - var(--m-sheet-w) / 2); }
-  #markets-bulk { left: calc(50% - var(--m-sheet-w) / 2); right: calc(50% - var(--m-sheet-w) / 2); }
   #markets-bulk .bulk-controls { grid-template-columns: repeat(4, minmax(0, 1fr)); }
   #markets-bulk .bulk-count { grid-column: 1 / 4; }
   #markets-bulk .btn.ghost { grid-column: 4; }
@@ -750,13 +753,8 @@ body:has(#markets-panel td.mkt.menu-open) .toasts { top: calc(var(--m-safe-t) + 
    are app.js "find markets on a phone". */
 .browse-filters[open] > summary::before { content: ""; position: fixed; inset: 0; z-index: 990; background: var(--m-scrim); cursor: default; }
 .browse-filter-panel { position: fixed; z-index: 1000; top: auto; left: 0; right: 0; bottom: 0; width: auto; max-height: var(--m-sheet-max); overflow-y: auto; overscroll-behavior: contain; gap: 0; padding: 0 var(--m-pad); border-radius: var(--m-sheet-r) var(--m-sheet-r) 0 0; }
-/* The page behind the sheet stays where it is: a swipe or a wheel that starts on the dimmed part would scroll
-   it. The gutter is kept so a window with a classic scrollbar doesn't widen while the sheet is open. */
-html:has(#browse-filters[open]) { overflow: hidden; scrollbar-gutter: stable; }
 .bf-head { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; justify-content: space-between; margin-inline: calc(-1 * var(--m-pad)); padding: 6px 6px 2px 16px; background: var(--panel); }
 .bf-head h2 { font-size: var(--m-fs-lg); font-weight: 600; }
-/* A sheet is in the toasts' place: they go to the top, as for every other sheet. */
-body:has(#browse-filters[open]) .toasts { top: calc(var(--m-safe-t) + 8px); bottom: auto; flex-direction: column-reverse; }
 /* Top to bottom: presets, categories, ranges, toggles, then Clear filters and
    Apply as the foot. The presets and Clear are one box in the markup, next to
    Apply: both boxes are dissolved so their children can be placed on their own
@@ -804,14 +802,13 @@ body:has(#browse-filters[open]) .toasts { top: calc(var(--m-safe-t) + 8px); bott
 :is(#browse-table, #picker-table) td { height: auto; max-width: none; padding: 0; border: 0; text-align: left; white-space: normal; }
 :is(#browse-table, #picker-table) tbody tr { position: relative; display: grid; gap: 10px 8px; padding: 12px var(--m-pad); border-bottom: 1px solid var(--line); }
 :is(#browse-table, #picker-table) tbody tr:last-child { border-bottom: 0; }
-:is(#browse-table, #picker-table) tbody tr:hover td { background: none; }
-/* The name in full (there is no hover to read a cut one), beside a larger picture. max-width: app.css caps
+/* The name in full, beside a larger picture. max-width: app.css caps
    the title at laptop widths and below. */
 #browse-table td.mkt > * { max-width: none; }
 :is(#browse-table, #picker-table) .mkt-title { align-items: flex-start; gap: 10px; }
 :is(#browse-table, #picker-table) .mkt-title > div { flex: 1; }
 :is(#browse-table, #picker-table) .thumb { width: 40px; height: 40px; margin-top: 2px; border-radius: 7px; }
-:is(#browse-table, #picker-table) .mkt-title .name { display: flex; align-items: center; min-height: var(--m-touch); overflow: visible; white-space: normal; overflow-wrap: anywhere; font-size: var(--m-fs-body); font-weight: 600; line-height: 1.35; }
+:is(#browse-table, #picker-table) .mkt-title .name { font-weight: 600; }
 :is(#browse-table, #picker-table) td > .btn.sm, :is(#browse-table, #picker-table) .browse-actions > .btn.sm { padding: 0 8px 0 14px; }
 
 /* Find Markets and the Watchlist: the name with the star at its right; Daily
@@ -826,7 +823,6 @@ body:has(#browse-filters[open]) .toasts { top: calc(var(--m-safe-t) + 8px); bott
 #browse-table tr[data-condition-id] > td:nth-child(7) { grid-area: liq; }
 #browse-table tr[data-condition-id] > td:nth-child(8) { grid-area: ends; color: var(--fg-2); }
 #browse-table tr[data-condition-id] > td:nth-child(9) { grid-area: act; align-self: end; justify-self: end; }
-:is(#browse-table tr[data-condition-id] > td:nth-child(n+2):nth-child(-n+8), #picker-table td:nth-child(3))::before { display: block; margin-bottom: 1px; color: var(--faint); font: 400 var(--m-fs-xs)/1.3 var(--sans); letter-spacing: 0; white-space: nowrap; }
 #browse-table tr[data-condition-id] > td:nth-child(2)::before, #picker-table td:nth-child(3)::before { content: "Daily rewards"; }
 #browse-table tr[data-condition-id] > td:nth-child(3)::before { content: "Zone"; }
 #browse-table tr[data-condition-id] > td:nth-child(4)::before { content: "Min size"; }
@@ -1025,7 +1021,6 @@ body:has(#browse-filters[open]) .toasts { top: calc(var(--m-safe-t) + 8px); bott
 .order-form .paste-note { font-size: var(--m-fs-sm); }
 .order-form :is(.paste-filled span, .paste-notes) { font-size: var(--m-fs-xs); }
 .order-form details.adv { padding-top: 4px; }
-.order-form details.adv summary { min-height: var(--m-touch); font-size: var(--m-fs-body); }
 .order-form .adv-body { margin-top: 6px; }
 .order-form .exp-custom select.input { flex: 0 0 116px; }
 .order-form .save-defaults .btn { flex: 1 1 100%; }
@@ -1174,11 +1169,11 @@ body:has(#browse-filters[open]) .toasts { top: calc(var(--m-safe-t) + 8px); bott
 #pos-body .m-cards td[data-label="P&L"] { order: 9; }
 /* Average, without a data-label: a test pins its cell when the cost is unknown. */
 #pos-body .m-cards tr[data-pos] > td:nth-child(4) { order: 10; margin-top: 8px; }
-#pos-body .m-cards tr[data-pos] > td:nth-child(4)::before { content: "Avg"; display: block; margin-bottom: 1px; color: var(--faint); font: 400 var(--m-fs-xs)/1.3 var(--sans); }
+#pos-body .m-cards tr[data-pos] > td:nth-child(4)::before { content: "Avg"; }
 #pos-body .m-cards tr[data-pos] > td[data-label="Now"] { order: 11; margin-top: 8px; }
 /* The percent is the P&L cell's second line, level with the row under it. */
 #pos-body .m-cards td[data-label="P&L"] small { position: absolute; top: calc(100% + 8px); left: 0; color: inherit; font-size: inherit; }
-#pos-body .m-cards td[data-label="P&L"] small::before { content: "P&L %"; display: block; margin-bottom: 1px; color: var(--faint); font: 400 var(--m-fs-xs)/1.3 var(--sans); }
+#pos-body .m-cards td[data-label="P&L"] small::before { content: "P&L %"; }
 /* An event's lost rows behind one line: its figures, then the button. */
 #pos-body .m-cards td:empty { display: none; }
 #pos-body .m-cards td:has(> [data-action="lost-expand"]) { order: 12; flex: 1 1 100%; margin-top: 12px; }
@@ -1196,7 +1191,6 @@ body:has(#browse-filters[open]) .toasts { top: calc(var(--m-safe-t) + 8px); bott
 #pos-body .fills thead { display: none; }
 #pos-body .fills tbody tr { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; padding: 4px var(--m-pad) 12px; border-bottom: 1px solid var(--line); }
 #pos-body .fills tbody tr:last-child { border-bottom: 0; }
-#pos-body .fills tbody tr:hover td { background: none; }
 #pos-body .fills td { height: auto; min-width: 0; padding: 0; border: 0; text-align: left; }
 #pos-body .fills td.mkt { grid-column: 1 / -1; order: -1; max-width: none; }
 #pos-body .fills .mkt-title { position: relative; display: block; min-height: 40px; padding: 11px 0 6px; font-size: var(--m-fs-body); line-height: 1.35; }
@@ -1204,7 +1198,7 @@ body:has(#browse-filters[open]) .toasts { top: calc(var(--m-safe-t) + 8px); bott
 #pos-body .fills .name { display: inline; white-space: normal; overflow-wrap: anywhere; font-weight: 600; }
 /* The whole line answers the tap, not just the words. */
 #pos-body .fills .name::after { content: ""; position: absolute; inset: -4px 0 0; }
-#pos-body .fills td:not(.mkt)::before { content: attr(data-label); display: block; margin-bottom: 1px; color: var(--faint); font: 400 var(--m-fs-xs)/1.3 var(--sans); }
+#pos-body .fills td:not(.mkt)::before { content: attr(data-label); }
 /* These two have no data-label: tests pin their cells. */
 #pos-body .fills td:nth-last-child(3)::before { content: "Shares"; }
 #pos-body .fills td:last-child::before { content: "USDC"; }
@@ -1214,13 +1208,10 @@ body:has(#browse-filters[open]) .toasts { top: calc(var(--m-safe-t) + 8px); bott
 #pos-body .fills td[data-label="Time"] { order: 1; }
 #pos-body .fills td.num { order: 2; }
 
-/* ── The bulk bar: fixed above the tabs, so a tick never pushes the list ──── */
+/* ── The bulk bar ─────────────────────────────────────────────────────────── */
 /* Close out is on the first line and Clear under it, the other way round from
    Farms: the sheet it opens has its confirm lower than that (its own rule
    below), so the finger that opened it is never on the confirm. */
-#positions-bulk { position: fixed; z-index: 55; left: max(8px, var(--m-safe-l)); right: max(8px, var(--m-safe-r)); bottom: calc(var(--m-bottom) + 8px); max-width: none; margin: 0; border-color: var(--line-2); box-shadow: var(--pop); }
-#positions-bulk .bulk-controls { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; padding: 10px; }
-#positions-bulk .bulk-count { grid-area: 1 / 1; align-self: center; margin: 0 0 0 4px; font-size: var(--m-fs-body); }
 #positions-closeout { grid-area: 1 / 2; }
 #positions-bulk .bulk-note { grid-area: 2 / 1 / auto / 3; align-self: center; margin: 0 76px 0 4px; color: var(--muted); font-size: var(--m-fs-xs); }
 #positions-bulk-clear { grid-area: 2 / 2; justify-self: end; }
@@ -1229,7 +1220,6 @@ body:has(#browse-filters[open]) .toasts { top: calc(var(--m-safe-t) + 8px); bott
 html:has(#positions-bulk:not([hidden])) { --m-covered: calc(var(--m-bottom) + 128px); }
 
 /* ── The close-out sheet ──────────────────────────────────────────────────── */
-html:has(#pf-closeout:not([hidden])) { overflow: hidden; scrollbar-gutter: stable; }
 /* The list scrolls and the rest keeps its height; when the rest alone is too
    tall (the checks opened on a small phone) the whole sheet scrolls under its
    buttons. */
@@ -1261,9 +1251,6 @@ html:has(#pf-closeout:not([hidden])) { overflow: hidden; scrollbar-gutter: stabl
 /* Why it can't go on, above its two buttons (they are stacked upwards). */
 #pf-closeout .modal-actions > .alert { order: 1; margin: 0; }
 
-@media (min-width: 700px) {
-  #positions-bulk { left: calc(50% - var(--m-sheet-w) / 2); right: calc(50% - var(--m-sheet-w) / 2); }
-}
 /* A phone on its side has a lower tab bar: the bar's first line keeps its height above the sheet's confirm. */
 @media (orientation: landscape) and (max-height: 480px) {
   #positions-bulk .bulk-controls { row-gap: 16px; }
@@ -1330,7 +1317,6 @@ html:has(#pf-closeout:not([hidden])) { overflow: hidden; scrollbar-gutter: stabl
 .rw-history .rc-styles { margin-left: auto; }
 .rw-history .rc-tools .seg button { height: var(--m-touch); }
 .rw-history .rc-plot { padding-left: var(--rc-axis, 43px); }
-.rw-history .rc-plot :is(text, .rc-axis, .rc-value) { font-size: var(--m-fs-xs); }
 .rw-history :is(.rc-tip, .rc-tip small, .rc-keys) { font-size: var(--m-fs-xs); }
 /* The keys that come and go sit after the "Weeks back" switch, so a tap on it
    never moves it. */
@@ -1345,7 +1331,6 @@ html:has(#pf-closeout:not([hidden])) { overflow: hidden; scrollbar-gutter: stabl
 .rw-history .rc-compare { min-height: var(--m-touch); }
 .rw-history .rc-back .seg button { height: var(--m-touch); min-width: var(--m-touch); }
 .rw-history .rc-table { padding-top: 4px; }
-.rw-history .rc-table > summary { min-height: var(--m-touch); font-size: var(--m-fs-sm); }
 .rw-history .rc-table .tbl-scroll { margin-top: 0; }
 .rw-history .rc-table .tbl :is(th, td) { padding-inline: 0 10px; }
 .rw-history .rc-table .tbl :is(th, td):last-child { padding-right: 0; }
@@ -1489,7 +1474,6 @@ html:has(#pf-closeout:not([hidden])) { overflow: hidden; scrollbar-gutter: stabl
 #notify-panel #notify-test { flex: 1; width: auto; min-width: 0; }
 #notify-panel #notify-remove { flex: none; width: auto; }
 #notify-panel details.adv { padding-top: 0; }
-#notify-panel details.adv summary { min-height: var(--m-touch); font-size: var(--m-fs-body); }
 #notify-panel .adv-body { margin-top: 4px; }
 
 /* Alerts per market: five boxes under five headings, each market's name in
@@ -1508,11 +1492,8 @@ html:has(#pf-closeout:not([hidden])) { overflow: hidden; scrollbar-gutter: stabl
 /* All ticks the other four: a line sets it apart from them. */
 #notify-markets :is(th, td):nth-child(2) { box-shadow: 1px 0 0 var(--line); }
 #notify-markets tbody tr + tr { border-top: 1px solid var(--line); }
-#notify-markets input[type="checkbox"] { width: var(--m-touch); height: var(--m-touch); border: 11px solid transparent; border-radius: 17px; background-clip: padding-box; }
 #notify-markets input[type="checkbox"]:focus-visible { outline-offset: -8px; }
-/* A tap leaves :hover behind, and a market no longer farmed can still be
-   changed: only its name is dimmed. */
-#notify-markets tbody tr:hover td { background: none; }
+/* A market no longer farmed can still be changed: only its name is dimmed. */
 #notify-markets tr.dim td { opacity: 1; }
 #notify-markets tr.dim td.mkt { color: var(--muted); }
 
