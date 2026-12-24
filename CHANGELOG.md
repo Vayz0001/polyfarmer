@@ -36,6 +36,12 @@ anything may change between releases.
   full, its figures and labels, the star and Open. The filters open as a sheet from the bottom, with a title and a close
   button, and the page behind it stays where it was. Picking a market from a pasted link or event fits a phone too.
   Nothing changes at 1024 px and wider.
+- **A phone layout, part 5: the market page.** Below 1024 px the page is one column: your farm on this market, the order
+  book, the order form, the price chart, then trades and top holders. A bid row is thumb-high, and a tap on it only sets
+  the price; a bar under the book shows that bid with its reward weight and takes you to the form. Live updates don't
+  move the row under a held finger. Each leg's Pause or Resume, Edit and Remove say so in words, the price chart reads
+  out the point you touch, and trades are two-line rows. Nothing changes at 1024 px and wider, nor in what an order
+  sends.
 - **A watchlist on Find Markets.** Every row has a star beside Open: click it (or press Space or Enter on it) to keep
   the market on your watchlist, click again to take it off. A filled amber star is a watched market; its tooltip says
   "Add to watchlist" or "Remove from watchlist". Above the table, an "All markets | Watchlist N" switch shows either

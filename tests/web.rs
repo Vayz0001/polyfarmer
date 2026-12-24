@@ -7560,3 +7560,106 @@ async fn the_filters_panel_has_a_title_and_a_close_button_that_desktop_never_dra
     assert!(close.contains(r#"aria-label="Close filters""#), "an icon button needs a name: {close}");
     assert!(head.contains(r##"<svg class="i" aria-hidden="true"><use href="#i-x"/></svg>"##), "{head}");
 }
+
+// ── Phone layer: the market page ──────────────────────────────────────────────
+
+/// One of the market page's templates as written. The page and its trades need
+/// a market from Polymarket, which no test in this file reaches, so the markup
+/// the phone layer hangs on is checked where it is written.
+fn market_template(name: &str) -> String {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("templates").join(name);
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// A leg's button in "You're farming this", from its opening tag to its end.
+fn panel_button<'a>(panel: &'a str, id: &str) -> &'a str {
+    let at = panel.find(&format!(r#"id="{id}""#)).unwrap_or_else(|| panic!("no {id} in {panel}"));
+    let start = panel[..at].rfind("<button").unwrap_or_else(|| panic!("{id} is not a button"));
+    &panel[start..at + panel[at..].find("</button>").unwrap_or_else(|| panic!("{id} is not closed"))]
+}
+
+/// On a phone each leg's Pause or Resume, Edit and Remove say what they do in
+/// words next to their icon. The words are phone-only markup inside the same
+/// buttons, so desktop keeps its icons, and each button keeps its request, its
+/// title and Remove its question.
+#[tokio::test]
+async fn the_market_page_panel_words_each_leg_action_for_phones() {
+    use polyfarmer::types::OrderStatus;
+    let (app, pw, _engine, _markets_file) = app_with_leg(OrderStatus::Idle);
+    let cookie = login(&app, &pw).await;
+    let (_, page, rotated) = get_authed(&app, &cookie, "/markets").await;
+    let cookie = rotated.unwrap_or(cookie);
+    let csrf = extract_csrf(&page);
+
+    let (_, panel, _) = get_authed(&app, &cookie, "/markets/view/position?cid=0xabc").await;
+    for (id, title, word) in [
+        ("pos-mar_leg-toggle", "Pause (cancels its order)", "Pause"),
+        ("pos-mar_leg-edit", "Edit", "Edit"),
+        ("pos-mar_leg-remove", "Remove", "Remove"),
+    ] {
+        let button = panel_button(&panel, id);
+        assert!(button.contains(&format!(r#"title="{title}""#)), "{id} keeps its desktop name: {button}");
+        assert!(button.ends_with(&format!(r#"</svg><span class="phone-only">{word}</span>"#)), "{id}: {button}");
+        assert_eq!(button.matches("phone-only").count(), 1, "{id}: {button}");
+    }
+    let remove = panel_button(&panel, "pos-mar_leg-remove");
+    assert!(remove.contains(r#"hx-post="/markets/mar_leg/remove""#) && remove.contains("hx-confirm="), "{remove}");
+    assert!(remove.contains(r#"data-confirm-label="Remove""#), "{remove}");
+
+    // Paused: the same button now says Resume.
+    let (paused, _) = post_as(&app, &cookie, "/markets/mar_leg/pause", format!("csrf={csrf}&view=0xabc")).await;
+    let toggle = panel_button(&paused, "pos-mar_leg-toggle");
+    assert!(
+        toggle.contains(r#"title="Resume""#) && toggle.contains(r#"hx-post="/markets/mar_leg/resume""#),
+        "{toggle}"
+    );
+    assert!(toggle.ends_with(r#"</svg><span class="phone-only">Resume</span>"#), "{toggle}");
+}
+
+/// Under the order book the market page carries the phone's pick bar: the bid
+/// in the form, its reward weight and a link to the order form's panel. It is
+/// phone-only markup right after the book, it only reads and links (no control,
+/// no request of its own), and the order form's panel has the id it links to.
+#[test]
+fn the_market_page_has_a_pick_bar_under_the_book_that_desktop_never_draws() {
+    let page = market_template("market_view.html");
+    let at = |text: &str| page.find(text).unwrap_or_else(|| panic!("no {text} in market_view.html"));
+
+    let book = at(r#"<div id="book">{% include "_book_ladder.html" %}</div>"#);
+    let bar = at(r#"<div class="book-pick phone-only" id="book-pick">"#);
+    assert!(book < bar && page[book..bar].matches("<div").count() == 1, "right after the book");
+    let bar = &page[bar..bar + page[bar..].find("</div>").expect("closed pick bar")];
+    for id in ["book-pick-bid", "book-pick-weight"] {
+        assert!(bar.contains(&format!(r#"id="{id}""#)), "{id}: {bar}");
+    }
+    assert!(bar.contains(r##"<a class="btn" href="#order-panel">"##), "a link to the form: {bar}");
+    for never in ["hx-", "<button", "<input", "<form", "data-action"] {
+        assert!(!bar.contains(never), "the pick bar never acts ({never}): {bar}");
+    }
+
+    let panel = at(r#"<section class="panel" id="order-panel">"#);
+    let form = at(r#"<form id="order-form""#);
+    assert!(panel < form && !page[panel..form].contains("</section>"), "the form's own panel");
+    assert_eq!(page.matches(r#"id="order-panel""#).count(), 1);
+    assert_eq!(page.matches(r#"type="submit""#).count(), 1, "Start farming is the page's only submit");
+    assert!(form < at(r#"type="submit""#), "and it is in the form");
+}
+
+/// A market's trades are two-line rows on a phone and its top holders stay a
+/// table: each table says which, and every trade cell names its figure, which
+/// is what the phone layout places it by.
+#[test]
+fn a_market_s_trades_and_holders_say_how_a_phone_lays_them_out() {
+    let trades = market_template("_market_trades.html");
+    assert!(trades.contains(r#"<table class="tbl trades-tbl m-rows">"#), "{trades}");
+    let row = trades.split_once(r#"<tr data-usd="#).expect("a trade row").1.split_once("</tr>").unwrap().0;
+    let labels: Vec<&str> = row
+        .split("<td")
+        .skip(1)
+        .map(|td| td.split_once(r#"data-label=""#).map_or("", |(_, l)| l.split('"').next().unwrap_or("")))
+        .collect();
+    assert_eq!(labels, ["Time", "Side", "Outcome", "Shares", "Price", "Value", "Trader"], "{row}");
+
+    let holders = market_template("_market_holders.html");
+    assert!(holders.contains(r#"<table class="tbl holders-tbl m-table">"#), "{holders}");
+}

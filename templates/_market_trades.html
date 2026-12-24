@@ -31,7 +31,7 @@
 </div>
 {% else %}
 <div class="tbl-wrap">
-<table class="tbl trades-tbl">
+<table class="tbl trades-tbl m-rows">
   <thead><tr><th>Time</th><th>Side</th><th>Outcome</th><th class="num">Shares</th><th class="num">Price</th><th class="num">Value</th><th>Trader</th></tr></thead>
   <tbody id="trades-body">
     {% if rows.is_empty() %}<tr class="trades-empty"><td colspan="7"><p class="feed-empty">No {{ filter }} trades in this market recently.</p></td></tr>{% endif %}
@@ -39,13 +39,13 @@
 {% endif %}
     {% for t in rows %}
     <tr data-usd="{{ t.usd_key }}" data-timestamp="{{ t.timestamp }}">
-      <td class="nowrap"><span class="feed-time" data-ts="{{ t.ts_iso }}">{{ t.time }}</span></td>
-      <td><span class="{% if t.buy %}pos{% else %}neg{% endif %}">{% if t.buy %}BUY{% else %}SELL{% endif %}</span></td>
-      <td>{{ t.outcome }}</td>
-      <td class="num">{{ t.shares }}</td>
-      <td class="num">{{ t.price }}¢</td>
-      <td class="num">{{ t.usd }}</td>
-      <td class="who">{% if t.wallet.is_empty() %}<span title="{{ t.name }}">{{ t.name }}</span>{% else %}<a href="https://polymarket.com/profile/{{ t.wallet }}" target="_blank" rel="noopener noreferrer" title="{{ t.name }} · {{ t.wallet }}">{{ t.name }}</a>{% endif %}</td>
+      <td class="nowrap" data-label="Time"><span class="feed-time" data-ts="{{ t.ts_iso }}">{{ t.time }}</span></td>
+      <td data-label="Side"><span class="{% if t.buy %}pos{% else %}neg{% endif %}">{% if t.buy %}BUY{% else %}SELL{% endif %}</span></td>
+      <td data-label="Outcome">{{ t.outcome }}</td>
+      <td class="num" data-label="Shares">{{ t.shares }}</td>
+      <td class="num" data-label="Price">{{ t.price }}¢</td>
+      <td class="num" data-label="Value">{{ t.usd }}</td>
+      <td class="who" data-label="Trader">{% if t.wallet.is_empty() %}<span title="{{ t.name }}">{{ t.name }}</span>{% else %}<a href="https://polymarket.com/profile/{{ t.wallet }}" target="_blank" rel="noopener noreferrer" title="{{ t.name }} · {{ t.wallet }}">{{ t.name }}</a>{% endif %}</td>
     </tr>
     {% endfor %}
     {% if let Some(c) = cursor %}
