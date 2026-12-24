@@ -853,10 +853,13 @@
   // under a tap that was meant for the sheet: then none counts, wherever it is.
   var SAME_SPOT_PX = 48, BY_PRESS_MS = 100;
   var lastPress = { at: -SETTLE_MS }, sheetGoneAt = -SETTLE_MS, sheetGoneBy = null;
-  // byPress: only a press closes this one, but its event can come late.
-  function sheetGone(byPress) {
+  // how: "press" where only a press closes it (its event can come late), "itself"
+  // where none does (the last press may just have opened it). Else, if a press
+  // was just now, it was that.
+  function sheetGone(how) {
     sheetGoneAt = performance.now();
-    sheetGoneBy = byPress || sheetGoneAt - lastPress.at < BY_PRESS_MS ? lastPress : null;
+    var byPress = how === "press" || (how !== "itself" && sheetGoneAt - lastPress.at < BY_PRESS_MS);
+    sheetGoneBy = byPress ? lastPress : null;
   }
   function pressed(x, y) { lastPress = { at: performance.now(), x: x, y: y }; }
   function dropTapAfterSheet(e) {
@@ -1224,9 +1227,9 @@
     pop.style.top = Math.round(r.bottom + 6 - bar.top) + "px";
     pop.style.left = Math.round(left - bar.left) + "px";
   }
-  function closeStripMore(returnFocus) {
+  function closeStripMore(returnFocus, how) {
     var pop = $("#pf-strip-more"), more = $("#status-strip .strip-more");
-    if (stripMoreOpen) sheetGone();   // not on every refresh of the row
+    if (stripMoreOpen) sheetGone(how);   // not on every refresh of the row
     stripMoreOpen = false;
     if (pop) pop.hidden = true;
     if (more) { more.setAttribute("aria-expanded", "false"); if (returnFocus) more.focus(); }
@@ -1271,7 +1274,7 @@
       } while (i > 0 && overflowing(row));
     }
     if (!over.length) {
-      closeStripMore(false);
+      closeStripMore(false, "itself");
       pop.replaceChildren();
       // Nothing behind the button any more: focus goes on to the gear.
       if (focused) $(".strip-gear", row).focus();
@@ -1560,7 +1563,9 @@
     // can keep a page out of the back/forward cache); the next poll does it.
     function closeMenu(returnFocus, leaving) {
       var btn = menu; if (!btn) return;
-      menu = null; sheetGone();
+      menu = null;
+      // The table was replaced under it: focus going to the new button ends up here.
+      if (btn.isConnected) sheetGone(); else sheetGone("itself");
       btn.setAttribute("aria-expanded", "false");
       btn.setAttribute("aria-label", menuName);
       btn.closest("td").classList.remove("menu-open");
@@ -1621,7 +1626,7 @@
     });
     panel.addEventListener("htmx:afterSwap", function (e) {
       if (e.target !== panel) return;
-      if (menu && !menu.isConnected) { menu = null; missed = false; sheetGone(); }
+      if (menu && !menu.isConnected) { menu = null; missed = false; sheetGone("itself"); }
       openLegs.forEach(function (id) {
         var btn = document.getElementById(id);
         if (btn) showLeg(btn, true); else openLegs.delete(id);
@@ -3217,7 +3222,7 @@
     }
     function shut() { filters.open = false; $("summary", filters).focus(); }
     close.addEventListener("click", shut);
-    filters.addEventListener("toggle", function () { if (asSheet()) close.focus(); else sheetGone(true); });
+    filters.addEventListener("toggle", function () { if (asSheet()) close.focus(); else sheetGone("press"); });
     PHONE.addEventListener("change", asSheet);
     document.addEventListener("keydown", function (e) {
       if (!PHONE.matches || !filters.open) return;
@@ -3494,7 +3499,7 @@
       if (e.key === "ArrowLeft" || e.key === "ArrowRight") { e.preventDefault(); shareStep(e.key === "ArrowLeft" ? -1 : 1); }
     });
     d.addEventListener("close", function () {
-      sheetGone(true);
+      sheetGone("press");
       clearTimeout(share.noteTimer);
       share.gen++; share.loaded = false; shareSyncCopy();
       $("#pf-share-img").removeAttribute("src");
