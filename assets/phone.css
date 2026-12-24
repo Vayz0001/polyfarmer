@@ -149,6 +149,16 @@ html[data-collapsed~="sidebar"] .sidebar:has(.nav-more[open]) :is(.brand, .nav-b
 .page-head h1 { font-size: var(--m-fs-h1); }
 .page-head .sub { font-size: var(--m-fs-sm); }
 .page-head .actions { flex-wrap: wrap; min-width: 0; max-width: 100%; }
+/* A page with a button: the title and the button share the first line, the
+   text under the title has the next to itself. The title's wrapper is dissolved
+   so they are one wrapping row, and an empty full-width item breaks it after
+   the button whatever the width. */
+.page-head:has(> .actions > .btn) { justify-content: flex-start; row-gap: 0; }
+.page-head:has(> .actions > .btn) > div:first-child { display: contents; }
+.page-head:has(> .actions > .btn) h1 { flex: 1 1 0; min-width: 0; }
+.page-head:has(> .actions > .btn) .actions { order: 1; }
+.page-head:has(> .actions > .btn)::after { content: ""; order: 2; flex: 0 0 100%; }
+.page-head:has(> .actions > .btn) .sub { order: 3; flex: 0 1 auto; min-width: 0; margin: 4px 0 0; }
 /* "Paste a Polymarket URL": its own row, the field takes what the button leaves. */
 .url-form { flex: 1 1 100%; min-width: 0; gap: 8px; }
 .url-form .input { flex: 1; width: auto; min-width: 0; height: var(--m-input-h); }
@@ -438,16 +448,8 @@ html:has(#browse-filters[open], #pf-closeout:not([hidden])) { overflow: hidden; 
 /* ══ Overview ══════════════════════════════════════════════════════════════ */
 
 /* ── Heading ─────────────────────────────────────────────────────────────── */
-/* The title and Find markets share the first line; the summary and the
-   "N legs paused" pill (index.html, kept current by the KPI refresh) share the
-   second. The title's wrapper is dissolved so the four are one wrapping row,
-   and an empty full-width item breaks it after the button whatever the width. */
-.page-head:has(#overview-summary) { justify-content: flex-start; row-gap: 0; }
-.page-head:has(#overview-summary) > div:first-child { display: contents; }
-.page-head:has(#overview-summary) h1 { flex: 1 1 0; min-width: 0; }
-.page-head:has(#overview-summary) .actions { order: 1; }
-.page-head:has(#overview-summary)::after { content: ""; order: 2; flex: 0 0 100%; }
-#overview-summary { order: 3; flex: 0 1 auto; min-width: 0; margin: 4px 0 0; }
+/* The "N legs paused" pill (index.html, kept current by the KPI refresh) shares
+   the summary's line. */
 #ov-paused { order: 4; display: inline-flex; margin-top: 4px; }
 #ov-paused:empty { display: none; }
 
