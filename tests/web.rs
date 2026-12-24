@@ -7533,3 +7533,30 @@ async fn farms_phone_leg_details_say_what_desktop_shows_on_hover() {
     assert!(no.contains(r#"<p class="leg-note">Pause cancels its order.</p>"#), "{no}");
     assert!(!no.contains("Renew") && !no.contains("Auto-pauses if"), "{no}");
 }
+
+// ── Find Markets on a phone (below 1024 px) ───────────────────────────────────
+
+/// Below 1024 px the filters open as a bottom sheet, which needs a title and a way out of its own. Both are in
+/// the panel before the fields and outside the switch that turns the fields off, the button never submits the
+/// form, and desktop never draws either.
+#[tokio::test]
+async fn the_filters_panel_has_a_title_and_a_close_button_that_desktop_never_draws() {
+    let (app, pw) = test_app();
+    let cookie = login(&app, &pw).await;
+    let (status, page, _) = get_authed(&app, &cookie, "/markets/browse").await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (_, filters) = page.split_once(r#"id="browse-filters""#).unwrap();
+    let (filters, _) = filters.split_once("</details>").unwrap();
+    let panel = filters.find(r#"<div class="browse-filter-panel">"#).expect("the filter panel");
+    let fields = filters.find("<fieldset").expect("the filter fields");
+    let head = filters.find(r#"<div class="bf-head phone-only">"#).expect("the sheet's head, hidden on desktop");
+    assert!(panel < head && head < fields, "in the panel, before the fields: {filters}");
+
+    let head = &filters[head..fields];
+    assert!(head.contains("<h2>Filters</h2>"), "{head}");
+    let close = tag_with_id(head, "browse-filters-close");
+    assert!(close.starts_with("button ") && close.contains(r#"type="button""#), "it must not send the form: {close}");
+    assert!(close.contains(r#"aria-label="Close filters""#), "an icon button needs a name: {close}");
+    assert!(head.contains(r##"<svg class="i" aria-hidden="true"><use href="#i-x"/></svg>"##), "{head}");
+}

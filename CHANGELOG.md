@@ -32,6 +32,10 @@ anything may change between releases.
   across refreshes. Ticking markets brings the bulk bar up above the tab bar, and Clear keeps your place in the list.
   The bar, the sheet and the rows under them ignore taps for half a second after the bar or the sheet comes or goes,
   so the second tap of a double tap never pauses or renews anything. Nothing changes at 1024 px and wider.
+- **A phone layout, part 4: Find Markets and the Watchlist.** Below 1024 px each market is a card with its name in
+  full, its figures and labels, the star and Open. The filters open as a sheet from the bottom, with a title and a close
+  button, and the page behind it stays where it was. Picking a market from a pasted link or event fits a phone too.
+  Nothing changes at 1024 px and wider.
 - **A watchlist on Find Markets.** Every row has a star beside Open: click it (or press Space or Enter on it) to keep
   the market on your watchlist, click again to take it off. A filled amber star is a watched market; its tooltip says
   "Add to watchlist" or "Remove from watchlist". Above the table, an "All markets | Watchlist N" switch shows either
