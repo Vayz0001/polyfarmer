@@ -355,28 +355,31 @@
     };
   }
   function drawn(el) { return el.getClientRects().length > 0; }
-  // The first thing drawn on the page after `part`, from `foot` down: what is
-  // beside a part doesn't move with it, nor does what is fixed to the screen.
-  function firstAfter(part, foot) {
-    for (var el = part; el && !el.matches("main"); el = el.parentElement) {
-      for (var next = el.nextElementSibling; next; next = next.nextElementSibling) {
-        if (drawn(next) && next.getBoundingClientRect().top >= foot - 1 && !/fixed|sticky/.test(getComputedStyle(next).position)) return next;
-      }
+  // The first thing on the page below `part`, as drawn: a phone page can show
+  // its parts in another order than they are written in. What is beside a part
+  // doesn't move with it, nor does what is fixed to the screen. A part that is
+  // not drawn (it is empty) has no foot: there, what is written after it.
+  function firstBelow(part) {
+    function top(el) { return el.getBoundingClientRect().top; }
+    var foot = drawn(part) ? part.getBoundingClientRect().bottom : null;
+    for (var el = part; !el.matches("main"); el = el.parentElement) {
+      var below = Array.prototype.filter.call(el.parentElement.children, function (next) {
+        if (next === el || !drawn(next) || /fixed|sticky/.test(getComputedStyle(next).position)) return false;
+        return foot === null ? !!(el.compareDocumentPosition(next) & Node.DOCUMENT_POSITION_FOLLOWING) : top(next) >= foot - 1;
+      });
+      if (below.length) return below.reduce(function (a, b) { return top(b) < top(a) ? b : a; });
     }
     return null;
   }
-  // A part that loads, fails, comes or goes while it is wholly above the
-  // screen. One that is empty may not be drawn: then its place is at the top
-  // of what comes after it.
+  // A part that loads, fails, comes or goes while it is wholly above the screen.
   function initHoldPlace() {
     var line = $("#status-strip"); if (!line) return;
     var holds = new WeakMap();   // the request → what to call once its answer is in
     document.body.addEventListener("htmx:beforeSwap", function (e) {
       var part = e.detail.target; if (!PHONE.matches || !part.closest("main")) return;
-      var foot = drawn(part) ? part.getBoundingClientRect().bottom : -Infinity;
-      var next = firstAfter(part, foot); if (!next) return;
-      if (foot === -Infinity) foot = next.getBoundingClientRect().top;
-      if (foot <= line.getBoundingClientRect().bottom) holds.set(e.detail.xhr, holdPlace(function () { return next; }));
+      var next = firstBelow(part); if (!next) return;
+      var ends = drawn(part) ? part.getBoundingClientRect().bottom : next.getBoundingClientRect().top;
+      if (ends <= line.getBoundingClientRect().bottom) holds.set(e.detail.xhr, holdPlace(function () { return next; }));
     });
     document.body.addEventListener("htmx:afterSwap", function (e) {
       var hold = holds.get(e.detail.xhr); if (hold) hold();
