@@ -58,7 +58,14 @@
 /* Four aligned columns from 380px, three under it (the running share count
    gives way: the running dollars are what Depth ahead is set in). Ask rows are
    slim; bid rows are thumb-high because a bid row is a button. */
-.book-panel .panel-head h2 { flex-wrap: wrap; gap: 2px 8px; overflow-wrap: anywhere; }
+/* The head is as tall in every state, or the ladder under it would move below
+   a held finger: the grouping switch sets its height, the title and the live
+   badge are a line each beside it. A title too long for its line is cut (the
+   outcome buttons in the form have the full name). The 4px at the left are
+   room for the badge dot's halo, which the cut would clip. */
+.book-panel .panel-head { flex-wrap: nowrap; }
+.book-panel .panel-head h2 { display: block; flex: 1; min-width: 0; margin-left: -4px; padding-left: 4px; overflow: hidden; line-height: 1.4; white-space: nowrap; text-overflow: ellipsis; }
+.book-panel .panel-head .seg { flex: none; }
 .book-panel .book-info { flex-wrap: wrap; gap: 2px 14px; padding: 8px var(--m-pad); font-size: var(--m-fs-xs); }
 /* The pick bar under the book says this in a phone's words. */
 .book-panel .book-info :is(.spacer, .faint) { display: none; }
@@ -82,7 +89,7 @@
 .book-spread { padding: 6px var(--m-pad); }
 .book-spread .k { font-size: var(--m-fs-xs); letter-spacing: 0; text-transform: none; white-space: nowrap; }
 .book-spread .v { font-size: var(--m-fs-lg); }
-.book-panel .live-badge { font-size: var(--m-fs-xs); white-space: nowrap; }
+.book-panel .live-badge { display: flex; font-size: var(--m-fs-xs); }
 @media (max-width: 379px) {
   .book-cols, .book-row { grid-template-columns: minmax(0, .8fr) minmax(0, 1.3fr) minmax(0, 1fr); gap: 8px; }
   .book-cols > :nth-child(3), .book-row .tot { display: none; }
