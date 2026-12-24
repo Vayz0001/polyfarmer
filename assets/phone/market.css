@@ -133,8 +133,16 @@
 .order-form .score .why { min-height: 2.8em; font-size: var(--m-fs-xs); }
 /* The server's check comes after the page and after every change: its place
    is held, and until there is a check the place shows as an empty slot (with
-   "Pick a bid…" in it while no bid is picked). */
-#placement-preview { min-height: 164px; }
+   "Pick a bid…" in it while no bid is picked). Both sides adds the other leg's
+   line and a longer note, and narrow screens wrap more of its lines. */
+#placement-preview { min-height: 171px; }
+@media (max-width: 479px) {
+  .field:has(#split-note:not([hidden])) ~ #placement-preview { min-height: 208px; }
+}
+@media (max-width: 429px) {
+  #placement-preview { min-height: 184px; }
+  .field:has(#split-note:not([hidden])) ~ #placement-preview { min-height: 227px; }
+}
 #placement-preview:not(:has(> .kv, > .alert)) { display: flex; align-items: center; justify-content: center; padding: 12px; border: 1px dashed var(--line-2); border-radius: var(--r); text-align: center; }
 .order-form .kv-row { font-size: var(--m-fs-sm); }
 .order-form .kv-row .v { flex: none; max-width: 62%; overflow-wrap: anywhere; }
