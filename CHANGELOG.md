@@ -53,6 +53,11 @@ anything may change between releases.
   and a new event no longer moves the one you are reading. Settings starts with a jump to each of its six panels, the
   alerts per market are five thumb-high boxes under headings that stay in view, and what a save says shows as a toast
   when its panel's top is off screen. Nothing changes at 1024 px and wider, nor in what any form sends.
+- **A phone layout, part 9: every page together.** Below 1024 px, what loads, fails or comes back above the screen no
+  longer moves what you are reading, on every page. The second tap of a double tap that closes a sheet no longer
+  presses what was under it. What the keyboard focuses is never hidden behind the status row or a bar at the bottom,
+  and a screen reader reads each figure in a table with its name. Phones load two stylesheets instead of ten. Nothing
+  changes at 1024 px and wider.
 - **A watchlist on Find Markets.** Every row has a star beside Open: click it (or press Space or Enter on it) to keep
   the market on your watchlist, click again to take it off. A filled amber star is a watched market; its tooltip says
   "Add to watchlist" or "Remove from watchlist". Above the table, an "All markets | Watchlist N" switch shows either
