@@ -350,8 +350,11 @@
     if (!feed || !line || !PHONE.matches || CSS.supports("overflow-anchor", "auto")) return function () {};
     line = line.getBoundingClientRect().bottom;
     if (feed.getBoundingClientRect().top >= line) return function () {};   // its first row is in view
+    var day = $(".feed-day:not([hidden])", feed); if (day) line += day.getBoundingClientRect().height;   // one sticks there, over the rows
     // Rows in a closed fold are not drawn, but still have a place under its line.
-    var read = $$(".feed-fold-head, .feed-row:not(.feed-fold:not([open]) *)", feed).find(function (r) { return r.getBoundingClientRect().bottom > line; });
+    var seen = $$(".feed-fold-head, .feed-row:not(.feed-fold:not([open]) *)", feed).filter(function (r) { return r.getBoundingClientRect().bottom > line; });
+    // The first one in full view: a new row can go in right under one that is half covered.
+    var read = seen.find(function (r) { return r.getBoundingClientRect().top >= line - 1; }) || seen[0];
     if (!read) return function () {};
     var was = read.getBoundingClientRect().top;
     return function () {
@@ -3688,7 +3691,7 @@
   // (saving a webhook brings Remove, which asks nothing first).
   function initSettingsPhone() {
     var root = $(".settings"); if (!root) return;
-    var movedAt = -SETTLE_MS;
+    var movedAt = -SETTLE_MS, told = {};   // the toast for each panel's last answer
     function moved() { movedAt = performance.now(); }
     root.addEventListener("click", function (e) {
       // Hiding a key that is shown always works.
@@ -3704,8 +3707,8 @@
       var said = PHONE.matches && $$(e.target.id === "save-region" ? ".alert" : ".alert[role]", e.target).pop(); if (!said) return;
       var at = said.getBoundingClientRect(), failed = said.classList.contains("err");
       var top = $("#status-strip").getBoundingClientRect().bottom, end = $("#pf-sidebar").getBoundingClientRect().top;
-      var text = said.textContent.trim();
-      if (at.top < top || at.bottom > end) toast(text, "", failed ? "err" : "pos", failed ? -1 : 6000, null, text);
+      if (told[e.target.id]) told[e.target.id].remove();
+      told[e.target.id] = at.top < top || at.bottom > end ? toast(said.textContent.trim(), "", failed ? "err" : "pos", failed ? -1 : 6000) : null;
     });
     // The info dot by Private key is inside its label: a tap would go on to the
     // field, which opens the keyboard and puts the warning away.
