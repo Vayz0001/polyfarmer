@@ -341,7 +341,22 @@
     if (note && note.textContent !== text && !more.hasAttribute("data-failed")) note.textContent = text;
     if (more.hidden !== (n === 0)) more.hidden = n === 0;
   }
+  // On a phone, a row that arrives above the screen must not push down what is
+  // being read. A browser with scroll anchoring sees to it; Safari has none, so
+  // there the page is scrolled by as much as the row being read moved. Returns
+  // what to call once the new row is in.
+  function holdActivityPlace() {
+    var feed = $("#activity-feed"), line = $("#status-strip");
+    if (!feed || !line || !PHONE.matches || CSS.supports("overflow-anchor", "auto")) return function () {};
+    line = line.getBoundingClientRect().bottom;
+    if (feed.getBoundingClientRect().top >= line) return function () {};   // its first row is in view
+    var read = $$(".feed-row, .feed-fold-head", feed).find(function (r) { return r.getBoundingClientRect().bottom > line; });
+    if (!read) return function () {};
+    var was = read.getBoundingClientRect().top;
+    return function () { window.scrollBy(0, read.getBoundingClientRect().top - was); };
+  }
   function prependFeeds(a) {
+    var hold = holdActivityPlace();
     $$(".pf-feed").forEach(function (feed) {
       if (feed.closest("#pf-bell-pop")) return;   // the bell's lists take theirs in bellTake
       prependRow(feed, a);
@@ -349,6 +364,7 @@
     bellTake(a);
     applyActivityFilter();
     PF.relTime();
+    hold();
   }
 
   // ── live events (one SSE stream: alerts + state changes) ───────────────
@@ -3661,6 +3677,29 @@
     document.body.addEventListener("htmx:afterSwap", function () { sync(document); });
   }
 
+  // ── Settings on a phone (below 1024 px) ─────────────────────────────────
+  // Two taps put another part of the page under the finger: a jump to a panel,
+  // and a button whose answer replaces its panel or adds a line above it
+  // (saving a webhook brings Remove, which asks nothing first).
+  function initSettingsPhone() {
+    var root = $(".settings"); if (!root) return;
+    var movedAt = -SETTLE_MS;
+    function moved() { movedAt = performance.now(); }
+    root.addEventListener("click", function (e) { if (tapTooSoon(e, movedAt)) dropTap(e); }, true);
+    root.parentElement.addEventListener("click", function (e) { if (e.target.closest('a[href*="#"]')) moved(); });
+    root.addEventListener("htmx:afterSwap", function (e) {
+      moved();
+      // A panel says at its top what a save did, and on a phone the button that
+      // sent it can be screens below: then a toast says it too.
+      var said = PHONE.matches && $(".alert[role]", e.target); if (!said) return;
+      var at = said.getBoundingClientRect(), failed = said.classList.contains("err");
+      if (at.top < $("#status-strip").getBoundingClientRect().bottom || at.bottom > innerHeight) toast(said.textContent, "", failed ? "err" : "pos", failed ? -1 : 6000);
+    });
+    // The info dot by Private key is inside its label: a tap would go on to the
+    // field, which opens the keyboard and puts the warning away.
+    root.addEventListener("click", function (e) { if (PHONE.matches && e.target.closest("label .tip")) e.preventDefault(); });
+  }
+
   // ── top-strip market box ────────────────────────────────────────────────
   // The server decides what the text opens (/markets/resolve); this only
   // previews it, with no request per keystroke. Mirrors read_pasted in
@@ -4028,6 +4067,7 @@
     syncExpiry();
     initAlertsSummary();
     initNotifyBulk();
+    initSettingsPhone();
     initPicker();
     initSearch();
     initPasteSetup();

@@ -48,7 +48,7 @@
         <p class="muted">No markets farmed yet.</p>
         {% else %}
         <div class="tbl-wrap">
-          <table class="tbl" id="notify-markets">
+          <table class="tbl m-table" id="notify-markets">
             <thead><tr><th>Market</th><th><input type="checkbox" data-bulk="all" aria-label="Every alert on every market" /> All</th><th><input type="checkbox" data-bulk="fills" aria-label="Fills on every market" /> Fills</th><th title="Also tells you when Polymarket stops paying rewards on a market"><input type="checkbox" data-bulk="pauses" aria-label="Pauses and expiry on every market" /> Pauses &amp; expiry</th><th><input type="checkbox" data-bulk="orders" aria-label="Orders on every market" /> Orders</th><th><input type="checkbox" data-bulk="errors" aria-label="Errors on every market" /> Errors</th></tr></thead>
             <tbody>
               {% for row in n.rows %}

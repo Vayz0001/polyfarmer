@@ -7800,3 +7800,95 @@ fn a_calendar_tile_has_a_rounded_amount_only_a_phone_draws() {
     assert!(tile.contains(r#"<span class="x">{{ t.amount }}</span>"#), "beside the exact amount: {tile}");
     assert!(tile.contains(r#"data-full="{{ t.full }}""#), "which a tap shows: {tile}");
 }
+
+// ── Phone layer: Activity and Settings ────────────────────────────────────────
+
+/// Below 1024 px Settings is one long column, so it starts with a jump to each
+/// panel. Desktop never draws it, it only links, and every link names a panel
+/// that is on the page, in the order the panels come.
+#[tokio::test]
+async fn settings_starts_with_a_jump_to_each_panel_that_desktop_never_draws() {
+    let (app, pw) = test_app();
+    let (cookie, _) = authed_on_settings(&app, &pw).await;
+    let (_, page, _) = get_authed(&app, &cookie, "/setup").await;
+    let (before, rest) = page
+        .split_once(r#"<nav class="set-jump phone-only" aria-label="Settings sections">"#)
+        .expect("the jumps, phone-only and named");
+    let (nav, panels) = rest.split_once("</nav>").unwrap();
+    assert!(before.contains("<h1>Settings</h1>") && !before.contains("<h2>"), "above every panel");
+
+    let mut last = 0;
+    for (id, name, heading) in [
+        ("wallet-panel", "Wallet", "Wallet"),
+        ("defaults-panel", "Defaults", "Defaults for new markets"),
+        ("notify-panel", "Discord", "Notifications (Discord)"),
+        ("password-panel", "Password", "Dashboard password"),
+        ("display-panel", "Display", "Display"),
+        ("top-bar", "Top bar", "Top bar"),
+    ] {
+        assert!(nav.contains(&format!(r##"<a href="#{id}">{name}</a>"##)), "{id}: {nav}");
+        let panel = format!(r#"<section class="panel" id="{id}">"#);
+        assert_eq!(panels.matches(&panel).count(), 1, "one #{id}");
+        let at = panels.find(&panel).unwrap();
+        assert!(at >= last, "#{id} is out of order");
+        last = at;
+        let head = panels[at..].split_once("</h2>").unwrap().0;
+        assert!(head.ends_with(&format!("<h2>{heading}")), "#{id}: {head}");
+    }
+    assert_eq!(nav.matches("<a ").count(), 6, "{nav}");
+}
+
+/// On a phone the alerts of a market are five boxes under five headings, laid
+/// out on the table's columns: it says it stays a table there, and its
+/// headings and cells come in the same order. Before the key that replaces a
+/// wallet stands the warning about the old account's orders.
+#[tokio::test]
+async fn settings_marks_the_parts_its_phone_layout_places() {
+    let (app, pw, ..) = app_with_legs(bulk_market(0, true));
+    let (cookie, _) = authed_on_settings(&app, &pw).await;
+    let (_, page, _) = get_authed(&app, &cookie, "/setup").await;
+
+    let table = page.split_once(r#"<table class="tbl m-table" id="notify-markets">"#).expect("marked m-table").1;
+    let table = table.split_once("</table>").unwrap().0;
+    let (head, body) = table.split_once("<tbody>").unwrap();
+    let columns = ["fills", "pauses", "orders", "errors"];
+    let in_order = |html: &str, marks: Vec<String>| {
+        let at: Vec<usize> = marks.iter().map(|m| html.find(m).unwrap_or_else(|| panic!("no {m}: {html}"))).collect();
+        assert!(at.is_sorted(), "{marks:?}: {at:?}");
+    };
+    let bulk = |kind: &str| format!(r#"data-bulk="{kind}""#);
+    in_order(head, std::iter::once(bulk("all")).chain(columns.map(bulk)).collect());
+    in_order(body, std::iter::once(bulk("row")).chain(columns.map(|c| format!(r#"data-col="{c}""#))).collect());
+    assert_eq!(head.matches("</th>").count(), 6, "the market's name, then five boxes: {head}");
+    assert_eq!(body.matches("</td>").count(), 6, "{body}");
+
+    let template = market_template("setup.html");
+    let warning = template.find(r#"class="muted{% if has_wallet %} wallet-note{% endif %}""#).expect("the warning");
+    assert!(warning < template.find(r#"id="private_key""#).unwrap(), "read before the key is typed");
+}
+
+/// The name of every field a Settings form holds, in the order it sends them.
+fn form_fields<'a>(page: &'a str, action: &str) -> Vec<&'a str> {
+    let start = page.find(&format!(r#"action="{action}""#)).unwrap_or_else(|| panic!("no form to {action}"));
+    let form = &page[start..start + page[start..].find("</form>").unwrap()];
+    form.split(r#" name=""#).skip(1).map(|field| field.split('"').next().unwrap()).collect()
+}
+
+/// Settings holds the wallet key, the password and the webhook: laying it out
+/// for a phone must not change what any of its forms sends.
+#[tokio::test]
+async fn settings_forms_hold_the_fields_they_always_did() {
+    let (app, pw, ..) = app_with_legs(bulk_market(0, true));
+    let (cookie, _) = authed_on_settings(&app, &pw).await;
+    let (_, page, _) = get_authed(&app, &cookie, "/setup").await;
+    assert_eq!(form_fields(&page, "/setup/wallet"), ["csrf", "private_key", "proxy_wallet"]);
+    assert_eq!(form_fields(&page, "/setup/password"), ["csrf", "current", "password", "confirm"]);
+    assert_eq!(form_fields(&page, "/setup/notify/webhook"), ["csrf", "url"]);
+    let alerts = ["alerts_shown", "alert_fills", "alert_pauses", "alert_orders", "alert_errors"];
+    let defaults = ["csrf", "order_size", "min_depth_usd", "max_volatility_cents"];
+    let expiry = ["expires_in", "expires_custom", "expires_custom_unit"];
+    assert_eq!(form_fields(&page, "/setup/defaults"), [&defaults[..], &expiry, &alerts].concat());
+    let general = ["csrf", "connection", "engine", "daily_summary"];
+    let market = ["m:0", "fills:0", "pauses:0", "orders:0", "errors:0"];
+    assert_eq!(form_fields(&page, "/setup/notify"), [&general[..], &market, &["dashboard_url"]].concat());
+}

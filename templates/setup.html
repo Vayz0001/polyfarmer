@@ -4,11 +4,20 @@
 <div class="page-head">
   <div><h1>Settings</h1><div class="sub">Wallet, defaults for new markets, notifications, access and display preferences.</div></div>
 </div>
+{#- Below 1024 px the panels are one long column: these jump to each. #}
+<nav class="set-jump phone-only" aria-label="Settings sections">
+  <a href="#wallet-panel">Wallet</a>
+  <a href="#defaults-panel">Defaults</a>
+  <a href="#notify-panel">Discord</a>
+  <a href="#password-panel">Password</a>
+  <a href="#display-panel">Display</a>
+  <a href="#top-bar">Top bar</a>
+</nav>
 <div class="settings">
 {#- Two columns on wide screens (app.css). The columns wrap whole panels: #defaults-panel and #notify-panel are swapped outerHTML and must land back in place. #}
 <div class="grid settings-grid">
 <div class="grid settings-col">
-  <section class="panel">
+  <section class="panel" id="wallet-panel">
     <div class="panel-head">
       <h2>Wallet</h2>
       <span id="key-badge">{% if has_wallet %}<span class="pill ok">Configured</span>{% else %}<span class="pill warn">Not set</span>{% endif %}</span>
@@ -22,7 +31,7 @@
         <div class="wallet-box"><svg class="i sm"><use href="#i-positions"/></svg><span>{{ w }}</span></div>
       </div>
       {% endif %}
-      <p class="muted">{% if has_wallet %}Replacing the wallet takes effect after a restart. <b>Pause or remove all markets first</b> — orders on the old account aren't cancelled automatically.{% else %}Paste the private key of the wallet you trade with. It's encrypted on this machine and never sent anywhere — only its public address is used to look up your Polymarket wallet.{% endif %}</p>
+      <p class="muted{% if has_wallet %} wallet-note{% endif %}">{% if has_wallet %}Replacing the wallet takes effect after a restart. <b>Pause or remove all markets first</b> — orders on the old account aren't cancelled automatically.{% else %}Paste the private key of the wallet you trade with. It's encrypted on this machine and never sent anywhere — only its public address is used to look up your Polymarket wallet.{% endif %}</p>
 
       <form class="stack" method="post" action="/setup/wallet" hx-post="/setup/wallet" hx-target="#save-region" hx-swap="innerHTML">
         <input type="hidden" name="csrf" value="{{ csrf_token }}" />
@@ -52,7 +61,7 @@
 </div>
 
 <div class="grid settings-col">
-  <section class="panel">
+  <section class="panel" id="password-panel">
     <div class="panel-head"><h2>Dashboard password</h2></div>
     <div class="panel-body">
       <form class="stack password-form" method="post" action="/setup/password">
@@ -67,7 +76,7 @@
     </div>
   </section>
 
-  <section class="panel">
+  <section class="panel" id="display-panel">
     <div class="panel-head"><h2>Display</h2><span class="meta">saved in this browser</span></div>
     <div class="panel-body stack">
       <div class="kv-row"><span class="k">Theme</span>
