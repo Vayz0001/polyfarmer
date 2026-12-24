@@ -355,31 +355,40 @@
     };
   }
   function drawn(el) { return el.getClientRects().length > 0; }
-  // The first thing on the page below `part`, as drawn: a phone page can show
-  // its parts in another order than they are written in. What is beside a part
-  // doesn't move with it, nor does what is fixed to the screen. A part that is
-  // not drawn (it is empty) has no foot: there, what is written after it.
-  function firstBelow(part) {
+  // What an element holds, as the page lays it out: a wrapper with
+  // `display: contents` isn't there, only what is in it.
+  function laidOut(el) {
+    return Array.from(el.children).flatMap(function (c) { return getComputedStyle(c).display === "contents" ? laidOut(c) : [c]; });
+  }
+  // The first thing on the page below `foot`, the end of `part`, that reaches
+  // below `line`. As drawn: a phone page can show its parts in another order
+  // than they are written in. What is beside a part doesn't move with it, nor
+  // does what the page's flow doesn't place (the bulk bar).
+  function firstBelow(part, foot, line) {
     function top(el) { return el.getBoundingClientRect().top; }
-    var foot = drawn(part) ? part.getBoundingClientRect().bottom : null;
     for (var el = part; !el.matches("main"); el = el.parentElement) {
-      var below = Array.prototype.filter.call(el.parentElement.children, function (next) {
-        if (next === el || !drawn(next) || /fixed|sticky/.test(getComputedStyle(next).position)) return false;
-        return foot === null ? !!(el.compareDocumentPosition(next) & Node.DOCUMENT_POSITION_FOLLOWING) : top(next) >= foot - 1;
+      var below = laidOut(el.parentElement).filter(function (next) {
+        return !next.contains(part) && drawn(next) && top(next) >= foot - 1 && next.getBoundingClientRect().bottom > line &&
+          /static|relative/.test(getComputedStyle(next).position);
       });
       if (below.length) return below.reduce(function (a, b) { return top(b) < top(a) ? b : a; });
     }
     return null;
   }
-  // A part that loads, fails, comes or goes while it is wholly above the screen.
+  // A part that loads, fails, comes or goes while it is above the screen, or
+  // has only its last few pixels (`edge`, the space between two parts) left.
   function initHoldPlace() {
-    var line = $("#status-strip"); if (!line) return;
+    var strip = $("#status-strip"), edge = 12; if (!strip) return;
     var holds = new WeakMap();   // the request → what to call once its answer is in
     document.body.addEventListener("htmx:beforeSwap", function (e) {
       var part = e.detail.target; if (!PHONE.matches || !part.closest("main")) return;
-      var next = firstBelow(part); if (!next) return;
-      var ends = drawn(part) ? part.getBoundingClientRect().bottom : next.getBoundingClientRect().top;
-      if (ends <= line.getBoundingClientRect().bottom) holds.set(e.detail.xhr, holdPlace(function () { return next; }));
+      // An empty part may not be drawn. It is for a moment, to learn its place.
+      var empty = !drawn(part), display = part.style.display;
+      if (empty) part.style.display = "block";
+      var foot = part.getBoundingClientRect().bottom, line = strip.getBoundingClientRect().bottom;
+      var next = drawn(part) && foot <= line + edge ? firstBelow(part, foot, line) : null;
+      if (empty) part.style.display = display;
+      if (next) holds.set(e.detail.xhr, holdPlace(function () { return next; }));
     });
     document.body.addEventListener("htmx:afterSwap", function (e) {
       var hold = holds.get(e.detail.xhr); if (hold) hold();
@@ -844,9 +853,10 @@
   // under a tap that was meant for the sheet: then none counts, wherever it is.
   var SAME_SPOT_PX = 48, BY_PRESS_MS = 100;
   var lastPress = { at: -SETTLE_MS }, sheetGoneAt = -SETTLE_MS, sheetGoneBy = null;
-  function sheetGone() {
+  // byPress: only a press closes this one, but its event can come late.
+  function sheetGone(byPress) {
     sheetGoneAt = performance.now();
-    sheetGoneBy = sheetGoneAt - lastPress.at < BY_PRESS_MS ? lastPress : null;
+    sheetGoneBy = byPress || sheetGoneAt - lastPress.at < BY_PRESS_MS ? lastPress : null;
   }
   function pressed(x, y) { lastPress = { at: performance.now(), x: x, y: y }; }
   function dropTapAfterSheet(e) {
@@ -3207,7 +3217,7 @@
     }
     function shut() { filters.open = false; $("summary", filters).focus(); }
     close.addEventListener("click", shut);
-    filters.addEventListener("toggle", function () { if (asSheet()) close.focus(); else sheetGone(); });
+    filters.addEventListener("toggle", function () { if (asSheet()) close.focus(); else sheetGone(true); });
     PHONE.addEventListener("change", asSheet);
     document.addEventListener("keydown", function (e) {
       if (!PHONE.matches || !filters.open) return;
@@ -3484,7 +3494,7 @@
       if (e.key === "ArrowLeft" || e.key === "ArrowRight") { e.preventDefault(); shareStep(e.key === "ArrowLeft" ? -1 : 1); }
     });
     d.addEventListener("close", function () {
-      sheetGone();
+      sheetGone(true);
       clearTimeout(share.noteTimer);
       share.gen++; share.loaded = false; shareSyncCopy();
       $("#pf-share-img").removeAttribute("src");
