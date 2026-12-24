@@ -777,7 +777,8 @@
   // bar has gone, its tick boxes aside: they only select. The page says when a
   // sheet of its own has uncovered them: gone() the table, shown() the bar.
   function guardBulkBar(bar, panel) {
-    var shownAt = 0, goneAt = 0, wasHidden = bar.hidden;
+    var shownAt = -SETTLE_MS, goneAt = -SETTLE_MS, wasHidden = bar.hidden;
+    var ticks = ".bulk-pick, .bulk-all, .bulk-heading label";
     function shown() { shownAt = performance.now(); }
     function gone() { goneAt = performance.now(); }
     // initBulk writes `hidden` on every refresh of the table, changed or not.
@@ -788,7 +789,7 @@
     }).observe(bar, { attributes: true, attributeFilter: ["hidden"] });
     document.addEventListener("click", function (e) {
       var el = e.target;
-      if (bar.contains(el) ? tapTooSoon(e, shownAt) : panel.contains(el) && !el.matches(".bulk-pick") && tapTooSoon(e, goneAt)) dropTap(e);
+      if (bar.contains(el) ? tapTooSoon(e, shownAt) : panel.contains(el) && !el.matches(ticks) && tapTooSoon(e, goneAt)) dropTap(e);
     }, true);
     return { shown: shown, gone: gone };
   }
@@ -1386,10 +1387,11 @@
       }
     });
     panel.addEventListener("htmx:afterSwap", function (e) { if (e.target === panel) readRows(); });
-    cfg.clear.addEventListener("click", function () {
+    cfg.clear.addEventListener("click", function (e) {
       clear();
-      // On a phone the bar is always on screen, the select-all box is not.
-      if (all) all.focus({ preventScroll: PHONE.matches });
+      // On a phone the bar is always on screen, the select-all box is not: a
+      // tap leaves the page where it is, a key press shows where the focus went.
+      if (all) all.focus({ preventScroll: PHONE.matches && e.detail > 0 });
     });
     if (cfg.question) {
       bar.addEventListener("htmx:confirm", function (e) {
@@ -1578,7 +1580,7 @@
     // older one is dropped. Dry runs still on their way are aborted on close.
     var gen = 0, genOf = new WeakMap(), dryRuns = new Set(), openedAt = 0;
     var filledAt = 0;   // when the dialog last got an answer
-    var guard = guardBulkBar(bar, panel);
+    var guard = guardBulkBar(bar, $("#pos-body"));
     // Requests whose answer was swapped in.
     var answered = new WeakSet();
     // Time limits (ms). The run re-plans (up to 45 s) and may create the
