@@ -1472,8 +1472,13 @@
       if (bar.contains(el)) return now - barAt < SETTLE_MS;
       return now - goneAt < SETTLE_MS && panel.contains(el) && !el.matches(".bulk-pick");
     }
+    // Every table refresh writes the bar's hidden attribute again (initBulk):
+    // only a real change is the bar coming or going.
+    var barHidden = bar.hidden;
     new MutationObserver(function () {
-      if (bar.hidden) goneAt = performance.now(); else barAt = performance.now();
+      if (bar.hidden === barHidden) return;
+      barHidden = bar.hidden;
+      if (barHidden) goneAt = performance.now(); else barAt = performance.now();
     }).observe(bar, { attributes: true, attributeFilter: ["hidden"] });
     document.addEventListener("click", function (e) {
       if (!PHONE.matches || !e.detail || !e.target.closest) return;
