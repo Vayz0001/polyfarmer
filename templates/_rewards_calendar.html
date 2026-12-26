@@ -1,12 +1,15 @@
-{#- The payout calendar (src/web/rewards_calendar.rs): one page of 30 UTC days, its ‹ › steps, and the weekday lens. app.js selects a day (no request) and reloads the latest page when a payout lands. #}
+{#- The payout calendar (src/web/rewards_calendar.rs): one calendar month (UTC), its ‹ › steps, and the weekday lens. app.js selects a day (no request) and reloads the latest page when a payout lands. #}
 {%- if let Some(c) = cal %}
-<div class="cal" data-cal-end="{{ c.end }}" data-cal-paid="{{ c.paid }}"{% if c.is_latest() %} data-cal-latest{% endif %}>
+<div class="cal" data-cal-month="{{ c.month }}" data-cal-paid="{{ c.paid }}"{% if c.is_latest() %} data-cal-latest{% endif %}>
 <div class="panel-head">
   <h2 id="cal-title">Payout calendar</h2>
   <span class="cal-nav">
-    <button type="button" class="btn sm" data-cal-step="prev" aria-label="Previous 30 days"{% if let Some(p) = c.prev %} hx-get="/rewards/calendar?end={{ p }}" hx-target="#rewards-calendar" hx-swap="innerHTML"{% else %} disabled{% endif %}><svg class="i sm" aria-hidden="true"><use href="#i-chev"/></svg></button>
-    <span class="meta">{{ c.nav }}</span>
-    <button type="button" class="btn sm" data-cal-step="next" aria-label="Next 30 days"{% if let Some(n) = c.next %} hx-get="/rewards/calendar?end={{ n }}" hx-target="#rewards-calendar" hx-swap="innerHTML"{% else %} disabled{% endif %}><svg class="i sm" aria-hidden="true"><use href="#i-chev"/></svg></button>
+    {%- if !c.is_latest() %}
+    <button type="button" class="btn sm cal-latest" data-cal-step="latest" aria-label="Latest payouts, {{ c.newest.name() }}" hx-get="/rewards/calendar" hx-target="#rewards-calendar" hx-swap="innerHTML">Latest</button>
+    {%- endif %}
+    <button type="button" class="btn sm" data-cal-step="prev"{% if let Some(m) = c.prev %} aria-label="Previous month, {{ m.name() }}" title="{{ m.name() }}" hx-get="/rewards/calendar?month={{ m }}" hx-target="#rewards-calendar" hx-swap="innerHTML"{% else %} aria-label="Previous month" disabled{% endif %}><svg class="i sm" aria-hidden="true"><use href="#i-chev"/></svg></button>
+    <span class="meta">{{ c.month.name() }}</span>
+    <button type="button" class="btn sm" data-cal-step="next"{% if let Some(m) = c.next %} aria-label="Next month, {{ m.name() }}" title="{{ m.name() }}" hx-get="/rewards/calendar?month={{ m }}" hx-target="#rewards-calendar" hx-swap="innerHTML"{% else %} aria-label="Next month" disabled{% endif %}><svg class="i sm" aria-hidden="true"><use href="#i-chev"/></svg></button>
   </span>
 </div>
 <div class="panel-body cal-body">
@@ -15,17 +18,17 @@
       <div class="cal-kicker">{{ c.kicker }}</div>
       <strong class="cal-total">{{ c.total }}</strong>
     </div>
-    <div class="cal-stats"><div><span class="k">Daily average</span><span class="v">{{ c.average }}</span></div><div><span class="k">{{ c.best_label }}</span><span class="v">{{ c.best_value }}</span></div></div>
+    {%- if let Some(x) = c.stats %}
+    <div class="cal-stats"><div><span class="k">Daily average</span><span class="v">{{ x.average }}</span></div><div><span class="k">{{ x.best_label }}</span><span class="v">{{ x.best_value }}</span></div></div>
+    {%- endif %}
   </div>
-  <div class="cal-grid" role="group" aria-labelledby="cal-title" aria-describedby="cal-keys" style="--cal-chars: {{ c.chars }}; --cal-short: {{ c.short_chars }}"{% if let Some(x) = c.squeeze() %} data-cal-x="{{ x }}"{% endif %}>
+  <div class="cal-grid" data-weeks="{{ c.weeks }}" role="group" aria-labelledby="cal-title" aria-describedby="cal-keys" style="--cal-chars: {{ c.chars }}; --cal-short: {{ c.short_chars }}"{% if let Some(x) = c.squeeze() %} data-cal-x="{{ x }}"{% endif %}>
     {%- for h in c.heads %}<div class="cal-h{% if h.on %} on{% endif %}" data-wd="{{ loop.index0 }}" aria-hidden="true">{{ h.name }}</div>{% endfor %}
     {%- for _ in 0..c.blanks %}<div class="cal-blank" aria-hidden="true"></div>{% endfor %}
-    {%- for t in c.tiles %}<button type="button" class="cal-t {{ t.paid.class() }}" data-action="cal-day" data-date="{{ t.date }}" data-wd="{{ t.weekday }}" data-head="{{ t.head }}" data-full="{{ t.full }}" data-vs="{{ t.vs }}" aria-label="{{ t.aria }}" aria-pressed="{% if loop.index0 == c.selected %}true{% else %}false{% endif %}" tabindex="{% if loop.index0 == c.selected %}0{% else %}-1{% endif %}" title="{{ t.full }}"><span class="cal-d">{{ t.label }}</span><span class="cal-v">{% if t.has_amount() %}<span class="x">{{ t.amount }}</span><span class="s">{{ t.short }}</span>{% else %}{{ t.amount }}{% endif %}</span>{% if t.has_amount() %}<span class="cal-r phone-only">{{ t.rounded }}</span>{% endif %}{% if !t.bar.is_empty() %}<span class="cal-bar" style="width: {{ t.bar }}%"></span>{% endif %}</button>{% endfor %}
+    {%- for cell in c.cells %}{% match cell %}{% when Cell::Before with (day) %}<div class="cal-off" title="Before the first payout" aria-hidden="true">{{ day }}</div>{% when Cell::ToCome with (day) %}<div class="cal-off to-come" title="Not paid yet" aria-hidden="true">{{ day }}</div>{% when Cell::Tile with (t) %}<button type="button" class="cal-t {{ t.paid.class() }}" data-action="cal-day" data-date="{{ t.date }}" data-wd="{{ t.weekday }}" data-head="{{ t.head }}" data-full="{{ t.full }}" data-vs="{{ t.vs }}" aria-label="{{ t.aria }}" aria-pressed="{{ t.selected }}" tabindex="{% if t.selected %}0{% else %}-1{% endif %}" title="{{ t.full }}"><span class="cal-d">{{ t.day }}</span><span class="cal-v">{% if t.has_amount() %}<span class="x">{{ t.amount }}</span><span class="s">{{ t.short }}</span>{% else %}{{ t.amount }}{% endif %}</span>{% if t.has_amount() %}<span class="cal-r phone-only">{{ t.rounded }}</span>{% endif %}{% if !t.bar.is_empty() %}<span class="cal-bar" style="width: {{ t.bar }}%"></span>{% endif %}</button>{% endmatch %}{% endfor %}
   </div>
   <p id="cal-keys" hidden>Arrow keys move between days; Enter shows the day's weekday below.</p>
-  {%- if let Some(l) = c.legend %}
-  <div class="cal-leg"><span class="cal-leg-k">Daily payout</span><span class="cal-leg-scale">{% if let Some(max) = l.max %}<span class="v">{{ l.min }}</span><span class="cal-sw" aria-hidden="true"><i class="h0"></i><i class="h1"></i><i class="h2"></i><i class="h3"></i><i class="h4"></i><i class="h5"></i><i class="h6"></i></span><span class="v">{{ max }}</span>{% else %}<span class="cal-sw" aria-hidden="true"><i class="h3"></i></span><span class="v">{{ l.min }}</span>{% endif %}</span></div>
-  {%- endif %}
+  <div class="cal-leg">{% if let Some(l) = c.legend %}<span class="cal-leg-k">Daily payout</span><span class="cal-leg-scale"><span class="v">{{ l.min }}</span><span class="cal-sw" aria-hidden="true"><i class="h0"></i><i class="h1"></i><i class="h2"></i><i class="h3"></i><i class="h4"></i><i class="h5"></i><i class="h6"></i></span><span class="v">{{ l.max }}</span></span>{% endif %}</div>
   <div class="cal-lens">
     {%- if let Some(t) = c.picked() %}
     <div class="cal-lens-head">

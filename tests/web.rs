@@ -7093,18 +7093,17 @@ async fn the_rewards_page_puts_the_calendar_beside_the_chart_and_the_table_under
 }
 
 #[tokio::test]
-async fn the_payout_calendar_needs_a_login_a_date_and_a_wallet() {
+async fn the_payout_calendar_needs_a_login_a_month_and_a_wallet() {
     let (app, pw) = test_app_with_market();
     let res =
         app.clone().oneshot(Request::builder().uri("/rewards/calendar").body(Body::empty()).unwrap()).await.unwrap();
     assert!(res.status().is_redirection(), "got {}", res.status());
     let cookie = login(&app, &pw).await;
-    for bad in ["", "2026-13-01", "yesterday", "%3Cscript%3E"] {
-        let (status, body, _) = get_authed(&app, &cookie, &format!("/rewards/calendar?end={bad}")).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
-        assert!(!body.contains("<script"), "{body}");
+    for bad in ["", "2026-13", "2026-00", "2026-1", "2026-11-01", "yesterday", "%3Cscript%3E"] {
+        let (status, body, _) = get_authed(&app, &cookie, &format!("/rewards/calendar?month={bad}")).await;
+        assert_eq!((status, body.as_str()), (StatusCode::BAD_REQUEST, "Not a month."), "{bad}");
     }
-    for ok in ["/rewards/calendar", "/rewards/calendar?end=2026-12-01", "/rewards/calendar?end=1999-01-01"] {
+    for ok in ["/rewards/calendar", "/rewards/calendar?month=2026-12", "/rewards/calendar?month=1999-01"] {
         let (status, body, _) = get_authed(&app, &cookie, ok).await;
         assert_eq!(status, StatusCode::OK, "{ok}");
         assert!(body.contains("Payout calendar") && body.contains("Configure your wallet"), "{ok}: {body}");
