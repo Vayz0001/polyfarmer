@@ -536,7 +536,7 @@ fn reward_shape(name: &str, today: NaiveDate) -> Option<RewardShape> {
         // itself, which isn't paid yet, it is yesterday's: last month, whole.
         "month-start" => {
             let latest = i64::from(today.day0()).max(1);
-            let paid = days(latest + 75, &|ago| Decimal::from(ago % 7 + 3) * dec!(2.41));
+            let paid = days(latest + 75, &|ago| Decimal::from(ago % 11 + 3) * dec!(2.41));
             (paid.into_iter().filter(|(ago, _)| *ago >= latest).collect(), usual)
         }
         "two-years" => (
