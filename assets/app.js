@@ -3024,16 +3024,17 @@
   }, true);
 
   // ── payout calendar (Rewards page) ──────────────────────────────────────────
-  // The server draws a page of 30 days (src/web/rewards_calendar.rs) with each
+  // The server draws a calendar month (src/web/rewards_calendar.rs) with each
   // weekday's lens; picking a day (a click, or Enter on it) only shows its
   // weekday's lens and its own line: no request, no money maths here. Arrow
-  // keys, Home and End move between the days. ‹ and › load another page by
-  // htmx and keep the focus on the button pressed (or on the other one once
-  // the first or latest page is reached). The latest page is drawn again
-  // when the KPI row says a payout landed.
+  // keys, Home and End move between the days. ‹, › and "Latest" load another
+  // month by htmx; the last one asked for wins (hx-sync on the box). The
+  // latest month is drawn again when the KPI row says a payout landed.
+  var calPicked = "";   // the day picked by hand on the month shown
   function calPick(tile) {
     var cal = tile.closest(".cal"), d = tile.dataset;
     if (!cal) return;
+    calPicked = d.date;
     $$(".cal-t", cal).forEach(function (t) {
       var on = t === tile;
       t.setAttribute("aria-pressed", String(on));
@@ -3056,7 +3057,7 @@
     tiles.forEach(function (t) { t.tabIndex = t === to ? 0 : -1; });
     to.focus();
   });
-  // A request for the calendar (its first load, ‹ ›, or a reload below) is
+  // A request for the calendar (its first load, a step, or a reload below) is
   // in flight while calBusy. calStep is the step pressed, for afterSwap to
   // keep the focus on; it is cleared once that request ends, whatever came of
   // it, so a later reload never moves the focus.
@@ -3071,11 +3072,20 @@
     var el = e.detail.elt;
     calStep = el && el.dataset && el.dataset.calStep ? el.dataset.calStep : null;
   });
+  // The focus stays on the arrow pressed, or goes to the other one where that
+  // one ends; "Latest" is gone once pressed and leaves it on ‹. A reload keeps
+  // the day picked by hand.
   document.addEventListener("htmx:afterSwap", function (e) {
-    if (e.target.id !== "rewards-calendar" || !calStep) return;
-    var want = calStep, b = $('[data-cal-step="' + want + '"]', e.target);
-    if (b && b.disabled) b = $('[data-cal-step="' + (want === "prev" ? "next" : "prev") + '"]', e.target);
-    if (b && !b.disabled) b.focus();
+    if (e.target.id !== "rewards-calendar") return;
+    if (!calStep) {
+      var day = calPicked && $('.cal-t[data-date="' + calPicked + '"]', e.target);
+      if (day) calPick(day);
+      return;
+    }
+    calPicked = "";
+    var arrow = function (step) { return $('[data-cal-step="' + step + '"]:not([disabled])', e.target); };
+    var b = calStep === "next" ? arrow("next") || arrow("prev") : arrow("prev") || arrow("next");
+    if (b) b.focus({ preventScroll: true });
   });
   // afterRequest comes after the swap. A load that failed (no answer, or the
   // server's error state, data-cal-retry) is marked so the next KPI poll asks
@@ -3114,25 +3124,6 @@
     mark._calTried = true;
     calWant = stale ? paid : "";
     htmx.ajax("GET", box.getAttribute("hx-get"), { source: box, target: box, swap: "innerHTML" }).catch(function () {});
-  }
-
-  // ── Rewards on a phone (below 1024 px) ──────────────────────────────────
-  // There (phone.css) the calendar ends the page: fewer weeks would make the
-  // browser scroll back, the arrows under the finger with it. So a loaded
-  // calendar never gets shorter until the screen is turned.
-  function initRewardsPhone() {
-    var cal = $("#rewards-calendar"); if (!cal) return;
-    var width = window.innerWidth;
-    cal.addEventListener("htmx:beforeSwap", function (e) {
-      if (e.detail.target !== cal) return;
-      var keep = PHONE.matches && $(".cal", cal);
-      cal.style.minHeight = keep ? cal.getBoundingClientRect().height + "px" : "";
-    });
-    window.addEventListener("resize", function () {
-      if (window.innerWidth === width) return;
-      width = window.innerWidth;
-      cal.style.minHeight = "";
-    });
   }
 
   function initBrowse() {
@@ -4157,7 +4148,6 @@
     initPasteSetup();
     initBrowse();
     initBrowsePhone();
-    initRewardsPhone();
     initWatch();
     startedToast();
     $$(".pf-feed").forEach(function (f) { syncFeed(f, false); });

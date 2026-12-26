@@ -633,8 +633,11 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
 .cal-panel > #rewards-calendar { flex: 1; }
 .cal-nav { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
 .cal-nav .btn { width: 26px; padding: 0; }
+.cal-nav .cal-latest { width: auto; padding: 0 8px; color: var(--fg-2); }
 .cal-nav [data-cal-step="prev"] .i { transform: rotate(180deg); }
 .cal-nav .btn:disabled { opacity: .4; cursor: default; }
+/* As wide as the longest month's name, so ‹ stands still. */
+.cal-nav .meta { min-width: 104px; text-align: center; color: var(--fg); font-size: 12.5px; font-weight: 550; }
 /* The tiles size their text from the grid's width (cqi) and the longest
    amount (--cal-chars, Geist Mono's 0.6 em a character), so it always fits.
    An amount is never under 9 px: where the longest in full would be, the
@@ -645,16 +648,19 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
 .cal-body { container: cal / inline-size; }
 .cal-hero { display: flex; align-items: flex-end; justify-content: space-between; flex-wrap: wrap; gap: 10px 20px; margin-bottom: 14px; }
 .cal-kicker { font-size: 12px; color: var(--fg-2); margin-bottom: 4px; }
-.cal-total { display: block; font: 550 30px/1.2 var(--mono); letter-spacing: -.05em; font-variant-numeric: tabular-nums; }
+.cal-total { display: block; font: 550 30px/36px var(--mono); letter-spacing: -.05em; font-variant-numeric: tabular-nums; }
 .cal-stats { display: flex; flex-wrap: wrap; gap: 6px 22px; }
 .cal-stats .k { display: block; font-size: 12px; color: var(--muted); }
 .cal-stats .v { display: block; margin-top: 3px; font: 550 17px/1.3 var(--mono); letter-spacing: -.035em; font-variant-numeric: tabular-nums; }
-.cal-grid { --gap: 5px; --pad: 7px; container: calg / inline-size; display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); grid-auto-rows: auto; gap: var(--gap); }
+/* A month of 4, 5 or 6 weeks is as tall as any other: its weeks share --weeks-h. */
+.cal-grid { --gap: 5px; --pad: 7px; --weeks-h: 305px; container: calg / inline-size; display: grid; grid-template: 20px / repeat(7, minmax(0, 1fr)); grid-auto-rows: minmax(0, 1fr); gap: var(--gap); height: calc(20px + var(--gap) + var(--weeks-h)); }
 .cal-h { padding-bottom: 2px; text-align: center; font-size: 11.5px; color: var(--muted); }
 .cal-h.on { color: var(--accent-2); font-weight: 650; text-decoration: underline; text-underline-offset: 3px; }
-.cal-t { --fit: calc((100cqi - 6 * var(--gap)) / 7 - 2 * var(--pad)); position: relative; min-width: 0; min-height: 58px; display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 6px var(--pad) 7px; overflow: hidden; border: 0; border-radius: var(--r-sm); background: var(--heat); color: var(--ink); text-align: left; cursor: pointer; font: inherit; }
+.cal-t { --fit: calc((100cqi - 6 * var(--gap)) / 7 - 2 * var(--pad)); position: relative; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 5px var(--pad); overflow: hidden; border: 0; border-radius: var(--r-sm); background: var(--heat); color: var(--ink); text-align: left; cursor: pointer; font: inherit; }
 .cal-t:focus-visible { outline: 2px solid var(--accent-2); outline-offset: 2px; }
 .cal-t[aria-pressed="true"] { box-shadow: 0 0 0 2px var(--panel), 0 0 0 4px var(--fg); }
+/* Their rings lie over the tiles after them, not under. */
+.cal-t:is(:focus-visible, [aria-pressed="true"]) { z-index: 1; }
 .cal-d { max-width: 100%; font-size: min(11px, calc(var(--fit) / 3.7)); line-height: 1.3; white-space: nowrap; opacity: .9; }
 .cal-v { container: calv / inline-size; align-self: stretch; min-width: 0; font: 600 13px / 1.25 var(--mono); letter-spacing: -.02em; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .cal-v .x { display: block; font-size: min(13px, calc(100cqi / (var(--cal-chars, 6) * 0.62))); }
@@ -680,32 +686,71 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
 .cal-t.none { --heat: transparent; --ink: var(--muted); box-shadow: inset 0 0 0 1px var(--line-2); }
 .cal-t.none .cal-v { font: 500 min(11px, calc(var(--fit) / 3.7)) / 1.2 var(--sans); letter-spacing: 0; white-space: normal; }
 .cal-t:is(.flat, .none)[aria-pressed="true"] { box-shadow: inset 0 0 0 1px var(--line-2), 0 0 0 2px var(--panel), 0 0 0 4px var(--fg); }
-.cal-leg { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 4px 8px; margin-top: 12px; font-size: 11.5px; color: var(--muted); }
+/* A day outside the payouts: only its number. One still to come has its place
+   ready, without the edge and the words of "no payout". */
+.cal-off { padding: 5px var(--pad); font-size: 11px; line-height: 1.3; color: var(--faint); cursor: default; }
+.cal-off.to-come { border-radius: var(--r-sm); background: color-mix(in srgb, var(--panel-2) 80%, transparent); }
+/* Six weeks: a little closer, so "no payout" still fits on two lines. */
+.cal-grid[data-weeks="6"] { row-gap: 4px; }
+[data-weeks="6"] :is(.cal-t, .cal-off) { padding-block: 4px; }
+[data-weeks="6"] .cal-t.none { padding-block: 3px; gap: 0; }
+[data-weeks="6"] .cal-t.none .cal-v { line-height: 1.1; }
+.cal-leg { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 4px 8px; min-height: 18px; margin-top: 10px; font-size: 11.5px; color: var(--muted); }
 .cal-leg-scale { display: inline-flex; align-items: center; gap: 6px; }
 .cal-leg .v { font-family: var(--mono); font-variant-numeric: tabular-nums; }
 .cal-sw { display: inline-flex; gap: 3px; }
 .cal-sw i { width: 15px; height: 11px; border-radius: 3px; background: var(--heat); }
-.cal-lens { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
+.cal-lens { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
 .cal-lens-head { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 4px 12px; margin-bottom: 8px; font-size: 13px; }
+.cal-pick { line-height: 20px; }
 .cal-pick b { font-weight: 600; }
 .cal-pick .mono { white-space: nowrap; }
 .cal-pick em { margin-left: 4px; font-style: normal; font-size: 12px; color: var(--muted); white-space: nowrap; }
 .cal-lens-k { font-size: 12px; color: var(--muted); }
-.cal-lr { display: grid; grid-template-columns: 52px minmax(0, 1fr) auto; align-items: center; gap: 10px; padding: 3px 0; font-size: 12.5px; }
+/* One grid for the list, so every bar has the same track. It keeps room for
+   the most rows a weekday has on any page (--cal-rows, from the server), so
+   nothing moves when another day is picked or ‹ is pressed. */
+.cal-rows { --row: 22px; display: grid; grid-template-columns: 52px minmax(0, 1fr) auto; grid-auto-rows: var(--row); align-items: center; column-gap: 10px; min-height: calc(var(--cal-rows) * var(--row)); font-size: 12.5px; }
+.cal-lr { display: contents; }
 .cal-lr .amt { font-family: var(--mono); font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
 .cal-lr .amt.none { font-family: var(--sans); color: var(--muted); }
 .cal-lt { height: 7px; border-radius: 4px; background: var(--panel-2); overflow: hidden; }
 .cal-lt i { display: block; height: 100%; min-width: 2px; border-radius: 4px; background: var(--bar); }
 .cal-lr.on { color: var(--accent-2); font-weight: 600; }
 .cal-lr.on .cal-lt i { background: var(--accent-2); }
+/* The picked day and its weekday's average share a line only where they always
+   fit: from $1,000 that takes smaller text, up to $99,999.99. */
+@container cal (width < 470px) {
+  .cal-lens-head { flex-direction: column; }
+  .cal:has([data-cal-x]) .cal-total { font-size: 5.4cqi; }
+}
+@media (min-width: 1024px) {
+  @container cal (470px <= width < 545px) {
+    [data-cal-x] ~ .cal-lens .cal-lens-head { font-size: 12px; }
+    [data-cal-x] ~ .cal-lens :is(.cal-pick em, .cal-lens-k) { font-size: 11px; }
+  }
+}
+/* Narrow: the dates on a line of their own, then the total with the average
+   and the best day beside it; the line is as tall without those two. */
+@container cal (width < 430px) {
+  .cal-hero { gap: 4px 12px; }
+  .cal-hero > :first-child { display: contents; }
+  .cal-kicker { flex: 1 0 100%; margin: 0; }
+  .cal-total { display: grid; align-items: end; min-height: 44px; }
+  .cal-stats { gap: 6px 12px; }
+  .cal-grid { --weeks-h: 290px; }
+}
+/* The total takes the room the two beside it leave: "$99,999.99" fits, and
+   "$999,999.99" once a day paid $1,000. More goes on a line of its own. */
 @container cal (width < 400px) {
   .cal-grid { --gap: 4px; --pad: 3px; }
-  .cal-t { min-height: 52px; padding-top: 5px; padding-bottom: 5px; border-radius: 4px; }
-  .cal-total { font-size: 26px; }
+  .cal-t, .cal-off.to-come { border-radius: 4px; }
+  .cal-total { font-size: min(26px, calc((100cqi - 215px) / 5.5)); }
+  .cal:has([data-cal-x]) .cal-total { font-size: min(26px, calc((100cqi - 230px) / 6.05)); }
   .cal-stats .v { font-size: 15px; }
   .cal-h { font-size: 10.5px; }
   .cal-sw i { width: 10px; height: 10px; }
-  .cal-lr { grid-template-columns: 46px minmax(0, 1fr) auto; gap: 8px; font-size: 12px; }
+  .cal-rows { grid-template-columns: 46px minmax(0, 1fr) auto; column-gap: 8px; font-size: 12px; }
 }
 .chart-svg { width: 100%; height: 170px; display: block; }
 .chart-line { stroke: var(--accent); stroke-width: 1.75; stroke-linejoin: round; stroke-linecap: round; }
