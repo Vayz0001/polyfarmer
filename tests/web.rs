@@ -7092,6 +7092,26 @@ async fn the_rewards_page_puts_the_calendar_beside_the_chart_and_the_table_under
     assert!(tag.contains("hx-get=\"/rewards/calendar\"") && tag.contains("from:.rw-history once"), "{tag}");
 }
 
+/// The calendar's box takes one load at a time, the last one asked for: ‹, ›
+/// and "Latest" inherit that from it. Otherwise a payout that lands while ‹
+/// is loading puts the reader back on the latest month.
+#[tokio::test]
+async fn the_last_month_asked_for_replaces_a_calendar_load_on_its_way() {
+    let (app, pw) = test_app_with_market();
+    let cookie = login(&app, &pw).await;
+    let (_, page, _) = get_authed(&app, &cookie, "/rewards").await;
+    let tag = tag_with_id(&page, "rewards-calendar");
+    assert!(tag.contains("hx-sync=\"this:replace\""), "{tag}");
+
+    let calendar = market_template("_rewards_calendar.html");
+    let steps: Vec<&str> = calendar.split("<button").filter(|b| b.contains("data-cal-step=")).collect();
+    assert_eq!(steps.len(), 3, "Latest, ‹ and ›");
+    for step in steps {
+        let tag = step.split_once("</button>").unwrap().0;
+        assert!(tag.contains("hx-target=\"#rewards-calendar\"") && !tag.contains("hx-sync"), "{tag}");
+    }
+}
+
 #[tokio::test]
 async fn the_payout_calendar_needs_a_login_a_month_and_a_wallet() {
     let (app, pw) = test_app_with_market();

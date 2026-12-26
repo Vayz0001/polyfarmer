@@ -1400,7 +1400,7 @@ html:has(#positions-bulk:not([hidden])) { --m-covered: calc(var(--m-bottom) + 12
   .cal-body .cal-t.flat .cal-r { letter-spacing: -.09em; }
   .cal-sw { gap: 2px; }
   .cal-sw i { width: 8px; }
-  .cal:has([data-cal-x]) .cal-pick { font-size: var(--m-fs-xs); letter-spacing: -.03em; }
+  .cal-pick { font-size: var(--m-fs-xs); letter-spacing: -.03em; }
 }
 
 /* ── Placeholders, as tall as what replaces them ──────────────────────────── */
