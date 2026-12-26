@@ -3066,6 +3066,11 @@
     var box = $("#rewards-calendar");
     return box && e.detail && e.detail.target === box ? box : null;
   }
+  // A step pressed again while it loads (a held Enter, a double press) waits
+  // for that answer: starting over at each press would never draw a page.
+  document.addEventListener("htmx:confirm", function (e) {
+    if (calRequest(e) && calStep && e.detail.elt.dataset.calStep === calStep) e.preventDefault();
+  });
   document.addEventListener("htmx:beforeRequest", function (e) {
     if (!calRequest(e)) return;
     calBusy = true;

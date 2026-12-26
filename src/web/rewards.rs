@@ -2217,7 +2217,7 @@ mod tests {
         let nav = html.split("<span class=\"cal-nav\">").nth(1).unwrap().split("</div>").next().unwrap();
         let at = |needle: &str| nav.find(needle).unwrap_or_else(|| panic!("no {needle} in {nav}"));
         let order = [
-            at("<button type=\"button\" class=\"btn sm cal-latest\" data-cal-step=\"latest\" aria-label=\"Latest payouts, December 2026\" hx-get=\"/rewards/calendar\" hx-target=\"#rewards-calendar\" hx-swap=\"innerHTML\">Latest</button>"),
+            at("<button type=\"button\" class=\"btn sm cal-latest\" data-cal-step=\"latest\" aria-label=\"Latest month\" hx-get=\"/rewards/calendar\" hx-target=\"#rewards-calendar\" hx-swap=\"innerHTML\">Latest</button>"),
             at("data-cal-step=\"prev\" aria-label=\"Previous month, October 2026\" title=\"October 2026\" hx-get=\"/rewards/calendar?month=2026-10\" hx-target=\"#rewards-calendar\" hx-swap=\"innerHTML\">"),
             at("<span class=\"meta\">November 2026</span>"),
             at("data-cal-step=\"next\" aria-label=\"Next month, December 2026\" title=\"December 2026\" hx-get=\"/rewards/calendar?month=2026-12\" hx-target=\"#rewards-calendar\" hx-swap=\"innerHTML\">"),

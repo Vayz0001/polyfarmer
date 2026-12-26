@@ -203,7 +203,7 @@ pub(super) struct Stats {
 }
 
 /// The weekday lens for one weekday of the page: the last [`LENS_DAYS`] of it
-/// up to the page's last paid day, also from the months before, but none
+/// up to the last day that counts, also from the months before, but none
 /// before the first payout.
 #[derive(Debug)]
 pub(super) struct Lens {
@@ -229,8 +229,6 @@ pub(super) struct LensRow {
 #[derive(Debug)]
 pub(super) struct Calendar {
     pub month: Month,
-    /// The latest page's month.
-    pub newest: Month,
     pub prev: Option<Month>,
     pub next: Option<Month>,
     /// What has been paid ([`rewards_chart::paid_key`]): app.js reloads the
@@ -276,7 +274,7 @@ impl Calendar {
     }
 
     /// The tile shown selected at first: the best day, or without one the
-    /// last paid day.
+    /// last day that counts.
     pub fn picked(&self) -> Option<&Tile> {
         self.tiles().find(|t| t.selected)
     }
@@ -381,7 +379,6 @@ pub(super) fn calendar(payouts: &[DailyPayout], last: NaiveDate, asked: Option<M
     let so_far = if p.end < month_last && month_last >= last { " so far" } else { "" };
     Some(Calendar {
         month: p.month,
-        newest: Month::of(latest),
         prev: p.prev,
         next: p.next,
         paid: rewards_chart::paid_key(payouts, last),

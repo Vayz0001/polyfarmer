@@ -98,12 +98,12 @@ anything may change between releases.
   month, with the least and the most paid in the legend; a day with no payout is an empty "no payout" tile, and a payout
   of $0 or less a neutral one with its amount. Days not paid yet, or before the first payout, show only their number. It
   opens on the month of the latest payout. ‹ and › go one month back and forward, from the first payout's month to the
-  latest, and "Latest" comes back from an older one; nothing moves on the way: 4, 5 and 6 weeks take the same height.
-  Above the grid: the month's total ("Paid so far" until it is over), the daily average and the best day, which starts
-  selected. Click a day (or reach it with Tab, the arrow keys and Enter) for the weekday lens under the grid: that day
-  against the daily average, and the last five of that weekday, from earlier months too, with their average. The latest
-  month redraws when a payout lands and keeps the day you picked. It reads the payouts the chart already loads: no extra
-  Polymarket call. A light theme has its own shades with the same contrast.
+  latest, and "Latest" comes back from an older one; the arrows stay in place, and months of 4, 5 and 6 weeks take the
+  same height. Above the grid: the month's total ("Paid so far" until it is over), the daily average and the best day,
+  which starts selected. Click a day (or reach it with Tab, the arrow keys and Enter) for the weekday lens under the
+  grid: that day against the daily average, and the last five of that weekday, from earlier months too, with their
+  average. The latest month redraws when a payout lands and keeps the day you picked. It reads the payouts the chart
+  already loads: no extra Polymarket call. A light theme has its own shades with the same contrast.
 - **A "Today" range on the rewards chart.** The Rewards page and the Overview card switch between Today | 7D | 30D |
   All (7D still opens first; the range you pick is remembered). Today draws what has accrued since 00:00 UTC from the
   readings the bot takes once a minute: a green step line ending on the latest reading (Now, provisional), the rest of

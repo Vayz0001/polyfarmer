@@ -5,7 +5,7 @@
   <h2 id="cal-title">Payout calendar</h2>
   <span class="cal-nav">
     {%- if !c.is_latest() %}
-    <button type="button" class="btn sm cal-latest" data-cal-step="latest" aria-label="Latest payouts, {{ c.newest.name() }}" hx-get="/rewards/calendar" hx-target="#rewards-calendar" hx-swap="innerHTML">Latest</button>
+    <button type="button" class="btn sm cal-latest" data-cal-step="latest" aria-label="Latest month" hx-get="/rewards/calendar" hx-target="#rewards-calendar" hx-swap="innerHTML">Latest</button>
     {%- endif %}
     <button type="button" class="btn sm" data-cal-step="prev"{% if let Some(m) = c.prev %} aria-label="Previous month, {{ m.name() }}" title="{{ m.name() }}" hx-get="/rewards/calendar?month={{ m }}" hx-target="#rewards-calendar" hx-swap="innerHTML"{% else %} aria-label="Previous month" disabled{% endif %}><svg class="i sm" aria-hidden="true"><use href="#i-chev"/></svg></button>
     <span class="meta">{{ c.month.name() }}</span>

@@ -1389,8 +1389,8 @@ html:has(#positions-bulk:not([hidden])) { --m-covered: calc(var(--m-bottom) + 12
   .cal-body .cal-pick em { margin-left: 2px; }
   .cal:has([data-cal-x]) .cal-leg-k { display: none; }
 }
-/* 320 px */
-@media (max-width: 339px) {
+/* The narrowest phones: 320 to 343 px. */
+@media (max-width: 343px) {
   .cal > .panel-head:has(> .cal-nav) { column-gap: 4px; }
   .cal-nav .cal-latest { padding: 0 6px; }
   .cal-hero { display: grid; grid-template-rows: auto auto minmax(44px, auto); }
