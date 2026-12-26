@@ -58,7 +58,7 @@ eyre = "0.6"
 # All three are already in the tree through the SDK and alloy, at the same versions.
 hmac = "0.12"            # builder HMAC for the Polymarket relayer (redeem)
 sha2 = "0.10"            # SHA-256 for that HMAC (redeem)
-base64 = "0.22"          # builder secret in, URL-safe signature out (redeem)
+base64 = "0.23"          # builder secret in, URL-safe signature out (redeem)
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
