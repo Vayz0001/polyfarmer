@@ -1,6 +1,6 @@
 {#- The payout calendar (src/web/rewards_calendar.rs): one calendar month (UTC), its ‹ › steps, and the weekday lens. app.js selects a day (no request) and reloads the latest page when a payout lands. #}
 {%- if let Some(c) = cal %}
-<div class="cal" data-cal-month="{{ c.month }}" data-cal-paid="{{ c.paid }}"{% if c.is_latest() %} data-cal-latest{% endif %}>
+<div class="cal" data-cal-month="{{ c.month }}" data-cal-paid="{{ c.paid }}"{% if c.is_latest() %} data-cal-latest{% endif %} style="--cal-rows: {{ c.rows }}">
 <div class="panel-head">
   <h2 id="cal-title">Payout calendar</h2>
   <span class="cal-nav">

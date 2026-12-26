@@ -2139,7 +2139,7 @@ mod tests {
             html.contains("<div class=\"cal\" data-cal-month=\"2026-12\" data-cal-paid=\"2026-12-16/60/"),
             "{html}"
         );
-        assert!(html.contains("\" data-cal-latest>"), "{html}");
+        assert!(html.contains("\" data-cal-latest style=\"--cal-rows: 5\">"), "{html}");
         // › is off on the latest page, which needs no way back to itself; ‹ names the month it opens.
         assert!(html.contains("data-cal-step=\"next\" aria-label=\"Next month\" disabled>"), "{html}");
         assert!(html.contains(
@@ -2228,6 +2228,21 @@ mod tests {
         let html = calendar_markup(calendar_days(today), today, Some("2026-10"));
         assert!(html.contains("data-cal-step=\"prev\" aria-label=\"Previous month\" disabled>"), "{html}");
         assert!(html.contains("Paid · Oct 18 – 31 · UTC"));
+    }
+
+    #[test]
+    fn every_page_of_a_history_says_the_rows_its_weekday_list_ever_needs() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        for (n, rows) in [(1, 1), (3, 1), (7, 1), (8, 2), (14, 2), (15, 3), (28, 4), (29, 5), (200, 5)] {
+            let html = calendar_markup(paid_days(today, n, dec!(2)), today, None);
+            let cal = html.split("<div class=\"cal\"").nth(1).unwrap().split('>').next().unwrap();
+            assert!(cal.contains(&format!("style=\"--cal-rows: {rows}\"")), "{n} days: {cal}");
+        }
+        // The same on every page, so the panel's height doesn't change between months.
+        for month in ["2026-10", "2026-11", "2026-12"] {
+            let html = calendar_markup(calendar_days(today), today, Some(month));
+            assert!(html.contains("style=\"--cal-rows: 5\""), "{month}: {html}");
+        }
     }
 
     #[test]

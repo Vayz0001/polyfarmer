@@ -263,6 +263,8 @@ pub(super) struct Calendar {
     pub legend: Option<Legend>,
     /// The weekdays in the page, Monday first.
     pub lenses: Vec<Lens>,
+    /// [`most_rows`]: app.css keeps this many rows free under the grid.
+    pub rows: usize,
 }
 
 impl Calendar {
@@ -399,6 +401,7 @@ pub(super) fn calendar(payouts: &[DailyPayout], last: NaiveDate, asked: Option<M
         shortens,
         legend: scale.legend(),
         lenses,
+        rows: most_rows(first, latest),
     })
 }
 
@@ -409,6 +412,14 @@ fn lens_days(newest: NaiveDate, first: NaiveDate) -> Vec<NaiveDate> {
     let mut days: Vec<NaiveDate> = back.take(LENS_DAYS).take_while(|d| *d >= first).collect();
     days.reverse();
     days
+}
+
+/// The most rows a lens has on any page, for payouts from `first` to
+/// `latest`: 1 to [`LENS_DAYS`]. The same for every page of one history, so
+/// the panel's height doesn't change between months.
+fn most_rows(first: NaiveDate, latest: NaiveDate) -> usize {
+    // No weekday comes up more often between the two than the latest day's own.
+    lens_days(latest, first).len()
 }
 
 /// "Last 5 Mondays · avg. $28.96", "3 Mondays · avg. $28.96" or "1 Monday ·
@@ -1164,7 +1175,7 @@ mod tests {
                 assert_eq!((&row[0].amount, &row[0].bar), (&t.full, &t.bar));
             }
             for l in &c.lenses {
-                assert!((1..=5).contains(&l.rows.len()), "{}", l.title);
+                assert!((1..=c.rows).contains(&l.rows.len()), "{}", l.title);
                 assert!(l.rows.windows(2).all(|w| w[0].date < w[1].date), "oldest first: {:?}", l.rows);
                 assert!(l.rows[0].date >= first.to_string(), "{:?}", l.rows[0]);
             }
@@ -1173,6 +1184,17 @@ mod tests {
             pages += 1;
         }
         assert_eq!(pages, 28);
+    }
+
+    #[test]
+    fn a_lens_needs_a_row_for_each_week_of_payouts_up_to_five() {
+        let latest = last();
+        for (days, rows) in [(1, 1), (3, 1), (7, 1), (8, 2), (14, 2), (15, 3), (22, 4), (28, 4), (29, 5), (900, 5)] {
+            let first = latest - chrono::Duration::days(days - 1);
+            assert_eq!(most_rows(first, latest), rows, "{days} days");
+        }
+        assert_eq!(most_rows(NaiveDate::MIN, NaiveDate::MIN), 1);
+        assert_eq!(most_rows(NaiveDate::MIN, NaiveDate::MAX), 5);
     }
 
     #[test]
