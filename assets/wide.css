@@ -1,0 +1,13 @@
+/* Big screens: loaded from 1536 px (templates/base.html), after app.css. Below
+   that nothing here applies, so a laptop and a phone keep their layout.
+   More width goes to more columns and to the columns that need it, never to a
+   gap inside a row or a longer line of text. Steps: 1536, 1800, 2200 and 3000 px. */
+
+/* ══ Every page ════════════════════════════════════════════════════════════ */
+.page, .page:has(> .settings) { max-width: none; }
+
+/* ══ Overview, Rewards ═════════════════════════════════════════════════════ */
+
+/* ══ Farms, Find Markets, Positions, Activity ══════════════════════════════ */
+
+/* ══ Market page, Settings ═════════════════════════════════════════════════ */

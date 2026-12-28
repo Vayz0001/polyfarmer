@@ -5900,6 +5900,33 @@ async fn card_pages_link_the_phone_stylesheet_but_no_page_area() {
     }
 }
 
+/// The big-screen layer loads only from 1536 px, so a laptop and a phone never apply a rule of it.
+const WIDE_MEDIA: &str = r#"media="(min-width: 1536px)""#;
+
+/// Every page inside the shell links the big-screen stylesheet, once and after
+/// app.css (it overrides it), and it lifts the page's width limits: no strip
+/// beside the page stays empty on a big screen.
+#[tokio::test]
+async fn shell_pages_link_the_wide_stylesheet_from_1536_px_only() {
+    let (app, pw) = test_app();
+    let cookie = login(&app, &pw).await;
+    for uri in ["/", "/setup"] {
+        let (status, html, _) = get_authed(&app, &cookie, uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        let (app_at, _) = stylesheet_link(&html, "/assets/app.css").expect("app.css");
+        let (at, link) = stylesheet_link(&html, "/assets/wide.css")
+            .unwrap_or_else(|| panic!("{uri}: no versioned link to wide.css"));
+        assert!(link.contains(WIDE_MEDIA), "{uri}: wide.css must load from 1536 px only: {link}");
+        assert!(at > app_at, "{uri}: wide.css overrides app.css, so it comes after it");
+        assert_eq!(html.matches("/assets/wide.css").count(), 1, "{uri}: wide.css is linked once");
+    }
+    let res = app.oneshot(Request::builder().uri("/assets/wide.css").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(res.headers()["content-type"].to_str().unwrap().starts_with("text/css"));
+    let css = body_string(res).await;
+    assert!(css.contains(".page, .page:has(> .settings) { max-width: none; }"), "{css}");
+}
+
 #[tokio::test]
 async fn the_phone_stylesheet_is_served_as_css() {
     let (app, _) = test_app();
