@@ -1343,15 +1343,27 @@ html:has(#positions-bulk:not([hidden])) { --m-covered: calc(var(--m-bottom) + 12
 }
 
 /* ── Payout calendar ──────────────────────────────────────────────────────── */
-/* The month is named under the title, so ‹ and › never move. */
-.cal > .panel-head:has(> .cal-nav) { display: grid; grid-template-columns: minmax(0, 1fr) auto auto auto; grid-template-rows: 1fr 1fr; gap: 0 8px; align-content: center; padding-block: 5px; }
+/* The month is named under the title, so ‹ and › never move. The switch has a
+   line of its own under them, as the chart's: it stays put when they go. */
+.cal > .panel-head:has(> .cal-view) { display: grid; grid-template-columns: minmax(0, 1fr) auto auto auto; grid-template-rows: 22px 22px auto; gap: 0 8px; padding-block: 5px 8px; }
+.cal-view { grid-area: 3 / 1 / auto / -1; display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; margin: 4px 0 0; }
 .cal-nav { display: contents; }
 .cal-nav .btn { grid-row: 1 / span 2; }
 .cal-nav .cal-latest { grid-column: 2; padding: 0 9px; }
 .cal-nav [data-cal-step="prev"] { grid-column: 3; }
 .cal-nav [data-cal-step="next"] { grid-column: 4; }
-.cal > .panel-head:has(> .cal-nav) h2 { grid-area: 1 / 1; align-self: end; line-height: 20px; white-space: nowrap; }
+.cal > .panel-head:has(> .cal-view) h2 { grid-area: 1 / 1; align-self: end; line-height: 20px; }
+.cal > .panel-head:has(> .cal-view):not(:has(> .cal-nav)) h2 { grid-row: 1 / span 2; align-self: center; }
 .cal-nav .meta { grid-area: 2 / 1; min-width: 0; text-align: left; font-size: var(--m-fs-sm); line-height: 18px; }
+/* A tablet has room for all of it on one line. */
+@media (min-width: 700px) {
+  .cal > .panel-head:has(> .cal-view) { grid-template-columns: minmax(104px, max-content) auto minmax(0, 1fr) auto auto; grid-template-rows: 1fr 1fr; padding-block: 5px; }
+  .cal-view { grid-area: 1 / 2 / span 2; margin: 0 0 0 8px; }
+  .cal-view [data-cal-view] { min-width: 66px; }
+  .cal-nav .cal-latest { grid-column: 3; justify-self: end; }
+  .cal-nav [data-cal-step="prev"] { grid-column: 4; }
+  .cal-nav [data-cal-step="next"] { grid-column: 5; }
+}
 /* Seven tiles across a phone are about 45 px each: the day and a rounded
    amount. The exact one is in the line under the grid once a tile is tapped. */
 .cal-body { padding-inline: 8px; }
@@ -1391,12 +1403,14 @@ html:has(#positions-bulk:not([hidden])) { --m-covered: calc(var(--m-bottom) + 12
 }
 /* The narrowest phones: 320 to 343 px. */
 @media (max-width: 343px) {
-  .cal > .panel-head:has(> .cal-nav) { column-gap: 4px; }
+  .cal > .panel-head:has(> .cal-view) { column-gap: 4px; }
   .cal-nav .cal-latest { padding: 0 6px; }
   .cal-hero { display: grid; grid-template-rows: auto auto minmax(44px, auto); }
   .cal .cal-body .cal-total { min-height: 0; font-size: 26px; }
   .cal-body .cal-grid { --gap: 2px; --pad: 1px; }
   .cal-body .cal-t.none .cal-v { letter-spacing: -.04em; }
+  /* "May 28" fits its tile. */
+  .cal[data-cal-last] .cal-body .cal-d { letter-spacing: -.05em; }
   .cal-body .cal-t.flat .cal-r { letter-spacing: -.09em; }
   .cal-sw { gap: 2px; }
   .cal-sw i { width: 8px; }

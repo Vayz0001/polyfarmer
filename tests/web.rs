@@ -7209,6 +7209,33 @@ async fn the_payout_calendar_needs_a_login_a_month_and_a_wallet() {
     }
 }
 
+#[tokio::test]
+async fn the_payout_calendar_takes_a_month_or_the_last_30_days_and_nothing_else() {
+    let (app, pw) = test_app_with_market();
+    let cookie = login(&app, &pw).await;
+    let (status, body, _) = get_authed(&app, &cookie, "/rewards/calendar?last=30").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Payout calendar") && body.contains("Configure your wallet"), "{body}");
+    for bad in [
+        "last=",
+        "last=7",
+        "last=31",
+        "last=030",
+        "last=%2B30",
+        "last=30d",
+        "last=-30",
+        "last=30&last=30",
+        "month=2026-12&last=30",
+        "last=30&month=2026-12",
+        "month=2026-12&last=7",
+        "month=yesterday&last=30",
+        "month=&last=30",
+    ] {
+        let (status, body, _) = get_authed(&app, &cookie, &format!("/rewards/calendar?{bad}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+    }
+}
+
 // ── Find Markets: the All markets | Watchlist switch and the stars ────────────
 
 /// An initialized dashboard and its state, whose watchlist is saved in `dir`.
