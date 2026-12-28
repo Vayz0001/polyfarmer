@@ -26,7 +26,7 @@ use crate::rewards::portfolio::{self, Activity, DailyPayout};
 use crate::types::{MarketConfig, OrderStatus};
 
 use super::dashboard::{load_failed, money, rewards_read_on, slug_of};
-use super::rewards_calendar::{self, Calendar};
+use super::rewards_calendar::{self, Calendar, Cell, Month};
 use super::rewards_chart::{self, Chart, Readings, Surface, TodayInput};
 use super::shell::{render, shell, Shell};
 use super::state::WebState;
@@ -804,31 +804,31 @@ struct CalendarTemplate {
 /// The page of the payout calendar the ‹ and › buttons ask for.
 #[derive(Default, Deserialize)]
 pub struct CalendarQuery {
-    /// The page's last day, "2026-12-16"; the latest page without it.
-    end: Option<String>,
+    /// The page's month, "2026-12"; the latest page without it.
+    month: Option<String>,
 }
 
-/// GET /rewards/calendar — the payout calendar's page ending on `end`. An
-/// `end` that isn't a date is a 400; a date outside the payouts gives the
-/// nearest page (the latest or the earliest), so an old link still works.
+/// GET /rewards/calendar — the payout calendar's page for `month`. A `month`
+/// that isn't one is a 400; one outside the payouts gives the nearest page
+/// (the latest or the earliest), so an old link still works.
 pub async fn calendar(State(state): State<WebState>, Query(q): Query<CalendarQuery>) -> Response {
-    let asked = match q.end.as_deref() {
+    let asked = match q.month.as_deref() {
         None => None,
-        Some(end) => match rewards_calendar::parse_end(end) {
-            Some(day) => Some(day),
-            None => return (StatusCode::BAD_REQUEST, "Not a date.").into_response(),
+        Some(month) => match Month::parse(month) {
+            Some(month) => Some(month),
+            None => return (StatusCode::BAD_REQUEST, "Not a month.").into_response(),
         },
     };
     let today = Utc::now().date_naive();
     render(&calendar_template(load_payouts(&state).await, today, asked)).into_response()
 }
 
-/// The calendar's page ending on `asked` for the payouts as loaded on the
+/// The calendar's page for the month `asked` for the payouts as loaded on the
 /// UTC day `today` (paid up to yesterday).
 fn calendar_template(
     payouts: Result<Vec<DailyPayout>, String>,
     today: NaiveDate,
-    asked: Option<NaiveDate>,
+    asked: Option<Month>,
 ) -> CalendarTemplate {
     let yesterday = today.pred_opt().unwrap_or(today);
     match payouts {
@@ -2101,7 +2101,8 @@ mod tests {
 
     // ── Payout calendar ──────────────────────────────────────────────────────
 
-    fn calendar_markup(days: Vec<DailyPayout>, today: NaiveDate, asked: Option<NaiveDate>) -> String {
+    fn calendar_markup(days: Vec<DailyPayout>, today: NaiveDate, month: Option<&str>) -> String {
+        let asked = month.map(|m| Month::parse(m).unwrap());
         calendar_template(Ok(days), today, asked).render().unwrap()
     }
 
@@ -2114,7 +2115,7 @@ mod tests {
             .unwrap_or_else(|| panic!("no tile {date}"))
     }
 
-    /// 60 days paying $28.80, Mondays in the last 30 paying more, Dec 14 the most.
+    /// 60 days (from Oct 18) paying $28.80, but Dec 7 less and Dec 14 the most.
     fn calendar_days(today: NaiveDate) -> Vec<DailyPayout> {
         let mut days = paid_days(today, 60, dec!(28.8));
         for (day, amount) in [(14, dec!(32.58)), (7, dec!(26.33))] {
@@ -2134,43 +2135,137 @@ mod tests {
         assert_eq!(html.matches("aria-pressed=\"true\"").count(), 1);
         assert!(cal_tile(&html, "2026-12-07").contains("aria-pressed=\"false\" tabindex=\"-1\""));
         assert!(html.contains("data-action=\"cal-day\""));
-        // › is off on the latest page; ‹ asks for the 30 days before.
-        assert!(html.contains("data-cal-step=\"next\" aria-label=\"Next 30 days\" disabled>"), "{html}");
+        assert!(
+            html.contains("<div class=\"cal\" data-cal-month=\"2026-12\" data-cal-paid=\"2026-12-16/60/"),
+            "{html}"
+        );
+        assert!(html.contains("\" data-cal-latest style=\"--cal-rows: 5\">"), "{html}");
+        // › is off on the latest page, which needs no way back to itself; ‹ names the month it opens.
+        assert!(html.contains("data-cal-step=\"next\" aria-label=\"Next month\" disabled>"), "{html}");
         assert!(html.contains(
-            "data-cal-step=\"prev\" aria-label=\"Previous 30 days\" hx-get=\"/rewards/calendar?end=2026-11-16\" hx-target=\"#rewards-calendar\""
-        ));
-        assert!(html.contains("<span class=\"meta\">Last 30 days</span>"));
-        assert!(html.contains("data-cal-latest"));
-        assert!(html.contains("Paid · Nov 17 – Dec 16 · UTC"));
+            "data-cal-step=\"prev\" aria-label=\"Previous month, November 2026\" title=\"November 2026\" hx-get=\"/rewards/calendar?month=2026-11\" hx-target=\"#rewards-calendar\" hx-swap=\"innerHTML\">"
+        ), "{html}");
+        assert!(!html.contains("data-cal-step=\"latest\""));
+        assert!(html.contains("<span class=\"meta\">December 2026</span>"));
+        assert!(html.contains("Paid so far · Dec 1 – 16 · UTC"));
         assert!(html.contains(">Best day · Dec 14<") && html.contains(">$32.58<"));
         // Monday's column, lens and line show; the other weekdays' are hidden.
         assert!(html.contains("<div class=\"cal-h on\" data-wd=\"0\""));
         assert_eq!(html.matches("class=\"cal-h on\"").count(), 1);
         assert!(html.contains("<div class=\"cal-rows\" data-cal-lens=\"0\">"));
         assert!(html.contains("<div class=\"cal-rows\" data-cal-lens=\"1\" hidden>"));
-        assert!(html.contains("data-cal-lens=\"0\">4 Mondays · avg. $29.13</span>"), "{html}");
+        assert!(html.contains("data-cal-lens=\"0\">Last 5 Mondays · avg. $29.06</span>"), "{html}");
         assert!(html.contains("<div class=\"cal-lr on\" data-cal-row=\"2026-12-14\">"));
+        assert!(html.contains("data-cal-row=\"2026-11-16\"><span>Nov 16</span>"), "the lens reaches back: {html}");
         assert!(html.contains("<b data-cal-pick=\"head\">Mon, Dec 14</b>"));
-        assert!(html.contains("<em data-cal-pick=\"vs\">+$3.74 vs daily avg.</em>"), "{html}");
-        // One leading blank: Nov 17 is a Tuesday. The legend has real figures.
-        assert_eq!(html.matches("class=\"cal-blank\"").count(), 1);
+        assert!(html.contains("<em data-cal-pick=\"vs\">+$3.70 vs daily avg.</em>"), "{html}");
+        // The legend has real figures.
         assert!(html.contains("<span class=\"v\">$26.33</span>") && html.contains("<span class=\"v\">$32.58</span>"));
         assert!(html.contains("style=\"--cal-chars: 6; --cal-short: 6\">"), "under $1,000 nothing shortens");
-        assert!(html.contains("data-cal-paid=\"2026-12-16/60/"));
+    }
+
+    /// The grid's cells in order: "h" a weekday, "_" a blank, "1" a tile, "-1" before the first payout, "+1" to come.
+    fn cal_cells(html: &str) -> Vec<String> {
+        let grid = html.split("<div class=\"cal-grid\"").nth(1).unwrap().split("<p id=\"cal-keys\"").next().unwrap();
+        let day = |cell: &str| cell.split_once('>').unwrap().1.split('<').next().unwrap().to_string();
+        grid.split("class=\"cal-")
+            .skip(1)
+            .filter_map(|cell| match cell.split(['"', ' ']).next().unwrap() {
+                "h" => Some("h".into()),
+                "blank" => Some("_".into()),
+                "d" => Some(day(cell)),
+                "off" if cell.starts_with("off\" title=\"Before the first payout\" aria-hidden=\"true\">") => {
+                    Some(format!("-{}", day(cell)))
+                }
+                "off" if cell.starts_with("off to-come\" title=\"Not paid yet\" aria-hidden=\"true\">") => {
+                    Some(format!("+{}", day(cell)))
+                }
+                "off" => panic!("a day off without its reason: {cell}"),
+                _ => None,
+            })
+            .collect()
     }
 
     #[test]
-    fn an_older_calendar_page_steps_forward_to_the_latest() {
+    fn the_calendar_draws_the_whole_month_and_marks_the_days_outside_the_payouts() {
         let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
-        let end = NaiveDate::from_ymd_opt(2026, 11, 16).unwrap();
-        let html = calendar_markup(calendar_days(today), today, Some(end));
-        assert!(html.contains(
-            "data-cal-step=\"next\" aria-label=\"Next 30 days\" hx-get=\"/rewards/calendar?end=2026-12-16\""
-        ));
-        // The first payout was 60 days ago: this page starts on it, so no step back.
-        assert!(html.contains("data-cal-step=\"prev\" aria-label=\"Previous 30 days\" disabled>"), "{html}");
+        let days = |sign: &'static str, from: u32, to: u32| (from..=to).map(move |n| format!("{sign}{n}"));
+        let week = || std::iter::repeat_n("h".to_string(), 7);
+        let blanks = |n: usize| std::iter::repeat_n("_".to_string(), n);
+        // Dec 1 is a Tuesday; the 16th is the latest day paid.
+        let html = calendar_markup(calendar_days(today), today, None);
+        let cells: Vec<String> = week().chain(blanks(1)).chain(days("", 1, 16)).chain(days("+", 17, 31)).collect();
+        assert_eq!(cal_cells(&html), cells);
+        assert!(html.contains("<div class=\"cal-grid\" data-weeks=\"5\""), "{html}");
+        // Oct 1 is a Thursday; the first payout is the 18th's.
+        let html = calendar_markup(calendar_days(today), today, Some("2026-10"));
+        let cells: Vec<String> = week().chain(blanks(3)).chain(days("-", 1, 17)).chain(days("", 18, 31)).collect();
+        assert_eq!(cal_cells(&html), cells);
+        // Nov 1 is a Sunday: six weeks.
+        let html = calendar_markup(calendar_days(today), today, Some("2026-11"));
+        let cells: Vec<String> = week().chain(blanks(6)).chain(days("", 1, 30)).collect();
+        assert_eq!(cal_cells(&html), cells);
+        assert!(html.contains("<div class=\"cal-grid\" data-weeks=\"6\""), "{html}");
+    }
+
+    #[test]
+    fn an_older_calendar_page_steps_a_month_either_way_or_to_the_latest() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let html = calendar_markup(calendar_days(today), today, Some("2026-11"));
+        assert!(html.contains("data-cal-month=\"2026-11\""), "{html}");
         assert!(!html.contains("data-cal-latest"), "only the latest page reloads when a payout lands");
-        assert!(html.contains("<span class=\"meta\">Ending Nov 16</span>"));
+        let nav = html.split("<span class=\"cal-nav\">").nth(1).unwrap().split("</div>").next().unwrap();
+        let at = |needle: &str| nav.find(needle).unwrap_or_else(|| panic!("no {needle} in {nav}"));
+        let order = [
+            at("<button type=\"button\" class=\"btn sm cal-latest\" data-cal-step=\"latest\" aria-label=\"Latest month\" hx-get=\"/rewards/calendar\" hx-target=\"#rewards-calendar\" hx-swap=\"innerHTML\">Latest</button>"),
+            at("data-cal-step=\"prev\" aria-label=\"Previous month, October 2026\" title=\"October 2026\" hx-get=\"/rewards/calendar?month=2026-10\" hx-target=\"#rewards-calendar\" hx-swap=\"innerHTML\">"),
+            at("<span class=\"meta\">November 2026</span>"),
+            at("data-cal-step=\"next\" aria-label=\"Next month, December 2026\" title=\"December 2026\" hx-get=\"/rewards/calendar?month=2026-12\" hx-target=\"#rewards-calendar\" hx-swap=\"innerHTML\">"),
+        ];
+        assert!(order.is_sorted(), "{order:?} in {nav}");
+        assert_eq!(nav.matches("<button").count(), 3, "{nav}");
+        // The first payout was in October: no step back from there.
+        let html = calendar_markup(calendar_days(today), today, Some("2026-10"));
+        assert!(html.contains("data-cal-step=\"prev\" aria-label=\"Previous month\" disabled>"), "{html}");
+        assert!(html.contains("Paid · Oct 18 – 31 · UTC"));
+    }
+
+    #[test]
+    fn every_page_of_a_history_says_the_rows_its_weekday_list_ever_needs() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        for (n, rows) in [(1, 1), (3, 1), (7, 1), (8, 2), (14, 2), (15, 3), (28, 4), (29, 5), (200, 5)] {
+            let html = calendar_markup(paid_days(today, n, dec!(2)), today, None);
+            let cal = html.split("<div class=\"cal\"").nth(1).unwrap().split('>').next().unwrap();
+            assert!(cal.contains(&format!("style=\"--cal-rows: {rows}\"")), "{n} days: {cal}");
+        }
+        // The same on every page, so the panel's height doesn't change between months.
+        for month in ["2026-10", "2026-11", "2026-12"] {
+            let html = calendar_markup(calendar_days(today), today, Some(month));
+            assert!(html.contains("style=\"--cal-rows: 5\""), "{month}: {html}");
+        }
+    }
+
+    #[test]
+    fn the_calendar_leaves_out_an_average_a_best_day_and_a_legend_that_say_nothing() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let has = |html: &str| (html.contains("class=\"cal-stats\""), html.contains("vs daily avg."));
+        let full = calendar_markup(calendar_days(today), today, None);
+        assert_eq!(has(&full), (true, true));
+        assert!(full.contains("<span class=\"k\">Daily average</span><span class=\"v\">$28.88</span>"), "{full}");
+        // One day, and a month that paid nothing: the total, the grid and the lens.
+        for (days, total) in [(paid_days(today, 1, dec!(3.25)), "$3.25"), (paid_days(today, 40, dec!(0)), "$0.00")] {
+            let html = calendar_markup(days, today, None);
+            assert_eq!(has(&html), (false, false), "{html}");
+            assert!(html.contains(&format!("<strong class=\"cal-total\">{total}</strong>")), "{html}");
+            assert!(html.contains("<div class=\"cal-leg\"></div>"), "its line stays: {html}");
+            assert!(cal_tile(&html, "2026-12-16").contains("data-vs=\"\""), "{html}");
+            assert!(html.contains("<em data-cal-pick=\"vs\"></em>"), "{html}");
+            assert!(html.contains("<div class=\"cal-rows\" data-cal-lens=\"2\">"), "Wednesday's lens: {html}");
+        }
+        // Every day the same: an average and a best day, but no range to explain.
+        let html = calendar_markup(paid_days(today, 40, dec!(2)), today, None);
+        assert!(has(&html).0, "{html}");
+        assert!(html.contains("<div class=\"cal-leg\"></div>") && !html.contains("cal-sw"), "{html}");
     }
 
     #[test]

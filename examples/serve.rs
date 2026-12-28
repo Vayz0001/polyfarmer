@@ -35,7 +35,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use chrono::{DateTime, Duration, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
 use eyre::{OptionExt, WrapErr};
 use polyfarmer::cache::TtlCache;
 use polyfarmer::creds::CredentialStore;
@@ -479,8 +479,8 @@ const DEMO_ADDRESS: &str = "0x00000000000000000000000000000000000000de";
 /// amount)` pairs, and today's figure so far (`None`: Polymarket gave none).
 type RewardShape = (Vec<(i64, Decimal)>, Option<Decimal>);
 
-/// The named demo reward shape, or `None` for an unknown name.
-fn reward_shape(name: &str) -> Option<RewardShape> {
+/// The named demo reward shape on the UTC day `today`, or `None` for an unknown name.
+fn reward_shape(name: &str, today: NaiveDate) -> Option<RewardShape> {
     let days = |n: i64, f: &dyn Fn(i64) -> Decimal| (1..=n).map(|ago| (ago, f(ago))).collect::<Vec<_>>();
     let usual = Some(dec!(2.25));
     Some(match name {
@@ -532,6 +532,13 @@ fn reward_shape(name: &str) -> Option<RewardShape> {
             .collect(),
             usual,
         ),
+        // The payout calendar early in a month, on any day: the latest payout is the 1st's. On the 1st
+        // itself, which isn't paid yet, it is yesterday's: last month, whole.
+        "month-start" => {
+            let latest = i64::from(today.day0()).max(1);
+            let paid = days(latest + 75, &|ago| Decimal::from(ago % 11 + 3) * dec!(2.41));
+            (paid.into_iter().filter(|(ago, _)| *ago >= latest).collect(), usual)
+        }
         "two-years" => (
             days(730, &|ago| Decimal::from((ago * 37) % 23 + 4) / dec!(3) + Decimal::from(730 - ago) / dec!(40)),
             usual,
@@ -648,7 +655,7 @@ fn start_of(day: NaiveDate) -> DateTime<Utc> {
 async fn seed_sample_rewards(state: &WebState, latest: Option<Decimal>) -> eyre::Result<()> {
     let today = Utc::now().date_naive();
     let shape = match std::env::var("DEMO_REWARDS") {
-        Ok(name) => Some(reward_shape(&name).ok_or_else(|| eyre::eyre!("DEMO_REWARDS: no shape {name:?}"))?),
+        Ok(name) => Some(reward_shape(&name, today).ok_or_else(|| eyre::eyre!("DEMO_REWARDS: no shape {name:?}"))?),
         Err(_) => None,
     };
     let sample = || {

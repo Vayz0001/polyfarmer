@@ -92,16 +92,18 @@ anything may change between releases.
   as zone.json), so a restart doesn't tell them again; a market seen back in the program is told again if it leaves
   again. A market no longer farmed is forgotten. If MARKETS_FILE or ALERTS_FILE names that file, the watch doesn't run
   and an error alert says which setting to change.
-- **A payout calendar on the Rewards page.** Beside the rewards chart, the last 30 paid days (ending on the latest
-  day Polymarket has paid, UTC) as tiles in Monday-first weeks, each with its day, the amount paid (in full; from $10k
-  in the short form, "$12.3k", with the full amount in its label) and a small bar against the best day shown. Tiles
-  are green in seven shades scaled to the days shown, with the least and the most paid in the legend; a day with no
-  payout is an empty "no payout" tile, and a payout of $0 or less a neutral one with its amount. Above the grid: the
-  30 days' total, the daily average and the best day, which starts selected. Click a day (or reach it with Tab, the
-  arrow keys and Enter) for the weekday lens under the grid: that day against the daily average, and each of that
-  weekday's days in the 30 with their average. ‹ and › step 30 days back and forward, never before the first payout
-  or past the latest; the latest page redraws when a payout lands. It reads the payouts the chart already loads: no
-  extra Polymarket call. A light theme has its own shades with the same contrast.
+- **A payout calendar on the Rewards page.** Beside the rewards chart, one calendar month (UTC) at a time, in
+  Monday-first weeks: each paid day is a tile with the amount (in full; in the short form, "$12.3k", where that would be
+  too small to read, with the full amount in its label) and a small bar. Tiles are green in seven shades scaled to the
+  month, with the least and the most paid in the legend; a day with no payout is an empty "no payout" tile, and a payout
+  of $0 or less a neutral one with its amount. Days not paid yet, or before the first payout, show only their number. It
+  opens on the month of the latest payout. ‹ and › go one month back and forward, from the first payout's month to the
+  latest, and "Latest" comes back from an older one; the arrows stay in place, and months of 4, 5 and 6 weeks take the
+  same height. Above the grid: the month's total ("Paid so far" until it is over), the daily average and the best day,
+  which starts selected. Click a day (or reach it with Tab, the arrow keys and Enter) for the weekday lens under the
+  grid: that day against the daily average, and the last five of that weekday, from earlier months too, with their
+  average. The latest month redraws when a payout lands and keeps the day you picked. It reads the payouts the chart
+  already loads: no extra Polymarket call. A light theme has its own shades with the same contrast.
 - **A "Today" range on the rewards chart.** The Rewards page and the Overview card switch between Today | 7D | 30D |
   All (7D still opens first; the range you pick is remembered). Today draws what has accrued since 00:00 UTC from the
   readings the bot takes once a minute: a green step line ending on the latest reading (Now, provisional), the rest of

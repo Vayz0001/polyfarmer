@@ -21,10 +21,10 @@
     </div>
   </div>
 
-  {#- The calendar and the chart side by side (stacked below desktop widths), today's table under them. The calendar asks once the chart has: the payouts are cached by then. #}
+  {#- The calendar and the chart side by side (stacked below desktop widths), today's table under them. The calendar asks once the chart has: the payouts are cached by then. A month asked for while another is on its way replaces it. #}
   <div class="rw-row">
     <section class="panel cal-panel">
-      <div id="rewards-calendar" hx-get="/rewards/calendar" hx-trigger="htmx:afterRequest from:.rw-history once" hx-swap="innerHTML">
+      <div id="rewards-calendar" hx-get="/rewards/calendar" hx-trigger="htmx:afterRequest from:.rw-history once" hx-swap="innerHTML" hx-sync="this:replace">
         <div class="panel-head"><h2>Payout calendar</h2></div>
         <div class="skel-rows"><span class="skel"></span><span class="skel"></span></div>
       </div>

@@ -1,51 +1,101 @@
-//! The payout calendar beside the rewards chart on the Rewards page: 30 UTC
-//! days of payouts as tiles in Monday-first weeks, coloured in seven bands
-//! scaled to the days shown, with a weekday lens under the grid. It reads the
-//! same payouts as the chart ([`History`]). Money stays `Decimal`; `f64` is
-//! only for the bar widths and the colour bands.
+//! The payout calendar beside the rewards chart on the Rewards page: one
+//! calendar month (UTC) of payouts as tiles in Monday-first weeks, coloured in
+//! seven bands scaled to the days paid in it, with a weekday lens under the
+//! grid. It reads the same payouts as the chart ([`History`]). Money stays
+//! `Decimal`; `f64` is only for the bar widths and the colour bands.
 
-use chrono::{Datelike, Days, NaiveDate};
+use std::fmt;
+
+use chrono::{Datelike, Days, Months, NaiveDate};
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::{Decimal, RoundingStrategy};
 
 use super::rewards_chart::{self, dollars, span_label, Day, History};
 use crate::rewards::portfolio::DailyPayout;
 
-/// How many days one page of the calendar shows.
-pub(super) const DAYS: u64 = 30;
+/// How many of a weekday its lens lists. A month never has more of one, so
+/// each of its days is among them.
+const LENS_DAYS: usize = 5;
 /// Colour bands, least to most.
 const BANDS: usize = 7;
-/// The band of every day when all the days shown paid the same.
+/// The band of every day when all the days paid in the month paid the same.
 const MIDDLE_BAND: usize = BANDS / 2;
 
-/// The days a page shows, oldest first, and where ‹ and › lead (the end day
-/// of the page before and after; `None` where there is none).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Window {
-    pub start: NaiveDate,
-    pub end: NaiveDate,
-    pub prev: Option<NaiveDate>,
-    pub next: Option<NaiveDate>,
+/// A calendar month, held as its 1st.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Month(NaiveDate);
+
+impl Month {
+    /// The month `day` is in.
+    pub fn of(day: NaiveDate) -> Self {
+        // Every month has a 1st: chrono's dates start on a Jan 1.
+        Month(day.with_day(1).unwrap_or(day))
+    }
+
+    /// A month as the calendar's address carries it: "2026-12", exactly a
+    /// four-digit year and 01 to 12, else `None`.
+    pub fn parse(text: &str) -> Option<Self> {
+        let digits = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
+        let (year, month) = text.split_once('-').filter(|(y, m)| digits(y, 4) && digits(m, 2))?;
+        NaiveDate::from_ymd_opt(year.parse().ok()?, month.parse().ok()?, 1).map(Month::of)
+    }
+
+    /// "December 2026".
+    pub fn name(self) -> String {
+        self.0.format("%B %Y").to_string()
+    }
+
+    /// The month before; `None` before the first date there is.
+    fn prev(self) -> Option<Self> {
+        self.0.checked_sub_months(Months::new(1)).map(Month::of)
+    }
+
+    /// The month after; `None` past the last date there is.
+    fn next(self) -> Option<Self> {
+        self.0.checked_add_months(Months::new(1)).map(Month::of)
+    }
+
+    /// Its last day. The month without a next one ends on the last date there is.
+    fn last(self) -> NaiveDate {
+        self.next().and_then(|m| m.0.pred_opt()).unwrap_or(NaiveDate::MAX)
+    }
+
+    /// Its days, oldest first.
+    fn days(self) -> impl Iterator<Item = NaiveDate> {
+        (1..=self.last().day()).filter_map(move |day| self.0.with_day(day))
+    }
 }
 
-/// The page ending on `asked` (`None`: the latest), for payouts from `first`
-/// to `latest`. A page never starts before the first payout or ends after
-/// the latest: an `asked` day out of that range gives the nearest page. The
-/// earliest page holds the first 30 days (all of them when fewer).
-pub(super) fn window(first: NaiveDate, latest: NaiveDate, asked: Option<NaiveDate>) -> Window {
-    let earliest_end = first.checked_add_days(Days::new(DAYS - 1)).map_or(latest, |d| d.min(latest));
-    let end = asked.unwrap_or(latest).clamp(earliest_end, latest);
-    let start = end.checked_sub_days(Days::new(DAYS - 1)).map_or(first, |d| d.max(first));
-    let prev =
-        (start > first).then(|| end.checked_sub_days(Days::new(DAYS)).map_or(earliest_end, |d| d.max(earliest_end)));
-    let next = (end < latest).then(|| end.checked_add_days(Days::new(DAYS)).map_or(latest, |d| d.min(latest)));
-    Window { start, end, prev, next }
+/// As in the calendar's address: "2026-12".
+impl fmt::Display for Month {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0.format("%Y-%m"))
+    }
 }
 
-/// `end` as the calendar's address carries it ("2026-12-16"); `None` when
-/// it isn't a date.
-pub(super) fn parse_end(end: &str) -> Option<NaiveDate> {
-    NaiveDate::parse_from_str(end, "%Y-%m-%d").ok()
+/// The month a page shows, the days of it that count (`start` to `end`), and
+/// where ‹ and › lead (`None` where there is nothing).
+struct Page {
+    month: Month,
+    start: NaiveDate,
+    end: NaiveDate,
+    prev: Option<Month>,
+    next: Option<Month>,
+}
+
+/// The page for `asked` (`None`: the latest), for payouts from `first` to
+/// `latest`. No page is before the first payout's month or after the latest
+/// one's: an `asked` month out of that range gives the nearest page.
+fn page(first: NaiveDate, latest: NaiveDate, asked: Option<Month>) -> Page {
+    let (oldest, newest) = (Month::of(first), Month::of(latest));
+    let month = asked.unwrap_or(newest).clamp(oldest, newest);
+    Page {
+        month,
+        start: month.0.max(first),
+        end: month.last().min(latest),
+        prev: month.prev().filter(|m| *m >= oldest),
+        next: month.next().filter(|m| *m <= newest),
+    }
 }
 
 /// What a tile says it paid.
@@ -77,13 +127,13 @@ impl Paid {
     }
 }
 
-/// One day of the page.
+/// A day that counts: from the first payout to the latest.
 #[derive(Debug)]
 pub(super) struct Tile {
     /// "2026-12-14".
     pub date: String,
-    /// "Nov 17" on the first tile and the 1st of a month, else "18".
-    pub label: String,
+    /// Its number in the month: the header says which month.
+    pub day: u32,
     /// What the tile says: "$32.58", "$6,194.54" or "no payout".
     pub amount: String,
     /// What it says when the page's amounts in full won't fit its tiles:
@@ -95,7 +145,8 @@ pub(super) struct Tile {
     /// "Mon Dec 14, $32.58 paid".
     pub aria: String,
     pub paid: Paid,
-    /// The bar's width in percent of the best day shown ("" for none).
+    /// The bar's width in percent of the most paid on the page's days and in
+    /// its lenses: one scale for all of them ("" for none).
     pub bar: String,
     /// Monday 0 … Sunday 6.
     pub weekday: usize,
@@ -104,6 +155,8 @@ pub(super) struct Tile {
     pub head: String,
     pub full: String,
     pub vs: String,
+    /// Selected at first.
+    pub selected: bool,
 }
 
 impl Tile {
@@ -111,6 +164,17 @@ impl Tile {
     pub fn has_amount(&self) -> bool {
         self.paid != Paid::None
     }
+}
+
+/// One day of the month in the grid. Only a [`Tile`] can be picked and counts
+/// in the figures; the others are a number.
+#[derive(Debug)]
+pub(super) enum Cell {
+    /// Before the first payout.
+    Before(u32),
+    Tile(Box<Tile>),
+    /// After the latest payout.
+    ToCome(u32),
 }
 
 /// A weekday column's heading.
@@ -121,19 +185,30 @@ pub(super) struct Head {
     pub on: bool,
 }
 
-/// The legend's ends: the least and the most a day shown paid (`max` is
-/// `None` when every paid day paid the same: one band).
-#[derive(Debug, PartialEq, Eq)]
+/// The legend's ends: the least and the most a day of the page paid.
+#[derive(Debug)]
 pub(super) struct Legend {
     pub min: String,
-    pub max: Option<String>,
+    pub max: String,
 }
 
-/// The weekday lens for one weekday: its days in the page.
+/// What compares the page's days with each other.
+#[derive(Debug)]
+pub(super) struct Stats {
+    /// "—" when the total is too large to add up.
+    pub average: String,
+    /// "Best day · Dec 14".
+    pub best_label: String,
+    pub best_value: String,
+}
+
+/// The weekday lens for one weekday of the page: the last [`LENS_DAYS`] of it
+/// up to the last day that counts, also from the months before, but none
+/// before the first payout.
 #[derive(Debug)]
 pub(super) struct Lens {
     pub weekday: usize,
-    /// "4 Mondays · avg. $28.96".
+    /// "Last 5 Mondays · avg. $28.96"; with fewer, "3 Mondays · avg. $28.96".
     pub title: String,
     pub rows: Vec<LensRow>,
 }
@@ -153,26 +228,26 @@ pub(super) struct LensRow {
 /// One page of the calendar.
 #[derive(Debug)]
 pub(super) struct Calendar {
-    /// The page's last day ("2026-12-16").
-    pub end: String,
+    pub month: Month,
+    pub prev: Option<Month>,
+    pub next: Option<Month>,
     /// What has been paid ([`rewards_chart::paid_key`]): app.js reloads the
     /// latest page when the KPI row's differs.
     pub paid: String,
-    /// "Last 30 days", "Since first payout" or "Ending Nov 16".
-    pub nav: String,
-    pub prev: Option<String>,
-    pub next: Option<String>,
-    /// "Paid · Nov 17 – Dec 16 · UTC".
+    /// The days that count: "Paid · Nov 1 – 30 · UTC", or "Paid so far · Dec 1 – 16 · UTC"
+    /// while the month isn't over.
     pub kicker: String,
     pub total: String,
-    pub average: String,
-    /// "Best day · Dec 14".
-    pub best_label: String,
-    pub best_value: String,
+    /// `None` where they would say nothing: on a page of one day, which is
+    /// its own average and best day, and where no day paid above $0.
+    pub stats: Option<Stats>,
     pub heads: Vec<Head>,
-    /// Empty cells before the first day, so it falls under its weekday.
+    /// Empty cells before the 1st, so it falls under its weekday.
     pub blanks: usize,
-    pub tiles: Vec<Tile>,
+    /// Rows of the grid, 4 to 6.
+    pub weeks: usize,
+    /// The month's days, the 1st first.
+    pub cells: Vec<Cell>,
     /// The longest amount in full on a tile, in characters: app.css sizes
     /// the amounts so it fits.
     pub chars: usize,
@@ -181,17 +256,27 @@ pub(super) struct Calendar {
     /// Some tile has a short amount: app.css shows the short ones when the
     /// amounts in full would be under 9 px.
     pub shortens: bool,
+    /// `None` when there is no range to explain: fewer than two different
+    /// amounts above $0.
     pub legend: Option<Legend>,
     /// The weekdays in the page, Monday first.
     pub lenses: Vec<Lens>,
-    /// The tile selected at first: the best day.
-    pub selected: usize,
+    /// [`most_rows`]: app.css keeps this many rows free under the grid.
+    pub rows: usize,
 }
 
 impl Calendar {
-    /// The tile shown selected at first.
+    pub fn tiles(&self) -> impl Iterator<Item = &Tile> {
+        self.cells.iter().filter_map(|c| match c {
+            Cell::Tile(tile) => Some(&**tile),
+            Cell::Before(_) | Cell::ToCome(_) => None,
+        })
+    }
+
+    /// The tile shown selected at first: the best day, or without one the
+    /// last day that counts.
     pub fn picked(&self) -> Option<&Tile> {
-        self.tiles.get(self.selected)
+        self.tiles().find(|t| t.selected)
     }
 
     /// The selected tile's weekday.
@@ -211,37 +296,39 @@ impl Calendar {
 }
 
 const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-const WEEKDAYS_PLURAL: [&str; 7] =
-    ["Mondays", "Tuesdays", "Wednesdays", "Thursdays", "Fridays", "Saturdays", "Sundays"];
+const WEEKDAY_NAMES: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
 
 /// The page of the calendar for `payouts` up to `last` (yesterday: today
-/// isn't paid yet) ending on `asked` (`None`: the latest page, ending on the
-/// latest day paid); `None` before the first payout.
-pub(super) fn calendar(payouts: &[DailyPayout], last: NaiveDate, asked: Option<NaiveDate>) -> Option<Calendar> {
+/// isn't paid yet) showing the month `asked` (`None`: the latest page, the
+/// month of the latest day paid); `None` before the first payout.
+pub(super) fn calendar(payouts: &[DailyPayout], last: NaiveDate, asked: Option<Month>) -> Option<Calendar> {
     let h = History::new(payouts, last);
     let (first, latest) = (h.first()?, h.last_paid()?);
-    let w = window(first, latest, asked);
-    let dates: Vec<NaiveDate> = w.start.iter_days().take_while(|d| *d <= w.end).collect();
+    let p = page(first, latest, asked);
+    let dates: Vec<NaiveDate> = p.month.days().filter(|d| p.start <= *d && *d <= p.end).collect();
     let days: Vec<Day> = dates.iter().map(|d| h.on(*d)).collect();
     let total = h.sum(&days);
-    let average = rewards_chart::average(total, &days);
-    // A page where no day paid above $0 has no best day to name.
     let best = rewards_chart::best(&days).filter(|b| b.amount > Decimal::ZERO);
+    let selected = best.map_or(p.end, |b| b.date);
+    let stats = best.filter(|_| days.len() > 1).map(|best| (rewards_chart::average(total, &days), best));
+    let average = stats.and_then(|(average, _)| average);
     let receipts: Vec<Option<Decimal>> = dates.iter().map(|d| h.paid_on(*d)).collect();
     let scale = Scale::of(&receipts);
-    let selected = best.and_then(|b| dates.iter().position(|d| *d == b.date)).unwrap_or(dates.len() - 1);
+    let lens_days: Vec<(usize, Vec<NaiveDate>)> = (0..WEEKDAYS.len())
+        .filter_map(|wd| dates.iter().rev().find(|d| weekday(**d) == wd).map(|d| (wd, lens_days(*d, first))))
+        .collect();
+    // Every day of the page is in its lens, so this is the most paid on either.
+    let most = lens_days.iter().flat_map(|(_, days)| days).filter_map(|d| h.paid_on(*d)).max().unwrap_or_default();
 
     let tiles: Vec<Tile> = dates
         .iter()
         .zip(&receipts)
-        .enumerate()
-        .map(|(i, (date, receipt))| {
-            let paid = scale.paid(*receipt);
-            let full = receipt.map_or(NO_PAYOUT.to_string(), dollars);
+        .map(|(date, receipt)| {
+            let full = said(*receipt);
             let short = receipt.and_then(short_amount).unwrap_or_else(|| full.clone());
             Tile {
                 date: date.to_string(),
-                label: if i == 0 || date.day() == 1 { date.format("%b %-d") } else { date.format("%-d") }.to_string(),
+                day: date.day(),
                 aria: match receipt {
                     Some(_) => format!("{}, {full} paid", date.format("%a %b %-d")),
                     None => format!("{}, {NO_PAYOUT}", date.format("%a %b %-d")),
@@ -249,12 +336,13 @@ pub(super) fn calendar(payouts: &[DailyPayout], last: NaiveDate, asked: Option<N
                 amount: full.clone(),
                 short,
                 rounded: receipt.map_or(NO_PAYOUT.to_string(), rounded_amount),
-                paid,
-                bar: scale.bar(*receipt),
+                paid: scale.paid(*receipt),
+                bar: bar(*receipt, most),
                 weekday: weekday(*date),
                 head: date.format("%a, %b %-d").to_string(),
                 full,
                 vs: versus(receipt.unwrap_or_default(), average),
+                selected: *date == selected,
             }
         })
         .collect();
@@ -262,67 +350,93 @@ pub(super) fn calendar(payouts: &[DailyPayout], last: NaiveDate, asked: Option<N
     let chars = paid_tiles().map(|t| t.amount.chars().count()).max().unwrap_or(0);
     let short_chars = paid_tiles().map(|t| t.short.chars().count()).max().unwrap_or(0);
     let shortens = paid_tiles().any(|t| t.short != t.amount);
-    let lenses = (0..7)
-        .filter_map(|wd| {
-            let mine: Vec<usize> = (0..dates.len()).filter(|i| tiles[*i].weekday == wd).collect();
-            let n = mine.len();
-            let sum = mine.iter().try_fold(Decimal::ZERO, |a, i| a.checked_add(receipts[*i].unwrap_or_default()));
-            let avg = sum.and_then(|s| s.checked_div(Decimal::from(n))).map_or("—".into(), dollars);
-            let plural = WEEKDAYS_PLURAL[wd];
-            let name = if n == 1 { plural.strip_suffix('s').unwrap_or(plural) } else { plural };
-            (n > 0).then(|| Lens {
-                weekday: wd,
-                title: format!("{n} {name} · avg. {avg}"),
-                rows: mine
-                    .iter()
-                    .map(|i| LensRow {
-                        date: tiles[*i].date.clone(),
-                        label: dates[*i].format("%b %-d").to_string(),
-                        amount: tiles[*i].full.clone(),
-                        none: tiles[*i].paid == Paid::None,
-                        bar: tiles[*i].bar.clone(),
+    let lenses = lens_days
+        .into_iter()
+        .map(|(weekday, days)| {
+            let rows: Vec<(NaiveDate, Option<Decimal>)> = days.into_iter().map(|d| (d, h.paid_on(d))).collect();
+            Lens {
+                weekday,
+                title: lens_title(weekday, &rows),
+                rows: rows
+                    .into_iter()
+                    .map(|(date, receipt)| LensRow {
+                        date: date.to_string(),
+                        label: date.format("%b %-d").to_string(),
+                        amount: said(receipt),
+                        none: receipt.is_none(),
+                        bar: bar(receipt, most),
                     })
                     .collect(),
-            })
+            }
         })
         .collect();
-    let picked = tiles.get(selected).map(|t| t.weekday);
-    // A page of another year than the latest says which.
-    let span = if w.start.year() == latest.year() && w.end.year() == latest.year() {
-        span_label(w.start, w.end)
-    } else {
-        rewards_chart::span_label_year(w.start, w.end)
-    };
+
+    let (month_first, month_last) = (p.month.0, p.month.last());
+    let blanks = weekday(month_first);
+    let before = (1..p.start.day()).map(Cell::Before);
+    let to_come = (p.end.day() + 1..=month_last.day()).map(Cell::ToCome);
+    // Its last day is paid on the 1st after it, so a month is over once `last` is past that day.
+    let so_far = if p.end < month_last && month_last >= last { " so far" } else { "" };
     Some(Calendar {
-        end: w.end.to_string(),
+        month: p.month,
+        prev: p.prev,
+        next: p.next,
         paid: rewards_chart::paid_key(payouts, last),
-        nav: match (w.next, dates.len() as u64) {
-            (None, DAYS) => format!("Last {DAYS} days"),
-            (None, _) => "Since first payout".into(),
-            (Some(_), _) if w.end.year() == latest.year() => format!("Ending {}", w.end.format("%b %-d")),
-            (Some(_), _) => format!("Ending {}", w.end.format("%b %-d, %Y")),
-        },
-        prev: w.prev.map(|d| d.to_string()),
-        next: w.next.map(|d| d.to_string()),
-        kicker: format!("Paid · {span} · UTC"),
+        kicker: format!("Paid{so_far} · {} · UTC", span_label(p.start, p.end)),
         total: total.map_or("—".into(), dollars),
-        average: average.map_or("—".into(), dollars),
-        best_label: best.map_or("Best day".into(), |b| format!("Best day · {}", b.date.format("%b %-d"))),
-        best_value: best.map_or("—".into(), |b| dollars(b.amount)),
-        heads: WEEKDAYS.iter().enumerate().map(|(i, name)| Head { name, on: picked == Some(i) }).collect(),
-        blanks: weekday(w.start),
-        tiles,
+        stats: stats.map(|(average, best)| Stats {
+            average: average.map_or("—".into(), dollars),
+            best_label: format!("Best day · {}", best.date.format("%b %-d")),
+            best_value: dollars(best.amount),
+        }),
+        heads: WEEKDAYS.iter().enumerate().map(|(i, name)| Head { name, on: weekday(selected) == i }).collect(),
+        blanks,
+        weeks: (blanks + month_last.day() as usize).div_ceil(WEEKDAYS.len()),
+        cells: before.chain(tiles.into_iter().map(|t| Cell::Tile(Box::new(t)))).chain(to_come).collect(),
         chars,
         short_chars,
         shortens,
         legend: scale.legend(),
         lenses,
-        selected,
+        rows: most_rows(first, latest),
     })
+}
+
+/// The last [`LENS_DAYS`] days of `newest`'s weekday up to it, oldest first,
+/// none before `first`.
+fn lens_days(newest: NaiveDate, first: NaiveDate) -> Vec<NaiveDate> {
+    let back = std::iter::successors(Some(newest), |d| d.checked_sub_days(Days::new(7)));
+    let mut days: Vec<NaiveDate> = back.take(LENS_DAYS).take_while(|d| *d >= first).collect();
+    days.reverse();
+    days
+}
+
+/// The most rows a lens has on any page, for payouts from `first` to
+/// `latest`: 1 to [`LENS_DAYS`]. The same for every page of one history, so
+/// the panel's height doesn't change between months.
+fn most_rows(first: NaiveDate, latest: NaiveDate) -> usize {
+    // No weekday comes up more often between the two than the latest day's own.
+    lens_days(latest, first).len()
+}
+
+/// "Last 5 Mondays · avg. $28.96", "3 Mondays · avg. $28.96" or "1 Monday ·
+/// avg. $28.96"; a day without a payout counts as $0.
+fn lens_title(weekday: usize, rows: &[(NaiveDate, Option<Decimal>)]) -> String {
+    let n = rows.len();
+    let sum = rows.iter().try_fold(Decimal::ZERO, |a, (_, receipt)| a.checked_add(receipt.unwrap_or_default()));
+    let avg = sum.and_then(|s| s.checked_div(Decimal::from(n))).map_or("—".into(), dollars);
+    let last = if n == LENS_DAYS { "Last " } else { "" };
+    let plural = if n == 1 { "" } else { "s" };
+    format!("{last}{n} {}{plural} · avg. {avg}", WEEKDAY_NAMES[weekday])
 }
 
 /// What a tile without a payout says.
 const NO_PAYOUT: &str = "no payout";
+
+/// A day's amount in full, or that it has none.
+fn said(receipt: Option<Decimal>) -> String {
+    receipt.map_or(NO_PAYOUT.to_string(), dollars)
+}
 
 /// Monday 0 … Sunday 6.
 fn weekday(d: NaiveDate) -> usize {
@@ -341,7 +455,7 @@ fn versus(amount: Decimal, average: Option<Decimal>) -> String {
 }
 
 /// The least and the most paid on a day of the page, over the days that
-/// paid more than $0: the colour bands and the bars are scaled to them.
+/// paid more than $0: the colour bands are scaled to them.
 struct Scale {
     range: Option<(Decimal, Decimal)>,
 }
@@ -371,20 +485,20 @@ impl Scale {
         }
     }
 
-    /// A paid day's bar, in percent of the most paid ("" for none).
-    fn bar(&self, receipt: Option<Decimal>) -> String {
-        match (receipt, self.range) {
-            (Some(v), Some((_, hi))) if v > Decimal::ZERO => {
-                let pct = v.to_f64().unwrap_or(0.0) / hi.to_f64().unwrap_or(1.0) * 100.0;
-                format!("{:.1}", pct.clamp(0.0, 100.0))
-            }
-            _ => String::new(),
-        }
-    }
-
     fn legend(&self) -> Option<Legend> {
         let (lo, hi) = self.range?;
-        Some(Legend { min: dollars(lo), max: (hi != lo).then(|| dollars(hi)) })
+        (hi != lo).then(|| Legend { min: dollars(lo), max: dollars(hi) })
+    }
+}
+
+/// A paid day's bar, in percent of `most` ("" for none).
+fn bar(receipt: Option<Decimal>, most: Decimal) -> String {
+    match receipt {
+        Some(v) if v > Decimal::ZERO => {
+            let pct = v.to_f64().unwrap_or(0.0) / most.to_f64().unwrap_or(1.0) * 100.0;
+            format!("{:.1}", pct.clamp(0.0, 100.0))
+        }
+        _ => String::new(),
     }
 }
 
@@ -435,6 +549,7 @@ fn with_unit(v: Decimal, decimals: [u32; 3]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::{DateTime, Utc};
     use rust_decimal_macros::dec;
 
     fn d(y: i32, m: u32, day: u32) -> NaiveDate {
@@ -451,177 +566,347 @@ mod tests {
         (0..=(last - first).num_days()).map(|i| payout(first + chrono::Duration::days(i), f(i))).collect()
     }
 
-    /// Yesterday in these tests: the chart and the calendar end on it.
+    /// Yesterday in these tests, where they don't say otherwise.
     fn last() -> NaiveDate {
         d(2026, 12, 16)
     }
 
-    fn cal(payouts: &[DailyPayout], asked: Option<NaiveDate>) -> Calendar {
-        calendar(payouts, last(), asked).expect("a calendar")
+    fn cal(payouts: &[DailyPayout], asked: Option<&str>) -> Calendar {
+        cal_on(payouts, last(), asked)
+    }
+
+    /// The page for the month `asked` ("2026-11"), with `yesterday` the last day that can be paid.
+    fn cal_on(payouts: &[DailyPayout], yesterday: NaiveDate, asked: Option<&str>) -> Calendar {
+        calendar(payouts, yesterday, asked.map(month)).expect("a calendar")
     }
 
     fn tile<'a>(c: &'a Calendar, date: &str) -> &'a Tile {
-        c.tiles.iter().find(|t| t.date == date).unwrap_or_else(|| panic!("no tile {date}"))
+        tiles(c).into_iter().find(|t| t.date == date).unwrap_or_else(|| panic!("no tile {date}"))
+    }
+
+    fn dates(c: &Calendar) -> Vec<&str> {
+        tiles(c).iter().map(|t| t.date.as_str()).collect()
+    }
+
+    fn lens(c: &Calendar, weekday: usize) -> &Lens {
+        c.lenses.iter().find(|l| l.weekday == weekday).unwrap_or_else(|| panic!("no lens {weekday}"))
+    }
+
+    fn rows(l: &Lens) -> Vec<(&str, &str)> {
+        l.rows.iter().map(|r| (r.label.as_str(), r.amount.as_str())).collect()
+    }
+
+    fn month(text: &str) -> Month {
+        Month::parse(text).unwrap_or_else(|| panic!("not a month: {text}"))
+    }
+
+    fn tiles(c: &Calendar) -> Vec<&Tile> {
+        c.tiles().collect()
+    }
+
+    /// The days drawn as a number only: before the first payout, and not paid yet.
+    fn off(c: &Calendar) -> (Vec<u32>, Vec<u32>) {
+        let (mut before, mut to_come) = (vec![], vec![]);
+        for cell in &c.cells {
+            match cell {
+                Cell::Before(day) => before.push(*day),
+                Cell::ToCome(day) => to_come.push(*day),
+                Cell::Tile(_) => {}
+            }
+        }
+        (before, to_come)
+    }
+
+    /// The header, the page's address, and the addresses ‹ and › lead to.
+    fn nav(c: &Calendar) -> (String, String, Option<String>, Option<String>) {
+        let address = |m: Option<Month>| m.map(|m| m.to_string());
+        (c.month.name(), c.month.to_string(), address(c.prev), address(c.next))
+    }
+
+    /// The daily average, the best day and what it paid, where the page says them.
+    fn stats(c: &Calendar) -> Option<(&str, &str, &str)> {
+        c.stats.as_ref().map(|s| (s.average.as_str(), s.best_label.as_str(), s.best_value.as_str()))
+    }
+
+    /// The legend's ends.
+    fn legend(c: &Calendar) -> Option<(&str, &str)> {
+        c.legend.as_ref().map(|l| (l.min.as_str(), l.max.as_str()))
+    }
+
+    fn to(address: &str) -> Option<String> {
+        Some(address.into())
     }
 
     #[test]
-    fn the_page_is_the_30_days_ending_on_the_last_paid_day_in_monday_weeks() {
+    fn the_page_is_the_month_of_the_last_paid_day_in_monday_weeks() {
         let c = cal(&days(d(2026, 10, 1), last(), &|_| dec!(2)), None);
-        assert_eq!(c.tiles.len(), 30);
-        assert_eq!(c.tiles[0].date, "2026-11-17");
-        assert_eq!(c.tiles[29].date, "2026-12-16");
-        // Nov 17, 2026 is a Tuesday: one blank under Monday.
+        assert_eq!(nav(&c), ("December 2026".into(), "2026-12".into(), to("2026-11"), None));
+        assert!(c.is_latest());
+        assert_eq!(tiles(&c).len(), 16);
+        assert_eq!((dates(&c)[0], dates(&c)[15]), ("2026-12-01", "2026-12-16"));
+        // Dec 1, 2026 is a Tuesday: one blank under Monday.
         assert_eq!(c.blanks, 1);
-        assert_eq!(c.tiles[0].weekday, 1);
+        assert_eq!(tiles(&c)[0].weekday, 1);
         assert_eq!(c.heads.iter().map(|h| h.name).collect::<Vec<_>>(), WEEKDAYS);
-        // The first tile and the 1st of a month carry the month.
-        let labels: Vec<&str> = c.tiles.iter().map(|t| t.label.as_str()).collect();
-        assert_eq!(&labels[..3], ["Nov 17", "18", "19"]);
-        assert_eq!(tile(&c, "2026-12-01").label, "Dec 1");
-        assert_eq!(tile(&c, "2026-11-30").label, "30");
-        assert_eq!(c.kicker, "Paid · Nov 17 – Dec 16 · UTC");
-        assert_eq!(c.nav, "Last 30 days");
-        assert_eq!(c.end, "2026-12-16");
+        // The header says the month, a tile its day.
+        assert_eq!(tiles(&c).iter().map(|t| t.day).collect::<Vec<_>>(), (1..=16).collect::<Vec<_>>());
+        // The rest of the month is there as numbers.
+        assert_eq!(off(&c), (vec![], (17..=31).collect()));
+        assert_eq!(c.kicker, "Paid so far · Dec 1 – 16 · UTC");
     }
 
     #[test]
-    fn a_monday_start_has_no_blanks_and_a_sunday_start_six() {
-        // Dec 14, 2026 is a Monday; Dec 13 a Sunday.
-        for (end, blanks) in [(d(2027, 1, 12), 0), (d(2027, 1, 11), 6)] {
-            let c = calendar(&days(d(2026, 11, 1), end, &|_| dec!(1)), end, None).unwrap();
-            assert_eq!(c.tiles[0].date, (end - chrono::Duration::days(29)).to_string());
-            assert_eq!(c.blanks, blanks, "ending {end}");
+    fn every_month_starts_under_its_weekday_and_takes_four_to_six_weeks() {
+        let p = days(d(2026, 6, 1), d(2028, 3, 31), &|_| dec!(1));
+        for (month, blanks, days, weeks_of) in [
+            ("2026-06", 0, 30, 5), // starts on a Monday
+            ("2026-11", 6, 30, 6), // starts on a Sunday
+            ("2026-08", 5, 31, 6),
+            ("2027-02", 0, 28, 4), // 28 days from a Monday
+            ("2028-02", 1, 29, 5), // a leap year
+        ] {
+            let c = cal_on(&p, d(2028, 3, 31), Some(month));
+            assert_eq!((c.blanks, tiles(&c).len(), c.weeks), (blanks, days, weeks_of), "{month}");
+            assert_eq!(dates(&c)[0], format!("{month}-01"));
+            assert_eq!(dates(&c)[days - 1], format!("{month}-{days}"));
+            assert_eq!(off(&c), (vec![], vec![]), "{month}");
         }
     }
 
     #[test]
     fn before_yesterdays_payout_lands_the_page_ends_on_the_day_before() {
         let c = cal(&days(d(2026, 10, 1), d(2026, 12, 15), &|_| dec!(2)), None);
-        assert_eq!(c.tiles.last().unwrap().date, "2026-12-15");
-        assert_eq!(c.tiles[0].date, "2026-11-16");
+        assert_eq!(tiles(&c).last().unwrap().date, "2026-12-15");
+        assert_eq!(off(&c).1[0], 16);
         // A payout for today (not over yet) never shows.
         let mut p = days(d(2026, 10, 1), last(), &|_| dec!(2));
         p.push(payout(d(2026, 12, 17), dec!(5)));
-        assert_eq!(cal(&p, None).end, "2026-12-16");
+        let c = cal(&p, None);
+        assert_eq!(tiles(&c).last().unwrap().date, "2026-12-16");
+        assert_eq!(c.total, "$32.00");
     }
 
     #[test]
-    fn pages_step_30_days_and_stay_within_the_payouts() {
-        let (first, latest) = (d(2026, 9, 1), last());
-        // The latest page: back 30 days, nothing ahead.
-        let w = window(first, latest, None);
-        assert_eq!((w.start, w.end), (d(2026, 11, 17), latest));
-        assert_eq!((w.prev, w.next), (Some(d(2026, 11, 16)), None));
-        // One back: forward leads to the latest again.
-        let w = window(first, latest, w.prev);
-        assert_eq!((w.start, w.end), (d(2026, 10, 18), d(2026, 11, 16)));
-        assert_eq!(w.next, Some(latest));
-        assert_eq!(w.prev, Some(d(2026, 10, 17)));
-        // The earliest page holds the first 30 days: never a day before the first payout.
-        let w = window(first, latest, Some(d(2026, 9, 20)));
-        assert_eq!((w.start, w.end), (first, d(2026, 9, 30)));
-        assert_eq!(w.prev, None);
-        assert_eq!(w.next, Some(d(2026, 10, 30)));
-        // Back from the page after it lands on it, not before the first payout.
-        let w = window(first, latest, Some(d(2026, 10, 10)));
-        assert_eq!(w.prev, Some(d(2026, 9, 30)));
-        // Past the latest day: the latest page.
-        assert_eq!(window(first, latest, Some(d(2030, 1, 1))), window(first, latest, None));
-        // Long before the first payout: the earliest page.
-        assert_eq!(window(first, latest, Some(d(2000, 1, 1))).end, d(2026, 9, 30));
-        // At the representable ends: no panic, still inside.
-        let w = window(NaiveDate::MIN, NaiveDate::MIN, Some(NaiveDate::MIN));
-        assert_eq!((w.start, w.end, w.prev, w.next), (NaiveDate::MIN, NaiveDate::MIN, None, None));
-        let w = window(NaiveDate::MIN, latest, Some(NaiveDate::MAX));
-        assert_eq!(w.end, latest);
+    fn the_first_days_of_a_month_show_the_month_of_the_latest_payout() {
+        let paid_to = |latest: NaiveDate| days(d(2026, 10, 1), latest, &|_| dec!(2));
+        let (dec_30, dec_31, jan_1) = (d(2026, 12, 30), d(2026, 12, 31), d(2027, 1, 1));
+        // Jan 1, between midnight and the payout: December, its last day still to come.
+        let c = cal_on(&paid_to(dec_30), dec_31, None);
+        assert_eq!(nav(&c), ("December 2026".into(), "2026-12".into(), to("2026-11"), None));
+        assert_eq!((c.kicker.as_str(), off(&c)), ("Paid so far · Dec 1 – 30 · UTC", (vec![], vec![31])));
+        // Jan 1, paid: December, whole. Nothing of January is paid yet.
+        let c = cal_on(&paid_to(dec_31), dec_31, None);
+        assert_eq!(nav(&c), ("December 2026".into(), "2026-12".into(), to("2026-11"), None));
+        assert_eq!((c.kicker.as_str(), off(&c)), ("Paid · Dec 1 – 31 · UTC", (vec![], vec![])));
+        assert_eq!((tiles(&c).len(), c.total.as_str()), (31, "$62.00"));
+        // Jan 2, between midnight and the payout: the same.
+        let c = cal_on(&paid_to(dec_31), jan_1, None);
+        assert_eq!((c.kicker.as_str(), off(&c)), ("Paid · Dec 1 – 31 · UTC", (vec![], vec![])));
+        // Jan 2, paid: January with its one day.
+        let c = cal_on(&paid_to(jan_1), jan_1, None);
+        assert_eq!(nav(&c), ("January 2027".into(), "2027-01".into(), to("2026-12"), None));
+        assert_eq!((c.kicker.as_str(), off(&c)), ("Paid so far · Jan 1 · UTC", (vec![], (2..=31).collect())));
+        assert_eq!((dates(&c), c.blanks), (vec!["2027-01-01"], 4), "a Friday");
+        assert_eq!((c.total.as_str(), stats(&c)), ("$2.00", None));
     }
 
     #[test]
-    fn a_history_shorter_than_30_days_shows_it_all_on_one_page() {
+    fn a_month_that_is_over_is_never_paid_so_far() {
+        // The last payout was in September: that page is the latest, and its other days stay unpaid.
+        let c = cal(&days(d(2026, 8, 20), d(2026, 9, 10), &|_| dec!(2)), None);
+        assert_eq!(nav(&c), ("September 2026".into(), "2026-09".into(), to("2026-08"), None));
+        assert_eq!((c.kicker.as_str(), off(&c)), ("Paid · Sep 1 – 10 · UTC", (vec![], (11..=30).collect())));
+        assert_eq!(stats(&c).unwrap().0, "$2.00", "over the ten days, not the thirty");
+        // December's last days got no payout, and it is Jan 2: December is over.
+        let c = cal_on(&days(d(2026, 12, 1), d(2026, 12, 29), &|_| dec!(2)), d(2027, 1, 1), None);
+        assert_eq!((c.kicker.as_str(), off(&c)), ("Paid · Dec 1 – 29 · UTC", (vec![], vec![30, 31])));
+        // A month before the latest one is whole.
+        let c = cal(&days(d(2026, 10, 1), last(), &|_| dec!(2)), Some("2026-11"));
+        assert_eq!((c.kicker.as_str(), c.is_latest()), ("Paid · Nov 1 – 30 · UTC", false));
+    }
+
+    #[test]
+    fn a_history_within_one_month_is_one_page() {
         let c = cal(&days(d(2026, 12, 12), last(), &|i| Decimal::from(i + 1)), None);
-        assert_eq!(c.tiles.len(), 5);
-        assert_eq!((c.prev.as_deref(), c.next.as_deref()), (None, None));
-        assert_eq!(c.nav, "Since first payout");
-        assert_eq!(c.kicker, "Paid · Dec 12 – 16 · UTC");
+        assert_eq!(tiles(&c).len(), 5);
+        assert_eq!(nav(&c), ("December 2026".into(), "2026-12".into(), None, None));
+        assert_eq!(off(&c), ((1..=11).collect(), (17..=31).collect()));
+        assert_eq!(c.kicker, "Paid so far · Dec 12 – 16 · UTC");
+        assert_eq!((c.total.as_str(), stats(&c).unwrap().0), ("$15.00", "$3.00"), "over the five days");
         // One day works too.
         let one = cal(&[payout(last(), dec!(3.25))], None);
-        assert_eq!(one.tiles.len(), 1);
-        assert_eq!(one.kicker, "Paid · Dec 16 · UTC");
-        assert_eq!((one.total.as_str(), one.average.as_str(), one.best_value.as_str()), ("$3.25", "$3.25", "$3.25"));
-        assert_eq!(one.tiles[0].paid, Paid::Band(MIDDLE_BAND));
-        assert_eq!(one.legend, Some(Legend { min: "$3.25".into(), max: None }));
-        assert_eq!(one.selected, 0);
+        assert_eq!(dates(&one), ["2026-12-16"]);
+        assert_eq!(one.kicker, "Paid so far · Dec 16 · UTC");
+        assert_eq!(one.total, "$3.25");
+        assert_eq!(tiles(&one)[0].paid, Paid::Band(MIDDLE_BAND));
+        assert_eq!(one.picked().unwrap().date, "2026-12-16");
     }
 
     #[test]
-    fn an_older_page_names_its_end_and_the_year_when_not_the_latest_one() {
-        let p = days(d(2025, 10, 1), last(), &|_| dec!(1));
-        let c = cal(&p, Some(d(2026, 11, 16)));
-        assert_eq!(c.nav, "Ending Nov 16");
-        assert_eq!(c.prev.as_deref(), Some("2026-10-17"));
-        assert_eq!(c.next.as_deref(), Some("2026-12-16"));
-        let c = cal(&p, Some(d(2025, 12, 31)));
-        assert_eq!(c.nav, "Ending Dec 31, 2025");
-        assert_eq!(c.kicker, "Paid · Dec 2 – 31, 2025 · UTC");
-        let c = cal(&p, Some(d(2026, 1, 10)));
-        assert_eq!(c.kicker, "Paid · Dec 12, 2025 – Jan 10, 2026 · UTC");
+    fn the_first_payouts_month_starts_on_it() {
+        let c = cal(&days(d(2026, 9, 12), last(), &|_| dec!(2)), Some("2026-09"));
+        assert_eq!(nav(&c), ("September 2026".into(), "2026-09".into(), None, to("2026-10")));
+        assert_eq!(off(&c), ((1..=11).collect(), vec![]));
+        assert_eq!(c.kicker, "Paid · Sep 12 – 30 · UTC");
+        assert_eq!((c.total.as_str(), stats(&c).unwrap().0), ("$38.00", "$2.00"), "over the 19 days");
+        // Sep 1, 2026 is a Tuesday: the days before the first payout keep the weeks in line.
+        assert_eq!((c.blanks, c.weeks, tiles(&c)[0].weekday), (1, 5, 5));
+    }
+
+    #[test]
+    fn a_month_without_any_payout_between_two_is_a_page() {
+        let mut p = days(d(2026, 9, 1), d(2026, 9, 30), &|_| dec!(4));
+        p.extend(days(d(2026, 11, 1), last(), &|_| dec!(2)));
+        assert_eq!(nav(&cal(&p, Some("2026-11"))).2, to("2026-10"));
+        let c = cal(&p, Some("2026-10"));
+        assert_eq!(nav(&c), ("October 2026".into(), "2026-10".into(), to("2026-09"), to("2026-11")));
+        assert_eq!(tiles(&c).len(), 31);
+        assert!(tiles(&c).iter().all(|t| t.paid == Paid::None && t.amount == "no payout"));
+        assert_eq!(c.kicker, "Paid · Oct 1 – 31 · UTC");
+        assert_eq!((c.total.as_str(), stats(&c), legend(&c)), ("$0.00", None, None));
+        assert_eq!(c.picked().unwrap().date, "2026-10-31", "without a best day, the last day");
+    }
+
+    #[test]
+    fn a_step_is_one_month_also_over_the_new_year_and_an_older_page_names_its_year() {
+        let p = days(d(2025, 11, 5), d(2027, 1, 10), &|_| dec!(1));
+        let mut c = cal_on(&p, d(2027, 1, 10), None);
+        let mut seen = vec![nav(&c).1];
+        while let Some(prev) = nav(&c).2 {
+            let from = nav(&c).1;
+            c = cal_on(&p, d(2027, 1, 10), Some(&prev));
+            assert_eq!(nav(&c).3, Some(from), "› from {prev} leads back");
+            seen.push(prev);
+        }
+        seen.reverse();
+        let year = (1..=12).map(|m| format!("2026-{m:02}"));
+        let all: Vec<String> =
+            ["2025-11".into(), "2025-12".into()].into_iter().chain(year).chain(["2027-01".into()]).collect();
+        assert_eq!(seen, all, "every month from the first payout's to the latest one's");
+        let c = cal_on(&p, d(2027, 1, 10), Some("2025-12"));
+        assert_eq!((nav(&c).0.as_str(), c.kicker.as_str()), ("December 2025", "Paid · Dec 1 – 31 · UTC"));
+    }
+
+    #[test]
+    fn a_month_out_of_range_gives_the_nearest_page() {
+        let p = days(d(2026, 9, 12), last(), &|_| dec!(1));
+        for (asked, shown) in [
+            ("2026-08", "2026-09"),
+            ("1999-01", "2026-09"),
+            ("0000-01", "2026-09"),
+            ("2026-10", "2026-10"),
+            ("2027-01", "2026-12"),
+            ("9999-12", "2026-12"),
+        ] {
+            assert_eq!(nav(&cal(&p, Some(asked))).1, shown, "{asked}");
+        }
+    }
+
+    #[test]
+    fn the_first_and_the_last_dates_there_are_make_a_page_and_no_panic() {
+        let at = |earned_day| DailyPayout { earned_day, paid_at: DateTime::<Utc>::MIN_UTC, amount: dec!(3) };
+        let p = [at(NaiveDate::MIN), at(NaiveDate::MAX)];
+        let latest = calendar(&p, NaiveDate::MAX, None).unwrap();
+        assert_eq!((tiles(&latest).len(), latest.next), (31, None));
+        assert_eq!(tiles(&latest)[30].date, NaiveDate::MAX.to_string());
+        assert_eq!(latest.kicker, "Paid · Dec 1 – 31 · UTC");
+        let earliest = calendar(&p, NaiveDate::MAX, Some(Month::of(NaiveDate::MIN))).unwrap();
+        assert_eq!((tiles(&earliest).len(), earliest.prev), (31, None));
+        assert_eq!(tiles(&earliest)[0].date, NaiveDate::MIN.to_string());
+        assert!(earliest.lenses.iter().all(|l| l.rows.len() >= 4));
+        let only = calendar(&p[..1], NaiveDate::MIN, Some(Month::of(NaiveDate::MAX))).unwrap();
+        assert_eq!((tiles(&only).len(), only.prev, only.next), (1, None, None));
+        assert_eq!(Month::of(NaiveDate::MIN).prev(), None);
+        assert_eq!(Month::of(NaiveDate::MAX).next(), None);
+        assert_eq!(Month::of(NaiveDate::MAX).last(), NaiveDate::MAX);
+    }
+
+    #[test]
+    fn the_month_in_the_address_is_a_four_digit_year_and_a_two_digit_month() {
+        assert_eq!(Month::parse("2026-12"), Some(Month::of(d(2026, 12, 31))));
+        assert_eq!(Month::parse("2026-01").map(|m| m.to_string()).as_deref(), Some("2026-01"));
+        for bad in [
+            "",
+            "-",
+            "2026",
+            "2026-",
+            "2026-1",
+            "2026-13",
+            "2026-00",
+            "2026-11-01",
+            "26-11",
+            "02026-11",
+            "+026-11",
+            "-026-11",
+            "2026-+1",
+            " 2026-11",
+            "2026-11 ",
+            "2026/11",
+            "202611",
+            "yesterday",
+            "<script>",
+        ] {
+            assert_eq!(Month::parse(bad), None, "{bad:?}");
+        }
     }
 
     #[test]
     fn total_average_and_best_day_add_up_in_decimal() {
+        let november = |f: &dyn Fn(i64) -> Decimal| cal(&days(d(2026, 11, 1), last(), f), Some("2026-11"));
         // 30 × $1.005: $30.15 exactly; the average rounds half away from zero.
-        let c = cal(&days(d(2026, 11, 17), last(), &|_| dec!(1.005)), None);
+        let c = november(&|_| dec!(1.005));
         assert_eq!(c.total, "$30.15");
-        assert_eq!(c.average, "$1.01");
         // A tie goes to the earliest day.
-        assert_eq!(c.best_label, "Best day · Nov 17");
-        let p = days(d(2026, 11, 1), last(), &|i| if i == 40 || i == 43 { dec!(9.99) } else { dec!(0.1) });
-        let c = cal(&p, None);
-        assert_eq!(c.best_label, "Best day · Dec 11");
-        assert_eq!(c.best_value, "$9.99");
+        assert_eq!(stats(&c), Some(("$1.01", "Best day · Nov 1", "$1.01")));
+        // December pays more, but isn't on the page.
+        let c = november(&|i| match i {
+            10 | 13 => dec!(9.99),
+            30.. => dec!(50),
+            _ => dec!(0.1),
+        });
         // 28 × $0.10 + 2 × $9.99 = $22.78; no float drift.
         assert_eq!(c.total, "$22.78");
-        assert_eq!(c.average, "$0.76");
-        assert_eq!(c.tiles[c.selected].date, "2026-12-11", "the best day is selected");
-        assert!(c.heads[4].on && c.heads.iter().filter(|h| h.on).count() == 1, "Friday's column");
+        assert_eq!(stats(&c), Some(("$0.76", "Best day · Nov 11", "$9.99")));
+        assert_eq!(c.picked().unwrap().date, "2026-11-11", "the best day is selected");
+        assert!(c.heads[2].on && c.heads.iter().filter(|h| h.on).count() == 1, "Wednesday's column");
     }
 
     #[test]
     fn days_without_a_payout_are_neutral_tiles_and_count_as_nothing_paid() {
-        let mut p = days(d(2026, 11, 17), last(), &|_| dec!(3));
-        p.retain(|x| x.earned_day != d(2026, 12, 2) && x.earned_day != d(2026, 12, 9));
-        let c = cal(&p, None);
-        let t = tile(&c, "2026-12-02");
+        let mut p = days(d(2026, 11, 1), last(), &|_| dec!(3));
+        p.retain(|x| x.earned_day != d(2026, 11, 4) && x.earned_day != d(2026, 11, 11));
+        let c = cal(&p, Some("2026-11"));
+        let t = tile(&c, "2026-11-04");
         assert_eq!(t.paid, Paid::None);
         assert_eq!(t.amount, "no payout");
-        assert_eq!(t.aria, "Wed Dec 2, no payout");
+        assert_eq!(t.aria, "Wed Nov 4, no payout");
         assert_eq!(t.bar, "");
         // 28 × $3 over 30 days.
         assert_eq!(c.total, "$84.00");
-        assert_eq!(c.average, "$2.80");
-        // The rest paid the same: one band, the middle one.
-        assert!(c.tiles.iter().filter(|t| t.paid != Paid::None).all(|t| t.paid == Paid::Band(MIDDLE_BAND)));
-        assert_eq!(c.legend, Some(Legend { min: "$3.00".into(), max: None }));
+        assert_eq!(stats(&c).unwrap().0, "$2.80");
+        // The rest paid the same: one band, the middle one, which needs no legend.
+        assert!(tiles(&c).iter().filter(|t| t.paid != Paid::None).all(|t| t.paid == Paid::Band(MIDDLE_BAND)));
+        assert_eq!(legend(&c), None);
     }
 
     #[test]
     fn zero_and_negative_payouts_are_neutral_and_exact_never_green() {
-        let p = days(d(2026, 11, 17), last(), &|i| match i {
+        let p = days(d(2026, 11, 1), d(2026, 11, 30), &|i| match i {
             3 => dec!(0),
             5 => dec!(-12.5),
             _ => Decimal::from(i),
         });
         let c = cal(&p, None);
-        let zero = tile(&c, "2026-11-20");
+        let zero = tile(&c, "2026-11-04");
         assert_eq!((zero.paid, zero.amount.as_str(), zero.bar.as_str()), (Paid::Flat, "$0.00", ""));
-        assert_eq!(zero.aria, "Fri Nov 20, $0.00 paid");
-        let neg = tile(&c, "2026-11-22");
+        assert_eq!(zero.aria, "Wed Nov 4, $0.00 paid");
+        let neg = tile(&c, "2026-11-06");
         assert_eq!((neg.paid, neg.amount.as_str(), neg.bar.as_str()), (Paid::Flat, "-$12.50", ""));
-        assert_eq!(neg.aria, "Sun Nov 22, -$12.50 paid");
+        assert_eq!(neg.aria, "Fri Nov 6, -$12.50 paid");
         // Bands and legend from the days that paid something: $1 (day 1) to $29.
-        assert_eq!(c.legend, Some(Legend { min: "$1.00".into(), max: Some("$29.00".into()) }));
-        assert_eq!(tile(&c, "2026-11-18").paid, Paid::Band(0));
-        assert_eq!(tile(&c, "2026-12-16").paid, Paid::Band(6));
+        assert_eq!(legend(&c), Some(("$1.00", "$29.00")));
+        assert_eq!(tile(&c, "2026-11-02").paid, Paid::Band(0));
+        assert_eq!(tile(&c, "2026-11-30").paid, Paid::Band(6));
         // The total counts the negative day as it is.
         let sum: Decimal = (1..30).filter(|i| *i != 3 && *i != 5).map(Decimal::from).sum::<Decimal>() - dec!(12.5);
         assert_eq!(c.total, dollars(sum));
@@ -629,9 +914,8 @@ mod tests {
 
     #[test]
     fn seven_bands_span_the_least_to_the_most_paid_of_the_page() {
-        let c = cal(&days(d(2026, 11, 17), last(), &|i| Decimal::from(i + 1)), None);
-        let bands: Vec<usize> = c
-            .tiles
+        let c = cal(&days(d(2026, 11, 1), d(2026, 11, 30), &|i| Decimal::from(i + 1)), None);
+        let bands: Vec<usize> = tiles(&c)
             .iter()
             .map(|t| match t.paid {
                 Paid::Band(b) => b,
@@ -644,32 +928,35 @@ mod tests {
         for b in 0..BANDS {
             assert!(bands.contains(&b), "band {b} unused: {bands:?}");
         }
-        assert_eq!(c.legend, Some(Legend { min: "$1.00".into(), max: Some("$30.00".into()) }));
+        assert_eq!(legend(&c), Some(("$1.00", "$30.00")));
         // Bars are each day against the best one.
-        assert_eq!(tile(&c, "2026-12-16").bar, "100.0");
-        assert_eq!(tile(&c, "2026-12-01").bar, "50.0");
-        // Bands are relative to the page: the same days in an older page.
-        let p = days(d(2026, 10, 1), last(), &|i| if i < 47 { dec!(100) } else { Decimal::from(i) });
-        let older = cal(&p, Some(d(2026, 11, 16)));
-        assert!(older.tiles.iter().all(|t| t.paid == Paid::Band(MIDDLE_BAND)), "all $100 there");
-        assert_eq!(older.legend, Some(Legend { min: "$100.00".into(), max: None }));
+        assert_eq!(tile(&c, "2026-11-30").bar, "100.0");
+        assert_eq!(tile(&c, "2026-11-15").bar, "50.0");
+        // Bands are relative to the page: the days of an older one don't count.
+        let p = days(d(2026, 10, 1), last(), &|i| if i < 31 { dec!(100) } else { Decimal::from(i) });
+        let older = cal(&p, Some("2026-10"));
+        assert!(tiles(&older).iter().all(|t| t.paid == Paid::Band(MIDDLE_BAND)), "all $100 there");
+        assert_eq!(legend(&older), None);
+        let november = cal(&p, Some("2026-11"));
+        assert_eq!(legend(&november), Some(("$31.00", "$60.00")));
+        assert_eq!(tile(&november, "2026-11-30").paid, Paid::Band(6));
     }
 
     #[test]
     fn tiles_say_the_amount_in_full_and_from_1000_also_short_for_narrow_tiles() {
         let c = cal(
-            &days(d(2026, 11, 17), last(), &|i| match i {
+            &days(d(2026, 11, 1), d(2026, 11, 30), &|i| match i {
                 2 => dec!(12345.67),
                 3 => dec!(999.5),
                 _ => dec!(1234.5),
             }),
             None,
         );
-        let big = tile(&c, "2026-11-19");
+        let big = tile(&c, "2026-11-03");
         assert_eq!((big.amount.as_str(), big.short.as_str()), ("$12,345.67", "$12.3k"));
-        assert_eq!(big.aria, "Thu Nov 19, $12,345.67 paid", "the label is exact");
+        assert_eq!(big.aria, "Tue Nov 3, $12,345.67 paid", "the label is exact");
         assert_eq!(big.full, "$12,345.67");
-        let small = tile(&c, "2026-11-20");
+        let small = tile(&c, "2026-11-04");
         assert_eq!(
             (small.amount.as_str(), small.short.as_str()),
             ("$999.50", "$999.50"),
@@ -679,7 +966,7 @@ mod tests {
         assert_eq!(c.short_chars, "$999.50".len(), "the longest a narrow tile says");
         assert!(c.shortens);
         // A page under $1,000 a day has nothing to shorten.
-        let c = cal(&days(d(2026, 11, 17), last(), &|_| dec!(32.58)), None);
+        let c = cal(&days(d(2026, 11, 1), last(), &|_| dec!(32.58)), None);
         assert!(!c.shortens);
         assert_eq!((c.chars, c.short_chars), (6, 6));
     }
@@ -734,18 +1021,45 @@ mod tests {
             assert_eq!(rounded_amount(paid), said, "{paid}");
             assert!(said.len() <= 6, "{said}");
         }
-        let c = cal(&days(d(2026, 11, 17), last(), &|i| Decimal::from(i) + dec!(20.4)), None);
-        let t = tile(&c, "2026-11-19");
+        let c = cal(&days(d(2026, 12, 1), last(), &|i| Decimal::from(i) + dec!(20.4)), None);
+        let t = tile(&c, "2026-12-03");
         assert_eq!((t.rounded.as_str(), t.full.as_str()), ("$22", "$22.40"), "the exact amount stays a tap away");
-        assert_eq!(t.aria, "Thu Nov 19, $22.40 paid", "and is what a screen reader hears");
+        assert_eq!(t.aria, "Thu Dec 3, $22.40 paid", "and is what a screen reader hears");
     }
 
     #[test]
-    fn a_page_where_no_day_paid_above_zero_names_no_best_day() {
-        let c = cal(&days(d(2026, 11, 17), last(), &|i| if i == 4 { dec!(-1.25) } else { Decimal::ZERO }), None);
-        assert_eq!((c.best_label.as_str(), c.best_value.as_str()), ("Best day", "—"));
-        assert_eq!(c.selected, c.tiles.len() - 1, "the lens starts on the last day");
-        assert_eq!(c.tiles[c.selected].date, "2026-12-16");
+    fn a_page_where_no_day_paid_above_zero_says_its_total_and_no_average_or_best_day() {
+        let c = cal(&days(d(2026, 11, 17), last(), &|i| if i == 20 { dec!(-1.25) } else { Decimal::ZERO }), None);
+        assert_eq!((c.total.as_str(), stats(&c), legend(&c)), ("-$1.25", None, None));
+        assert!(tiles(&c).iter().all(|t| t.vs.is_empty()), "nothing to compare a day with");
+        assert_eq!(c.picked().unwrap().date, "2026-12-16", "the lens starts on the last day");
+        assert_eq!(c.lenses.len(), 7);
+    }
+
+    #[test]
+    fn a_page_of_one_day_says_no_average_or_best_day_and_one_of_two_does() {
+        let one = cal(&[payout(last(), dec!(3.25))], None);
+        assert_eq!((one.total.as_str(), stats(&one), legend(&one)), ("$3.25", None, None));
+        assert_eq!((one.picked().unwrap().date.as_str(), one.picked().unwrap().vs.as_str()), ("2026-12-16", ""));
+        let two = cal(&days(d(2026, 12, 15), last(), &|i| Decimal::from(3 - i)), None);
+        assert_eq!(stats(&two), Some(("$2.50", "Best day · Dec 15", "$3.00")));
+        assert_eq!(legend(&two), Some(("$2.00", "$3.00")));
+        assert_eq!(tile(&two, "2026-12-16").vs, "−$0.50 vs daily avg.");
+        // It is the page's days that count, not those with a payout: the 15th paid, the 16th's is missing.
+        let mut p = days(d(2026, 12, 15), d(2027, 1, 1), &|_| dec!(4));
+        p.retain(|x| x.earned_day == d(2026, 12, 15) || x.earned_day >= d(2027, 1, 1));
+        let december = cal_on(&p, d(2027, 1, 1), Some("2026-12"));
+        assert_eq!(stats(&december), Some(("$0.24", "Best day · Dec 15", "$4.00")), "$4 over 17 days");
+        assert_eq!(legend(&december), None, "one amount");
+    }
+
+    #[test]
+    fn amounts_too_large_to_add_up_have_no_total_or_average() {
+        let c = cal(&days(d(2026, 12, 15), last(), &|_| Decimal::MAX), None);
+        assert_eq!(c.total, "—");
+        let (average, best, _) = stats(&c).unwrap();
+        assert_eq!((average, best), ("—", "Best day · Dec 15"));
+        assert!(tiles(&c).iter().all(|t| t.vs.is_empty() && t.bar == "100.0"));
     }
 
     #[test]
@@ -764,21 +1078,120 @@ mod tests {
             }
         }
         let c = cal(&p, None);
-        assert_eq!(c.best_label, "Best day · Dec 14");
-        let t = &c.tiles[c.selected];
+        let t = c.picked().unwrap();
         assert_eq!((t.head.as_str(), t.full.as_str()), ("Mon, Dec 14", "$32.58"));
-        // Total 26 × 28.80 + 115.83 = 864.63; average 28.821 → +3.759.
-        assert_eq!(c.average, "$28.82");
-        assert_eq!(t.vs, "+$3.76 vs daily avg.");
-        assert_eq!(tile(&c, "2026-12-07").vs, "−$2.49 vs daily avg.");
-        let lens = c.lenses.iter().find(|l| l.weekday == 0).unwrap();
-        assert_eq!(lens.title, "4 Mondays · avg. $28.96");
-        let rows: Vec<(&str, &str)> = lens.rows.iter().map(|r| (r.label.as_str(), r.amount.as_str())).collect();
-        assert_eq!(rows, [("Nov 23", "$29.17"), ("Nov 30", "$27.75"), ("Dec 7", "$26.33"), ("Dec 14", "$32.58")]);
-        assert_eq!(lens.rows[3].bar, "100.0");
-        // Every weekday of the page has its lens, Monday first; Tuesday has five days here.
+        // December: 14 × 28.80 + 58.91 = 462.11 over 16 days; average 28.8819 → +3.698.
+        assert_eq!((c.total.as_str(), stats(&c)), ("$462.11", Some(("$28.88", "Best day · Dec 14", "$32.58"))));
+        assert_eq!(t.vs, "+$3.70 vs daily avg.");
+        assert_eq!(tile(&c, "2026-12-07").vs, "−$2.55 vs daily avg.");
+        // The lens reaches back into November, but not before the first payout (Tue Nov 17).
+        let monday = lens(&c, 0);
+        assert_eq!(monday.title, "4 Mondays · avg. $28.96");
+        assert_eq!(
+            rows(monday),
+            [("Nov 23", "$29.17"), ("Nov 30", "$27.75"), ("Dec 7", "$26.33"), ("Dec 14", "$32.58")]
+        );
+        assert_eq!(monday.rows[3].bar, "100.0");
+        // Every weekday of the page has its lens, Monday first; the first payout's still has five.
         assert_eq!(c.lenses.iter().map(|l| l.weekday).collect::<Vec<_>>(), (0..7).collect::<Vec<_>>());
-        assert!(c.lenses[1].title.starts_with("5 Tuesdays · avg. "), "{}", c.lenses[1].title);
+        assert_eq!(lens(&c, 1).title, "Last 5 Tuesdays · avg. $28.80");
+        assert_eq!(rows(lens(&c, 1))[0].0, "Nov 17");
+    }
+
+    #[test]
+    fn the_lens_lists_the_last_five_up_to_the_pages_last_paid_day() {
+        let c = cal(&days(d(2026, 9, 1), last(), &|i| Decimal::from(i + 1)), Some("2026-11"));
+        // Nov 30 is a Monday; December's Mondays come after the page.
+        let monday = lens(&c, 0);
+        assert_eq!(monday.title, "Last 5 Mondays · avg. $77.00");
+        assert_eq!(
+            rows(monday).iter().map(|r| r.0).collect::<Vec<_>>(),
+            ["Nov 2", "Nov 9", "Nov 16", "Nov 23", "Nov 30"]
+        );
+        // November has four Tuesdays: the fifth is October's last.
+        assert_eq!(
+            rows(lens(&c, 1)).iter().map(|r| r.0).collect::<Vec<_>>(),
+            ["Oct 27", "Nov 3", "Nov 10", "Nov 17", "Nov 24"]
+        );
+        // Of a month's first days, only their weekdays have a lens.
+        let c = cal_on(&days(d(2026, 9, 1), d(2026, 12, 2), &|_| dec!(2)), d(2026, 12, 2), None);
+        assert_eq!(
+            c.lenses.iter().map(|l| l.title.as_str()).collect::<Vec<_>>(),
+            ["Last 5 Tuesdays · avg. $2.00", "Last 5 Wednesdays · avg. $2.00"]
+        );
+    }
+
+    #[test]
+    fn the_lens_reaches_over_the_new_year_and_shares_one_bar_scale_with_the_tiles() {
+        // January pays $20 a day and $10 on the 5th, December $10 and $40 on Fri Dec 25; Fri Dec 11 got no payout.
+        let mut p = days(d(2026, 11, 20), d(2027, 1, 5), &|i| match i {
+            35 => dec!(40),
+            42..=45 => dec!(20),
+            _ => dec!(10),
+        });
+        p.retain(|x| x.earned_day != d(2026, 12, 11));
+        let c = cal_on(&p, d(2027, 1, 5), None);
+        let friday = lens(&c, 4);
+        assert_eq!(friday.title, "Last 5 Fridays · avg. $16.00", "$80 over five, the missing one as $0");
+        assert_eq!(
+            rows(friday),
+            [
+                ("Dec 4", "$10.00"),
+                ("Dec 11", "no payout"),
+                ("Dec 18", "$10.00"),
+                ("Dec 25", "$40.00"),
+                ("Jan 1", "$20.00")
+            ]
+        );
+        let bars: Vec<&str> = friday.rows.iter().map(|r| r.bar.as_str()).collect();
+        assert_eq!(bars, ["25.0", "", "25.0", "100.0", "50.0"]);
+        assert!(friday.rows[1].none);
+        // The most paid in any lens is every bar's 100%, on the tiles too.
+        assert_eq!(
+            tiles(&c).iter().map(|t| t.bar.as_str()).collect::<Vec<_>>(),
+            ["50.0", "50.0", "50.0", "50.0", "25.0"]
+        );
+        assert_eq!(lens(&c, 0).rows.last().unwrap().bar, "50.0");
+        // The rest stays the month's own.
+        assert_eq!(legend(&c), Some(("$10.00", "$20.00")));
+        assert_eq!((c.total.as_str(), stats(&c)), ("$90.00", Some(("$18.00", "Best day · Jan 1", "$20.00"))));
+        assert_eq!(c.picked().unwrap().vs, "+$2.00 vs daily avg.");
+    }
+
+    #[test]
+    fn every_day_of_every_page_has_its_own_row_in_its_weekdays_lens() {
+        let (first, latest) = (d(2025, 12, 9), d(2028, 3, 20));
+        let p = days(first, latest, &|i| Decimal::from(i % 11));
+        let mut c = cal_on(&p, latest, None);
+        let mut pages = 1;
+        loop {
+            for t in tiles(&c) {
+                let l = lens(&c, t.weekday);
+                let row: Vec<_> = l.rows.iter().filter(|r| r.date == t.date).collect();
+                assert_eq!(row.len(), 1, "{} in {}", t.date, l.title);
+                assert_eq!((&row[0].amount, &row[0].bar), (&t.full, &t.bar));
+            }
+            for l in &c.lenses {
+                assert!((1..=c.rows).contains(&l.rows.len()), "{}", l.title);
+                assert!(l.rows.windows(2).all(|w| w[0].date < w[1].date), "oldest first: {:?}", l.rows);
+                assert!(l.rows[0].date >= first.to_string(), "{:?}", l.rows[0]);
+            }
+            let Some(prev) = nav(&c).2 else { break };
+            c = cal_on(&p, latest, Some(&prev));
+            pages += 1;
+        }
+        assert_eq!(pages, 28);
+    }
+
+    #[test]
+    fn a_lens_needs_a_row_for_each_week_of_payouts_up_to_five() {
+        let latest = last();
+        for (days, rows) in [(1, 1), (3, 1), (7, 1), (8, 2), (14, 2), (15, 3), (22, 4), (28, 4), (29, 5), (900, 5)] {
+            let first = latest - chrono::Duration::days(days - 1);
+            assert_eq!(most_rows(first, latest), rows, "{days} days");
+        }
+        assert_eq!(most_rows(NaiveDate::MIN, NaiveDate::MIN), 1);
+        assert_eq!(most_rows(NaiveDate::MIN, NaiveDate::MAX), 5);
     }
 
     #[test]
@@ -786,14 +1199,16 @@ mod tests {
         let mut p = days(d(2026, 11, 17), last(), &|_| dec!(2));
         p.retain(|x| x.earned_day != d(2026, 12, 7));
         let c = cal(&p, None);
-        // 29 × $2 over 30 days: $1.9333.
-        assert_eq!(tile(&c, "2026-12-07").vs, "−$1.93 vs daily avg.");
+        // 15 × $2 over 16 days: $1.875.
+        assert_eq!(tile(&c, "2026-12-07").vs, "−$1.88 vs daily avg.");
         assert_eq!(tile(&c, "2026-12-07").full, "no payout");
-        let monday = c.lenses.iter().find(|l| l.weekday == 0).unwrap();
+        let monday = lens(&c, 0);
+        assert_eq!(monday.title, "4 Mondays · avg. $1.50", "the missing one counts as $0");
         assert!(monday.rows.iter().any(|r| r.amount == "no payout" && r.none && r.bar.is_empty()));
         assert!(monday.rows.iter().filter(|r| !r.none).all(|r| r.amount == "$2.00"));
         let level = cal(&days(d(2026, 11, 17), last(), &|_| dec!(2)), None);
-        assert_eq!(level.tiles[0].vs, "same as the daily avg.");
+        assert_eq!(tiles(&level)[0].vs, "same as the daily avg.");
+        // One day's lens has one row.
         let one = cal(&[payout(last(), dec!(3))], None);
         assert_eq!(one.lenses.len(), 1);
         assert_eq!(one.lenses[0].title, "1 Wednesday · avg. $3.00");
@@ -804,14 +1219,6 @@ mod tests {
         assert!(calendar(&[], last(), None).is_none());
         // Only a payout for today, not over yet.
         assert!(calendar(&[payout(d(2026, 12, 17), dec!(1))], last(), None).is_none());
-    }
-
-    #[test]
-    fn the_end_in_the_address_is_a_date_or_nothing() {
-        assert_eq!(parse_end("2026-12-01"), Some(d(2026, 12, 1)));
-        for bad in ["", "2026-13-01", "2026-02-30", "yesterday", "2026-12-01T00:00:00Z", "<script>"] {
-            assert_eq!(parse_end(bad), None, "{bad}");
-        }
     }
 
     #[test]

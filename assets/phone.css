@@ -1274,7 +1274,7 @@ html:has(#positions-bulk:not([hidden])) { --m-covered: calc(var(--m-bottom) + 12
 
 /* The browser keeps what is read in place by the first thing in view, in the
    page's own order: the calendar, which is drawn last. It would scroll the
-   page when ‹, or a range of the chart above it, changes a height. */
+   page when a range of the chart above it changes a height. */
 .cal-panel { overflow-anchor: none; }
 
 /* ── The figures ──────────────────────────────────────────────────────────── */
@@ -1343,35 +1343,34 @@ html:has(#positions-bulk:not([hidden])) { --m-covered: calc(var(--m-bottom) + 12
 }
 
 /* ── Payout calendar ──────────────────────────────────────────────────────── */
-/* The page shown is named under the title, so ‹ and › never move. */
-.cal > .panel-head:has(> .cal-nav) { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; grid-template-rows: 1fr 1fr; gap: 0 8px; align-content: center; padding-block: 5px; }
+/* The month is named under the title, so ‹ and › never move. */
+.cal > .panel-head:has(> .cal-nav) { display: grid; grid-template-columns: minmax(0, 1fr) auto auto auto; grid-template-rows: 1fr 1fr; gap: 0 8px; align-content: center; padding-block: 5px; }
 .cal-nav { display: contents; }
 .cal-nav .btn { grid-row: 1 / span 2; }
-.cal-nav [data-cal-step="prev"] { grid-column: 2; }
-.cal-nav [data-cal-step="next"] { grid-column: 3; }
-.cal > .panel-head:has(> .cal-nav) h2 { grid-area: 1 / 1; align-self: end; line-height: 20px; }
-.cal-nav .meta { grid-area: 2 / 1; line-height: 18px; }
+.cal-nav .cal-latest { grid-column: 2; padding: 0 9px; }
+.cal-nav [data-cal-step="prev"] { grid-column: 3; }
+.cal-nav [data-cal-step="next"] { grid-column: 4; }
+.cal > .panel-head:has(> .cal-nav) h2 { grid-area: 1 / 1; align-self: end; line-height: 20px; white-space: nowrap; }
+.cal-nav .meta { grid-area: 2 / 1; min-width: 0; text-align: left; font-size: var(--m-fs-sm); line-height: 18px; }
 /* Seven tiles across a phone are about 45 px each: the day and a rounded
    amount. The exact one is in the line under the grid once a tile is tapped. */
 .cal-body { padding-inline: 8px; }
 .cal-body > :not(.cal-grid) { margin-inline: 6px; }
 .cal-body .cal-stats .v { font-size: 17px; }
-.cal-body .cal-grid { --gap: 3px; --pad: 3px; }
+/* Tall enough for six weeks of 48 px, "no payout" on two lines. */
+.cal-body .cal-grid { --gap: 3px; --pad: 3px; --weeks-h: 303px; }
+.cal-body .cal-grid[data-weeks="6"] { row-gap: 3px; }
 .cal-body .cal-h { font-size: var(--m-fs-xs); }
-/* As tall as "no payout" on two lines, so every week is. */
-.cal-body .cal-t { min-height: 57px; gap: 1px; }
-.cal-body :is(.cal-d, .cal-v .x, .cal-v .s) { font-size: var(--m-fs-xs); }
+.cal-body .cal-t { gap: 1px; }
+.cal-body :is(.cal-d, .cal-v .x, .cal-v .s, .cal-off) { font-size: var(--m-fs-xs); }
 .cal-body .cal-d { letter-spacing: -.02em; }
 .cal-r { font: 600 var(--m-fs-xs)/1.3 var(--mono); letter-spacing: -.04em; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .cal-t:not(.none) .cal-v { display: none; }
 .cal-body .cal-t.none .cal-v { font-size: var(--m-fs-xs); letter-spacing: -.02em; }
 .cal-body :is(.cal-leg, .cal-lens-k, .cal-pick em) { font-size: var(--m-fs-xs); }
-.cal-body .cal-lr { min-height: 28px; font-size: var(--m-fs-sm); }
-/* The picked day over its weekday's average, and five rows for a weekday with
-   four too: a tap on another day, at the foot of the page, doesn't scroll the
-   days away. */
+/* The picked day over its weekday's average. */
 .cal-body .cal-lens-head { flex-direction: column; }
-.cal-body .cal-rows { min-height: 140px; }
+.cal-body .cal-rows { --row: 28px; font-size: var(--m-fs-sm); }
 /* A tablet's tiles have room for the exact amount, up to "$9,999.99". */
 @container cal (width >= 600px) {
   .cal-body .cal-lens-head { flex-direction: row; }
@@ -1383,6 +1382,25 @@ html:has(#positions-bulk:not([hidden])) { --m-covered: calc(var(--m-bottom) + 12
 @media (max-width: 374px) {
   .cal-body { padding-inline: 4px; }
   .cal-body > :not(.cal-grid) { margin-inline: 10px; }
+  /* And the tiles theirs, so no word or amount is cut. */
+  .cal-body .cal-grid { --pad: 2px; }
+  .cal-body .cal-t.flat .cal-r { letter-spacing: -.06em; }
+  .cal-body .cal-stats .v { font-size: 15px; }
+  .cal-body .cal-pick em { margin-left: 2px; }
+  .cal:has([data-cal-x]) .cal-leg-k { display: none; }
+}
+/* The narrowest phones: 320 to 343 px. */
+@media (max-width: 343px) {
+  .cal > .panel-head:has(> .cal-nav) { column-gap: 4px; }
+  .cal-nav .cal-latest { padding: 0 6px; }
+  .cal-hero { display: grid; grid-template-rows: auto auto minmax(44px, auto); }
+  .cal .cal-body .cal-total { min-height: 0; font-size: 26px; }
+  .cal-body .cal-grid { --gap: 2px; --pad: 1px; }
+  .cal-body .cal-t.none .cal-v { letter-spacing: -.04em; }
+  .cal-body .cal-t.flat .cal-r { letter-spacing: -.09em; }
+  .cal-sw { gap: 2px; }
+  .cal-sw i { width: 8px; }
+  .cal-pick { font-size: var(--m-fs-xs); letter-spacing: -.03em; }
 }
 
 /* ── Placeholders, as tall as what replaces them ──────────────────────────── */
@@ -1392,10 +1410,9 @@ html:has(#positions-bulk:not([hidden])) { --m-covered: calc(var(--m-bottom) + 12
 #rewards-today [aria-hidden] tbody tr { height: 114px; padding-top: 18px; }
 #rewards-today [aria-hidden] tfoot tr { height: 49px; }
 .rw-history:has(> .skel-rows) { min-height: 819px; }
-#rewards-calendar:has(> .skel-rows) { min-height: 768px; }
+#rewards-calendar:has(> .skel-rows) { min-height: 728px; }
 @media (min-width: 430px) {
   #rewards-today [aria-hidden] tbody tr { height: 108px; }
-  #rewards-calendar:has(> .skel-rows) { min-height: 712px; }
 }
 /* From here the chart is wide enough for its headline and figures to share a line. */
 @media (min-width: 546px) {
@@ -1405,6 +1422,7 @@ html:has(#positions-bulk:not([hidden])) { --m-covered: calc(var(--m-bottom) + 12
 @media (min-width: 700px) {
   #rewards-kpis .kpis:has(.skel) .kpi:not(:last-child) { min-height: 106px; }
   .rw-history:has(> .skel-rows) { min-height: 685px; }
+  #rewards-calendar:has(> .skel-rows) { min-height: 700px; }
 }
 
 /* ══ Activity ══════════════════════════════════════════════════════════════ */
