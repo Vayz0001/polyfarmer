@@ -48,3 +48,59 @@
 /* ══ Farms, Find Markets, Positions, Activity ══════════════════════════════ */
 
 /* ══ Market page, Settings ═════════════════════════════════════════════════ */
+/* Market page: the book, a ladder that gains nothing from being wide, stands beside the
+   trades, the holders and the chart. */
+@media (min-width: 1800px) {
+  /* As tall as the form's column, and the last row takes what is left over: the book can
+     follow all the way down, and never pushes the panels beside it apart. */
+  #mv > :first-child { display: grid; align-self: stretch; align-items: start; grid-template-columns: minmax(500px, 2fr) minmax(0, 3fr); grid-template-rows: auto auto 1fr; }
+  /* It stays in view, so a bid can be picked from any part of the form. */
+  .book-panel { grid-row: 1 / -1; position: sticky; top: calc(var(--strip-h) + 14px); }
+  /* As tall as fits: 280px is the page's head, the panel's own rows and the gap below. */
+  #book { height: auto; min-height: 460px; max-height: max(460px, calc(100vh - 280px)); }
+  /* Room for "YOUR NO @ 90.8¢" beside a price, so such a row keeps its columns in line. */
+  .book-cols, .book-row { grid-template-columns: 2fr 1fr 1fr 1fr; }
+}
+/* Trades above, holders | chart below. */
+@media (min-width: 2200px) {
+  #mv > :first-child { grid-template-columns: 520px minmax(640px, 1fr) minmax(0, 1fr); }
+  #trades-panel { grid-column: 2 / -1; }
+  /* The chart's panel ends level with ten holders. */
+  #chart .chart-svg[data-pts] { height: 376px; }
+  /* Minimized holders are one line: the chart goes under it, not beside it. */
+  html[data-collapsed~="holders"] :is(#holders-panel, #holders-panel + .panel) { grid-column: 2 / -1; }
+}
+/* Trades | holders over chart, unless the trades are minimized: then as from 2200px. */
+@media (min-width: 3000px) {
+  #mv { grid-template-columns: minmax(0, 1fr) 420px; }
+  html:not([data-collapsed~="trades"]) #trades-panel { grid-area: 1 / 2 / -1 / 3; }
+  html:not([data-collapsed~="trades"]) :is(#holders-panel, #holders-panel + .panel) { grid-column: 3; }
+}
+
+/* Settings: steps by its container, as in app.css, so a folded sidebar counts too. The
+   1028px limits keep every input within 1000px; the short panels take what is left. */
+.settings-grid { grid-template-columns: minmax(0, 1028px) minmax(400px, 1fr); }
+/* A name of 80 characters on one line where there is room; the boxes share the rest, so
+   they don't drift away from a short name. */
+#notify-markets td.mkt { width: 490px; max-width: none; }
+/* Wallet, defaults | notifications | password, display, top bar. */
+@container settings (min-width: 1540px) {
+  .settings-grid { grid-template-columns: minmax(400px, 1028px) minmax(700px, 1028px) minmax(400px, 1fr); grid-template-rows: auto 1fr; }
+  .settings-col:first-child { display: contents; }
+  :is(#notify-panel, .settings-col:last-child) { grid-row: 1 / -1; }
+  #notify-panel { grid-column: 2; }
+  .settings-col:last-child { grid-column: 3; }
+}
+/* Two fields side by side would wrap the hint beside "Size". */
+@container settings (1540px <= width < 1920px) {
+  .defaults-form { grid-template-columns: minmax(0, 1fr); }
+}
+/* Password | display, and the top bar's three groups side by side under them. */
+@container settings (min-width: 2740px) {
+  .settings-grid { grid-template-columns: minmax(640px, 1028px) 1000px minmax(1040px, 1fr); }
+  .settings-col:last-child { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #display-panel .kv-row { justify-content: flex-start; }
+  #display-panel .k { width: 120px; }
+  #top-bar { grid-column: 1 / -1; }
+  #top-bar .panel-body { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px 24px; }
+}
