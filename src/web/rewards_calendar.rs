@@ -73,10 +73,12 @@ impl fmt::Display for Month {
     }
 }
 
-/// The month a page shows, the days of it that count (`start` to `end`), and
-/// where ‹ and › lead (`None` where there is nothing).
+/// The month a page shows, its days (`dates`, oldest first), the ones of them
+/// that count (`start` to `end`), and where ‹ and › lead (`None` where there
+/// is nothing).
 struct Page {
     month: Month,
+    dates: Vec<NaiveDate>,
     start: NaiveDate,
     end: NaiveDate,
     prev: Option<Month>,
@@ -91,6 +93,7 @@ fn page(first: NaiveDate, latest: NaiveDate, asked: Option<Month>) -> Page {
     let month = asked.unwrap_or(newest).clamp(oldest, newest);
     Page {
         month,
+        dates: month.days().collect(),
         start: month.0.max(first),
         end: month.last().min(latest),
         prev: month.prev().filter(|m| *m >= oldest),
@@ -305,7 +308,16 @@ pub(super) fn calendar(payouts: &[DailyPayout], last: NaiveDate, asked: Option<M
     let h = History::new(payouts, last);
     let (first, latest) = (h.first()?, h.last_paid()?);
     let p = page(first, latest, asked);
-    let dates: Vec<NaiveDate> = p.month.days().filter(|d| p.start <= *d && *d <= p.end).collect();
+    // Its last day is paid on the 1st after it, so a month is over once `last` is past that day.
+    let so_far = if p.end < p.month.last() && p.month.last() >= last { " so far" } else { "" };
+    let kicker = format!("Paid{so_far} · {} · UTC", span_label(p.start, p.end));
+    Some(draw(&h, first, p, kicker, most_rows(first, latest), rewards_chart::paid_key(payouts, last)))
+}
+
+/// The page `p` of `h`, whose first payout is `first`'s. `rows` are the most a
+/// lens has on any page ([`most_rows`]).
+fn draw(h: &History, first: NaiveDate, p: Page, kicker: String, rows: usize, paid: String) -> Calendar {
+    let dates: Vec<NaiveDate> = p.dates.iter().copied().filter(|d| p.start <= *d && *d <= p.end).collect();
     let days: Vec<Day> = dates.iter().map(|d| h.on(*d)).collect();
     let total = h.sum(&days);
     let best = rewards_chart::best(&days).filter(|b| b.amount > Decimal::ZERO);
@@ -371,18 +383,15 @@ pub(super) fn calendar(payouts: &[DailyPayout], last: NaiveDate, asked: Option<M
         })
         .collect();
 
-    let (month_first, month_last) = (p.month.0, p.month.last());
-    let blanks = weekday(month_first);
-    let before = (1..p.start.day()).map(Cell::Before);
-    let to_come = (p.end.day() + 1..=month_last.day()).map(Cell::ToCome);
-    // Its last day is paid on the 1st after it, so a month is over once `last` is past that day.
-    let so_far = if p.end < month_last && month_last >= last { " so far" } else { "" };
-    Some(Calendar {
+    let blanks = p.dates.first().map_or(0, |d| weekday(*d));
+    let before = p.dates.iter().filter(|d| **d < p.start).map(|d| Cell::Before(d.day()));
+    let to_come = p.dates.iter().filter(|d| **d > p.end).map(|d| Cell::ToCome(d.day()));
+    Calendar {
         month: p.month,
         prev: p.prev,
         next: p.next,
-        paid: rewards_chart::paid_key(payouts, last),
-        kicker: format!("Paid{so_far} · {} · UTC", span_label(p.start, p.end)),
+        paid,
+        kicker,
         total: total.map_or("—".into(), dollars),
         stats: stats.map(|(average, best)| Stats {
             average: average.map_or("—".into(), dollars),
@@ -391,15 +400,15 @@ pub(super) fn calendar(payouts: &[DailyPayout], last: NaiveDate, asked: Option<M
         }),
         heads: WEEKDAYS.iter().enumerate().map(|(i, name)| Head { name, on: weekday(selected) == i }).collect(),
         blanks,
-        weeks: (blanks + month_last.day() as usize).div_ceil(WEEKDAYS.len()),
+        weeks: (blanks + p.dates.len()).div_ceil(WEEKDAYS.len()),
         cells: before.chain(tiles.into_iter().map(|t| Cell::Tile(Box::new(t)))).chain(to_come).collect(),
         chars,
         short_chars,
         shortens,
         legend: scale.legend(),
         lenses,
-        rows: most_rows(first, latest),
-    })
+        rows,
+    }
 }
 
 /// The last [`LENS_DAYS`] days of `newest`'s weekday up to it, oldest first,
