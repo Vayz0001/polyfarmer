@@ -12,6 +12,8 @@
   {#- The phone layer: one switch at 1024 px, so desktop never applies a rule of it. phone.css has the shell
       and the shared parts first, then each area of the app. #}
   <link rel="stylesheet" href="{{ crate::web::assets::url("/assets/phone.css") }}" media="(max-width: 1023px)" />
+  {#- Big screens: from 1536 px, so a laptop never applies a rule of it either. #}
+  <link rel="stylesheet" href="{{ crate::web::assets::url("/assets/wide.css") }}" media="(min-width: 1536px)" />
   <script src="{{ crate::web::assets::url("/assets/htmx.min.js") }}" defer></script>
   <script src="{{ crate::web::assets::url("/assets/app.js") }}" defer></script>
 </head>

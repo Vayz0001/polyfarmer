@@ -5900,6 +5900,85 @@ async fn card_pages_link_the_phone_stylesheet_but_no_page_area() {
     }
 }
 
+/// The big-screen layer loads only from 1536 px, so a laptop and a phone never apply a rule of it.
+const WIDE_MEDIA: &str = r#"media="(min-width: 1536px)""#;
+
+/// Every page inside the shell links the big-screen stylesheet, once and after
+/// app.css (it overrides it), and it lifts the page's width limits: no strip
+/// beside the page stays empty on a big screen.
+#[tokio::test]
+async fn shell_pages_link_the_wide_stylesheet_from_1536_px_only() {
+    let (app, pw) = test_app();
+    let cookie = login(&app, &pw).await;
+    for uri in ["/", "/setup"] {
+        let (status, html, _) = get_authed(&app, &cookie, uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        let (app_at, _) = stylesheet_link(&html, "/assets/app.css").expect("app.css");
+        let (at, link) = stylesheet_link(&html, "/assets/wide.css")
+            .unwrap_or_else(|| panic!("{uri}: no versioned link to wide.css"));
+        assert!(link.contains(WIDE_MEDIA), "{uri}: wide.css must load from 1536 px only: {link}");
+        assert!(at > app_at, "{uri}: wide.css overrides app.css, so it comes after it");
+        assert_eq!(html.matches("/assets/wide.css").count(), 1, "{uri}: wide.css is linked once");
+    }
+    let res = app.oneshot(Request::builder().uri("/assets/wide.css").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(res.headers()["content-type"].to_str().unwrap().starts_with("text/css"));
+    let css = body_string(res).await;
+    assert!(css.contains(".page, .page:has(> .settings) { max-width: none; }"), "{css}");
+}
+
+/// From 3000 px the tables show two markets side by side, and wide.css repeats
+/// the headings over the right half: every heading of the template, each in its
+/// own column. A last column of buttons has a hidden heading and no repeat.
+#[test]
+fn the_repeated_table_headings_are_the_templates() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    // A Windows checkout has CRLF line endings.
+    let css = std::fs::read_to_string(root.join("assets/wide.css")).unwrap().replace("\r\n", "\n");
+    for (rule, template) in [
+        ("#markets-panel .tbl {", "_markets_table.html"),
+        ("#browse-table {", "_browse_results.html"),
+        ("#browse-table {", "_watchlist_results.html"),
+        ("#pos-body .m-cards {", "_positions_table.html"),
+        ("#pos-body .fills {", "_fills_table.html"),
+    ] {
+        let html = std::fs::read_to_string(root.join("templates").join(template)).unwrap();
+        let head = html.split("<thead>").nth(1).unwrap().split("</thead>").next().unwrap();
+        // Each heading's first words, and whether they are for screen readers only.
+        let mut headings: Vec<(String, bool)> = head
+            .split("<th")
+            .skip(1)
+            .map(|th| {
+                let th = th.split("</th>").next().unwrap();
+                let mut text = th.split('<').filter_map(|tag| tag.split_once('>')).map(|(_, t)| t.trim());
+                let text = text.find(|t| !t.is_empty()).unwrap_or_else(|| panic!("{template}: {th}"));
+                (text.replace("&amp;", "&"), th.contains("<span hidden>") || th.contains("sr-only"))
+            })
+            .collect();
+        // Positions has its first heading twice, with and without the tick box.
+        headings.dedup();
+        let columns = headings.len();
+        let expected: Vec<String> = headings
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, silent))| !silent)
+            .map(|(i, (text, _))| {
+                let at = columns + i + 1;
+                format!(
+                    r#"th:nth-child({})::after {{ grid-column: {at} / {}; content: "{text}" / ""; }}"#,
+                    i + 1,
+                    at + 1
+                )
+            })
+            .collect();
+
+        let block = css.split(&format!("\n  {rule}\n")).nth(1).and_then(|rest| rest.split("\n  }").next());
+        let block = block.unwrap_or_else(|| panic!("no rule {rule}"));
+        let repeated: Vec<&str> = block.lines().map(str::trim).filter(|l| l.starts_with("th:nth-child(")).collect();
+        assert_eq!(repeated, expected, "{template}");
+    }
+}
+
 #[tokio::test]
 async fn the_phone_stylesheet_is_served_as_css() {
     let (app, _) = test_app();
