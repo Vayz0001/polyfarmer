@@ -5927,6 +5927,47 @@ async fn shell_pages_link_the_wide_stylesheet_from_1536_px_only() {
     assert!(css.contains(".page, .page:has(> .settings) { max-width: none; }"), "{css}");
 }
 
+/// From 3000 px the tables show two markets side by side, and wide.css repeats
+/// the headings over the right half: they are the template's, in its order.
+#[test]
+fn the_repeated_table_headings_are_the_templates() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let css = std::fs::read_to_string(root.join("assets/wide.css")).unwrap();
+    for (rule, template) in [
+        ("#markets-panel .tbl {", "_markets_table.html"),
+        ("#browse-table {", "_browse_results.html"),
+        ("#browse-table {", "_watchlist_results.html"),
+        ("#pos-body .m-cards {", "_positions_table.html"),
+        ("#pos-body .fills {", "_fills_table.html"),
+    ] {
+        // The rule that repeats headings: from its opening line to the brace that closes it.
+        let block = css
+            .split(&format!("\n  {rule}\n"))
+            .nth(1)
+            .and_then(|rest| rest.split("\n  }").next())
+            .unwrap_or_else(|| panic!("no rule {rule}"));
+        let repeated: Vec<&str> = block
+            .split("content: \"")
+            .skip(1)
+            .map(|c| c.split('"').next().unwrap())
+            .filter(|c| !c.is_empty())
+            .collect();
+        assert!(repeated.len() >= 7, "{rule}: {repeated:?}");
+
+        let html = std::fs::read_to_string(root.join("templates").join(template)).unwrap();
+        let head = html.split("<thead>").nth(1).unwrap().split("</thead>").next().unwrap();
+        let text: Vec<&str> = head.split('<').filter_map(|tag| tag.split_once('>')).map(|(_, t)| t.trim()).collect();
+        let mut rest = text.iter();
+        for heading in repeated {
+            let in_html = heading.replace('&', "&amp;");
+            assert!(
+                rest.any(|t| *t == heading || *t == in_html),
+                "{template}: the right half says {heading:?}, which is not the next heading of {text:?}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn the_phone_stylesheet_is_served_as_css() {
     let (app, _) = test_app();
