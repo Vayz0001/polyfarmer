@@ -5,6 +5,8 @@
 
 /* ══ Every page ════════════════════════════════════════════════════════════ */
 .page, .page:has(> .settings) { max-width: none; }
+/* "Choose a market" is a short list of four columns: wider would only stretch it. */
+.page:has(> .panel > #picker-table) { max-width: 1900px; margin-inline: auto; }
 
 /* ══ Overview, Rewards ═════════════════════════════════════════════════════ */
 /* Your book stops at the width an 80-character name needs; past that a wider
@@ -60,7 +62,6 @@
   #markets-panel .c-dmid { width: 88px; }
   #markets-panel .c-score { width: 76px; }
   #markets-panel .c-dist { width: 196px; }
-  #markets-panel .c-size { width: 100px; }
   #markets-panel .c-depth { width: 82px; }
   #markets-panel .c-exp { width: 78px; }
   #markets-panel th.two-line { white-space: nowrap; }
@@ -128,17 +129,23 @@
     tbody tr { display: grid; grid-template-columns: subgrid; grid-column: span var(--n); box-shadow: -1px 0 var(--line); }
     :is(tr:has(> [colspan]), [colspan]) { grid-column: 1 / -1; }
   }
-  /* Farms: a market is a tbody of one or two legs, so those stand side by side. */
+  /* Farms: a market is a tbody with a row for each leg, so those stand side by side. */
   #markets-panel .tbl {
     display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
     colgroup { display: none; }
     thead { grid-column: 1 / -1; top: 0; }
-    tbody { grid-template-columns: var(--cols); box-shadow: -1px 0 var(--line); }
+    tbody { grid-template-columns: var(--cols); }
+    /* The line between the two markets stands after the left one's buttons, never before
+       them: its Pause and Remove must not look like the right one's. */
+    .actions-col { box-shadow: none; }
+    tbody:nth-of-type(odd) .actions-col { box-shadow: inset -1px 0 var(--line-2); }
     tbody:not(:last-child) { border-bottom: 1px solid var(--line-2); }
     tbody tr { display: contents; }
     tbody tr:first-child td { border-top: 0; }
     .mkt { border-bottom: 0; }
     .mkt[rowspan="2"] { grid-row: span 2; }
+    .mkt[rowspan="3"] { grid-row: span 3; }
+    .mkt[rowspan="4"] { grid-row: span 4; }
     tr + tr > :first-child { grid-column-start: 2; }
     th:nth-child(1)::after { grid-column: 12 / 13; content: "Market" / ""; }
     th:nth-child(2)::after { grid-column: 13 / 14; content: "Side" / ""; }
@@ -189,12 +196,16 @@
   /* As tall as the form's column, and the last row takes what is left over: the book can
      follow all the way down, and never pushes the panels beside it apart. */
   #mv > :first-child { display: grid; align-self: stretch; align-items: start; grid-template-columns: minmax(500px, 2fr) minmax(0, 3fr); grid-template-rows: auto auto 1fr; }
-  /* It stays in view, so a bid can be picked from any part of the form. */
-  .book-panel { grid-row: 1 / -1; position: sticky; top: calc(var(--strip-h) + 14px); }
+  .book-panel { grid-row: 1 / -1; }
   /* As tall as fits: 280px is the page's head, the panel's own rows and the gap below. */
   #book { height: auto; min-height: 460px; max-height: max(460px, calc(100vh - 280px)); }
   /* Room for "YOUR NO @ 90.8¢" beside a price, so such a row keeps its columns in line. */
   .book-cols, .book-row { grid-template-columns: 2fr 1fr 1fr 1fr; }
+}
+/* The book stays in view, so a bid can be picked from any part of the form. Not in a window
+   too short for all of it: its last bids would stay below the edge. */
+@media (min-width: 1800px) and (min-height: 640px) {
+  .book-panel { position: sticky; top: calc(var(--strip-h) + 14px); }
 }
 /* Trades above, holders | chart below. */
 @media (min-width: 2200px) {
