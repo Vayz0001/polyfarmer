@@ -2252,10 +2252,19 @@ mod tests {
     fn the_calendar_of_the_last_30_days_has_no_arrows_and_names_the_months() {
         let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
         let html = last_30_template(Ok(calendar_days(today)), today).render().unwrap();
-        assert!(html.contains("<div class=\"cal\" data-cal-last=\"30\" data-cal-paid=\"2026-12-16/60/"), "{html}");
+        assert!(
+            html.contains(
+                "<div class=\"cal\" data-cal-last=\"30\" data-cal-day=\"2026-12-17\" data-cal-paid=\"2026-12-16/60/"
+            ),
+            "app.js redraws it on a new day: {html}"
+        );
         assert!(html.contains("\" data-cal-latest style=\"--cal-rows: 5\">"), "a payout redraws it: {html}");
         assert!(!html.contains("cal-nav") && !html.contains("data-cal-step") && !html.contains("data-cal-month"));
         assert!(html.contains("Last 30 days · Nov 17 – Dec 16 · UTC"), "{html}");
+        assert!(
+            !calendar_markup(calendar_days(today), today, None).contains("data-cal-day"),
+            "a month waits for payouts"
+        );
         // 28 x $28.80 + $32.58 + $26.33.
         assert!(html.contains("<strong class=\"cal-total\">$865.31</strong>"), "{html}");
         // Nov 17 is a Tuesday.

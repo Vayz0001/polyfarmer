@@ -3149,16 +3149,20 @@
   // failed), never on its own swap or another panel's, and only by a poll
   // whose payouts loaded (data-paid; "none" before the first): the retry
   // then reads the warm cache, never one more call to a failing Polymarket.
+  // For the last 30 days a new UTC day is a new state too: they move on a day
+  // without a payout, as the chart does; a month doesn't.
   function calSyncPaid(kpis) {
     var mark = $("[data-rc-now]", kpis), box = $("#rewards-calendar");
     if (!mark || !box || !window.htmx || calBusy || mark._calTried) return;
     var cal = $(".cal", box), paid = mark.dataset.paid;
     if (paid === undefined) return;
     var failed = cal ? cal.hasAttribute("data-cal-retry") : box.dataset.calFailed !== undefined;
-    var stale = !!cal && cal.hasAttribute("data-cal-latest") && paid !== cal.dataset.calPaid && paid !== calAsked;
+    var want = paid, have = cal && cal.dataset.calPaid;
+    if (cal && cal.dataset.calDay) { want += " " + mark.dataset.day; have += " " + cal.dataset.calDay; }
+    var stale = !!cal && cal.hasAttribute("data-cal-latest") && want !== have && want !== calAsked;
     if (!failed && !stale) return;
     mark._calTried = true;
-    calWant = stale ? paid : "";
+    calWant = stale ? want : "";
     htmx.ajax("GET", box.getAttribute("hx-get"), { source: box, target: box, swap: "innerHTML" }).catch(function () {});
   }
 

@@ -1,6 +1,6 @@
 {#- The payout calendar (src/web/rewards_calendar.rs): one calendar month (UTC) with its ‹ › steps, or the last 30 days, and the weekday lens. app.js marks which of the two is shown on the switch, selects a day (no request) and reloads the latest page when a payout lands. #}
 {%- if let Some(c) = cal %}
-<div class="cal" {% if c.is_last_30() %}data-cal-last="30"{% else %}data-cal-month="{{ c.month }}"{% endif %} data-cal-paid="{{ c.paid }}"{% if c.is_latest() %} data-cal-latest{% endif %} style="--cal-rows: {{ c.rows }}">
+<div class="cal" {% if c.is_last_30() %}data-cal-last="30" data-cal-day="{{ c.drawn_on }}"{% else %}data-cal-month="{{ c.month }}"{% endif %} data-cal-paid="{{ c.paid }}"{% if c.is_latest() %} data-cal-latest{% endif %} style="--cal-rows: {{ c.rows }}">
 <div class="panel-head">
   <h2 id="cal-title">Payout calendar</h2>
   <span class="seg cal-view" role="group" aria-label="Calendar period" hx-target="#rewards-calendar" hx-swap="innerHTML"><button type="button" id="cal-view-month" data-cal-view="month" hx-get="/rewards/calendar">Month</button><button type="button" id="cal-view-30" data-cal-view="30" hx-get="/rewards/calendar?last=30">30D</button></span>

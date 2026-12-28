@@ -104,10 +104,11 @@ anything may change between releases.
   grid: that day against the daily average, and the last five of that weekday, from earlier months too, with their
   average. "Month | 30D" beside the title switches to the last 30 days in one grid, the same days and total as the
   chart's 30D: "Last 30 days · Nov 28 – Dec 27 · UTC" over their total, average and best day, shades scaled to them, the
-  month named on the first day and on every 1st, and no arrows. With fewer days paid it says how many. "Month" goes back
-  to the latest month, nothing under the calendar moves, and your choice is remembered in this browser. The latest month
-  and the last 30 days redraw when a payout lands and keep the day you picked. It reads the payouts the chart already
-  loads: no extra Polymarket call. A light theme has its own shades with the same contrast.
+  month named on the first day and on every 1st, and no arrows. When the first payout is less than 30 days ago it says
+  how many days there are. "Month" goes back to the latest month, nothing under the calendar moves, and your choice is
+  remembered in this browser. The latest month and the last 30 days redraw when a payout lands and keep the day you
+  picked. It reads the payouts the chart already loads: no extra Polymarket call. A light theme has its own shades with
+  the same contrast.
 - **A "Today" range on the rewards chart.** The Rewards page and the Overview card switch between Today | 7D | 30D |
   All (7D still opens first; the range you pick is remembered). Today draws what has accrued since 00:00 UTC from the
   readings the bot takes once a minute: a green step line ending on the latest reading (Now, provisional), the rest of

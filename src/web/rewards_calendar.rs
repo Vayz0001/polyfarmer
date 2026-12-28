@@ -80,19 +80,21 @@ pub(super) enum View {
     /// A calendar month.
     Month,
     /// The last 30 days, `first` to yesterday; `start` is the first of them
-    /// that counts.
+    /// from the first payout on.
     Last30 { first: NaiveDate, start: NaiveDate },
 }
 
 /// What a page shows: its days (`dates`, oldest first), the ones of them that
-/// count (`start` to `end`), the month they are in (the last 30 days: end in),
-/// and where ‹ and › lead (`None` where there is nothing).
+/// are tiles (`start` to `end`), the last one its total and average are over
+/// (`figures_to`), the month they are in (the last 30 days: end in), and where
+/// ‹ and › lead (`None` where there is nothing).
 struct Page {
     view: View,
     month: Month,
     dates: Vec<NaiveDate>,
     start: NaiveDate,
     end: NaiveDate,
+    figures_to: NaiveDate,
     prev: Option<Month>,
     next: Option<Month>,
 }
@@ -103,12 +105,14 @@ struct Page {
 fn page(first: NaiveDate, latest: NaiveDate, asked: Option<Month>) -> Page {
     let (oldest, newest) = (Month::of(first), Month::of(latest));
     let month = asked.unwrap_or(newest).clamp(oldest, newest);
+    let end = month.last().min(latest);
     Page {
         view: View::Month,
         month,
         dates: month.days().collect(),
         start: month.0.max(first),
-        end: month.last().min(latest),
+        end,
+        figures_to: end,
         prev: month.prev().filter(|m| *m >= oldest),
         next: month.next().filter(|m| *m <= newest),
     }
@@ -252,12 +256,16 @@ pub(super) struct Calendar {
     /// What has been paid ([`rewards_chart::paid_key`]): app.js reloads the
     /// latest page when the KPI row's differs.
     pub paid: String,
+    /// The UTC day it was drawn on, "2026-12-17": app.js reloads the last 30
+    /// days on a new one, when the chart's move on a day too.
+    pub drawn_on: String,
     /// The days that count: "Paid · Nov 1 – 30 · UTC", or "Paid so far · Dec 1 – 16 · UTC"
     /// while the month isn't over; "Last 30 days · Nov 17 – Dec 16 · UTC".
     pub kicker: String,
     pub total: String,
-    /// `None` where they would say nothing: on a page of one day, which is
-    /// its own average and best day, and where no day paid above $0.
+    /// `None` where they would say nothing: on a month of one day, which is
+    /// its own average and best day, and where no day of it paid above $0. The
+    /// last 30 days always have them, as the chart beside them does.
     pub stats: Option<Stats>,
     pub heads: Vec<Head>,
     /// Empty cells before the first day, so it falls under its weekday.
@@ -343,34 +351,36 @@ pub(super) fn calendar(payouts: &[DailyPayout], last: NaiveDate, asked: Option<M
     // Its last day is paid on the 1st after it, so a month is over once `last` is past that day.
     let so_far = if p.end < p.month.last() && p.month.last() >= last { " so far" } else { "" };
     let kicker = format!("Paid{so_far} · {} · UTC", span_label(p.start, p.end));
-    let rows = most_rows(first, counted_to(latest, last));
+    let rows = most_rows(first, tiles_to(latest, last));
     Some(draw(&h, first, p, kicker, rows, rewards_chart::paid_key(payouts, last)))
 }
 
 /// The page of the last 30 days for `payouts` up to `last` (yesterday): the
-/// days of the chart's 30D view, so its total too; `None` before the first payout.
+/// days of the chart's 30D view, with its total, average and best day (a day
+/// not paid yet counts as $0 there); `None` before the first payout.
 pub(super) fn last_30(payouts: &[DailyPayout], last: NaiveDate) -> Option<Calendar> {
     let h = History::new(payouts, last);
     let (first, latest) = (h.first()?, h.last_paid()?);
     let dates: Vec<NaiveDate> = rewards_chart::month(&h).days.iter().map(|day| day.date).collect();
     let from = *dates.first()?;
-    let (start, end) = (from.max(first), counted_to(latest, last));
-    let days = match (end - start).num_days() + 1 {
+    let (start, end) = (from.max(first), tiles_to(latest, last));
+    let days = match (last - start).num_days() + 1 {
         1 => "Last day".to_string(),
         n => format!("Last {n} days"),
     };
     // The last 30 days need no year, also over the new one.
-    let span = if start.year() == end.year() {
-        span_label(start, end)
+    let span = if start.year() == last.year() {
+        span_label(start, last)
     } else {
-        format!("{} – {}", start.format("%b %-d"), end.format("%b %-d"))
+        format!("{} – {}", start.format("%b %-d"), last.format("%b %-d"))
     };
     let page = Page {
         view: View::Last30 { first: from, start },
-        month: Month::of(end),
+        month: Month::of(last),
         dates,
         start,
         end,
+        figures_to: last,
         prev: None,
         next: None,
     };
@@ -378,10 +388,10 @@ pub(super) fn last_30(payouts: &[DailyPayout], last: NaiveDate) -> Option<Calend
     Some(draw(&h, first, page, kicker, most_rows(first, end), rewards_chart::paid_key(payouts, last)))
 }
 
-/// The last of the last 30 days that counts: `last` (yesterday), or the day
+/// The last of the last 30 days that is a tile: `last` (yesterday), or the day
 /// before while that is the `latest` paid, as yesterday's payout is then still
 /// on its way. A longer time without a payout is over: its days got none.
-fn counted_to(latest: NaiveDate, last: NaiveDate) -> NaiveDate {
+fn tiles_to(latest: NaiveDate, last: NaiveDate) -> NaiveDate {
     if latest.succ_opt() == Some(last) {
         latest
     } else {
@@ -393,11 +403,16 @@ fn counted_to(latest: NaiveDate, last: NaiveDate) -> NaiveDate {
 /// lens has on any page ([`most_rows`]).
 fn draw(h: &History, first: NaiveDate, p: Page, kicker: String, rows: usize, paid: String) -> Calendar {
     let dates: Vec<NaiveDate> = p.dates.iter().copied().filter(|d| p.start <= *d && *d <= p.end).collect();
-    let days: Vec<Day> = dates.iter().map(|d| h.on(*d)).collect();
+    let days: Vec<Day> = p.dates.iter().filter(|d| p.start <= **d && **d <= p.figures_to).map(|d| h.on(*d)).collect();
     let total = h.sum(&days);
-    let best = rewards_chart::best(&days).filter(|b| b.amount > Decimal::ZERO);
-    let selected = best.map_or(p.end, |b| b.date);
-    let stats = best.filter(|_| days.len() > 1).map(|best| (rewards_chart::average(total, &days), best));
+    let best = rewards_chart::best(&days);
+    let above_zero = best.filter(|b| b.amount > Decimal::ZERO);
+    let selected = above_zero.map_or(p.end, |b| b.date);
+    let said_best = match p.view {
+        View::Month => above_zero.filter(|_| days.len() > 1),
+        View::Last30 { .. } => best,
+    };
+    let stats = said_best.map(|best| (rewards_chart::average(total, &days), best));
     let average = stats.and_then(|(average, _)| average);
     let receipts: Vec<Option<Decimal>> = dates.iter().map(|d| h.paid_on(*d)).collect();
     let scale = Scale::of(&receipts);
@@ -467,6 +482,7 @@ fn draw(h: &History, first: NaiveDate, p: Page, kicker: String, rows: usize, pai
         prev: p.prev,
         next: p.next,
         paid,
+        drawn_on: h.last().succ_opt().unwrap_or(h.last()).to_string(),
         kicker,
         total: total.map_or("—".into(), dollars),
         stats: stats.map(|(average, best)| Stats {
@@ -496,8 +512,8 @@ fn lens_days(newest: NaiveDate, first: NaiveDate) -> Vec<NaiveDate> {
     days
 }
 
-/// The most rows a lens has on any page, for days that count from `first` to
-/// `end` ([`counted_to`]): 1 to [`LENS_DAYS`]. The same for every page of one
+/// The most rows a lens has on any page, for tiles from `first` to `end`
+/// ([`tiles_to`]): 1 to [`LENS_DAYS`]. The same for every page of one
 /// history, so the panel's height doesn't change between months, or between a
 /// month and the last 30 days.
 fn most_rows(first: NaiveDate, end: NaiveDate) -> usize {
@@ -1342,8 +1358,11 @@ mod tests {
         assert_eq!(c.kicker, "Last 30 days · Nov 17 – Dec 16 · UTC");
         assert!(c.is_last_30() && c.is_latest() && c.prev.is_none() && c.next.is_none());
         assert_eq!(c.paid, rewards_chart::paid_key(&p, last()));
-        // Bands, legend and bars are those of the 30 days: the $900 isn't among them.
+        // Bands and legend are those of the 30 days. The $900 isn't among them, but it is among the last
+        // five Mondays, and the tiles share one bar scale with the lists, as on a month.
         assert_eq!(legend(&c), Some(("$1.01", "$7.01")));
+        assert_eq!((lens(&c, 0).rows[0].label.as_str(), lens(&c, 0).rows[0].bar.as_str()), ("Nov 16", "100.0"));
+        assert_eq!(c.picked().unwrap().bar, "0.8", "$7.005 of $900");
         assert_eq!(tile(&c, "2026-12-03").paid, Paid::None);
         assert_eq!(tile(&c, "2026-12-09").paid, Paid::Flat);
         assert!(!cal(&p, None).is_last_30(), "a month isn't");
@@ -1386,18 +1405,23 @@ mod tests {
         assert_eq!(named, ["-Nov 17", "-Dec 1", "Dec 12"], "the first day paid says its month too");
         // One day.
         let one = cal_30(&[payout(last(), dec!(3.25))], last());
-        assert_eq!((one.kicker.as_str(), one.total.as_str(), stats(&one)), ("Last day · Dec 16 · UTC", "$3.25", None));
+        assert_eq!((one.kicker.as_str(), one.total.as_str()), ("Last day · Dec 16 · UTC", "$3.25"));
+        assert_eq!(stats(&one), Some(("$3.25", "Best day · Dec 16", "$3.25")), "as the chart says them");
         // None.
         assert!(last_30(&[], last()).is_none());
         assert!(last_30(&[payout(d(2026, 12, 17), dec!(1))], last()).is_none(), "today isn't over yet");
     }
 
     #[test]
-    fn before_yesterdays_payout_lands_the_last_30_days_end_on_a_day_not_paid_yet() {
+    fn before_yesterdays_payout_lands_it_counts_as_nothing_and_is_not_paid_yet() {
         let p = days(d(2026, 10, 1), d(2026, 11, 30), &|_| dec!(2));
         let c = cal_30(&p, d(2026, 12, 1));
-        assert_eq!(c.kicker, "Last 29 days · Nov 2 – 30 · UTC");
-        assert_eq!((tiles(&c).len(), c.total.as_str(), stats(&c).unwrap().0), (29, "$58.00", "$2.00"));
+        assert_eq!(c.kicker, "Last 30 days · Nov 2 – Dec 1 · UTC");
+        assert_eq!((tiles(&c).len(), c.total.as_str(), stats(&c).unwrap().0), (29, "$58.00", "$1.93"));
+        assert_eq!(tiles(&c)[0].vs, "+$0.07 vs daily avg.");
+        // It is in no band and no list: Dec 1 is a Tuesday.
+        assert!(legend(&c).is_none() && tiles(&c).iter().all(|t| t.paid == Paid::Band(MIDDLE_BAND)));
+        assert_eq!(lens(&c, 1).rows.last().unwrap().label, "Nov 24");
         let said = labels(&c);
         assert_eq!((said[0].as_str(), said[28].as_str(), said[29].as_str()), ("Nov 2", "30", "+Dec 1"));
     }
@@ -1410,8 +1434,47 @@ mod tests {
         assert_eq!((stats(&c).unwrap().0, tile(&c, "2026-12-16").paid), ("$0.40", Paid::None));
         // None in the 30 days: a total of $0, still a grid, and a day selected.
         let c = cal_30(&days(d(2026, 8, 20), d(2026, 9, 10), &|_| dec!(2)), last());
-        assert_eq!((tiles(&c).len(), c.total.as_str(), stats(&c), legend(&c)), (30, "$0.00", None, None));
+        assert_eq!((tiles(&c).len(), c.total.as_str(), legend(&c)), (30, "$0.00", None));
         assert_eq!((c.picked().unwrap().date.as_str(), c.lenses.len()), ("2026-12-16", 7));
+    }
+
+    #[test]
+    fn the_last_30_days_say_the_charts_figures_at_every_moment() {
+        let paid = |first, latest| days(first, latest, &|i| Decimal::from(i % 9) + dec!(1.115));
+        let mut gaps = paid(d(2026, 9, 1), last());
+        gaps.retain(|x| x.earned_day.day() % 5 != 0);
+        let mut below = days(d(2026, 12, 10), d(2026, 12, 15), &|_| dec!(-1));
+        below.extend(days(d(2026, 9, 1), d(2026, 9, 3), &|_| dec!(4)));
+        for (name, p) in [
+            ("full", paid(d(2026, 9, 1), last())),
+            ("short", paid(d(2026, 12, 12), last())),
+            ("pending", paid(d(2026, 9, 1), d(2026, 12, 15))),
+            ("short and pending", paid(d(2026, 12, 12), d(2026, 12, 15))),
+            ("stopped", paid(d(2026, 9, 1), d(2026, 11, 28))),
+            ("stopped before the 30 days", paid(d(2026, 9, 1), d(2026, 10, 28))),
+            ("gaps", gaps),
+            ("one day", paid(last(), last())),
+            ("one day and pending", paid(d(2026, 12, 15), d(2026, 12, 15))),
+            ("all $0", days(d(2026, 9, 1), last(), &|_| dec!(0))),
+            ("nothing above $0, and pending", below),
+            ("too large to add up", days(d(2026, 12, 1), last(), &|_| Decimal::MAX)),
+        ] {
+            let chart = rewards_chart::month(&History::new(&p, last()));
+            let c = cal_30(&p, last());
+            let or_dash = |v: Option<Decimal>| v.map_or("—".to_string(), dollars);
+            let best = chart.best.unwrap();
+            let label = format!("Best day · {}", best.date.format("%b %-d"));
+            assert_eq!(c.total, or_dash(chart.total), "{name}");
+            let (average, amount) = (or_dash(chart.average), dollars(best.amount));
+            assert_eq!(stats(&c), Some((average.as_str(), label.as_str(), amount.as_str())), "{name}");
+            let from = chart.days.iter().find(|day| day.amount.is_some()).unwrap().date;
+            assert!(c.kicker.ends_with(&format!(" · {} · UTC", span_label(from, last()))), "{name}: {}", c.kicker);
+            assert_eq!(
+                c.picked().map(|t| t.vs.is_empty()),
+                Some(chart.average.is_none()),
+                "{name}: against the average"
+            );
+        }
     }
 
     #[test]
