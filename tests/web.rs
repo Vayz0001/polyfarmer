@@ -5933,7 +5933,8 @@ async fn shell_pages_link_the_wide_stylesheet_from_1536_px_only() {
 #[test]
 fn the_repeated_table_headings_are_the_templates() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let css = std::fs::read_to_string(root.join("assets/wide.css")).unwrap();
+    // A Windows checkout has CRLF line endings.
+    let css = std::fs::read_to_string(root.join("assets/wide.css")).unwrap().replace("\r\n", "\n");
     for (rule, template) in [
         ("#markets-panel .tbl {", "_markets_table.html"),
         ("#browse-table {", "_browse_results.html"),
