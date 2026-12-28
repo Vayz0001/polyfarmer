@@ -46,6 +46,141 @@
 }
 
 /* ══ Farms, Find Markets, Positions, Activity ══════════════════════════════ */
+/* Farms: up to 1800 px the name can use all the width there is to spare. From
+   there every column has a width, so the table shares what is left over in
+   proportion and the numbers follow the name instead of standing at the far
+   end. Together they fit beside the open sidebar and a 17 px scrollbar. */
+@media (min-width: 1800px) {
+  /* A name of about 80 characters, "Live · not earning", "Min depth" and
+     "12.25¢ below bid ±12.345¢ ZONE" each fit on one line at 1920 px. */
+  #markets-panel .c-mkt { width: 540px; }
+  #markets-panel .c-side { width: 72px; }
+  #markets-panel .c-status { width: 112px; }
+  #markets-panel .c-bid { width: 68px; }
+  #markets-panel .c-dmid { width: 88px; }
+  #markets-panel .c-score { width: 76px; }
+  #markets-panel .c-dist { width: 196px; }
+  #markets-panel .c-size { width: 100px; }
+  #markets-panel .c-depth { width: 82px; }
+  #markets-panel .c-exp { width: 78px; }
+  #markets-panel th.two-line { white-space: nowrap; }
+}
+@media (min-width: 2200px) {
+  /* The name has its room by now: more of the rest goes to the other
+     columns, and most to a side that is a team's name. */
+  #markets-panel .c-mkt { width: 400px; }
+  #markets-panel .c-side { width: 120px; }
+}
+
+/* Find Markets: Paste setup stands right of the title, over the table's right
+   end, as the link box does on Farms. The last row takes the height the box
+   has over the title, so nothing moves apart. */
+.page:has(> .paste-setup) { display: grid; grid-template: auto auto 1fr / minmax(400px, 1fr) minmax(0, 960px); column-gap: 24px; align-items: start; }
+.page:has(> .paste-setup) > * { grid-column: 1; min-width: 0; }
+.page:has(> .paste-setup) > .crumb { justify-self: start; }
+.page > .paste-setup { grid-area: 1 / 2 / 4; }
+.page > .paste-setup ~ .panel { grid-column: 1 / -1; }
+/* The button beside the box, not under it. */
+#paste-setup-form { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; }
+#paste-setup-form > .help { grid-column: 1 / -1; }
+
+/* The market column fits a name of 80 characters with what stands beside it.
+   It and the column after it keep these widths, so one long outcome doesn't
+   push the numbers away in every row; the other columns share the rest. */
+#browse-table td.mkt { width: 560px; max-width: 560px; }
+#browse-table th:nth-child(2) { width: 120px; }
+#pos-body td.mkt { width: 640px; max-width: 640px; }
+#pos-body td[data-label="Outcome"] { width: 240px; }
+#pos-body td.num { white-space: nowrap; }
+
+/* Activity: lines side by side, newest first from left to right, so a line's
+   time stays near it and its title still fits. By the panel's width, not the
+   window's: folding the sidebar makes room for one more. Flex, not grid: a
+   day's heading sticks only inside its own row of a grid. */
+.panel:has(> #activity-feed) { container-type: inline-size; }
+#activity-feed { flex-flow: row wrap; }
+#activity-feed > * { flex: none; width: 100%; }
+/* The line over a heading and the foot, also where the row before is half empty. */
+#activity-feed > :is(.feed-day, .feed-more) { margin-top: -1px; border-top: 1px solid var(--line); }
+#activity-feed > :is(.feed-row, .feed-fold) { box-shadow: -1px 0 var(--line); }
+@container (min-width: 1400px) { #activity-feed > :is(.feed-row, .feed-fold) { width: 50%; } }
+@container (min-width: 2100px) { #activity-feed > :is(.feed-row, .feed-fold) { width: 33.33%; } }
+@container (min-width: 2800px) { #activity-feed > :is(.feed-row, .feed-fold) { width: 25%; } }
+
+/* Two markets side by side in the tables, each half as wide as a whole table
+   at 1800 px. A grid does it; --cols are the columns of one half. */
+@media (min-width: 3000px) {
+  #markets-panel .tbl { --cols: 580fr 64fr 114fr 64fr 88fr 76fr 200fr 100fr 82fr 78fr 92fr; }
+  #browse-table { --n: 9; --cols: minmax(0, 560px) 130fr 84fr 100fr 120fr 100fr 100fr 120fr 130fr; }
+  #pos-body .tbl { --n: 7; --cols: minmax(0, 640px) 180fr 110fr 80fr 80fr 110fr 160fr; }
+  #pos-body .fills { --cols: 90fr minmax(0, 580px) 70fr 180fr 120fr 80fr 120fr; }
+  :is(#markets-panel, #browse-results, #pos-body) .tbl {
+    display: block;
+    thead { display: grid; grid-template-columns: var(--cols) var(--cols); position: sticky; top: var(--strip-h); z-index: 1; background: var(--panel); border-bottom: 1px solid var(--line); }
+    thead tr { display: contents; }
+    :is(th, td) { width: auto; min-width: 0; max-width: none; align-content: center; }
+    td { height: auto; min-height: 36px; }
+    .tbl-group td { min-height: 26px; }
+    /* The right half's headings: placed in the head's grid, silent to a screen reader. */
+    th { position: static; border-bottom: 0; }
+    th::after { position: absolute; inset: 0; padding: inherit; align-content: center; }
+    tbody { display: grid; grid-template-columns: var(--cols) var(--cols); }
+    tbody tr { display: grid; grid-template-columns: subgrid; grid-column: span var(--n); box-shadow: -1px 0 var(--line); }
+    :is(tr:has(> [colspan]), [colspan]) { grid-column: 1 / -1; }
+  }
+  /* Farms: a market is a tbody of one or two legs, so those stand side by side. */
+  #markets-panel .tbl {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+    colgroup { display: none; }
+    thead { grid-column: 1 / -1; top: 0; }
+    tbody { grid-template-columns: var(--cols); box-shadow: -1px 0 var(--line); }
+    tbody:not(:last-child) { border-bottom: 1px solid var(--line-2); }
+    tbody tr { display: contents; }
+    tbody tr:first-child td { border-top: 0; }
+    .mkt { border-bottom: 0; }
+    .mkt[rowspan="2"] { grid-row: span 2; }
+    tr + tr > :first-child { grid-column-start: 2; }
+    th:nth-child(1)::after { grid-column: 12 / 13; content: "Market" / ""; }
+    th:nth-child(2)::after { grid-column: 13 / 14; content: "Side" / ""; }
+    th:nth-child(3)::after { grid-column: 14 / 15; content: "Status" / ""; }
+    th:nth-child(4)::after { grid-column: 15 / 16; content: "Bid" / ""; }
+    th:nth-child(5)::after { grid-column: 16 / 17; content: "Δ mid" / ""; }
+    th:nth-child(6)::after { grid-column: 17 / 18; content: "Score" / ""; }
+    th:nth-child(7)::after { grid-column: 18 / 19; content: "Distance" / ""; }
+    th:nth-child(8)::after { grid-column: 19 / 20; content: "Size" / ""; }
+    th:nth-child(9)::after { grid-column: 20 / 21; content: "Min depth" / ""; }
+    th:nth-child(10)::after { grid-column: 21 / 22; content: "Expires" / ""; }
+  }
+  #browse-table {
+    th:nth-child(1)::after { grid-column: 10 / 11; content: "Market" / ""; }
+    th:nth-child(2)::after { grid-column: 11 / 12; content: "Daily rewards" / ""; }
+    th:nth-child(3)::after { grid-column: 12 / 13; content: "Zone" / ""; }
+    th:nth-child(4)::after { grid-column: 13 / 14; content: "Min size" / ""; }
+    th:nth-child(5)::after { grid-column: 14 / 15; content: "Spread now" / ""; }
+    th:nth-child(6)::after { grid-column: 15 / 16; content: "24h vol" / ""; }
+    th:nth-child(7)::after { grid-column: 16 / 17; content: "Liquidity" / ""; }
+    th:nth-child(8)::after { grid-column: 17 / 18; content: "Ends" / ""; }
+  }
+  #pos-body .m-cards {
+    th:nth-child(1)::after { grid-column: 8 / 9; content: "Market" / ""; }
+    th:nth-child(2)::after { grid-column: 9 / 10; content: "Outcome" / ""; }
+    th:nth-child(3)::after { grid-column: 10 / 11; content: "Shares" / ""; }
+    th:nth-child(4)::after { grid-column: 11 / 12; content: "Avg" / ""; }
+    th:nth-child(5)::after { grid-column: 12 / 13; content: "Now" / ""; }
+    th:nth-child(6)::after { grid-column: 13 / 14; content: "Value" / ""; }
+    th:nth-child(7)::after { grid-column: 14 / 15; content: "P&L" / ""; }
+  }
+  #pos-body .fills {
+    thead { top: 0; }
+    th:nth-child(1)::after { grid-column: 8 / 9; content: "Time" / ""; }
+    th:nth-child(2)::after { grid-column: 9 / 10; content: "Market" / ""; }
+    th:nth-child(3)::after { grid-column: 10 / 11; content: "Side" / ""; }
+    th:nth-child(4)::after { grid-column: 11 / 12; content: "Outcome" / ""; }
+    th:nth-child(5)::after { grid-column: 12 / 13; content: "Shares" / ""; }
+    th:nth-child(6)::after { grid-column: 13 / 14; content: "Price" / ""; }
+    th:nth-child(7)::after { grid-column: 14 / 15; content: "USDC" / ""; }
+  }
+}
 
 /* ══ Market page, Settings ═════════════════════════════════════════════════ */
 /* Market page: the book, a ladder that gains nothing from being wide, stands beside the
