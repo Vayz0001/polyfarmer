@@ -186,8 +186,9 @@ impl Tile {
     }
 }
 
-/// One day in the grid. Only a [`Tile`] can be picked and counts
-/// in the figures; the others are a number.
+/// One day in the grid. Only a [`Tile`] can be picked; the others are a number
+/// and don't count in the figures, except that the last 30 days count
+/// yesterday as $0 until it is paid, as the chart does.
 #[derive(Debug)]
 pub(super) enum Cell {
     /// Before the first payout.
