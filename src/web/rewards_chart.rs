@@ -3962,6 +3962,141 @@ mod tests {
         );
     }
 
+    const WIDE_CSS: &str = include_str!("../../assets/wide.css");
+
+    /// The last column's share of a two-column grid: `rule`'s `minmax(0, Nfr)`
+    /// columns in `css`.
+    fn last_column_share(css: &str, rule: &str) -> f64 {
+        let line = css.lines().map(str::trim).find(|l| l.starts_with(rule)).unwrap_or_else(|| panic!("no rule {rule}"));
+        let cols = line.split("grid-template-columns:").nth(1).unwrap().split(';').next().unwrap();
+        let fr: Vec<f64> =
+            cols.split("minmax(0, ").skip(1).map(|c| c.split("fr").next().unwrap().parse().unwrap()).collect();
+        assert_eq!(fr.len(), 2, "{line}");
+        fr[1] / (fr[0] + fr[1])
+    }
+
+    /// [`rewards_chart_width`] from 1536 px up, where wide.css lifts the page's
+    /// cap and, from 2200 px, puts today's table beside the calendar and chart.
+    fn wide_rewards_chart_width(vw: f64, folded: bool, bar: f64) -> f64 {
+        assert!(WIDE_CSS.contains(".page, .page:has(> .settings) { max-width: none; }"));
+        assert!(WIDE_CSS.contains("@media (min-width: 2200px) {"));
+        let side = css_px(if folded { "html[data-collapsed~=\"sidebar\"] .app {" } else { "--side-w:" }, 0, "--side-w");
+        let content = vw - bar - side - 2.0 * css_sides(".page { padding:").0.unwrap();
+        let row = if vw < 2200.0 {
+            content
+        } else {
+            let table = last_column_share(WIDE_CSS, ".stack-lg:has(> .rw-row) {");
+            (content - css_px(".stack-lg {", 0, "gap")) * (1.0 - table)
+        };
+        (row - css_px(".rw-row {", 0, "gap")) * last_column_share(CSS, ".rw-row {")
+            - 2.0 * css_px(".panel {", 0, "border")
+    }
+
+    /// The dates of `svg` shown at size `fit`, each as (left, right, text) in
+    /// px: `x0` is where the SVG starts and `width` how wide it is.
+    fn date_boxes(svg: &str, fit: &str, x0: f64, width: f64) -> Vec<(f64, f64, String)> {
+        let px = if fit == "n" { 11.0 } else { 12.0 };
+        svg.split("<text class=\"rc-tick")
+            .skip(1)
+            .filter(|t| {
+                let class = t.split('"').next().unwrap();
+                let mut sizes = class.split_whitespace().filter(|c| ["n", "w", "x"].contains(c)).peekable();
+                sizes.peek().is_none() || sizes.any(|c| c == fit)
+            })
+            .map(|t| {
+                let attr = |k: &str| t.split_once(&format!(" {k}=\"")).unwrap().1.split('"').next().unwrap();
+                let text = t.split_once('>').unwrap().1.split("</text>").next().unwrap().to_string();
+                let tw = tick_text_width(&text, px);
+                let x = x0 + attr("x").trim_end_matches('%').parse::<f64>().unwrap() / 100.0 * width;
+                let left = match attr("text-anchor") {
+                    "start" => x,
+                    "end" => x - tw,
+                    _ => x - tw / 2.0,
+                };
+                (left, left + tw, text)
+            })
+            .collect()
+    }
+
+    /// Big screens, either side of each of wide.css's steps: at the chart's
+    /// real widths there every value label stays inside its plot and clear of
+    /// the others, and the dates never meet.
+    #[test]
+    fn the_chart_keeps_its_labels_at_every_big_screen_width() {
+        // Measured in Chromium, so the model can't drift from what is drawn.
+        for (vw, folded, measured) in
+            [(1536.0, false, 710.2), (1920.0, true, 1013.1), (2200.0, false, 641.5), (2560.0, false, 763.5)]
+        {
+            let w = wide_rewards_chart_width(vw, folded, 0.0);
+            assert!((w - measured).abs() < 0.1, "{vw} folded={folded}: chart {w} px, measured {measured}");
+        }
+        let [_, wide, wider] = chart_widths(Surface::Rewards);
+        let mut widths = Vec::new();
+        for vw in [1536.0, 1680.0, 1920.0, 2199.0, 2200.0, 2560.0, 3000.0, 3440.0, 3840.0] {
+            for folded in [false, true] {
+                for bar in [0.0, 17.0] {
+                    let w = wide_rewards_chart_width(vw, folded, bar);
+                    assert!(w >= wide, "{vw} folded={folded} bar={bar}: chart {w} px is drawn at the phone's size");
+                    widths.push((format!("{vw} folded={folded} bar={bar}"), w));
+                }
+            }
+        }
+        let (h, room) = plot_boxes(Surface::Rewards)[0];
+        let inset = 2.0 * css_sides(".panel-body {").1.unwrap();
+        let mut failures = Vec::new();
+        for (name, payouts, nows) in shapes() {
+            for now in &nows {
+                let c = chart(&payouts, LAST(), Surface::Rewards, *now);
+                for view in &c.views {
+                    for mp in &view.plots {
+                        let p = &mp.plot;
+                        let lane = p.lane.as_deref().unwrap_or_default();
+                        for (at, w_rc) in &widths {
+                            let fit = if *w_rc < wider { "w" } else { "x" };
+                            let (left, right) = plot_sides(Surface::Rewards, fit, p);
+                            let lane_w = if p.lane.is_some() { css_lane(fit) } else { 0.0 };
+                            let w = w_rc - inset - left - right - lane_w;
+                            let tag = format!("{name} now={now:?} {} {} at {at} ({fit}, w={w:.1})", view.key, mp.mode);
+                            // Value labels know two sizes: "w" is every width from 520 px.
+                            let shown = |l: &&Label| l.fit.is_empty() || l.fit == "w";
+                            let mut boxes: Vec<(f64, f64, f64, f64)> =
+                                labels(&p.svg).iter().filter(shown).map(|l| label_box(l, 0.0, w, h)).collect();
+                            boxes.extend(labels(lane).iter().filter(shown).map(|l| label_box(l, w, lane_w, h)));
+                            for (i, a) in boxes.iter().enumerate() {
+                                if a.1 < -room || a.3 > h || a.0 < 0.0 || a.2 > w + lane_w {
+                                    failures.push(format!("{tag}: a label leaves the plot: {a:?}"));
+                                }
+                                if boxes[i + 1..].iter().any(|b| overlap(*a, *b)) {
+                                    failures.push(format!("{tag}: labels overlap"));
+                                }
+                            }
+                            let mut dates = date_boxes(&p.svg, fit, 0.0, w);
+                            dates.extend(date_boxes(lane, fit, w, lane_w));
+                            dates.sort_by(|a, b| a.0.total_cmp(&b.0));
+                            let edge = if p.lane.is_some() { w + lane_w } else { w + right };
+                            for d in &dates {
+                                if d.0 < -left - 0.01 || d.1 > edge + 0.01 {
+                                    failures.push(format!("{tag}: date {} leaves the plot", d.2));
+                                }
+                            }
+                            for pair in dates.windows(2) {
+                                if pair[0].1 + 1.0 > pair[1].0 {
+                                    failures.push(format!("{tag}: dates {} and {} meet", pair[0].2, pair[1].2));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} failures, e.g.:\n{}",
+            failures.len(),
+            failures[..failures.len().min(25)].join("\n")
+        );
+    }
+
     #[test]
     fn span_labels() {
         assert_eq!(span_label(d(2026, 12, 9), d(2026, 12, 15)), "Dec 9 – 15");
