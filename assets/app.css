@@ -454,7 +454,7 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
    the --prior-N hues (each with its own dash) compare, amber says
    provisional. */
 .rc { container: rc / inline-size; }
-.rc-switch [aria-pressed="true"] { background: var(--accent-bg); color: var(--accent-2); box-shadow: inset 0 0 0 1px var(--accent); font-weight: 700; }
+.rc-switch [aria-pressed="true"], .cal-view [aria-pressed="true"] { background: var(--accent-bg); color: var(--accent-2); box-shadow: inset 0 0 0 1px var(--accent); font-weight: 700; }
 .rc-switch button { min-width: 44px; }
 .rc-hero { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
 .rc-kicker { font-size: 12px; color: var(--fg-2); margin-bottom: 4px; }
@@ -631,6 +631,14 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
 .rw-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr); gap: 16px; align-items: stretch; }
 .cal-panel { display: flex; flex-direction: column; }
 .cal-panel > #rewards-calendar { flex: 1; }
+/* Beside the title, not at the far end: 30D has no arrows, and the switch
+   stays where it is when they go. */
+.cal { container: calp / inline-size; }
+.cal .panel-head h2 { white-space: nowrap; }
+.cal-view { margin-right: auto; }
+/* As wide as their words in bold, so the one pressed doesn't push the other. */
+.cal-view button { min-width: 46px; }
+.cal-view [data-cal-view="month"] { min-width: 58px; }
 .cal-nav { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
 .cal-nav .btn { width: 26px; padding: 0; }
 .cal-nav .cal-latest { width: auto; padding: 0 8px; color: var(--fg-2); }
@@ -638,6 +646,21 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
 .cal-nav .btn:disabled { opacity: .4; cursor: default; }
 /* As wide as the longest month's name, so ‹ stands still. */
 .cal-nav .meta { min-width: 104px; text-align: center; color: var(--fg); font-size: 12.5px; font-weight: 550; }
+/* On a laptop the month goes under the title, as on a phone (phone.css). */
+@media (min-width: 1024px) {
+  @container calp (width < 510px) {
+    .cal > .panel-head:has(> .cal-view) { display: grid; grid-template: 1fr 1fr / minmax(104px, max-content) auto minmax(0, 1fr) auto auto; gap: 0 6px; }
+    .cal > .panel-head:has(> .cal-view) h2 { grid-area: 1 / 1; line-height: 16px; }
+    .cal > .panel-head:has(> .cal-view):not(:has(> .cal-nav)) h2 { grid-row: 1 / span 2; }
+    .cal-view { grid-area: 1 / 2 / span 2; margin: 0; }
+    .cal-nav { display: contents; }
+    .cal-nav .btn { grid-row: 1 / span 2; }
+    .cal-nav .cal-latest { grid-column: 3; justify-self: end; }
+    .cal-nav [data-cal-step="prev"] { grid-column: 4; }
+    .cal-nav [data-cal-step="next"] { grid-column: 5; }
+    .cal-nav .meta { grid-area: 2 / 1; min-width: 0; text-align: left; font-size: 12px; line-height: 16px; }
+  }
+}
 /* The tiles size their text from the grid's width (cqi) and the longest
    amount (--cal-chars, Geist Mono's 0.6 em a character), so it always fits.
    An amount is never under 9 px: where the longest in full would be, the
@@ -688,7 +711,7 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
 .cal-t:is(.flat, .none)[aria-pressed="true"] { box-shadow: inset 0 0 0 1px var(--line-2), 0 0 0 2px var(--panel), 0 0 0 4px var(--fg); }
 /* A day outside the payouts: only its number. One still to come has its place
    ready, without the edge and the words of "no payout". */
-.cal-off { padding: 5px var(--pad); font-size: 11px; line-height: 1.3; color: var(--faint); cursor: default; }
+.cal-off { padding: 5px var(--pad); font-size: 11px; line-height: 1.3; white-space: nowrap; color: var(--faint); cursor: default; }
 .cal-off.to-come { border-radius: var(--r-sm); background: color-mix(in srgb, var(--panel-2) 80%, transparent); }
 /* Six weeks: a little closer, so "no payout" still fits on two lines. */
 .cal-grid[data-weeks="6"] { row-gap: 4px; }

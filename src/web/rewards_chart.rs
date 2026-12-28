@@ -88,6 +88,11 @@ impl History {
         days.iter().filter_map(|d| d.amount).try_fold(Decimal::ZERO, |a, v| a.checked_add(v))
     }
 
+    /// The day the charts end on: yesterday.
+    pub(super) fn last(&self) -> NaiveDate {
+        self.last
+    }
+
     /// The day of the first payout.
     pub(super) fn first(&self) -> Option<NaiveDate> {
         self.first

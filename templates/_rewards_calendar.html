@@ -1,8 +1,10 @@
-{#- The payout calendar (src/web/rewards_calendar.rs): one calendar month (UTC), its ‹ › steps, and the weekday lens. app.js selects a day (no request) and reloads the latest page when a payout lands. #}
+{#- The payout calendar (src/web/rewards_calendar.rs): one calendar month (UTC) with its ‹ › steps, or the last 30 days, and the weekday lens. app.js marks which of the two is shown on the switch, selects a day (no request) and reloads the latest page when a payout lands. #}
 {%- if let Some(c) = cal %}
-<div class="cal" data-cal-month="{{ c.month }}" data-cal-paid="{{ c.paid }}"{% if c.is_latest() %} data-cal-latest{% endif %} style="--cal-rows: {{ c.rows }}">
+<div class="cal" {% if c.is_last_30() %}data-cal-last="30" data-cal-day="{{ c.drawn_on }}"{% else %}data-cal-month="{{ c.month }}"{% endif %} data-cal-paid="{{ c.paid }}"{% if c.is_latest() %} data-cal-latest{% endif %} style="--cal-rows: {{ c.rows }}">
 <div class="panel-head">
   <h2 id="cal-title">Payout calendar</h2>
+  <span class="seg cal-view" role="group" aria-label="Calendar period" hx-target="#rewards-calendar" hx-swap="innerHTML"><button type="button" id="cal-view-month" data-cal-view="month" hx-get="/rewards/calendar">Month</button><button type="button" id="cal-view-30" data-cal-view="30" hx-get="/rewards/calendar?last=30">30D</button></span>
+  {%- if !c.is_last_30() %}
   <span class="cal-nav">
     {%- if !c.is_latest() %}
     <button type="button" class="btn sm cal-latest" data-cal-step="latest" aria-label="Latest month" hx-get="/rewards/calendar" hx-target="#rewards-calendar" hx-swap="innerHTML">Latest</button>
@@ -11,6 +13,7 @@
     <span class="meta">{{ c.month.name() }}</span>
     <button type="button" class="btn sm" data-cal-step="next"{% if let Some(m) = c.next %} aria-label="Next month, {{ m.name() }}" title="{{ m.name() }}" hx-get="/rewards/calendar?month={{ m }}" hx-target="#rewards-calendar" hx-swap="innerHTML"{% else %} aria-label="Next month" disabled{% endif %}><svg class="i sm" aria-hidden="true"><use href="#i-chev"/></svg></button>
   </span>
+  {%- endif %}
 </div>
 <div class="panel-body cal-body">
   <div class="cal-hero">
@@ -25,7 +28,7 @@
   <div class="cal-grid" data-weeks="{{ c.weeks }}" role="group" aria-labelledby="cal-title" aria-describedby="cal-keys" style="--cal-chars: {{ c.chars }}; --cal-short: {{ c.short_chars }}"{% if let Some(x) = c.squeeze() %} data-cal-x="{{ x }}"{% endif %}>
     {%- for h in c.heads %}<div class="cal-h{% if h.on %} on{% endif %}" data-wd="{{ loop.index0 }}" aria-hidden="true">{{ h.name }}</div>{% endfor %}
     {%- for _ in 0..c.blanks %}<div class="cal-blank" aria-hidden="true"></div>{% endfor %}
-    {%- for cell in c.cells %}{% match cell %}{% when Cell::Before with (day) %}<div class="cal-off" title="Before the first payout" aria-hidden="true">{{ day }}</div>{% when Cell::ToCome with (day) %}<div class="cal-off to-come" title="Not paid yet" aria-hidden="true">{{ day }}</div>{% when Cell::Tile with (t) %}<button type="button" class="cal-t {{ t.paid.class() }}" data-action="cal-day" data-date="{{ t.date }}" data-wd="{{ t.weekday }}" data-head="{{ t.head }}" data-full="{{ t.full }}" data-vs="{{ t.vs }}" aria-label="{{ t.aria }}" aria-pressed="{{ t.selected }}" tabindex="{% if t.selected %}0{% else %}-1{% endif %}" title="{{ t.full }}"><span class="cal-d">{{ t.day }}</span><span class="cal-v">{% if t.has_amount() %}<span class="x">{{ t.amount }}</span><span class="s">{{ t.short }}</span>{% else %}{{ t.amount }}{% endif %}</span>{% if t.has_amount() %}<span class="cal-r phone-only">{{ t.rounded }}</span>{% endif %}{% if !t.bar.is_empty() %}<span class="cal-bar" style="width: {{ t.bar }}%"></span>{% endif %}</button>{% endmatch %}{% endfor %}
+    {%- for cell in c.cells %}{% match cell %}{% when Cell::Before with (day) %}<div class="cal-off" title="Before the first payout" aria-hidden="true">{{ c.label(loop.index0, day) }}</div>{% when Cell::ToCome with (day) %}<div class="cal-off to-come" title="Not paid yet" aria-hidden="true">{{ c.label(loop.index0, day) }}</div>{% when Cell::Tile with (t) %}<button type="button" class="cal-t {{ t.paid.class() }}" data-action="cal-day" data-date="{{ t.date }}" data-wd="{{ t.weekday }}" data-head="{{ t.head }}" data-full="{{ t.full }}" data-vs="{{ t.vs }}" aria-label="{{ t.aria }}" aria-pressed="{{ t.selected }}" tabindex="{% if t.selected %}0{% else %}-1{% endif %}" title="{{ t.full }}"><span class="cal-d">{{ c.label(loop.index0, t.day) }}</span><span class="cal-v">{% if t.has_amount() %}<span class="x">{{ t.amount }}</span><span class="s">{{ t.short }}</span>{% else %}{{ t.amount }}{% endif %}</span>{% if t.has_amount() %}<span class="cal-r phone-only">{{ t.rounded }}</span>{% endif %}{% if !t.bar.is_empty() %}<span class="cal-bar" style="width: {{ t.bar }}%"></span>{% endif %}</button>{% endmatch %}{% endfor %}
   </div>
   <p id="cal-keys" hidden>Arrow keys move between days; Enter shows the day's weekday below.</p>
   <div class="cal-leg">{% if let Some(l) = c.legend %}<span class="cal-leg-k">Daily payout</span><span class="cal-leg-scale"><span class="v">{{ l.min }}</span><span class="cal-sw" aria-hidden="true"><i class="h0"></i><i class="h1"></i><i class="h2"></i><i class="h3"></i><i class="h4"></i><i class="h5"></i><i class="h6"></i></span><span class="v">{{ l.max }}</span></span>{% endif %}</div>

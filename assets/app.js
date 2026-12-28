@@ -3024,13 +3024,27 @@
   }, true);
 
   // ── payout calendar (Rewards page) ──────────────────────────────────────────
-  // The server draws a calendar month (src/web/rewards_calendar.rs) with each
-  // weekday's lens; picking a day (a click, or Enter on it) only shows its
-  // weekday's lens and its own line: no request, no money maths here. Arrow
-  // keys, Home and End move between the days. ‹, › and "Latest" load another
-  // month by htmx; the last one asked for wins (hx-sync on the box). The
-  // latest month is drawn again when the KPI row says a payout landed.
-  var calPicked = "";   // the day picked by hand on the month shown
+  // The server draws a calendar month, or the last 30 days
+  // (src/web/rewards_calendar.rs), with each weekday's lens; picking a day (a
+  // click, or Enter on it) only shows its weekday's lens and its own line: no
+  // request, no money maths here. Arrow keys, Home and End move between the
+  // days. ‹, › and "Latest" load another month by htmx, and "Month" and "30D"
+  // the latest month or the last 30 days; the last one asked for wins (hx-sync
+  // on the box). The latest month, or the last 30 days, is drawn again when
+  // the KPI row says a payout landed.
+  var calPicked = "";   // the day picked by hand on the page shown
+  // "month" or "30", as shown; "" before the first page, and while there is none.
+  function calShown(box) {
+    var cal = $(".cal", box);
+    return !cal ? "" : cal.dataset.calLast || (cal.dataset.calMonth ? "month" : "");
+  }
+  // The box's own requests (its first load, a reload) ask for what is shown,
+  // or without a page for the one of the two this browser last switched to.
+  document.addEventListener("htmx:configRequest", function (e) {
+    var box = $("#rewards-calendar");
+    if (!box || e.detail.elt !== box) return;
+    if ((calShown(box) || rcPref("pf-cal-view", ["month", "30"], "month")) === "30") e.detail.parameters.last = "30";
+  });
   function calPick(tile) {
     var cal = tile.closest(".cal"), d = tile.dataset;
     if (!cal) return;
@@ -3058,36 +3072,53 @@
     to.focus();
   });
   // A request for the calendar (its first load, a step, or a reload below) is
-  // in flight while calBusy. calStep is the step pressed, for afterSwap to
-  // keep the focus on; it is cleared once that request ends, whatever came of
-  // it, so a later reload never moves the focus.
+  // in flight while calBusy. calStep is the step pressed ("month" or "30" on
+  // the switch), for afterSwap to keep the focus on; it is cleared once that
+  // request ends, whatever came of it, so a later reload never moves the focus.
   var calStep = null, calBusy = false, calWant = "", calAsked = "";
   function calRequest(e) {
     var box = $("#rewards-calendar");
     return box && e.detail && e.detail.target === box ? box : null;
   }
+  function calPressed(el) { return (el && el.dataset && (el.dataset.calStep || el.dataset.calView)) || null; }
   // A step pressed again while it loads (a held Enter, a double press) waits
   // for that answer: starting over at each press would never draw a page.
+  // The side of the switch already on asks for nothing; it only takes back a
+  // press on the other side that is still loading.
   document.addEventListener("htmx:confirm", function (e) {
-    if (calRequest(e) && calStep && e.detail.elt.dataset.calStep === calStep) e.preventDefault();
+    var box = calRequest(e), press = box && calPressed(e.detail.elt);
+    if (!press) return;
+    if (press === calStep) e.preventDefault();
+    else if (press === calShown(box)) {
+      e.preventDefault();
+      if (calStep === "month" || calStep === "30") htmx.trigger(box, "htmx:abort");
+    }
   });
   document.addEventListener("htmx:beforeRequest", function (e) {
     if (!calRequest(e)) return;
     calBusy = true;
-    var el = e.detail.elt;
-    calStep = el && el.dataset && el.dataset.calStep ? el.dataset.calStep : null;
+    calStep = calPressed(e.detail.elt);
   });
   // The focus stays on the arrow pressed, or goes to the other one where that
-  // one ends; "Latest" is gone once pressed and leaves it on ‹. A reload keeps
-  // the day picked by hand.
+  // one ends; "Latest" is gone once pressed and leaves it on ‹. On the switch
+  // it stays on the side pressed, which is remembered once its page is here.
+  // A reload keeps the day picked by hand.
   document.addEventListener("htmx:afterSwap", function (e) {
     if (e.target.id !== "rewards-calendar") return;
+    var shown = calShown(e.target);
+    rcPressed($$("[data-cal-view]", e.target), function (b) { return b.dataset.calView === shown; });
     if (!calStep) {
       var day = calPicked && $('.cal-t[data-date="' + calPicked + '"]', e.target);
       if (day) calPick(day);
       return;
     }
     calPicked = "";
+    if (calStep === "month" || calStep === "30") {
+      rcPick("pf-cal-view", calStep);
+      var side = $('[data-cal-view="' + calStep + '"]', e.target);
+      if (side) side.focus({ preventScroll: true });
+      return;
+    }
     var arrow = function (step) { return $('[data-cal-step="' + step + '"]:not([disabled])', e.target); };
     var b = calStep === "next" ? arrow("next") || arrow("prev") : arrow("prev") || arrow("next");
     if (b) b.focus({ preventScroll: true });
@@ -3118,16 +3149,20 @@
   // failed), never on its own swap or another panel's, and only by a poll
   // whose payouts loaded (data-paid; "none" before the first): the retry
   // then reads the warm cache, never one more call to a failing Polymarket.
+  // For the last 30 days a new UTC day is a new state too: they move on a day
+  // without a payout, as the chart does; a month doesn't.
   function calSyncPaid(kpis) {
     var mark = $("[data-rc-now]", kpis), box = $("#rewards-calendar");
     if (!mark || !box || !window.htmx || calBusy || mark._calTried) return;
     var cal = $(".cal", box), paid = mark.dataset.paid;
     if (paid === undefined) return;
     var failed = cal ? cal.hasAttribute("data-cal-retry") : box.dataset.calFailed !== undefined;
-    var stale = !!cal && cal.hasAttribute("data-cal-latest") && paid !== cal.dataset.calPaid && paid !== calAsked;
+    var want = paid, have = cal && cal.dataset.calPaid;
+    if (cal && cal.dataset.calDay) { want += " " + mark.dataset.day; have += " " + cal.dataset.calDay; }
+    var stale = !!cal && cal.hasAttribute("data-cal-latest") && want !== have && want !== calAsked;
     if (!failed && !stale) return;
     mark._calTried = true;
-    calWant = stale ? paid : "";
+    calWant = stale ? want : "";
     htmx.ajax("GET", box.getAttribute("hx-get"), { source: box, target: box, swap: "innerHTML" }).catch(function () {});
   }
 

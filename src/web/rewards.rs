@@ -801,26 +801,52 @@ struct CalendarTemplate {
     empty: &'static str,
 }
 
-/// The page of the payout calendar the ‹ and › buttons ask for.
+/// The page of the payout calendar its buttons ask for.
 #[derive(Default, Deserialize)]
 pub struct CalendarQuery {
     /// The page's month, "2026-12"; the latest page without it.
     month: Option<String>,
+    /// "30", without a `month`: the last 30 days.
+    last: Option<String>,
 }
 
-/// GET /rewards/calendar — the payout calendar's page for `month`. A `month`
-/// that isn't one is a 400; one outside the payouts gives the nearest page
-/// (the latest or the earliest), so an old link still works.
+/// A [`CalendarQuery`] that makes sense.
+enum CalendarPage {
+    /// `None`: the latest.
+    Month(Option<Month>),
+    Last30,
+}
+
+impl CalendarQuery {
+    fn page(&self) -> Result<CalendarPage, &'static str> {
+        match (self.month.as_deref(), self.last.as_deref()) {
+            (None, None) => Ok(CalendarPage::Month(None)),
+            (Some(month), None) => match Month::parse(month) {
+                Some(month) => Ok(CalendarPage::Month(Some(month))),
+                None => Err("Not a month."),
+            },
+            (None, Some("30")) => Ok(CalendarPage::Last30),
+            (None, Some(_)) => Err("Only the last 30 days."),
+            (Some(_), Some(_)) => Err("A month or the last 30 days, not both."),
+        }
+    }
+}
+
+/// GET /rewards/calendar — the payout calendar's page for `month`, or for the
+/// `last` 30 days; anything else is a 400. A month outside the payouts gives
+/// the nearest page (the latest or the earliest), so an old link still works.
 pub async fn calendar(State(state): State<WebState>, Query(q): Query<CalendarQuery>) -> Response {
-    let asked = match q.month.as_deref() {
-        None => None,
-        Some(month) => match Month::parse(month) {
-            Some(month) => Some(month),
-            None => return (StatusCode::BAD_REQUEST, "Not a month.").into_response(),
-        },
+    let page = match q.page() {
+        Ok(page) => page,
+        Err(why) => return (StatusCode::BAD_REQUEST, why).into_response(),
     };
     let today = Utc::now().date_naive();
-    render(&calendar_template(load_payouts(&state).await, today, asked)).into_response()
+    let payouts = load_payouts(&state).await;
+    render(&match page {
+        CalendarPage::Month(asked) => calendar_template(payouts, today, asked),
+        CalendarPage::Last30 => last_30_template(payouts, today),
+    })
+    .into_response()
 }
 
 /// The calendar's page for the month `asked` for the payouts as loaded on the
@@ -830,12 +856,26 @@ fn calendar_template(
     today: NaiveDate,
     asked: Option<Month>,
 ) -> CalendarTemplate {
+    calendar_page(payouts, today, |days, yesterday| rewards_calendar::calendar(days, yesterday, asked))
+}
+
+/// [`calendar_template`] for the last 30 days.
+fn last_30_template(payouts: Result<Vec<DailyPayout>, String>, today: NaiveDate) -> CalendarTemplate {
+    calendar_page(payouts, today, rewards_calendar::last_30)
+}
+
+/// The page `draw` makes of the payouts, given with yesterday, or why there is none.
+fn calendar_page(
+    payouts: Result<Vec<DailyPayout>, String>,
+    today: NaiveDate,
+    draw: impl FnOnce(&[DailyPayout], NaiveDate) -> Option<Calendar>,
+) -> CalendarTemplate {
     let yesterday = today.pred_opt().unwrap_or(today);
     match payouts {
         Err(e) => CalendarTemplate { error: Some(e), cal: None, paid: String::new(), empty: rewards_chart::NO_PAYOUTS },
         Ok(days) => CalendarTemplate {
             error: None,
-            cal: rewards_calendar::calendar(&days, yesterday, asked),
+            cal: draw(&days, yesterday),
             paid: rewards_chart::paid_key(&days, yesterday),
             empty: rewards_chart::NO_PAYOUTS,
         },
@@ -2206,6 +2246,61 @@ mod tests {
         let cells: Vec<String> = week().chain(blanks(6)).chain(days("", 1, 30)).collect();
         assert_eq!(cal_cells(&html), cells);
         assert!(html.contains("<div class=\"cal-grid\" data-weeks=\"6\""), "{html}");
+    }
+
+    #[test]
+    fn the_calendar_of_the_last_30_days_has_no_arrows_and_names_the_months() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let html = last_30_template(Ok(calendar_days(today)), today).render().unwrap();
+        assert!(
+            html.contains(
+                "<div class=\"cal\" data-cal-last=\"30\" data-cal-day=\"2026-12-17\" data-cal-paid=\"2026-12-16/60/"
+            ),
+            "app.js redraws it on a new day: {html}"
+        );
+        assert!(html.contains("\" data-cal-latest style=\"--cal-rows: 5\">"), "a payout redraws it: {html}");
+        assert!(!html.contains("cal-nav") && !html.contains("data-cal-step") && !html.contains("data-cal-month"));
+        assert!(html.contains("Last 30 days · Nov 17 – Dec 16 · UTC"), "{html}");
+        assert!(
+            !calendar_markup(calendar_days(today), today, None).contains("data-cal-day"),
+            "a month waits for payouts"
+        );
+        // 28 x $28.80 + $32.58 + $26.33.
+        assert!(html.contains("<strong class=\"cal-total\">$865.31</strong>"), "{html}");
+        // Nov 17 is a Tuesday.
+        let cells: Vec<String> = std::iter::repeat_n("h".to_string(), 7)
+            .chain(["_".into(), "Nov 17".into()])
+            .chain((18..=30).map(|n| n.to_string()))
+            .chain(["Dec 1".into()])
+            .chain((2..=16).map(|n| n.to_string()))
+            .collect();
+        assert_eq!(cal_cells(&html), cells);
+        assert!(cal_tile(&html, "2026-12-14").contains("aria-pressed=\"true\""), "the best day is selected");
+        // Its total is the one the chart says for its 30D.
+        let yesterday = today.pred_opt().unwrap();
+        let chart = rewards_chart::chart(&calendar_days(today), yesterday, rewards_chart::Surface::Rewards, None);
+        assert_eq!(chart.views.iter().find(|v| v.key == "30").unwrap().total, "$865.31");
+    }
+
+    /// The switch is the same on a month and on the last 30 days: app.js marks the one shown.
+    #[test]
+    fn the_calendar_switches_between_months_and_the_last_30_days() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let switch = "<span class=\"seg cal-view\" role=\"group\" aria-label=\"Calendar period\" hx-target=\"#rewards-calendar\" hx-swap=\"innerHTML\"><button type=\"button\" id=\"cal-view-month\" data-cal-view=\"month\" hx-get=\"/rewards/calendar\">Month</button><button type=\"button\" id=\"cal-view-30\" data-cal-view=\"30\" hx-get=\"/rewards/calendar?last=30\">30D</button></span>";
+        for html in [
+            calendar_markup(calendar_days(today), today, None),
+            calendar_markup(calendar_days(today), today, Some("2026-10")),
+            last_30_template(Ok(calendar_days(today)), today).render().unwrap(),
+        ] {
+            assert_eq!(html.matches(switch).count(), 1, "{html}");
+        }
+        // Nothing to switch before the first payout, or when the payouts can't be read.
+        for html in [
+            last_30_template(Ok(Vec::new()), today).render().unwrap(),
+            last_30_template(Err("Polymarket timed out".into()), today).render().unwrap(),
+        ] {
+            assert!(!html.contains("cal-view"), "{html}");
+        }
     }
 
     #[test]
