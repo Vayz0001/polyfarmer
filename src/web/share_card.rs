@@ -2528,7 +2528,8 @@ mod tests {
 
     #[test]
     fn scenes_set_the_sample_as_the_designs_do() {
-        let drawing = scene_text(&design_sample());
+        // A checkout on Windows gives the template CRLF line ends.
+        let drawing = scene_text(&design_sample()).replace("\r\n", "\n");
         let fact = |x: &str, label: &str, value: &str| {
             format!(
                 "<text x=\"{x}\" y=\"475\" font-size=\"22\" font-weight=\"450\" fill=\"#a4a9b2\">{label}</text>\n\
