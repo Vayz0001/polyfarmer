@@ -605,7 +605,8 @@ html:has(#browse-filters[open], #pf-closeout:not([hidden])) { overflow: hidden; 
 .farms-search { order: 1; flex: 1 1 100%; margin-inline: 6px; }
 .farms-search .i { left: 12px; }
 .farms-search .input { width: 100%; height: var(--m-input-h); padding-left: 34px; font-size: var(--m-fs-input); }
-#farms-note { padding: 2px 2px 8px; border-bottom: 0; }
+/* Its longest text fits 320 px on one line. */
+#farms-note { top: 21px; right: 2px; bottom: auto; left: 2px; font-size: min(var(--m-fs-xs), 3.2vw); }
 /* Select all: a row above the cards, not a header that follows the scroll. */
 #markets-panel .tbl thead th:has(input) { position: static; display: flex; align-items: center; height: var(--m-touch); padding: 0 0 0 4px; border: 0; background: none; }
 #markets-panel .bulk-heading { gap: 2px; }

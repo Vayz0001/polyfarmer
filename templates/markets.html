@@ -39,13 +39,13 @@
       what the page says when it finds none. A leg not known yet has it in data-unsure instead. #}
   <div class="panel-head farms-head">
     <h2>Tracked markets <span class="faint num" id="farms-count" aria-live="polite">{{ rows.len() }}</span></h2>
+    <p class="help whale" id="farms-note" role="status"></p>
     <div class="farms-tools" id="farms-tools" role="search" aria-label="Your farms"{% if rows.is_empty() %} hidden{% endif %}>
       <div class="farms-search"><svg class="i sm" aria-hidden="true"><use href="#i-search"/></svg><input class="input" type="search" id="farms-q" maxlength="500" placeholder="Search your farms" aria-label="Search your farms" autocomplete="off" spellcheck="false" /></div>
       <button type="button" class="chip" data-only="whales" data-none="No holder is worth more than your Min depth right now." aria-pressed="false" title="Farms where one holder is worth more than your Min depth"><svg class="i" aria-hidden="true"><use href="#i-warn"/></svg>Whales <span class="num">{{ crate::web::whales::count(rows) }}</span></button>
       <button type="button" class="chip" data-only="last-call" data-none="Nothing expires in the next 24 hours." aria-pressed="false" title="24 hours or less left, or already expired"><svg class="i" aria-hidden="true"><use href="#i-alarm"/></svg>Last call <span class="num">{{ self.last_call() }}</span></button>
     </div>
   </div>
-  <p class="help whale" id="farms-note" role="status"></p>
   <div class="empty" id="farms-none" hidden>
     <h3 id="farms-none-text"></h3>
     <div class="actions"><button type="button" class="btn" id="farms-all">Show all</button></div>

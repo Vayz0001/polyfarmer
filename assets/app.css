@@ -331,7 +331,10 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
 /* What the Whales filter says: only while it is on. */
 .farms-tools .chip[data-only="whales"]:not(.selected) .i { color: var(--warn); }
 #farms:not(:has(.chip[data-only="whales"].selected)) .whale, #farms-note:empty { display: none; }
-#farms-note { margin: 0; padding: 9px 14px; border-bottom: 1px solid var(--line); }
+/* Under the title, in the head's own height: it comes and goes with a refresh, which must not move a farm. */
+.farms-head { position: relative; }
+#farms-note { position: absolute; left: 14px; right: 490px; bottom: 4px; margin: 0; overflow: hidden; font-size: 10.5px; line-height: 14px; text-overflow: ellipsis; white-space: nowrap; }
+.farms-head:has(.chip[data-only="whales"].selected):has(#farms-note:not(:empty)) h2 { translate: 0 -7px; }
 #farms:not(:has(.chip[data-only="whales"].selected)) td.depth .cell-stack { display: contents; }
 #markets-panel :is(small, span).whale { align-items: center; justify-content: flex-end; gap: 2px; color: var(--warn); white-space: nowrap; }
 #markets-panel small.whale { display: flex; }
