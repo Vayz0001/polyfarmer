@@ -68,7 +68,7 @@
       {% endif %}
       {#- What the filters over the table ask for (app.js "Farms: search and filters"): one element per leg. #}
       <td data-label="Side" data-marks="{% if leg.last_call %}last-call{% endif %}{% if leg.whale.whale().is_some() %} whales{% endif %}"{% if leg.whale.is_unknown() %} data-unsure="whales"{% endif %}><span class="leg-label side-{{ leg.side_class }}" title="{{ leg.side_label }}">{{ leg.side_label }}</span></td>
-      <td data-label="Status">{% if let Some(why) = leg.not_earning() %}<span class="pill warn" title="{{ leg.quote_tooltip() }}&#10;{{ why }}">Live · not earning</span>{% else %}<span class="pill {{ leg.status_class }}" title="{{ leg.quote_tooltip() }}">{{ leg.status_label }}</span>{% if leg.expired_paused() %} <span class="tag" title="Paused: it stays paused after Renew until you Resume">paused</span>{% endif %}{% endif %}{% if let Some(w) = leg.whale.whale() %}<span class="whale phone-only">{% call whale_worth(w) %}{% endcall %}</span>{% endif %}</td>
+      <td data-label="Status">{% if let Some(why) = leg.not_earning() %}<span class="pill warn" title="{{ leg.quote_tooltip() }}&#10;{{ why }}">Live · not earning</span>{% else %}<span class="pill {{ leg.status_class }}" title="{{ leg.quote_tooltip() }}">{{ leg.status_label }}</span>{% if leg.expired_paused() %} <span class="tag" title="Paused: it stays paused after Renew until you Resume">paused</span>{% endif %}{% endif %}</td>
       <td data-label="Bid" class="num">{% if let Some(p) = leg.price %}{{ p }}¢{% else %}<span class="faint">—</span>{% endif %}</td>
       <td data-label="Δ mid" class="num"><div class="cell-stack">{% if let Some(d) = leg.dmid %}<span>{{ d }}¢</span>{% else %}<span class="faint">—</span>{% endif %}{% if let Some(m) = leg.mid %}<small>mid {{ m }}¢</small>{% endif %}</div></td>
       <td data-label="Score" class="num">
@@ -79,7 +79,7 @@
         {% match leg.scoring %}{% when Some(true) %}<span class="check" title="Polymarket: scoring">✓</span>{% when Some(false) %}<span class="cross" title="Polymarket: not scoring">✗</span>{% when None %}{% endmatch %}
         </span>
       </td>
-      <td data-label="Distance" class="muted">{{ leg.peg }}{% if let Some((v, title)) = leg.auto_pause %} <span class="tag" title="{{ title }}">±{{ v }}</span>{% endif %}{% if row.zone_on %} <span class="tag" title="Reward-zone fallback enabled">zone</span>{% endif %}</td>
+      <td data-label="Distance" class="muted">{{ leg.peg }}{% if let Some(w) = leg.whale.whale() %}<span class="whale phone-only">{% call whale_worth(w) %}{% endcall %}</span>{% endif %}{% if let Some((v, title)) = leg.auto_pause %} <span class="tag" title="{{ title }}">±{{ v }}</span>{% endif %}{% if row.zone_on %} <span class="tag" title="Reward-zone fallback enabled">zone</span>{% endif %}</td>
       <td data-label="Size" class="num"><div class="cell-stack"><span>{{ leg.size }}</span>{% if let Some(s) = leg.shares %}<small>{{ s }}</small>{% endif %}</div></td>
       <td data-label="Min depth" class="num depth">{% if let Some(w) = leg.whale.whale() %}<div class="cell-stack"><span>{{ leg.min_depth }}</span><small class="whale" title="{{ w.title }}">{% call whale_worth(w) %}{% endcall %}</small></div>{% else %}{{ leg.min_depth }}{% endif %}</td>
       <td class="leg-toggle phone-only"><button type="button" class="leg-more" id="leg-{{ leg.id }}-more" aria-expanded="false" aria-controls="leg-{{ leg.id }}-facts" aria-label="More about the {{ leg.side_label }} leg"><svg class="i sm" aria-hidden="true"><use href="#i-chev-down"/></svg></button></td>
@@ -89,7 +89,6 @@
           <div><dt>Below midpoint</dt><dd>{% if let Some(d) = leg.dmid %}{{ d }}¢{% else %}—{% endif %}</dd></div>
           <div><dt>Size in shares</dt><dd>{% if let Some(s) = leg.shares %}{{ s }}{% else %}—{% endif %}</dd></div>
           <div><dt>Depth ahead, minimum</dt><dd>{{ leg.min_depth }}</dd></div>
-          {% if let Some(w) = leg.whale.whale() %}<div class="whale"><dt>Biggest holder</dt><dd>{{ w.worth }}</dd></div>{% endif %}
           <div><dt>Reward-zone fallback</dt><dd>{% if row.zone_on %}On{% else %}Off{% endif %}</dd></div>
           <div><dt>Auto-pause</dt><dd>{% if let Some((v, _)) = leg.auto_pause %}±{{ v }}{% else %}Off{% endif %}</dd></div>
           {% match leg.scoring %}{% when Some(true) %}<div><dt>Polymarket</dt><dd>scoring <span class="check">✓</span></dd></div>{% when Some(false) %}<div><dt>Polymarket</dt><dd>not scoring <span class="cross">✗</span></dd></div>{% when None %}{% endmatch %}

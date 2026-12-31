@@ -842,9 +842,10 @@
   // leaves the table there when it goes: the rest of a double tap would press
   // an action nobody has read yet. So for this long after that, what is there
   // takes no press a pointer made. One from the keyboard or an accessibility
-  // tool has detail 0 and always counts.
+  // tool has detail 0 and always counts. Its own time decides, on the same clock
+  // as performance.now(): a slow phone can handle it long after it was made.
   var SETTLE_MS = 500;
-  function clickTooSoon(e, shownAt) { return e.detail > 0 && performance.now() - shownAt < SETTLE_MS; }
+  function clickTooSoon(e, shownAt) { return e.detail > 0 && e.timeStamp - shownAt < SETTLE_MS; }
   function tapTooSoon(e, shownAt) { return PHONE.matches && clickTooSoon(e, shownAt); }
   function dropTap(e) { e.preventDefault(); e.stopPropagation(); }
   // A sheet's way out (Cancel, its X, the dimmed page) lies over the tab bar or
@@ -1514,21 +1515,21 @@
   // While anything filters, the farms shown are a fixed set, so a refresh or
   // an action's answer never moves another farm under the pointer. The set is
   // worked out again only when the user types, presses a chip or Show all, or
-  // comes back to the tab, and while no farm is shown but one not known yet may
-  // fit. The numbers are always the table's own.
+  // comes back to the tab, and while no farm is shown: nothing can move then.
+  // The numbers are always the table's own.
   // reread: has the bulk selection read the table again. It calls hide first,
   // so a farm is hidden and its tick gone in the same task.
   var FARMS_TYPING_MS = 1000;
+  var FARMS_CATCH_UP_MS = 30000;
   function farmCid(pick) { return pick.dataset.cid.toLowerCase(); }
   function initFarmsFilter(panel, reread) {
     var tools = $("#farms-tools"), box = $("#farms-q"), count = $("#farms-count"), none = $("#farms-none");
     var chips = $$("[data-only]", tools);
     var shown = null;        // cids of the farms shown; null: every farm, also one still to come
-    // Why the set is worked out again from the next answer that gets into the
-    // table: "back" on the tab, or "unsure", as no farm is shown but one not
-    // known yet may fit. null: it isn't.
-    var again = null;
-    var click = null;        // the last one on a chip or Show all: { at, x, y, on }
+    var returning = false;   // back on the tab, and no answer since is in the table yet
+    var catchUpUntil = 0;    // and until then the later ones count too, while they leave a mark open
+    var changedAt = -SETTLE_MS;   // when an answer or the return last changed the farms shown
+    var click = null;        // the last one on a chip or Show all: { at, x, y }
     var typing = 0;          // the timer of the last key press, while it runs
     var missed = false;      // a refresh was refused meanwhile
     function farms() { return $$("tbody.group", panel); }
@@ -1555,7 +1556,7 @@
         if (path.length > 1 && /^[a-z]{2}(-[a-z]{2})?$/i.test(path[0])) path.shift();   // a language
         var whole = path[0] === "event" ? path.length === 2 : /^e?sports$/.test(path[0]) && path.length > 2;
         return function (farm) {
-          var own = partsOf($("a.ext", farm));
+          var own = partsOf($("a.ext", farm)).slice(1);   // the first is the route, not a name
           return whole ? own.indexOf(slug) >= 0 : own[own.length - 1] === slug;
         };
       }
@@ -1565,17 +1566,25 @@
         return words.every(function (w) { return name.indexOf(w) >= 0; });
       };
     }
-    function choose() {
-      var text = box.value.trim(), asked = chips.filter(isOn);
-      if (again === "unsure") again = null;
+    // keep: a farm shown now stays while it isn't known whether it still fits.
+    function choose(keep) {
+      var text = box.value.trim(), asked = chips.filter(isOn), was = keep && shown;
       if (!text && !asked.length) { shown = null; return; }
-      var fits = text ? textFits(text) : function () { return true; }, leg = legOf(asked);
-      shown = new Set(farms().filter(function (f) { return fits(f) && (!leg || $(leg, f)); }).map(function (f) { return farmCid(pickOf(f)); }));
-      var open = !shown.size && asked.length > 0 && farms().some(function (f) { return fits(f) && $(maybeOf(asked), f); });
-      if (open && !again) again = "unsure";
+      var fits = text ? textFits(text) : function () { return true; }, leg = legOf(asked), maybe = maybeOf(asked);
+      var rows = farms().filter(fits);
+      shown = new Set(rows.filter(function (f) {
+        return !leg || $(leg, f) || (was && was.has(farmCid(pickOf(f))) && $(maybe, f));
+      }).map(function (f) { return farmCid(pickOf(f)); }));
+      var open = !shown.size && maybe && rows.some(function (f) { return $(maybe, f); });
       say($("#farms-none-text"), open ? "Not every farm is checked yet."
         : asked.length + (text ? 1 : 0) > 1 ? "No farm fits all of this."
         : text ? "No farm matches “" + text + "”." : asked[0].dataset.none);
+    }
+    // Not asked for by the user, who may be about to click on what was there.
+    function chooseUnasked() {
+      var was = shown;
+      choose(true);
+      if (was && shown && (was.size !== shown.size || Array.from(was).some(function (cid) { return !shown.has(cid); }))) changedAt = performance.now();
     }
     function hide() {
       var all = farms(), left = 0;
@@ -1583,12 +1592,15 @@
         // A farm that was removed leaves the set: added again, it is a new one.
         var here = new Set(all.map(function (f) { return farmCid(pickOf(f)); }));
         shown.forEach(function (cid) { if (!here.has(cid)) shown.delete(cid); });
+        // Here, as every swap gets here: htmx:afterRequest of an action whose
+        // button another answer took off the page doesn't reach the document.
+        if (!shown.size) chooseUnasked();
       }
+      var focused = document.activeElement;
       all.forEach(function (f) {
         f.hidden = !!shown && !shown.has(farmCid(pickOf(f)));
         if (!f.hidden) left++;
       });
-      $("#farms").classList.toggle("is-filtered", !!shown);
       tools.hidden = !all.length;
       say(count, shown && all.length ? left + " of " + all.length : String(all.length));
       chips.forEach(function (c) {
@@ -1596,13 +1608,14 @@
         say($(".num", c), n || !$(unsureOf(c), panel) ? String(n) : "–");
       });
       none.hidden = left > 0 || !all.length;
+      if (none.hidden && none.contains(focused)) panel.focus({ preventScroll: true });
       var table = $(".tbl-wrap", panel);
       if (table) table.hidden = !left;
       say($("#farms-note"), table && table.dataset.note || "");
     }
-    function refilter() {
+    function refilter(unasked) {
       var focused = document.activeElement, farm = focused && focused.closest("#markets-panel tbody.group");
-      choose();
+      if (unasked) chooseUnasked(); else choose();
       reread();
       if (farm && farm.hidden) panel.focus({ preventScroll: true });
     }
@@ -1617,13 +1630,11 @@
       // list matters more, and the next change writes the whole address again.
       try { browseSetUrl(url.pathname + url.search + url.hash); } catch (_) {}
     }
-    // A key is never filtered by, shown or put in the address.
-    function sayRefused() { toast(SECRET_NOTE, "", "caution", 6000); }
-    function dropSecret() {
-      if (!looksSecret(box.value)) return;
-      box.value = "";
-      sayRefused();
-    }
+    // A key is never filtered by, shown or put in the address, nor is part of
+    // one: no farm's name or link has this many hex digits in a row.
+    function hasKey(text) { return looksSecret(text) || /[0-9a-f]{32}/i.test(text); }
+    function refuse() { box.value = ""; toast(SECRET_NOTE, "", "caution", 6000); }
+    function dropSecret() { if (hasKey(box.value)) refuse(); }
     function fromAddress() {
       var asked = new URLSearchParams(location.search), only = asked.getAll("only");
       // Text typed before this script was there counts for more.
@@ -1652,9 +1663,10 @@
     });
     // Pasted or dropped in: looked at whole, before maxlength cuts a key short.
     box.addEventListener("beforeinput", function (e) {
-      if (!e.data || !looksSecret(e.data)) return;
+      if (!e.data || !hasKey(e.data)) return;
       e.preventDefault();
-      sayRefused();
+      refuse();
+      changed();
     });
     box.addEventListener("input", function () { typed(); dropSecret(); changed(); });
     box.addEventListener("keydown", function (e) {
@@ -1665,13 +1677,21 @@
       box.value = "";
       changed();
     });
-    // Such a click changes what is under the pointer, at any width: the bulk
-    // bar goes and the page moves up, or the farms come back. One on the same
-    // spot is then the rest of a double click, unless it is still on that chip.
+    // A click right after the list changed by itself may be meant for the farm
+    // that was there. It counts as touching the list, which then stands still.
     document.addEventListener("click", function (e) {
-      if (click && clickTooSoon(e, click.at) && !click.on.contains(e.target) && sameSpot(e, click)) dropTap(e);
+      if (!panel.contains(e.target) || !clickTooSoon(e, changedAt)) return;
+      dropTap(e);
+      touched();
     }, true);
-    function clicked(e) { click = e.detail > 0 ? { at: performance.now(), x: e.clientX, y: e.clientY, on: e.currentTarget } : null; }
+    // Such a click changes what is under the pointer, at any width: the bulk
+    // bar goes or the page gets short and it moves up, or the farms come back.
+    // One on the same spot is then the rest of a double click, unless it is in
+    // the row of the chips and the box.
+    document.addEventListener("click", function (e) {
+      if (click && clickTooSoon(e, click.at) && !tools.contains(e.target) && sameSpot(e, click)) dropTap(e);
+    }, true);
+    function clicked(e) { click = e.detail > 0 ? { at: performance.now(), x: e.clientX, y: e.clientY } : null; }
     chips.forEach(function (c) { c.addEventListener("click", function (e) { clicked(e); press(c, !isOn(c)); changed(); }); });
     $("#farms-all").addEventListener("click", function (e) {
       clicked(e);
@@ -1683,26 +1703,42 @@
     // Back on the tab: from the table as it was left, then once more from the
     // first answer that gets into the table, unless the user acts on a farm
     // before that. Not under an open confirm, which names the farms its action
-    // is about: then from the first one after it. While no farm is shown there
-    // is nothing to act on, and none that comes in moves another.
+    // is about: then from the first one after it. After a long time away that
+    // answer may know no holders yet: then from the next ones too, up to the
+    // first that knows them, unless the user touches the list or the search.
     function asking() { return !$("#pf-modal").hidden; }
     function returned() {
       if (document.hidden || !shown) return;
-      again = "back";
-      if (!asking()) refilter();
+      returning = true;
+      catchUpUntil = performance.now() + FARMS_CATCH_UP_MS;
+      if (!asking()) refilter(true);
     }
     document.addEventListener("visibilitychange", returned);
     window.addEventListener("pageshow", function (e) { if (e.persisted) returned(); });   // from the back/forward cache
+    // The answer said why a mark asked for is open, so it may still come: a
+    // farm that can't be checked at all has no such line.
+    function isMarkToCome() {
+      var table = $(".tbl-wrap", panel);
+      return !!(table && table.dataset.note) && chips.some(function (c) { return isOn(c) && $(unsureOf(c), panel); });
+    }
+    function touched() { catchUpUntil = 0; }
+    ["click", "keydown", "input"].forEach(function (type) {
+      panel.addEventListener(type, touched, true);
+      tools.addEventListener(type, touched, true);
+    });
     document.addEventListener("htmx:beforeSend", function (e) {
-      if (e.detail.target === panel && !isBackgroundRefresh(e.detail.requestConfig) && shown && shown.size) again = null;
+      if (e.detail.target !== panel || isBackgroundRefresh(e.detail.requestConfig)) return;
+      returning = false;
+      touched();
     });
     // After the swap, in its task. One that failed, or that an open menu, sheet
     // or question kept out, is not what the table shows; one that changes
     // nothing isn't swapped in, but is.
     document.addEventListener("htmx:afterRequest", function (e) {
-      if (!again || e.detail.target !== panel || asking() || e.detail.xhr.responseText !== lastRefreshHtml.get(panel)) return;
-      again = null;
-      refilter();
+      if (!(returning || performance.now() < catchUpUntil) || e.detail.target !== panel || asking() || e.detail.xhr.responseText !== lastRefreshHtml.get(panel)) return;
+      returning = false;
+      if (!isMarkToCome()) catchUpUntil = 0;
+      refilter(true);
     });
     fromAddress();
     return { hide: hide };

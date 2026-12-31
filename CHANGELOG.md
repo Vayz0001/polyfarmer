@@ -69,11 +69,11 @@ anything may change between releases.
   less left, never makes a farm end earlier, and leaves an open order where it is.
 - **"Whales": farms where one holder is worth more than your Min depth.** A second button beside Last call on Farms
   shows the farms with a leg whose biggest other holder has more, in dollars at the best bid, than the leg's Min depth.
-  While it is on, that amount stands in amber under Min depth (on a phone right of the status, and in the opened leg),
-  and hovering it shows the comparison. Your own wallet and Polymarket's burn wallet don't count, and a leg with Min
-  depth off is never listed. The holders come from Polymarket's public data only while the Farms page is open, at most
-  every five minutes; until they are known the button shows "–", never a 0. It only informs: no order, pause, alert or
-  setting changes because of it.
+  While it is on, that amount stands in amber under Min depth (on a phone after the distance, or in its place where
+  there is no room for both), and hovering it shows the comparison. Your own wallet and Polymarket's burn wallet don't
+  count, and a leg with Min depth off is never listed. The holders come from Polymarket's public data only while the
+  Farms page is open, at most every five minutes; until they are known the button shows "–", never a 0. It only informs:
+  no order, pause, alert or setting changes because of it.
 - **A watchlist on Find Markets.** Every row has a star beside Open: click it (or press Space or Enter on it) to keep
   the market on your watchlist, click again to take it off. A filled amber star is a watched market; its tooltip says
   "Add to watchlist" or "Remove from watchlist". Above the table, an "All markets | Watchlist N" switch shows either
@@ -316,6 +316,8 @@ anything may change between releases.
   $100B?" showed as `Will Anthropic \(ANT\) …`, because Discord shows a link's text without removing backslashes. The
   link text now has no backslashes. A title still can't add a link, mention or formatting: square brackets and the
   marks `` * _ ~ ` | \ `` show as lookalikes, and an invisible character breaks up mentions and web addresses.
+- **Farms no longer jumps on a phone while a leg is open.** With a leg opened further up and the focus in the list,
+  every refresh moved the page by the height of the open legs.
 
 ## [0.2.1] - 2026-12-12
 
