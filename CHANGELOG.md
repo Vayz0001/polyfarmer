@@ -168,14 +168,14 @@ anything may change between releases.
   "Earlier close-out" and won't start another. Other rows show why they can't be picked. With a plain key (no
   Polymarket wallet), the page says so in place of the checkboxes, and the dialog says "Can't close out with this
   wallet" with the reason.
-- **New files in the data folder.** `data/builder.enc` holds the Polymarket builder key the bot creates the first time
-  you close out, encrypted like `wallet.enc`. Polymarket's relayer needs that key. If you no longer close out from the
-  bot, you can revoke it at polymarket.com/settings?tab=builder. After revoking it, also delete `data/builder.enc`
-  before the next close-out, which then creates a new key. Do both only when no close-out is running or unfinished.
-  With the file still there, the bot keeps using the revoked key and the close-out fails; on a Safe or Proxy wallet,
-  later close-outs are then blocked until the wallet itself has run another transaction (a filled order doesn't
-  count). `data/closeout.json` records the latest close-out, so a restart can finish it. `data/closeout.lock` is
-  empty; it only keeps two runs from working at once.
+- **New files in the data folder** (`data`, or your `DATA_DIR`). `data/builder.enc` holds the Polymarket builder key
+  the bot creates the first time you close out, encrypted like `wallet.enc`. Polymarket's relayer needs that key. If
+  you no longer close out from the bot, you can revoke it at polymarket.com/settings?tab=builder. After revoking it,
+  also delete `data/builder.enc` before the next close-out, which then creates a new key. Do both only when no
+  close-out is running or unfinished. With the file still there, the bot keeps using the revoked key and the close-out
+  fails; on a Safe or Proxy wallet, later close-outs are then blocked until the wallet itself has run another
+  transaction (a filled order doesn't count). `data/closeout.json` records the latest close-out, so a restart can
+  finish it. `data/closeout.lock` is empty; it only keeps two runs from working at once.
 - **Three more share cards: Reaper, Owl and Horse.** A farmer under a straw hat in amber, a night owl in violet and a
   plough horse in ice blue, each on black. They show today so far, yesterday, the last 7 and 30 days, the APR when it
   is known, and your PolyRewards rank with its tier between two sprigs. They come after Poster, Harvest and Report in
@@ -299,14 +299,16 @@ anything may change between releases.
 
 ### Fixed
 
-- **A leg's order is cancelled at the second the leg expires, and every expiry is told once.** A leg that was waiting
-  (no order on the book) when it expired never got the "Expired" alert, in Activity or on Discord, although Farms
-  showed it expired. It now does, saying "No order was resting". A leg with an order is cancelled and told at the
-  second it expires, not up to 30 s later. Each expiry is told once: a restart stays quiet for an expiry already told,
-  and tells once one that passed while the bot was off. A paused leg's expiry is told only once you resume it, if it is
-  still expired. Extending a leg tells its new expiry again. `markets.json` records which expiry was told
-  (`expiry_told`) on legs that have one. On the first start of this version, legs that had already expired are recorded
-  as told without an alert, and `data/expiry_told.v1` is written so that happens only once.
+- **A leg's cancel goes out at the second the leg expires, and every expiry is told once.** A leg that was waiting (no
+  order on the book) when it expired never got the "Expired" alert, in Activity or on Discord, although Farms showed
+  it expired. It now does, saying "No order was resting". For a leg with an order, the cancel and the alert go out at
+  the second it expires, not up to 30 s later. If Polymarket doesn't confirm the cancel, the bot keeps trying, and the
+  order can still rest and fill until it does. Each expiry is told once: a restart stays quiet for an expiry already
+  told (unless the bot stopped before it could save that), and tells once one that passed while the bot was off. A
+  paused leg's expiry is told only once you resume it, if it is still expired. Extending a leg tells its new expiry
+  again. `markets.json` records which expiry was told (`expiry_told`) on legs that have one. On the first start of
+  this version, legs that had already expired are recorded as told without an alert, and `data/expiry_told.v1` is
+  written so that happens only once.
 - **"Today so far" no longer drops a market that leaves the rewards program during the day.** Polymarket lists only
   markets that offer rewards right now, so when one you farmed left the program its row vanished and today's total
   fell by what it had earned, though Polymarket still pays it. The bot now remembers each market's last row of the
