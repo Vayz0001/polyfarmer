@@ -2634,8 +2634,8 @@ mod tests {
     }
 
     /// A leg with a whale has the filter's mark beside its own others, and the
-    /// figure under Min depth (with the comparison on hover), on a phone right
-    /// of the status. Any other leg has none of it.
+    /// figure under Min depth (with the comparison on hover), on a phone after
+    /// the distance. Any other leg has none of it.
     #[test]
     fn a_whale_is_marked_and_priced_only_on_its_own_leg() {
         let render = |whale: WhaleCheck, last_call: bool| {
@@ -2653,8 +2653,9 @@ mod tests {
         };
         let sign = r##"<use href="#i-warn"/></svg><span class="sr-only">Biggest holder: </span>$122.5k</"##;
         assert!(cell("Min depth").contains(r#"<small class="whale" title="Biggest &#34;Yes&#34; holder">"#), "{html}");
-        assert!(cell("Min depth").contains(sign) && cell("Status").contains(sign), "{html}");
-        assert!(cell("Status").contains(r#"<span class="whale phone-only">"#), "{html}");
+        assert!(cell("Min depth").contains(sign) && cell("Distance").contains(sign), "{html}");
+        assert!(cell("Distance").contains(r#"<span class="whale phone-only">"#), "{html}");
+        assert!(!cell("Status").contains("whale"), "it would make the row taller: {html}");
         assert!(!html.contains("<dt>Biggest holder"), "no line in the opened leg that comes and goes: {html}");
 
         let none = render(WhaleCheck::No, true);

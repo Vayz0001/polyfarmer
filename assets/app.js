@@ -1528,6 +1528,7 @@
     var shown = null;        // cids of the farms shown; null: every farm, also one still to come
     var returning = false;   // back on the tab, and no answer since is in the table yet
     var catchUpUntil = 0;    // and until then the later ones count too, while they leave a mark open
+    var changedAt = -SETTLE_MS;   // when an answer or the return last changed the farms shown
     var click = null;        // the last one on a chip or Show all: { at, x, y }
     var typing = 0;          // the timer of the last key press, while it runs
     var missed = false;      // a refresh was refused meanwhile
@@ -1579,6 +1580,12 @@
         : asked.length + (text ? 1 : 0) > 1 ? "No farm fits all of this."
         : text ? "No farm matches “" + text + "”." : asked[0].dataset.none);
     }
+    // Not asked for by the user, who may be about to click on what was there.
+    function chooseUnasked() {
+      var was = shown;
+      choose(true);
+      if (was && shown && (was.size !== shown.size || Array.from(was).some(function (cid) { return !shown.has(cid); }))) changedAt = performance.now();
+    }
     function hide() {
       var all = farms(), left = 0;
       if (shown) {
@@ -1587,7 +1594,7 @@
         shown.forEach(function (cid) { if (!here.has(cid)) shown.delete(cid); });
         // Here, as every swap gets here: htmx:afterRequest of an action whose
         // button another answer took off the page doesn't reach the document.
-        if (!shown.size) choose();
+        if (!shown.size) chooseUnasked();
       }
       var focused = document.activeElement;
       all.forEach(function (f) {
@@ -1606,9 +1613,9 @@
       if (table) table.hidden = !left;
       say($("#farms-note"), table && table.dataset.note || "");
     }
-    function refilter(keep) {
+    function refilter(unasked) {
       var focused = document.activeElement, farm = focused && focused.closest("#markets-panel tbody.group");
-      choose(keep);
+      if (unasked) chooseUnasked(); else choose();
       reread();
       if (farm && farm.hidden) panel.focus({ preventScroll: true });
     }
@@ -1670,6 +1677,13 @@
       box.value = "";
       changed();
     });
+    // A click right after the list changed by itself may be meant for the farm
+    // that was there. It counts as touching the list, which then stands still.
+    document.addEventListener("click", function (e) {
+      if (!panel.contains(e.target) || !clickTooSoon(e, changedAt)) return;
+      dropTap(e);
+      touched();
+    }, true);
     // Such a click changes what is under the pointer, at any width: the bulk
     // bar goes or the page gets short and it moves up, or the farms come back.
     // One on the same spot is then the rest of a double click, unless it is in

@@ -68,11 +68,11 @@ anything may change between releases.
   farm you can't see.
 - **"Whales": farms where one holder is worth more than your Min depth.** A second button beside Last call on Farms
   shows the farms with a leg whose biggest other holder has more, in dollars at the best bid, than the leg's Min depth.
-  While it is on, that amount stands in amber under Min depth (on a phone right of the status), and hovering it shows
-  the comparison. Your own wallet and Polymarket's burn wallet don't count, and a leg with Min depth off is never
-  listed. The holders come from Polymarket's public data only while the Farms page is open, at most every five minutes;
-  until they are known the button shows "–", never a 0. It only informs: no order, pause, alert or setting changes
-  because of it.
+  While it is on, that amount stands in amber under Min depth (on a phone after the distance, or in its place where
+  there is no room for both), and hovering it shows the comparison. Your own wallet and Polymarket's burn wallet don't
+  count, and a leg with Min depth off is never listed. The holders come from Polymarket's public data only while the
+  Farms page is open, at most every five minutes; until they are known the button shows "–", never a 0. It only informs:
+  no order, pause, alert or setting changes because of it.
 - **A watchlist on Find Markets.** Every row has a star beside Open: click it (or press Space or Enter on it) to keep
   the market on your watchlist, click again to take it off. A filled amber star is a watched market; its tooltip says
   "Add to watchlist" or "Remove from watchlist". Above the table, an "All markets | Watchlist N" switch shows either
