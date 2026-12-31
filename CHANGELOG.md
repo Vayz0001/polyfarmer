@@ -7,7 +7,7 @@ anything may change between releases.
 
 ## [Unreleased]
 
-## [0.3.0] - 2027-01-01
+## [0.3.0] - 2026-12-31
 
 ### Added
 
@@ -182,6 +182,10 @@ anything may change between releases.
 
 ### Changed
 
+- **The reward-zone fallback may place right next to the zone edge.** It used to keep a full tick of room inside
+  the edge of the estimated reward zone. Now a new order may take any price strictly inside it. For example, with the
+  zone edge at 14.5c it may now rest at 15c with enough depth ahead, where before it waited. A price exactly on the
+  edge earns nothing, so it is still never used. With the switch off, nothing changes.
 - **Rewards page layout: calendar and chart side by side, today's table under them.** The page used to read KPIs, Today
   by market, then the chart. Now the payout calendar and the rewards chart share a row (the calendar narrower) at
   every desktop width from 1024 px, sidebar open or folded, with equal heights; Today, by market follows at full
@@ -263,10 +267,6 @@ anything may change between releases.
   and read as before. On the dashboard, the Settings section "Whole bot" is now "General", the fills and positions
   tag "bot" is now "farmed", links say "Manage farms" and "All farms", and the Farms bulk bar's "Delete" button is
   now "Remove", as the row action and the alert already said.
-- **The reward-zone fallback may place right next to the zone edge.** It used to keep a full tick of room inside
-  the edge of the estimated reward zone. Now a new order may take any price strictly inside it. For example, with the
-  zone edge at 14.5c it may now rest at 15c with enough depth ahead, where before it waited. A price exactly on the
-  edge earns nothing, so it is still never used. With the switch off, nothing changes.
 - **Switching Yes/No on a market page is instant.** The page's live order book now streams both outcomes, so the other
   side's ladder is already there when you switch: no grey "Loading", no reconnect. The price chart stays on screen
   until the new side's chart arrives.
@@ -288,9 +288,19 @@ anything may change between releases.
   chart. Farms shares the room between its columns, Find Markets has Paste setup beside the title, Activity shows two to four
   lines side by side, and from 3000 px Farms, Find Markets, Positions and Recent trades show two markets side by side.
   Nothing changes below 1536 px.
+- **The Polymarket library (`polymarket_client_sdk_v2`) moves from 0.9.1 to 0.9.2.** It now refuses to list open orders
+  by asset without the market. The bot always sends both, so how it trades does not change.
 
 ### Fixed
 
+- **A leg's order is cancelled at the second the leg expires, and every expiry is told once.** A leg that was waiting
+  (no order on the book) when it expired never got the "Expired" alert, in Activity or on Discord, although Farms
+  showed it expired. It now does, saying "No order was resting". A leg with an order is cancelled and told at the
+  second it expires, not up to 30 s later. Each expiry is told once: a restart stays quiet for an expiry already told,
+  and tells once one that passed while the bot was off. Extending a leg tells its new expiry again. `markets.json`
+  records which expiry was told (`expiry_told`) on legs that have one. On the first start of this version, legs that
+  had already expired are recorded as told without an alert, and `data/expiry_told.v1` is written so that happens only
+  once.
 - **"Today so far" no longer drops a market that leaves the rewards program during the day.** Polymarket lists only
   markets that offer rewards right now, so when one you farmed left the program its row vanished and today's total
   fell by what it had earned, though Polymarket still pays it. The bot now remembers each market's last row of the
@@ -307,13 +317,6 @@ anything may change between releases.
   stayed 380 px wide, ran off the right edge and the page scrolled sideways; it now shrinks to fit and stays centred.
   On touch screens the card's fields use 16 px text, so iPhones no longer zoom in when one is tapped. Desktop is
   unchanged.
-- **Every leg's expiry is told once, on time.** A leg that was waiting (no order on the book) when it expired never
-  got the "Expired" alert, in Activity or on Discord, although Farms showed it expired. It now does, saying "No order
-  was resting". A leg with an order is cancelled and told at the second it expires, not up to 30 s later. Each expiry
-  is told once: a restart stays quiet for an expiry already told, and tells once one that passed while the bot was
-  off. Extending a leg tells its new expiry again. `markets.json` records which expiry was told (`expiry_told`) on
-  legs that have one. On the first start of this version, legs that had already expired are recorded as told without
-  an alert, and `data/expiry_told.v1` is written so that happens only once.
 - **Discord alerts show a linked market title as it reads.** A title like "Will Anthropic (ANT) 2027 revenue be above
   $100B?" showed as `Will Anthropic \(ANT\) …`, because Discord shows a link's text without removing backslashes. The
   link text now has no backslashes. A title still can't add a link, mention or formatting: square brackets and the
