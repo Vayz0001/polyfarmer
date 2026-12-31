@@ -318,6 +318,10 @@ anything may change between releases.
   marks `` * _ ~ ` | \ `` show as lookalikes, and an invisible character breaks up mentions and web addresses.
 - **Farms no longer jumps on a phone while a leg is open.** With a leg opened further up and the focus in the list,
   every refresh moved the page by the height of the open legs.
+- **Farms no longer stands still for a moment at every refresh.** The whole table was drawn again every five seconds
+  when a single number had changed, which held the page up for longer the more farms there were. Now a refresh draws
+  only the farms that changed. When a farm is added, removed or moved, and after a button, the whole table is still
+  drawn.
 
 ## [0.2.1] - 2026-12-12
 

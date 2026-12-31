@@ -1380,6 +1380,50 @@
   // tables is carried across the swap here.
   var keptScroll = null, lastRefreshHtml = new WeakMap();
   var duplicateOob = null;
+  // The Farms table takes long to redraw whole. A refresh with the same farms
+  // in the same order replaces only those that differ from the last answer;
+  // any other answer is swapped in whole. The panel asks for it with hx-ext,
+  // and htmx does the rest as in every swap: the focus, htmx:afterSwap on the
+  // panel, the new buttons.
+  var CHANGED_FARMS = "changed-farms", FARM = '<tbody class="group">', FARM_END = "</tbody>";
+  // An answer as { farms, around }; null if it is not just the table, as with
+  // an error over it or without farms.
+  function readTable(html) {
+    var parts = html.split(FARM), around = [parts.shift()], farms = [];
+    var whole = parts.every(function (part) {
+      var cut = part.split(FARM_END);
+      farms.push(cut[0]);
+      around.push(cut[1]);
+      return cut.length === 2;
+    });
+    around = around.join(FARM);
+    return whole && /^\s*<div class="tbl-wrap"/.test(around) && /<\/table>\s*<\/div>\s*$/.test(around) ? { farms: farms, around: around } : null;
+  }
+  // The farms to replace, or null for the whole table.
+  function changedFarms(panel, html) {
+    var last = lastRefreshHtml.get(panel), was = last && readTable(last), now = was && readTable(html);
+    if (!now || now.around !== was.around) return null;
+    var picks = $$("tbody.group .bulk-pick", panel);
+    var same = picks.length === now.farms.length && picks.every(function (pick, i) { return now.farms[i].indexOf(' id="' + pick.id + '"') >= 0; });
+    return same ? now.farms.filter(function (farm, i) { return farm !== was.farms[i]; }) : null;
+  }
+  if (window.htmx) htmx.defineExtension(CHANGED_FARMS, {
+    handleSwap: function (style, panel, answer) {
+      if (style !== CHANGED_FARMS) return false;
+      // Each farm goes in as the old one was drawn, hidden or with open legs:
+      // htmx puts the focus back next, which lays the page out.
+      return $$("tbody.group", answer).map(function (farm) {
+        var old = document.getElementById($(".bulk-pick", farm).id).closest("tbody");
+        old.replaceWith(farm);
+        farm.hidden = old.hidden;
+        $$(".is-open .leg-more", old).forEach(function (btn) {
+          var now = document.getElementById(btn.id);
+          if (now) showLeg(now, true);
+        });
+        return farm;
+      });
+    },
+  });
   document.addEventListener("htmx:beforeSwap", function (e) {
     var d = e.detail, t = d.target; keptScroll = null;
     if (!d.shouldSwap || !t) return;
@@ -1393,6 +1437,12 @@
         d.swapOverride = "none";
         // The immediate "none" swap still runs OOB swaps, without passing them the XHR.
         duplicateOob = d.xhr;
+        return;
+      }
+      var farms = t.getAttribute("hx-ext") === CHANGED_FARMS && changedFarms(t, d.serverResponse);
+      if (farms) {
+        d.swapOverride = CHANGED_FARMS;
+        d.serverResponse = farms.map(function (farm) { return FARM + farm + FARM_END; }).join("");
         return;
       }
     }
@@ -1747,6 +1797,7 @@
   // ── Farms bulk actions ──────────────────────────────────────────────────
   function initMarketsBulk() {
     var panel = $("#markets-panel"); if (!panel) return;
+    panel.setAttribute("hx-ext", CHANGED_FARMS);
     var bulk = null, filter = initFarmsFilter(panel, function () { bulk.readRows(); });
     function picksByCid() {
       var byCid = new Map();
@@ -1801,10 +1852,6 @@
     // Pause, Renew, Pause both, none of which asks first.
     var menuAt = 0;
     guardBulkBar(bar, panel);
-    function showLeg(btn, open) {
-      btn.setAttribute("aria-expanded", String(open));
-      btn.closest("tr").classList.toggle("is-open", open);
-    }
     // leaving: the page is going away. No catch-up then (a request in flight
     // can keep a page out of the back/forward cache); the next poll does it.
     function closeMenu(returnFocus, leaving) {
@@ -1862,8 +1909,11 @@
     // with the shorter table (a page scrolled to its end would be pulled up,
     // so the panel keeps its height until that task is over) and finds an
     // action of a closed leg not drawn, so it can't take the focus yet.
-    panel.addEventListener("htmx:beforeSwap", function (e) {
-      if (e.detail.target !== panel || !PHONE.matches) return;
+    // Changed farms alone go in with their legs open and need none of this. On
+    // document, which hears of it once "refreshes keep your place" has decided.
+    document.addEventListener("htmx:beforeSwap", function (e) {
+      var d = e.detail;
+      if (d.target !== panel || !d.shouldSwap || d.swapOverride === CHANGED_FARMS || !PHONE.matches) return;
       var active = document.activeElement;
       focused = active && active.id && panel.contains(active) ? active.id : null;
       if (!openLegs.size) return;
@@ -1881,6 +1931,11 @@
       focused = null;
       if (again && document.activeElement !== again) again.focus({ preventScroll: true });
     });
+  }
+
+  function showLeg(btn, open) {
+    btn.setAttribute("aria-expanded", String(open));
+    btn.closest("tr").classList.toggle("is-open", open);
   }
 
   // ── Positions: close out resolved positions ───────────────────────────
@@ -3924,7 +3979,9 @@
     document.addEventListener("scroll", function (e) { if (owner && e.target.contains(owner)) hide(); }, true);
     function beforeSwap(e) {
       var d = e.detail;
-      if (owner && d.shouldSwap && d.swapOverride !== "none" && d.target.contains(owner)) hide();
+      // Neither redraws the head row, where the bubbles are; htmx:afterSwap checks the owner.
+      if (d.swapOverride === "none" || d.swapOverride === CHANGED_FARMS) return;
+      if (owner && d.shouldSwap && d.target.contains(owner)) hide();
     }
     document.addEventListener("htmx:beforeSwap", beforeSwap);
     document.addEventListener("htmx:oobBeforeSwap", beforeSwap);
