@@ -3746,16 +3746,17 @@
   // One dialog for every Share button (found by the click router, as htmx may
   // re-render them). The server draws each style as a self-contained SVG;
   // Copy image draws the preview, as loaded, at 2x on a canvas and copies it
-  // as a PNG, so what is copied is what is shown. It always opens on the
-  // first style: nothing is remembered.
-  var SHARE_STYLES = ["poster", "harvest", "report", "reaper", "owl", "horse"];
-  var SHARE_NAMES = ["Poster", "Harvest", "Report", "Reaper", "Owl", "Horse"];
+  // as a PNG, so what is copied is what is shown. The styles are the
+  // buttons under the preview. It opens on the one shown last, whose file name
+  // is kept in "pf-share".
   var SHARE_FAILED = "Couldn't copy here. Right-click the preview to copy or save it.";
   // loaded: the current preview is in. copying: a copy is in flight. gen:
   // bumped for every preview shown and on close, so a late load, error or
-  // copy result from an earlier one is ignored.
-  var share = { at: 0, stamp: 0, gen: 0, noteTimer: 0, opener: null, loaded: false, copying: false };
-  function shareUrl() { return "/rewards/share/" + SHARE_STYLES[share.at] + ".svg?t=" + share.stamp; }
+  // copy result from an earlier one is ignored. saved: "pf-share" as last read.
+  // openedAt: when the dialog last opened.
+  var share = { at: 0, saved: "", stamp: 0, openedAt: 0, gen: 0, noteTimer: 0, opener: null, loaded: false, copying: false };
+  function sharePicks() { return $$("#pf-share [data-share-style]"); }
+  function shareFile(pick) { return pick.getAttribute("data-share-style"); }
   function shareNote(text, tone) {
     var note = $("#pf-share-note");
     clearTimeout(share.noteTimer);
@@ -3766,32 +3767,54 @@
   // where the dialog's arrow keys no longer reach. shareCopy checks the state.
   function shareSyncCopy() { $("#pf-share-copy").setAttribute("aria-disabled", String(!share.loaded || share.copying)); }
   function shareShow() {
-    var gen = ++share.gen;
+    var gen = ++share.gen, picks = sharePicks(), pick = picks[share.at];
     share.loaded = false; shareSyncCopy();
     // A fresh image per preview: events from the one it replaces can't reach it.
     var old = $("#pf-share-img"), img = old.cloneNode(false);
     img.removeAttribute("src");
     img.style.visibility = "";   // the page hides images that failed once
-    img.alt = "Rewards card, " + SHARE_NAMES[share.at] + " style";
+    img.alt = "Rewards card, " + pick.getAttribute("aria-label");
     img.addEventListener("load", function () {
       if (gen === share.gen) { share.loaded = true; shareSyncCopy(); }
     });
     img.addEventListener("error", function () {
       if (gen === share.gen) shareNote("Couldn't load the card. Try again in a moment.", "err");
     });
-    img.src = shareUrl();
+    img.src = "/rewards/share/" + shareFile(pick) + ".svg?t=" + share.stamp;
     old.replaceWith(img);
-    $$("#pf-share .share-dot").forEach(function (d, i) { d.setAttribute("aria-current", String(i === share.at)); });
+    picks.forEach(function (p) { p.setAttribute("aria-current", String(p === pick)); });
     shareNote("");
   }
-  function shareStep(by) { share.at = (share.at + by + SHARE_STYLES.length) % SHARE_STYLES.length; shareShow(); }
+  // On a phone the row scrolls sideways. "nearest" moves it only as far as the
+  // picture was cut off, so the second tap of a double tap is still on it.
+  function shareReveal(inline) { sharePicks()[share.at].scrollIntoView({ block: "nearest", inline: inline }); }
+  function sharePick(at) {
+    var picks = sharePicks(), inRow = picks.indexOf(document.activeElement) >= 0;
+    share.at = at;
+    setPref("pf-share", shareFile(picks[at]));
+    share.saved = pref("pf-share", "");
+    shareShow();
+    if (inRow) picks[at].focus({ preventScroll: true });
+    shareReveal("nearest");
+  }
+  function shareStep(by) { var count = sharePicks().length; sharePick((share.at + by + count) % count); }
+  // Another tab may have chosen since. A value that hasn't changed says nothing
+  // new: where storage can't be read or written, the choice made here holds.
+  function shareRecall() {
+    var saved = pref("pf-share", ""); if (saved === share.saved) return;
+    share.saved = saved;
+    share.at = Math.max(0, sharePicks().map(shareFile).indexOf(saved));   // a style that is gone: the first
+  }
   function shareOpen(opener) {
     var d = $("#pf-share"); if (!d || d.open) return;
-    share.at = 0; share.stamp = Date.now();   // fresh numbers on every open
+    shareRecall();
+    share.stamp = Date.now();   // fresh numbers on every open
     share.opener = opener;
     shareShow();
     d.showModal();
+    shareReveal("start");   // on whole steps, where the row's end is cut as phone.css plans it
     $("#pf-share-copy").focus();
+    share.openedAt = performance.now();
   }
   // The loaded preview as a 2400x1350 PNG. Same origin, so the canvas isn't
   // tainted. Every failure rejects, so the caller always hears back.
@@ -3831,13 +3854,17 @@
   }
   function initShare() {
     var d = $("#pf-share"); if (!d) return;
+    // On a phone the sheet comes up under the finger: the rest of a double tap
+    // on Share must not choose a style (it would be remembered) or close it.
+    function dropDoubleTapRest(e) { if (tapTooSoon(e, share.openedAt)) dropTap(e); }
+    d.addEventListener("mousedown", dropDoubleTapRest, true);
+    d.addEventListener("click", dropDoubleTapRest, true);
     $("#pf-share-copy").addEventListener("click", shareCopy);
     d.addEventListener("click", function (e) {
       if (e.target === d) { d.close(); return; }   // the backdrop
-      var t = e.target.closest("[data-share-step], [data-share-style], [data-share-close]"); if (!t) return;
+      var t = e.target.closest("[data-share-style], [data-share-close]"); if (!t) return;
       if (t.hasAttribute("data-share-close")) d.close();
-      else if (t.hasAttribute("data-share-step")) shareStep(parseInt(t.getAttribute("data-share-step"), 10));
-      else { share.at = parseInt(t.getAttribute("data-share-style"), 10); shareShow(); }
+      else sharePick(sharePicks().indexOf(t));
     });
     d.addEventListener("keydown", function (e) {
       if (e.key === "ArrowLeft" || e.key === "ArrowRight") { e.preventDefault(); shareStep(e.key === "ArrowLeft" ? -1 : 1); }

@@ -170,7 +170,12 @@ anything may change between releases.
 - **Three more share cards: Reaper, Owl and Horse.** A farmer under a straw hat in amber, a night owl in violet and a
   plough horse in ice blue, each on black. They show today so far, yesterday, the last 7 and 30 days, the APR when it
   is known, and your PolyRewards rank with its tier between two sprigs. They come after Poster, Harvest and Report in
-  the Share pop-up, which still opens on Poster.
+  the Share pop-up.
+- **Pick a share card by its picture.** The Share pop-up shows a small picture of every design under the preview, in
+  place of the arrows and dots: click one to see it (the Left and Right keys still step through them). On a phone the
+  pictures are a row that scrolls sideways. Share opens on the design you looked at last, also after a reload; the
+  browser remembers it. The preview now fits the window's height, and "Copied" shows on its lower edge, so nothing in
+  the pop-up needs scrolling to, on a phone on its side either.
 
 ### Changed
 

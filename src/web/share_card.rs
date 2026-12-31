@@ -86,7 +86,8 @@ struct Scene {
 }
 
 /// In the dialog's order, after the styles. A new one needs its artwork, a
-/// line here, and its dot and name in the dialog.
+/// line here, its line in the dialog (`_overlays.html`) and its picture there
+/// (`assets/share/`).
 static SCENES: [Scene; 3] = [
     Scene {
         file: "reaper.svg",
@@ -2783,28 +2784,43 @@ mod tests {
         }
     }
 
-    /// The dialog's names, dots and files are the cards the server draws, in
-    /// one order: a card can't be added to one place only.
+    #[derive(Template)]
+    #[template(path = "_overlays.html")]
+    struct Overlays;
+
+    /// The dialog's buttons are the cards the server draws, in one order, each
+    /// with its file, name and picture: a card can't be added to one place only.
     #[test]
     fn the_dialog_offers_every_card_the_server_draws() {
-        let js = include_str!("../../assets/app.js");
-        let list = |name: &str| -> Vec<String> {
-            let (_, after) = js.split_once(&format!("var {name} = [")).unwrap();
-            after.split_once(']').unwrap().0.split(", ").map(|s| s.trim_matches('"').to_string()).collect()
+        let html = Overlays.render().unwrap();
+        let buttons: Vec<&str> = html.lines().filter(|line| line.contains("data-share-style=")).collect();
+        let attr = |tag: &str, name: &str| -> String {
+            let (_, after) = tag.split_once(&format!(" {name}=\"")).unwrap();
+            after.split_once('"').unwrap().0.to_string()
         };
-        let files: Vec<String> = list("SHARE_STYLES").iter().map(|style| format!("{style}.svg")).collect();
-        let (styles, scenes) = files.split_at(STYLES.len());
-        assert_eq!(styles.iter().map(|file| Style::from_file(file)).collect::<Vec<_>>(), STYLES.map(Some));
-        assert_eq!(scenes, SCENES.iter().map(|scene| scene.file).collect::<Vec<_>>());
+        let styles: Vec<String> = buttons.iter().map(|button| attr(button, "data-share-style")).collect();
+        let files: Vec<String> = styles.iter().map(|style| format!("{style}.svg")).collect();
+        let (of_styles, of_scenes) = files.split_at(STYLES.len());
+        assert_eq!(of_styles.iter().map(|file| Style::from_file(file)).collect::<Vec<_>>(), STYLES.map(Some));
+        assert_eq!(of_scenes, SCENES.iter().map(|scene| scene.file).collect::<Vec<_>>());
 
-        let names = list("SHARE_NAMES");
-        assert_eq!(names, ["Poster", "Harvest", "Report", "Reaper", "Owl", "Horse"]);
-        assert_eq!(files, names.iter().map(|name| format!("{}.svg", name.to_lowercase())).collect::<Vec<_>>());
-        let overlay = include_str!("../../templates/_overlays.html");
-        let dots: Vec<&str> = overlay.lines().filter(|line| line.contains("data-share-style=")).collect();
-        assert_eq!(dots.len(), names.len());
-        for (i, (dot, name)) in dots.iter().zip(&names).enumerate() {
-            assert!(dot.contains(&format!("data-share-style=\"{i}\" aria-label=\"{name} style\"")), "{dot}");
+        let names: Vec<String> = buttons.iter().map(|button| attr(button, "aria-label")).collect();
+        assert_eq!(
+            names,
+            ["Poster", "Harvest", "Report", "Reaper", "Owl", "Horse"].map(|name| format!("{name} style"))
+        );
+        let mut pictures = std::collections::HashSet::new();
+        for ((button, style), name) in buttons.iter().zip(&styles).zip(&names) {
+            assert_eq!(*name.to_lowercase(), format!("{style} style"));
+            let (_, img) = button.split_once("<img").unwrap();
+            assert!(img.contains("loading=\"lazy\"") && img.contains(" alt=\"\""), "{img}");
+            let path = format!("assets/share/{style}.webp");
+            let picture = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(&path)).expect(&path);
+            assert!(picture.starts_with(b"RIFF") && picture.len() <= 6 * 1024, "{path}: {} bytes", picture.len());
+            // Versioned, so kept by the browser: only an embedded file gets one.
+            assert_eq!(attr(img, "src"), super::super::assets::url(&format!("/{path}")));
+            assert!(attr(img, "src").contains(".webp?v="), "{img}");
+            assert!(pictures.insert(picture), "{path} is another card's picture");
         }
     }
 }
