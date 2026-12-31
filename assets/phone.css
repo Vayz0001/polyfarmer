@@ -391,12 +391,15 @@ html:has(#browse-filters[open], #pf-closeout:not([hidden])) { overflow: hidden; 
 .share-dlg { width: 100%; max-width: 100%; max-height: var(--m-sheet-max); margin: auto 0 0; padding-bottom: var(--m-safe-b); border-radius: var(--m-sheet-r) var(--m-sheet-r) 0 0; }
 .share-dlg::backdrop { background: var(--m-scrim); backdrop-filter: none; }
 .share-head h2 { font-size: var(--m-fs-lg); }
-.share-dot { width: var(--m-touch); height: var(--m-touch); }
-/* The styles, then the button on a row of its own, then what copying said:
-   app.css wraps the footer only up to 640px. */
-.share-foot { flex-wrap: wrap; gap: 8px; }
+.share-stage { padding: 10px; }
+/* The pictures in one row that scrolls sideways, then the button on a row of
+   its own. The scrolling row's padding is room for the ring around a picture. */
+.share-foot { flex-wrap: wrap; gap: 8px; padding: 0 10px 10px; }
+.share-picks { flex: 1 1 100%; flex-wrap: nowrap; margin: -6px; padding: 6px; scroll-padding-inline: 6px; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; }
+.share-pick { width: 80px; }   /* 45px high */
+/* At 360px four of those fit exactly, and nothing would say there are more. */
+@media (max-width: 379px) { .share-pick { width: 88px; } }
 .share-foot .btn.primary { flex: 1 1 100%; height: var(--m-cta-h); font-size: var(--m-fs-input); }
-.share-note { order: 3; flex-basis: 100%; }
 
 /* ── Sign in, first run ──────────────────────────────────────────────────── */
 /* The card sits near the top, so the keyboard doesn't cover its button. */
@@ -439,14 +442,10 @@ html:has(#browse-filters[open], #pf-closeout:not([hidden])) { overflow: hidden; 
   .drawer-foot > .btn.ghost { order: 0; flex: none; }
   .drawer-foot .btn-row { flex: 1 1 auto; }
   .drawer-foot .btn-row .btn, .notify-drawer-foot .btn { height: var(--m-touch); }
-}
-/* The share dialog has no height to spare there for a wrapped footer: one row,
-   the note between, where narrower dots leave it the width for two lines. */
-@media (orientation: landscape) and (max-height: 480px) and (min-width: 560px) {
-  .share-foot { flex-wrap: nowrap; }
-  .share-dot { width: 28px; }
+  /* The share dialog's pictures and button share one row too, so its preview keeps the rest. */
+  .share-foot { flex-wrap: nowrap; gap: 14px; }
+  .share-picks { flex: 1 1 0; }
   .share-foot .btn.primary { flex: none; height: var(--m-touch); }
-  .share-note { order: 0; flex: 1 1 0; }
 }
 
 /* ══ Overview ══════════════════════════════════════════════════════════════ */

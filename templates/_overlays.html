@@ -48,20 +48,24 @@
     <button type="button" class="btn ghost icon" data-share-close aria-label="Close"><svg class="i sm"><use href="#i-x"/></svg></button>
   </div>
   <div class="share-stage">
-    <button type="button" class="btn icon share-nav" data-share-step="-1" aria-label="Previous card style"><svg class="i sm"><use href="#i-back"/></svg></button>
     <img id="pf-share-img" class="share-img" width="1200" height="675" alt="" />
-    <button type="button" class="btn icon share-nav" data-share-step="1" aria-label="Next card style"><svg class="i sm"><use href="#i-chev"/></svg></button>
+    <p class="share-note" id="pf-share-note" role="status" aria-live="polite"></p>
   </div>
   <div class="share-foot">
-    <div class="share-dots" role="group" aria-label="Card style">
-      <button type="button" class="share-dot" data-share-style="0" aria-label="Poster style"></button>
-      <button type="button" class="share-dot" data-share-style="1" aria-label="Harvest style"></button>
-      <button type="button" class="share-dot" data-share-style="2" aria-label="Report style"></button>
-      <button type="button" class="share-dot" data-share-style="3" aria-label="Reaper style"></button>
-      <button type="button" class="share-dot" data-share-style="4" aria-label="Owl style"></button>
-      <button type="button" class="share-dot" data-share-style="5" aria-label="Horse style"></button>
+    {#- One line per card, in the server's order: its file at /rewards/share/ and its name. app.js reads both from
+        the buttons. The picture, assets/share/<file>.webp, is first asked for when the dialog opens. #}
+    <div class="share-picks" role="group" aria-label="Card style">
+      {%- for (file, name) in [
+        ("poster", "Poster"),
+        ("harvest", "Harvest"),
+        ("report", "Report"),
+        ("reaper", "Reaper"),
+        ("owl", "Owl"),
+        ("horse", "Horse"),
+      ] %}
+      <button type="button" class="share-pick" data-share-style="{{ file }}" aria-label="{{ name }} style"><img loading="lazy" src="{{ crate::web::assets::url(&format!("/assets/share/{}.webp", file)) }}" width="160" height="90" alt="" /></button>
+      {%- endfor %}
     </div>
-    <p class="share-note" id="pf-share-note" role="status" aria-live="polite"></p>
     <button type="button" class="btn primary" id="pf-share-copy" aria-label="Copy image to the clipboard"><svg class="i sm"><use href="#i-copy"/></svg>Copy image</button>
   </div>
 </dialog>
