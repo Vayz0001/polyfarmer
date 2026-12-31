@@ -65,7 +65,8 @@ anything may change between releases.
   changes only when you type, press a button or come back to the tab, so a refresh never puts another farm under your
   pointer. Back and Reload keep the search; the menu's Farms link shows everything. Select all now takes only the farms
   on the screen, and a ticked farm that gets hidden loses its tick, so Pause, Resume, Renew and Remove never act on a
-  farm you can't see.
+  farm you can't see. The bulk bar's "Renew expired" is now "Renew": it also takes the selected legs with 24 hours or
+  less left, never makes a farm end earlier, and leaves an open order where it is.
 - **"Whales": farms where one holder is worth more than your Min depth.** A second button beside Last call on Farms
   shows the farms with a leg whose biggest other holder has more, in dollars at the best bid, than the leg's Min depth.
   While it is on, that amount stands in amber under Min depth (on a phone right of the status, and in the opened leg),
