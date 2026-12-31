@@ -3812,7 +3812,7 @@
     share.opener = opener;
     shareShow();
     d.showModal();
-    shareReveal("center");
+    shareReveal("start");   // on whole steps, where the row's end is cut as phone.css plans it
     $("#pf-share-copy").focus();
     share.openedAt = performance.now();
   }

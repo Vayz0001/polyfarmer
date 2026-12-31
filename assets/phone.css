@@ -450,11 +450,9 @@ html:has(#browse-filters[open], #pf-closeout:not([hidden])) { overflow: hidden; 
   .share-picks { flex: 1 1 0; }
   .share-foot .btn.primary { flex: none; height: var(--m-touch); }
 }
-/* A mouse can't swipe the row of pictures: it wraps, as on the desktop. */
-@media (hover: hover) and (pointer: fine) {
-  .share-picks { flex-wrap: wrap; }
-  .share-pick { width: 72px; }
-}
+/* A mouse can't swipe the row of pictures: it gets a scrollbar. The row doesn't
+   wrap as on the desktop: in a low window its lines would take the preview's height. */
+@media (hover: hover) and (pointer: fine) { .share-picks { scrollbar-width: thin; } }
 
 /* ══ Overview ══════════════════════════════════════════════════════════════ */
 
