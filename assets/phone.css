@@ -672,8 +672,17 @@ html:has(#browse-filters[open], #pf-closeout:not([hidden])) { overflow: hidden; 
 #markets-panel .tbl tbody tr + tr { border-top: 1px solid var(--line); }
 #markets-panel td[data-label="Side"] { grid-area: 2 / 1; min-width: 0; padding-right: 10px; overflow: hidden; }
 #markets-panel td[data-label="Status"] { grid-area: 2 / 2; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; overflow-wrap: normal; }
-/* The Whales filter's figure: beside the status, or under it where the row is too narrow. */
-#markets-panel span.whale { display: inline-flex; font: 500 var(--m-fs-xs)/1.2 var(--mono); }
+/* The Whales filter's figure: beside the status, or under it where the row is
+   too narrow. A leg without one keeps the same room for it (the sign and 7
+   digits), so no row changes its height when a figure comes or goes. */
+#markets-panel span.whale, #farms:has(.chip[data-only="whales"].selected) td[data-label="Status"]:not(:has(.whale))::after { width: calc(13px + 7ch); font: 500 var(--m-fs-xs)/1.2 var(--mono); }
+#markets-panel span.whale { display: inline-flex; justify-content: flex-start; }
+#farms:has(.chip[data-only="whales"].selected) td[data-label="Status"]:not(:has(.whale))::after { content: "\00a0"; }
+/* Wide enough for "Expired" and "paused" on one line: with the figure under
+   them the row is then as tall as without. The outcome's name gives the room. */
+@media (min-width: 390px) {
+  #farms:has(.chip[data-only="whales"].selected) #markets-panel .tbl tbody tr { grid-template-columns: fit-content(26%) minmax(114px, 1fr) auto auto var(--m-touch); }
+}
 #markets-panel td[data-label="Bid"] { grid-area: 2 / 3; padding-left: 10px; overflow-wrap: normal; white-space: nowrap; text-align: right; color: var(--fg); font-size: var(--m-fs-body); font-weight: 600; }
 #markets-panel td[data-label="Size"] { grid-area: 2 / 4; padding-left: 14px; overflow-wrap: normal; white-space: nowrap; text-align: right; }
 #markets-panel td[data-label="Size"] small, #markets-panel td:is([data-label="Δ mid"], [data-label="Min depth"]), #markets-panel td[data-label="Distance"] .tag { display: none; }

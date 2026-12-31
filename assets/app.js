@@ -1520,12 +1520,14 @@
   // reread: has the bulk selection read the table again. It calls hide first,
   // so a farm is hidden and its tick gone in the same task.
   var FARMS_TYPING_MS = 1000;
+  var FARMS_CATCH_UP_MS = 30000;
   function farmCid(pick) { return pick.dataset.cid.toLowerCase(); }
   function initFarmsFilter(panel, reread) {
     var tools = $("#farms-tools"), box = $("#farms-q"), count = $("#farms-count"), none = $("#farms-none");
     var chips = $$("[data-only]", tools);
     var shown = null;        // cids of the farms shown; null: every farm, also one still to come
     var returning = false;   // back on the tab, and no answer since is in the table yet
+    var catchUpUntil = 0;    // and until then the later ones count too, while they leave a mark open
     var click = null;        // the last one on a chip or Show all: { at, x, y }
     var typing = 0;          // the timer of the last key press, while it runs
     var missed = false;      // a refresh was refused meanwhile
@@ -1583,7 +1585,11 @@
         // A farm that was removed leaves the set: added again, it is a new one.
         var here = new Set(all.map(function (f) { return farmCid(pickOf(f)); }));
         shown.forEach(function (cid) { if (!here.has(cid)) shown.delete(cid); });
+        // Here, as every swap gets here: htmx:afterRequest of an action whose
+        // button another answer took off the page doesn't reach the document.
+        if (!shown.size) choose();
       }
+      var focused = document.activeElement;
       all.forEach(function (f) {
         f.hidden = !!shown && !shown.has(farmCid(pickOf(f)));
         if (!f.hidden) left++;
@@ -1595,6 +1601,7 @@
         say($(".num", c), n || !$(unsureOf(c), panel) ? String(n) : "–");
       });
       none.hidden = left > 0 || !all.length;
+      if (none.hidden && none.contains(focused)) panel.focus({ preventScroll: true });
       var table = $(".tbl-wrap", panel);
       if (table) table.hidden = !left;
       say($("#farms-note"), table && table.dataset.note || "");
@@ -1603,7 +1610,7 @@
       var focused = document.activeElement, farm = focused && focused.closest("#markets-panel tbody.group");
       choose(keep);
       reread();
-      if ((farm && farm.hidden) || (none.hidden && none.contains(focused))) panel.focus({ preventScroll: true });
+      if (farm && farm.hidden) panel.focus({ preventScroll: true });
     }
     // Back and Reload keep the search and the filters, as on Find markets.
     function toAddress() {
@@ -1682,26 +1689,42 @@
     // Back on the tab: from the table as it was left, then once more from the
     // first answer that gets into the table, unless the user acts on a farm
     // before that. Not under an open confirm, which names the farms its action
-    // is about: then from the first one after it.
+    // is about: then from the first one after it. After a long time away that
+    // answer may know no holders yet: then from the next ones too, up to the
+    // first that knows them, unless the user touches the list or the search.
     function asking() { return !$("#pf-modal").hidden; }
     function returned() {
       if (document.hidden || !shown) return;
       returning = true;
+      catchUpUntil = performance.now() + FARMS_CATCH_UP_MS;
       if (!asking()) refilter(true);
     }
     document.addEventListener("visibilitychange", returned);
     window.addEventListener("pageshow", function (e) { if (e.persisted) returned(); });   // from the back/forward cache
+    // The answer said why a mark asked for is open, so it may still come: a
+    // farm that can't be checked at all has no such line.
+    function isMarkToCome() {
+      var table = $(".tbl-wrap", panel);
+      return !!(table && table.dataset.note) && chips.some(function (c) { return isOn(c) && $(unsureOf(c), panel); });
+    }
+    function touched() { catchUpUntil = 0; }
+    ["click", "keydown", "input"].forEach(function (type) {
+      panel.addEventListener(type, touched, true);
+      tools.addEventListener(type, touched, true);
+    });
     document.addEventListener("htmx:beforeSend", function (e) {
-      if (e.detail.target === panel && !isBackgroundRefresh(e.detail.requestConfig)) returning = false;
+      if (e.detail.target !== panel || isBackgroundRefresh(e.detail.requestConfig)) return;
+      returning = false;
+      touched();
     });
     // After the swap, in its task. One that failed, or that an open menu, sheet
     // or question kept out, is not what the table shows; one that changes
-    // nothing isn't swapped in, but is. An empty list takes every answer.
+    // nothing isn't swapped in, but is.
     document.addEventListener("htmx:afterRequest", function (e) {
-      var back = returning;
-      if (!(back || (shown && !shown.size)) || e.detail.target !== panel || asking() || e.detail.xhr.responseText !== lastRefreshHtml.get(panel)) return;
+      if (!(returning || performance.now() < catchUpUntil) || e.detail.target !== panel || asking() || e.detail.xhr.responseText !== lastRefreshHtml.get(panel)) return;
       returning = false;
-      refilter(back);
+      if (!isMarkToCome()) catchUpUntil = 0;
+      refilter(true);
     });
     fromAddress();
     return { hide: hide };

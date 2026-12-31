@@ -2634,8 +2634,8 @@ mod tests {
     }
 
     /// A leg with a whale has the filter's mark beside its own others, and the
-    /// figure under Min depth (with the comparison on hover), right of the
-    /// status and in the opened leg on a phone. Any other leg has none of it.
+    /// figure under Min depth (with the comparison on hover), on a phone right
+    /// of the status. Any other leg has none of it.
     #[test]
     fn a_whale_is_marked_and_priced_only_on_its_own_leg() {
         let render = |whale: WhaleCheck, last_call: bool| {
