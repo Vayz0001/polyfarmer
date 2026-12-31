@@ -242,6 +242,15 @@ pub(super) fn seed_balance(state: &WebState, wallet: &str, amount: Decimal) {
     state.caches.balance.put(&balance_key(wallet), amount);
 }
 
+/// Starts a read of `wallet`'s balance that answers `amount` after `delay`.
+#[cfg(test)]
+pub(super) fn seed_slow_balance(state: &WebState, wallet: &str, amount: Decimal, delay: Duration) {
+    let _ = balance_from(&state.caches.balance, wallet, move || async move {
+        tokio::time::sleep(delay).await;
+        Ok(amount)
+    });
+}
+
 /// One thing the status strip can show. Each browser picks its own set
 /// (Settings → Top bar); the strip always shows them in [`StripItem::ALL`]
 /// order.
