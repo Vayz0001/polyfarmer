@@ -395,10 +395,13 @@ html:has(#browse-filters[open], #pf-closeout:not([hidden])) { overflow: hidden; 
 /* The pictures in one row that scrolls sideways, then the button on a row of
    its own. The scrolling row's padding is room for the ring around a picture. */
 .share-foot { flex-wrap: wrap; gap: 8px; padding: 0 10px 10px; }
-.share-picks { flex: 1 1 100%; flex-wrap: nowrap; margin: -6px; padding: 6px; scroll-padding-inline: 6px; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; }
-.share-pick { width: 80px; }   /* 45px high */
-/* At 360px four of those fit exactly, and nothing would say there are more. */
-@media (max-width: 379px) { .share-pick { width: 88px; } }
+.share-picks { flex: 1 1 100%; flex-wrap: nowrap; margin: -6px; padding: 6px; scroll-padding-inline: 6px; container: picks / inline-size; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; }
+/* At least 45px high, and of a width that cuts the last picture in view (12px
+   or more shown, as much missing) whatever the row has room for: with a whole
+   number of them in it, nothing would say that it goes on. */
+.share-pick { width: 88px; }
+@container picks (160px <= width <= 182px) or (262px < width < 270px) { .share-pick { width: 96px; } }
+@container picks (182px < width < 218px) or (270px <= width < 310px) or (358px <= width < 402px) or (450px <= width < 494px) or (534px <= width < 586px) or (634px <= width < 678px) { .share-pick { width: 80px; } }
 .share-foot .btn.primary { flex: 1 1 100%; height: var(--m-cta-h); font-size: var(--m-fs-input); }
 
 /* ── Sign in, first run ──────────────────────────────────────────────────── */
@@ -446,6 +449,11 @@ html:has(#browse-filters[open], #pf-closeout:not([hidden])) { overflow: hidden; 
   .share-foot { flex-wrap: nowrap; gap: 14px; }
   .share-picks { flex: 1 1 0; }
   .share-foot .btn.primary { flex: none; height: var(--m-touch); }
+}
+/* A mouse can't swipe the row of pictures: it wraps, as on the desktop. */
+@media (hover: hover) and (pointer: fine) {
+  .share-picks { flex-wrap: wrap; }
+  .share-pick { width: 72px; }
 }
 
 /* ══ Overview ══════════════════════════════════════════════════════════════ */

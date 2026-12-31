@@ -928,7 +928,8 @@ body:has(#pf-drawer.open) .toasts { right: 436px; }
 .share-foot .btn.primary { flex: none; }
 .share-picks { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; gap: 8px; }
 .share-pick { flex: none; width: 72px; padding: 0; border: 0; border-radius: 4px; background: var(--panel-2); box-shadow: 0 0 0 1px var(--line-2); cursor: pointer; }
-.share-pick img { display: block; width: 100%; height: auto; aspect-ratio: 16 / 9; border-radius: inherit; }
+/* No target of its own: "Copy image" in its menu would copy the small picture. */
+.share-pick img { pointer-events: none; display: block; width: 100%; height: auto; aspect-ratio: 16 / 9; border-radius: inherit; }
 .share-pick:hover { box-shadow: 0 0 0 1px var(--faint); }
 .share-pick[aria-current="true"] { box-shadow: 0 0 0 2px var(--accent); }
 .share-pick:focus-visible { outline: 2px solid var(--accent-line); outline-offset: 3px; }

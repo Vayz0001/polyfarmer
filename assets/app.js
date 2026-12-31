@@ -3753,7 +3753,8 @@
   // loaded: the current preview is in. copying: a copy is in flight. gen:
   // bumped for every preview shown and on close, so a late load, error or
   // copy result from an earlier one is ignored. saved: "pf-share" as last read.
-  var share = { at: 0, saved: "", stamp: 0, gen: 0, noteTimer: 0, opener: null, loaded: false, copying: false };
+  // openedAt: when the dialog last opened.
+  var share = { at: 0, saved: "", stamp: 0, openedAt: 0, gen: 0, noteTimer: 0, opener: null, loaded: false, copying: false };
   function sharePicks() { return $$("#pf-share [data-share-style]"); }
   function shareFile(pick) { return pick.getAttribute("data-share-style"); }
   function shareNote(text, tone) {
@@ -3813,6 +3814,7 @@
     d.showModal();
     shareReveal("center");
     $("#pf-share-copy").focus();
+    share.openedAt = performance.now();
   }
   // The loaded preview as a 2400x1350 PNG. Same origin, so the canvas isn't
   // tainted. Every failure rejects, so the caller always hears back.
@@ -3852,6 +3854,11 @@
   }
   function initShare() {
     var d = $("#pf-share"); if (!d) return;
+    // On a phone the sheet comes up under the finger: the rest of a double tap
+    // on Share must not choose a style (it would be remembered) or close it.
+    function dropDoubleTapRest(e) { if (tapTooSoon(e, share.openedAt)) dropTap(e); }
+    d.addEventListener("mousedown", dropDoubleTapRest, true);
+    d.addEventListener("click", dropDoubleTapRest, true);
     $("#pf-share-copy").addEventListener("click", shareCopy);
     d.addEventListener("click", function (e) {
       if (e.target === d) { d.close(); return; }   // the backdrop
