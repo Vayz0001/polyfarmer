@@ -1798,7 +1798,7 @@
     var focused = null;                 // id of the control in the table that had focus before a swap
     // The tap that brings up the bulk bar or a sheet, or closes one, may be the
     // first of two, and the second would land on what is now under the finger:
-    // Pause, Renew expired, Pause both, none of which asks first.
+    // Pause, Renew, Pause both, none of which asks first.
     var menuAt = 0;
     guardBulkBar(bar, panel);
     function showLeg(btn, open) {

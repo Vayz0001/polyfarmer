@@ -49,7 +49,9 @@ use crate::rewards::{market_data, market_flow, markets_browse};
 use crate::types::{AlertKind, EnginePhase, MarketConfig, OrderStatus, WsCommand};
 
 use super::auth::{csrf_token, verify_csrf};
-use super::dashboard::{cents, render_markets_table, render_markets_table_partly, until, usd_exact, with_notice_toast};
+use super::dashboard::{
+    cents, last_call_until, render_markets_table, render_markets_table_partly, until, usd_exact, with_notice_toast,
+};
 use super::input;
 use super::rewards;
 use super::setup_paste;
@@ -4710,15 +4712,16 @@ pub async fn resume_group(
     pause_resume(state, session, ids, &form, false).await
 }
 
-// ── Renew an expired leg ────────────────────────────────────────────────────
+// ── Renew a leg ─────────────────────────────────────────────────────────────
 
 /// What a Renew did with one leg ([`renew_expired`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Renewal {
-    /// It had expired, and now expires at the new time. `paused`: it stays
+    /// It was due, and now expires at the new time. `paused`: it stays
     /// paused, and farms again only once resumed.
     Renewed { paused: bool },
-    /// It hadn't expired (say, renewed in another tab): left as it was.
+    /// It wasn't due yet (say, renewed in another tab), or already ends at or
+    /// after the new time: left as it was.
     NotExpired,
     /// No such leg (removed meanwhile).
     Gone,
@@ -4735,17 +4738,20 @@ async fn renew_until(state: &WebState) -> Result<chrono::DateTime<Utc>, String> 
         .map_err(|e| format!("Your default expiry in Settings can't be used: {e}"))
 }
 
-/// Renew those of legs `ids` that have expired at `now`, under the engine's
-/// write lock: each expires at `until`, applied as an Edit of its expiry
-/// alone ([`apply_edit`], with its checks), then one save of markets.json for
-/// all, undone if it fails. Nothing else changes, paused included. The
-/// engine farms a renewed leg again on its next pass, as after an Edit that
-/// moves the expiry forward. Each id with what came of it, in order.
+/// Renew those of legs `ids` that expire by `due` (now: the expired ones;
+/// later: also those about to), under the engine's write lock: each expires
+/// at `until`, applied as an Edit of its expiry alone ([`apply_edit`], with
+/// its checks), then one save of markets.json for all, undone if it fails. A
+/// leg that ends at or after `until` keeps its own time: a Renew never
+/// shortens a farm. Nothing else changes, paused included, and a live order
+/// stays as it is. The engine farms an expired leg again on its next pass, as
+/// after an Edit that moves the expiry forward. Each id with what came of it,
+/// in order.
 fn renew_expired(
     s: &mut AppState,
     ids: &[String],
     until: chrono::DateTime<Utc>,
-    now: chrono::DateTime<Utc>,
+    due: chrono::DateTime<Utc>,
 ) -> Result<Vec<(String, Renewal)>, String> {
     let mut outcomes = Vec::with_capacity(ids.len());
     let mut renewed = Vec::new();
@@ -4754,7 +4760,7 @@ fn renew_expired(
             outcomes.push((id.clone(), Renewal::Gone));
             continue;
         };
-        if leg.expires_at > now {
+        if leg.expires_at > due || leg.expires_at >= until {
             outcomes.push((id.clone(), Renewal::NotExpired));
             continue;
         }
@@ -4843,7 +4849,7 @@ enum BulkAction {
     Pause,
     Resume,
     Delete,
-    /// Renew the legs that have expired ([`bulk_renew`]).
+    /// Renew the legs in their last call or expired ([`bulk_renew`]).
     Renew,
 }
 
@@ -4911,10 +4917,10 @@ struct Ran {
 
 /// POST /markets/bulk — Farms' bulk bar: pause, resume or delete every leg
 /// of the markets picked (`cid`, repeated, in any case), or renew those of
-/// their legs that have expired ([`bulk_renew`]), at most [`BULK_MAX_LEGS`]
-/// legs. Answers with the Markets table and the summary as a toast:
-/// `pf-notice` when all went as asked, `pf-warn` with the table's banner
-/// when it was done in part, else `pf-error` with the banner.
+/// their legs in their last call or expired ([`bulk_renew`]), at most
+/// [`BULK_MAX_LEGS`] legs. Answers with the Markets table and the summary as
+/// a toast: `pf-notice` when all went as asked, `pf-warn` with the table's
+/// banner when it was done in part, else `pf-error` with the banner.
 pub async fn bulk_markets(
     State(state): State<WebState>,
     session: Session,
@@ -5269,15 +5275,16 @@ async fn bulk_delete<E: EngineApi>(
     Ok(Ran { told, unsubscribe, gone: 0 })
 }
 
-/// Renew the legs picked that have expired, in one step ([`renew_expired`]):
-/// one lock and one save. The others are left as they are and counted; a
-/// leg whose saved values an Edit would refuse is named with why.
+/// Renew the legs picked that have expired or are in their last call
+/// ([`last_call_until`]), in one step ([`renew_expired`]): one lock and one
+/// save. The others are left as they are and counted; a leg whose saved
+/// values an Edit would refuse is named with why.
 async fn bulk_renew(state: &WebState, picked: &[Picked]) -> Result<Ran, String> {
     let until = renew_until(state).await?;
     let ids: Vec<String> = picked_ids(picked).map(str::to_string).collect();
-    let outcomes = renew_expired(&mut *state.engine.write().await, &ids, until, Utc::now())?;
+    let outcomes = renew_expired(&mut *state.engine.write().await, &ids, until, last_call_until(Utc::now()))?;
     let picked_legs = picked.iter().flat_map(|m| m.legs.iter().map(move |leg| (m, leg)));
-    let (mut renewed, mut stays_paused, mut not_expired, mut refused) = (0, 0, 0, Vec::new());
+    let (mut renewed, mut stays_paused, mut not_due, mut refused) = (0, 0, 0, Vec::new());
     let mut gone_legs = HashSet::new();
     for ((m, leg), (_, renewal)) in picked_legs.zip(outcomes) {
         match renewal {
@@ -5285,7 +5292,7 @@ async fn bulk_renew(state: &WebState, picked: &[Picked]) -> Result<Ran, String> 
                 renewed += 1;
                 stays_paused += usize::from(paused);
             }
-            Renewal::NotExpired => not_expired += 1,
+            Renewal::NotExpired => not_due += 1,
             Renewal::Gone => {
                 gone_legs.insert(leg.id.as_str());
             }
@@ -5298,19 +5305,19 @@ async fn bulk_renew(state: &WebState, picked: &[Picked]) -> Result<Ran, String> 
     // Removed meanwhile, every leg of it.
     let gone = picked.iter().filter(|m| m.legs.iter().all(|leg| gone_legs.contains(leg.id.as_str()))).count();
     let mut summary = if renewed == 0 && refused.is_empty() {
-        "None of the selected legs had expired.".to_string()
+        "None of the selected legs needs renewing yet.".to_string()
     } else {
-        let mut summary = format!("Renewed {}", count(renewed, "expired leg", "expired legs"));
+        let mut summary = format!("Renewed {}", count(renewed, "leg", "legs"));
         if stays_paused > 0 {
             summary.push_str(&format!(
                 " ({stays_paused} {})",
                 if stays_paused == 1 { "stays paused" } else { "stay paused" }
             ));
         }
-        match not_expired {
+        match not_due {
             0 => {}
-            1 => summary.push_str("; 1 wasn't expired and was left as it is"),
-            n => summary.push_str(&format!("; {n} weren't expired and were left as they are")),
+            1 => summary.push_str("; 1 didn't need it yet and was left as it is"),
+            n => summary.push_str(&format!("; {n} didn't need it yet and were left as they are")),
         }
         summary.push('.');
         summary
@@ -7741,7 +7748,7 @@ mod tests {
         use chrono::{Duration, Utc};
         use rust_decimal_macros::dec;
 
-        use super::super::{commit_edit, renew_expired, EditValues, Renewal};
+        use super::super::{commit_edit, last_call_until, renew_expired, EditValues, Renewal};
         use crate::engine::orderbook::TokenBook;
         use crate::engine::quoter::QuoteAction;
         use crate::engine::test_support::{leg, TOKEN};
@@ -7829,6 +7836,39 @@ mod tests {
             let got = renew_expired(&mut s, &["a".into()], Utc::now() + Duration::days(3), Utc::now());
             assert_eq!(got, Ok(vec![("a".to_string(), Renewal::NotExpired)]));
             assert!(!s.markets_file.exists());
+        }
+
+        /// A leg that already ends at or after the new time keeps its own.
+        #[test]
+        fn a_leg_that_ends_at_or_after_the_new_time_is_left_as_it_is() {
+            let now = Utc::now();
+            let until = now + Duration::hours(12);
+            let ends = [until - Duration::seconds(1), until, until + Duration::seconds(1)];
+            let legs = ["a", "b", "c"].iter().zip(ends).map(|(id, t)| MarketConfig { expires_at: t, ..expired(id) });
+            let mut s = engine_with(legs.collect());
+            let ids = ["a", "b", "c"].map(String::from);
+            let got = renew_expired(&mut s, &ids, until, now + Duration::hours(24));
+            let _ = std::fs::remove_file(&s.markets_file);
+            let expected =
+                [("a", Renewal::Renewed { paused: false }), ("b", Renewal::NotExpired), ("c", Renewal::NotExpired)];
+            assert_eq!(got, Ok(expected.map(|(id, r)| (id.to_string(), r)).to_vec()));
+            assert_eq!([0, 1, 2].map(|i| s.configs[i].expires_at), [until, until, ends[2]]);
+        }
+
+        /// The bulk Renew's limit to the second: exactly 24 hours left is
+        /// due, a second more is not.
+        #[test]
+        fn a_leg_with_exactly_24_hours_left_is_due_and_a_second_more_is_not() {
+            let now = Utc::now();
+            let ends = [now + Duration::hours(24), now + Duration::hours(24) + Duration::seconds(1)];
+            let legs = ["a", "b"].iter().zip(ends).map(|(id, t)| MarketConfig { expires_at: t, ..expired(id) });
+            let mut s = engine_with(legs.collect());
+            let until = now + Duration::days(3);
+            let got = renew_expired(&mut s, &["a".into(), "b".into()], until, last_call_until(now));
+            let _ = std::fs::remove_file(&s.markets_file);
+            let expected = [("a", Renewal::Renewed { paused: false }), ("b", Renewal::NotExpired)];
+            assert_eq!(got, Ok(expected.map(|(id, r)| (id.to_string(), r)).to_vec()));
+            assert_eq!([0, 1].map(|i| s.configs[i].expires_at), [until, ends[1]]);
         }
 
         /// A failed save undoes every renewal: the legs stay expired.
@@ -9971,6 +10011,8 @@ mod tests {
         use crate::creds::CredentialStore;
         use crate::engine::alerts::Alerter;
         use crate::engine::orderbook::TokenBook;
+        use crate::engine::quoter::QuoteAction;
+        use crate::engine::runner;
         use crate::engine::test_support::{alerts, assert_paused_for_fill, env, leg, Env, Fake};
         use crate::engine::ws_manager::{AppState, PlacedOrder};
         use crate::notify::{GlobalToggles, MarketToggles, Notifications, NotifySettings};
@@ -10087,6 +10129,88 @@ mod tests {
             let line: Vec<_> =
                 lines.iter().map(|a| (a.level, a.kind, a.market.as_deref(), a.message.as_str())).collect();
             assert_eq!(line, [(AlertLevel::Warn, AlertKind::Other, None, said)]);
+        }
+
+        /// Renew on a farming leg in its last 24 hours moves its expiry and
+        /// leaves its order alone: nothing is cancelled or placed, and the
+        /// engine's next decision holds the same order.
+        #[tokio::test]
+        async fn a_bulk_renew_keeps_a_live_order() {
+            let (e, web, saves) = farming(1).await;
+            {
+                let mut s = e.state.write().await;
+                let leg = &mut s.configs[0];
+                (leg.distance, leg.min_depth_between) = (dec!(0.02), dec!(400));
+                leg.expires_at = chrono::Utc::now() + chrono::Duration::hours(5);
+                let mut book =
+                    TokenBook { best_bid: Some(dec!(0.42)), best_ask: Some(dec!(0.43)), ..TokenBook::default() };
+                book.bids.insert(dec!(0.42), dec!(2000));
+                s.books.insert("1000".into(), book);
+            }
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            let before = chrono::Utc::now();
+            let (told, _) = run(&e, &web, &api, BulkAction::Renew, 1).await;
+            assert_eq!(told, Told::Done("Renewed 1 leg.".into()));
+            assert_eq!(saves.load(SeqCst), 1, "one save");
+
+            let mut s = e.state.write().await;
+            assert!(s.configs[0].expires_at >= before + chrono::Duration::days(7), "renewed");
+            let decided = crate::engine::pairing::decide(&mut s, |_| true, tokio::time::Instant::now());
+            let actions: Vec<QuoteAction> = decided.into_iter().map(|d| d.action).collect();
+            assert_eq!(actions, [QuoteAction::Hold]);
+            let held = &s.order_status["m0"];
+            let same =
+                matches!(held, OrderStatus::Live { order_id, price } if order_id == "o-0" && *price == dec!(0.4));
+            assert!(same, "the same order: {held:?}");
+            assert!(api.cancelled.lock().unwrap().is_empty() && api.placed.lock().unwrap().is_empty());
+        }
+
+        /// Legs renewed before they expired are each told of their next
+        /// expiry exactly once by the engine's own passes: one farming (told
+        /// as its order is taken down), one waiting with no order.
+        #[tokio::test]
+        async fn a_leg_renewed_before_it_expired_is_told_of_its_next_expiry_once() {
+            let (e, web, _) = farming(2).await;
+            {
+                let mut s = e.state.write().await;
+                s.order_status.insert("m1".into(), OrderStatus::Idle);
+                for i in 0..2 {
+                    s.configs[i].expires_at = chrono::Utc::now() + chrono::Duration::hours(5);
+                    let mut book = TokenBook { best_bid: Some(dec!(0.42)), ..TokenBook::default() };
+                    book.bids.insert(dec!(0.42), dec!(2000));
+                    s.books.insert((1000 + i).to_string(), book);
+                }
+            }
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            let (told, _) = run(&e, &web, &api, BulkAction::Renew, 2).await;
+            assert_eq!(told, Told::Done("Renewed 2 legs.".into()));
+
+            // Eight days go by: every time on the legs is eight days older.
+            for c in &mut e.state.write().await.configs {
+                let gone_by = chrono::Duration::days(8);
+                c.expires_at -= gone_by;
+                c.expiry_told = c.expiry_told.map(|t| t - gone_by);
+            }
+            for _ in 0..3 {
+                let decided = {
+                    let mut s = e.state.write().await;
+                    crate::engine::pairing::decide(&mut s, |_| true, tokio::time::Instant::now())
+                };
+                runner::execute(decided, &api, &e.state, &e.alerter, &Arc::new(Notify::new())).await;
+                let idle = async {
+                    while held(&e).await != (2, 0, 0) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(5), idle).await.expect("the expired leg's order is cancelled");
+                runner::tell_waiting_expiries(&e.state, &e.alerter).await;
+            }
+            assert_eq!(*api.cancelled.lock().unwrap(), ["o-0"], "the farming leg's order");
+            let lines = activity(&e.dir.join("alerts.json"));
+            let mut expiries: Vec<_> =
+                lines.iter().filter(|a| a.kind == AlertKind::Expired).filter_map(|a| a.market.as_deref()).collect();
+            expiries.sort_unstable();
+            assert_eq!(expiries, [cid(0), cid(1)], "one each: {lines:?}");
         }
 
         /// A bulk Pause or Delete whose save fails once its cancels went out

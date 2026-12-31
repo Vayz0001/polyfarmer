@@ -156,10 +156,17 @@ fn until_from(t: DateTime<Utc>, now: DateTime<Utc>) -> String {
     }
 }
 
+/// The latest expiry that is in its last call at `now`: 24 hours or less
+/// left, or already expired. Farms' "Last call" shows these legs and its bulk
+/// Renew takes them (`markets::bulk_renew`).
+pub(super) fn last_call_until(now: DateTime<Utc>) -> DateTime<Utc> {
+    now + chrono::Duration::hours(24)
+}
+
 /// Whether a leg that expires at `t` is in its last 24 hours or already
 /// expired: the mark behind the Farms page's "Last call".
 fn last_call(t: DateTime<Utc>, now: DateTime<Utc>) -> bool {
-    t - now <= chrono::Duration::hours(24)
+    t <= last_call_until(now)
 }
 
 /// Market slug = last path segment of the stored event URL.
