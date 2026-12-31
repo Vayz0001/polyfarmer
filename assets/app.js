@@ -3749,12 +3749,21 @@
   // as a PNG, so what is copied is what is shown. The styles are the
   // buttons under the preview. It opens on the one shown last, whose file name
   // is kept in "pf-share".
+  // A card is kept as its loaded <img> for a minute, as long as the server
+  // keeps today's rewards, so a switch or another opening shows it at once.
+  // Cards are only kept as a set, all asked for with one stamp.
+  var SHARE_KEEP_MS = 60000, DAY_MS = 86400000;
   var SHARE_FAILED = "Couldn't copy here. Right-click the preview to copy or save it.";
   // loaded: the current preview is in. copying: a copy is in flight. gen:
   // bumped for every preview shown and on close, so a late load, error or
   // copy result from an earlier one is ignored. saved: "pf-share" as last read.
-  // openedAt: when the dialog last opened.
-  var share = { at: 0, saved: "", stamp: 0, openedAt: 0, gen: 0, noteTimer: 0, opener: null, loaded: false, copying: false };
+  // openedAt: when the dialog last opened. stamp: when the set was first asked
+  // for. cards: the set, by file name: { img, loaded, ready, png }. ahead: the
+  // card being loaded before anyone asks for it. blank: the <img> without a card.
+  var share = {
+    at: 0, saved: "", stamp: 0, openedAt: 0, gen: 0, noteTimer: 0, opener: null, loaded: false, copying: false,
+    cards: {}, keepTimer: 0, ahead: null, blank: null
+  };
   function sharePicks() { return $$("#pf-share [data-share-style]"); }
   function shareFile(pick) { return pick.getAttribute("data-share-style"); }
   function shareNote(text, tone) {
@@ -3766,24 +3775,60 @@
   // aria-disabled, not disabled: a disabled button drops focus to <body>,
   // where the dialog's arrow keys no longer reach. shareCopy checks the state.
   function shareSyncCopy() { $("#pf-share-copy").setAttribute("aria-disabled", String(!share.loaded || share.copying)); }
+  // The card of a style: the one kept, or one now on its way.
+  function shareCard(pick) {
+    var file = shareFile(pick); if (share.cards[file]) return share.cards[file];
+    var img = share.blank.cloneNode(false), card = share.cards[file] = { img: img, loaded: false, png: null };
+    img.alt = "Rewards card, " + pick.getAttribute("aria-label");
+    card.ready = new Promise(function (resolve, reject) {
+      img.onload = function () { card.loaded = true; resolve(); };
+      img.onerror = function () { if (share.cards[file] === card) delete share.cards[file]; reject(new Error("no card")); };
+    });
+    img.src = "/rewards/share/" + file + ".svg?t=" + share.stamp;
+    return card;
+  }
   function shareShow() {
     var gen = ++share.gen, picks = sharePicks(), pick = picks[share.at];
     share.loaded = false; shareSyncCopy();
-    // A fresh image per preview: events from the one it replaces can't reach it.
-    var old = $("#pf-share-img"), img = old.cloneNode(false);
-    img.removeAttribute("src");
-    img.style.visibility = "";   // the page hides images that failed once
-    img.alt = "Rewards card, " + pick.getAttribute("aria-label");
-    img.addEventListener("load", function () {
-      if (gen === share.gen) { share.loaded = true; shareSyncCopy(); }
-    });
-    img.addEventListener("error", function () {
-      if (gen === share.gen) shareNote("Couldn't load the card. Try again in a moment.", "err");
-    });
-    img.src = "/rewards/share/" + shareFile(pick) + ".svg?t=" + share.stamp;
-    old.replaceWith(img);
     picks.forEach(function (p) { p.setAttribute("aria-current", String(p === pick)); });
     shareNote("");
+    // Until it is in, the card before it stays, and Copy waits.
+    var card = shareCard(pick);
+    card.ready.then(function () {
+      if (gen !== share.gen) return;
+      $("#pf-share-img").replaceWith(card.img);
+      share.loaded = true; shareSyncCopy();
+      shareLoadAhead();
+    }, function () {
+      if (gen === share.gen) shareNote("Couldn't load the card. Try again in a moment.", "err");
+    });
+  }
+  // The styles not asked for yet, one at a time, while the one chosen is in.
+  // After a failure the next card shown takes it up again.
+  function shareLoadAhead() {
+    if (share.ahead || !share.loaded || !$("#pf-share").open) return;
+    if (navigator.connection && navigator.connection.saveData) return;
+    var next = sharePicks().find(function (p) { return !share.cards[shareFile(p)]; }); if (!next) return;
+    var card = share.ahead = shareCard(next);
+    card.ready.then(
+      function () { if (share.ahead === card) { share.ahead = null; shareLoadAhead(); } },
+      function () { if (share.ahead === card) share.ahead = null; });
+  }
+  function shareKept() {
+    var now = Date.now(), age = now - share.stamp;
+    return age >= 0 && age < SHARE_KEEP_MS && Math.floor(now / DAY_MS) === Math.floor(share.stamp / DAY_MS);
+  }
+  // Stops the cards still on their way and lets go of every PNG; with `all`,
+  // of the loaded cards too.
+  function shareDrop(all) {
+    share.ahead = null;
+    Object.keys(share.cards).forEach(function (file) {
+      var card = share.cards[file];
+      card.png = null;
+      if (card.loaded && !all) return;
+      card.img.removeAttribute("src");
+      delete share.cards[file];
+    });
   }
   // On a phone the row scrolls sideways. "nearest" moves it only as far as the
   // picture was cut off, so the second tap of a double tap is still on it.
@@ -3807,8 +3852,14 @@
   }
   function shareOpen(opener) {
     var d = $("#pf-share"); if (!d || d.open) return;
+    clearTimeout(share.keepTimer);
     shareRecall();
-    share.stamp = Date.now();   // fresh numbers on every open
+    if (!shareKept()) {
+      // The last card is still there when this comes before its close event.
+      $("#pf-share-img").replaceWith(share.blank);
+      shareDrop(true);
+      share.stamp = Date.now();
+    }
     share.opener = opener;
     shareShow();
     d.showModal();
@@ -3826,13 +3877,30 @@
         var ctx = c.getContext("2d");
         if (!ctx) throw new Error("no canvas");
         ctx.drawImage(img, 0, 0, c.width, c.height);
-        c.toBlob(function (b) { if (b) resolve(b); else reject(new Error("no image")); }, "image/png");
+        c.toBlob(function (b) {
+          c.width = c.height = 0;   // its 13 MB, without waiting for the garbage collector
+          if (b) resolve(b); else reject(new Error("no image"));
+        }, "image/png");
       } catch (err) { reject(err); }
     });
   }
+  // The shown card's PNG, made once per opening. Drawing it freezes the page
+  // for up to a second or so, so it starts when the pointer reaches Copy and
+  // not at every switch.
+  function sharePng() {
+    var card = share.cards[shareFile(sharePicks()[share.at])];
+    if (!card.png) {
+      var png = card.png = shareImage(card.img);
+      png.catch(function () { if (card.png === png) card.png = null; });   // the next try starts over
+    }
+    return card.png;
+  }
+  // Not over plain http, which has no navigator.clipboard.
+  function shareCanCopy() { return !!(navigator.clipboard && navigator.clipboard.write) && typeof ClipboardItem !== "undefined"; }
+  function sharePrepareCopy() { if (share.loaded && shareCanCopy()) sharePng(); }
   function shareCopy() {
     if (!share.loaded || share.copying) return;
-    if (!navigator.clipboard || !navigator.clipboard.write || typeof ClipboardItem === "undefined") { shareNote(SHARE_FAILED, "err"); return; }
+    if (!shareCanCopy()) { shareNote(SHARE_FAILED, "err"); return; }
     var btn = $("#pf-share-copy"), dlg = $("#pf-share"), gen = share.gen;
     share.copying = true; shareSyncCopy();
     // Report only on the card still shown; otherwise just re-enable.
@@ -3845,21 +3913,22 @@
     try {
       // The PNG goes in as a promise, inside the click: Safari refuses a
       // clipboard write that starts after the click has been handled.
-      var png = shareImage($("#pf-share-img"));
-      png.catch(function () {});   // the write below reports it; not an unhandled rejection
-      navigator.clipboard.write([new ClipboardItem({ "image/png": png })]).then(
+      navigator.clipboard.write([new ClipboardItem({ "image/png": sharePng() })]).then(
         function () { done("Copied", "ok"); },
         function () { done(SHARE_FAILED, "err"); });
     } catch (err) { done(SHARE_FAILED, "err"); }
   }
   function initShare() {
     var d = $("#pf-share"); if (!d) return;
+    share.blank = $("#pf-share-img");
     // On a phone the sheet comes up under the finger: the rest of a double tap
     // on Share must not choose a style (it would be remembered) or close it.
     function dropDoubleTapRest(e) { if (tapTooSoon(e, share.openedAt)) dropTap(e); }
     d.addEventListener("mousedown", dropDoubleTapRest, true);
     d.addEventListener("click", dropDoubleTapRest, true);
     $("#pf-share-copy").addEventListener("click", shareCopy);
+    $("#pf-share-copy").addEventListener("pointerenter", sharePrepareCopy);
+    $("#pf-share-copy").addEventListener("pointerdown", sharePrepareCopy);
     d.addEventListener("click", function (e) {
       if (e.target === d) { d.close(); return; }   // the backdrop
       var t = e.target.closest("[data-share-style], [data-share-close]"); if (!t) return;
@@ -3870,10 +3939,13 @@
       if (e.key === "ArrowLeft" || e.key === "ArrowRight") { e.preventDefault(); shareStep(e.key === "ArrowLeft" ? -1 : 1); }
     });
     d.addEventListener("close", function () {
+      if (d.open) return;   // the event comes after close(): opened again since
       sheetGone("press");
-      clearTimeout(share.noteTimer);
+      clearTimeout(share.noteTimer); clearTimeout(share.keepTimer);
       share.gen++; share.loaded = false; shareSyncCopy();
-      $("#pf-share-img").removeAttribute("src");
+      $("#pf-share-img").replaceWith(share.blank);
+      shareDrop(false);
+      share.keepTimer = setTimeout(function () { shareDrop(true); }, share.stamp + SHARE_KEEP_MS - Date.now());
       // Back to the Share button that opened it, if a refresh hasn't replaced it.
       if (share.opener && share.opener.isConnected) share.opener.focus();
       share.opener = null;
