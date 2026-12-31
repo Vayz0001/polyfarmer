@@ -3751,7 +3751,9 @@
   // is kept in "pf-share".
   // A card is kept as its loaded <img> for a minute, as long as the server
   // keeps today's rewards, so a switch or another opening shows it at once.
-  // Cards are only kept as a set, all asked for with one stamp.
+  // Cards are only kept as a set, all asked for with one stamp. Opening or
+  // choosing after its minute starts a new set; nothing else does, so the card
+  // on show never changes by itself.
   var SHARE_KEEP_MS = 60000, DAY_MS = 86400000;
   var SHARE_FAILED = "Couldn't copy here. Right-click the preview to copy or save it.";
   // loaded: the current preview is in. copying: a copy is in flight. gen:
@@ -3820,11 +3822,12 @@
     var now = Date.now(), age = now - share.stamp;
     return age >= 0 && age < SHARE_KEEP_MS && Math.floor(now / DAY_MS) === Math.floor(share.stamp / DAY_MS);
   }
-  // Lets go of a card; one still on its way is stopped.
+  // Lets go of a card; one still on its way is stopped. The one on show stays
+  // whole until another takes its place.
   function shareDropCard(file) {
     var card = share.cards[file]; if (!card) return;
     if (share.ahead === card) share.ahead = null;
-    card.img.removeAttribute("src");
+    if (!card.img.isConnected) card.img.removeAttribute("src");
     delete share.cards[file];
   }
   // Stops the cards still on their way and lets go of every PNG; with `all`,
@@ -3836,11 +3839,19 @@
       if (all || !card.loaded) shareDropCard(file);
     });
   }
+  // A new set, if the one kept has run out. Says whether it had.
+  function shareRenew() {
+    if (shareKept()) return false;
+    shareDrop(true);
+    share.stamp = Date.now();
+    return true;
+  }
   // On a phone the row scrolls sideways. "nearest" moves it only as far as the
   // picture was cut off, so the second tap of a double tap is still on it.
   function shareReveal(inline) { sharePicks()[share.at].scrollIntoView({ block: "nearest", inline: inline }); }
   function sharePick(at) {
     var picks = sharePicks(), inRow = picks.indexOf(document.activeElement) >= 0;
+    shareRenew();
     // Chosen again while its card isn't in: the request may hang, so ask anew.
     if (at === share.at && !share.loaded) shareDropCard(shareFile(picks[at]));
     share.at = at;
@@ -3862,12 +3873,8 @@
     var d = $("#pf-share"); if (!d || d.open) return;
     clearTimeout(share.keepTimer);
     shareRecall();
-    if (!shareKept()) {
-      // The last card is still there when this comes before its close event.
-      $("#pf-share-img").replaceWith(share.blank);
-      shareDrop(true);
-      share.stamp = Date.now();
-    }
+    // The last card is still there when this comes before its close event.
+    if (shareRenew()) $("#pf-share-img").replaceWith(share.blank);
     share.opener = opener;
     shareShow();
     d.showModal();
