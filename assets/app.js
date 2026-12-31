@@ -1424,8 +1424,10 @@
   //   question(e, keys),   // optional: rewrites e.detail.question on htmx:confirm
   //   isBusy(),            // optional: true while the caller owns the bar (e.g. a run in progress);
   //                        // sync then leaves the bar's visibility and count text alone
+  //   beforeRead(),        // optional: runs before the picks are read (the page's filter hides rows in it)
+  //   offered(pick),       // optional: false for a pick that can't be selected now (its row is hidden)
   // }
-  // -> { keys(), selectAll(), clear(), sync() }
+  // -> { keys(), selectAll(), clear(), sync(), readRows() }
   // A disabled pick is never selectable, doesn't count towards .bulk-all, and keeps the
   // checked state the server rendered.
   // Selected keys survive a re-render of the panel while an enabled pick still stands for them.
@@ -1451,11 +1453,12 @@
       count.textContent = cfg.countText(keys());
     }
     function readRows() {
+      if (cfg.beforeRead) cfg.beforeRead();
       all = $(".bulk-all", panel);
       picks = $$(".bulk-pick", panel);
       selectable.clear();
       picks.forEach(function (pick) {
-        if (!pick.disabled) cfg.keysOf(pick).forEach(function (k) { selectable.add(k); });
+        if (!pick.disabled && (!cfg.offered || cfg.offered(pick))) cfg.keysOf(pick).forEach(function (k) { selectable.add(k); });
       });
       selected.forEach(function (k) { if (!selectable.has(k)) selected.delete(k); });
       sync();
@@ -1497,23 +1500,171 @@
       e.detail.parameters[cfg.param] = keys();
     });
     readRows();
-    return { keys: keys, selectAll: selectAll, clear: clear, sync: sync };
+    return { keys: keys, selectAll: selectAll, clear: clear, sync: sync, readRows: readRows };
+  }
+
+  // ── Farms: search and filters ───────────────────────────────────────────
+  // The row over the table (templates/markets.html). The server marks each leg
+  // by its own clock (data-marks); a chip asks for one mark (data-only), and a
+  // farm fits when one of its legs has every mark asked for. A second filter
+  // is a second mark and a second chip: nothing here names one.
+  // While anything filters, the farms shown are a fixed set, so a refresh or
+  // an action's answer never moves another farm under the pointer. The set is
+  // worked out again only when the user types, presses a chip or Show all, or
+  // comes back to the tab. The numbers are always the table's own.
+  // reread: has the bulk selection read the table again. It calls hide first,
+  // so a farm is hidden and its tick gone in the same task.
+  var FARMS_TYPING_MS = 1000;
+  function farmCid(pick) { return pick.dataset.cid.toLowerCase(); }
+  function initFarmsFilter(panel, reread) {
+    var tools = $("#farms-tools"), box = $("#farms-q"), count = $("#farms-count"), none = $("#farms-none");
+    var chips = $$("[data-only]", tools);
+    var shown = null;        // cids of the farms shown; null: every farm, also one still to come
+    var returning = false;   // back on the tab, whose own refresh is still on its way
+    var typing = 0;          // the timer of the last key press, while it runs
+    var missed = false;      // a refresh was refused meanwhile
+    function farms() { return $$("tbody.group", panel); }
+    function pickOf(farm) { return $(".bulk-pick", farm); }
+    function isOn(chip) { return chip.getAttribute("aria-pressed") === "true"; }
+    function press(chip, on) { chip.setAttribute("aria-pressed", String(on)); chip.classList.toggle("selected", on); }
+    // One leg that has the mark of every one of these chips.
+    function legOf(asked) { return asked.map(function (c) { return '[data-marks~="' + c.dataset.only + '"]'; }).join(""); }
+    function say(el, text) { if (el.textContent !== text) el.textContent = text; }
+    function fold(s) { return s.toLowerCase().normalize("NFD").replace(/\p{M}/gu, ""); }
+    // A pasted market or event link asks for the farms with its last part in
+    // their own link; any other text for the farms with its words in their name.
+    function textFits(text) {
+      var link = webUrl(text) && readBox(text), slug = link && link.slug;
+      if (slug) {
+        return function (farm) {
+          // "event" is how every link starts, not a name.
+          return $("a.ext", farm).pathname.split("/").some(function (part) { return part === slug && part !== "event"; });
+        };
+      }
+      var words = fold(text).split(/\s+/);
+      return function (farm) {
+        var name = fold(pickOf(farm).dataset.label);
+        return words.every(function (w) { return name.indexOf(w) >= 0; });
+      };
+    }
+    function choose() {
+      var text = box.value.trim(), asked = chips.filter(isOn);
+      if (!text && !asked.length) { shown = null; return; }
+      var fits = text ? textFits(text) : function () { return true; }, leg = legOf(asked);
+      shown = new Set(farms().filter(function (f) { return fits(f) && (!leg || $(leg, f)); }).map(function (f) { return farmCid(pickOf(f)); }));
+      // Text that looks like a key is not repeated on the page.
+      say($("#farms-none-text"), asked.length + (text ? 1 : 0) > 1 || looksSecret(text) ? "No farm fits all of this."
+        : text ? "No farm matches “" + text + "”." : asked[0].dataset.none);
+    }
+    function hide() {
+      if (returning) { returning = false; choose(); }
+      var all = farms(), left = 0;
+      all.forEach(function (f) {
+        f.hidden = !!shown && !shown.has(farmCid(pickOf(f)));
+        if (!f.hidden) left++;
+      });
+      tools.hidden = !all.length;
+      say(count, shown && all.length ? left + " of " + all.length : String(all.length));
+      chips.forEach(function (c) {
+        var leg = legOf([c]);
+        say($(".num", c), String(all.filter(function (f) { return $(leg, f); }).length));
+      });
+      none.hidden = left > 0 || !all.length;
+      var table = $(".tbl-wrap", panel);
+      if (table) table.hidden = !left;
+    }
+    function refilter() {
+      var focused = document.activeElement, farm = focused && focused.closest("#markets-panel tbody.group");
+      choose();
+      reread();
+      if (farm && farm.hidden) panel.focus({ preventScroll: true });
+    }
+    // Back and Reload keep the search and the filters, as on Find markets.
+    function toAddress() {
+      var url = new URL(location.href), text = box.value.trim();
+      url.searchParams.delete("q");
+      url.searchParams.delete("only");
+      if (text && !looksSecret(text)) url.searchParams.set("q", text);
+      chips.filter(isOn).forEach(function (c) { url.searchParams.append("only", c.dataset.only); });
+      // A browser lets a page do this only so often, and some then throw. The
+      // list matters more, and the next change writes the whole address again.
+      try { browseSetUrl(url.pathname + url.search + url.hash); } catch (_) {}
+    }
+    function fromAddress() {
+      var asked = new URLSearchParams(location.search), text = asked.get("q") || "", only = asked.getAll("only");
+      box.value = looksSecret(text) ? "" : text;
+      chips.forEach(function (c) { press(c, only.indexOf(c.dataset.only) >= 0); });
+      toAddress();   // without what it can't use
+      choose();
+    }
+    function changed() { toAddress(); refilter(); }
+    // No refresh starts while somebody types: it would redraw the whole table
+    // between two keys. The one held back runs right after.
+    function typed() {
+      clearTimeout(typing);
+      typing = setTimeout(function () {
+        typing = 0;
+        if (!missed) return;
+        missed = false;
+        htmx.ajax("GET", panel.getAttribute("hx-get"), { source: panel }).catch(function () {});
+      }, FARMS_TYPING_MS);
+    }
+    document.addEventListener("htmx:beforeRequest", function (e) {
+      if (!typing || e.detail.target !== panel || !isBackgroundRefresh(e.detail.requestConfig)) return;
+      missed = true;
+      e.preventDefault();
+    });
+    box.addEventListener("input", function () { typed(); changed(); });
+    box.addEventListener("keydown", function (e) {
+      typed();
+      if (e.key !== "Escape" || e.isComposing) return;
+      e.preventDefault();   // some browsers empty a search box on Esc themselves
+      if (!box.value) { box.blur(); return; }
+      box.value = "";
+      changed();
+    });
+    chips.forEach(function (c) { c.addEventListener("click", function () { press(c, !isOn(c)); changed(); }); });
+    $("#farms-all").addEventListener("click", function () {
+      box.value = "";
+      chips.forEach(function (c) { press(c, false); });
+      changed();
+      panel.focus({ preventScroll: true });   // the button is gone
+    });
+    // Back on the tab: from the table as it was left, then once more from the
+    // refresh the return asks for, unless the user acts on a farm before that.
+    // Not under an open confirm: it names the farms its action is about.
+    function returned() {
+      if (document.hidden || !shown || !$("#pf-modal").hidden) return;
+      refilter();
+      returning = true;
+    }
+    document.addEventListener("visibilitychange", returned);
+    window.addEventListener("pageshow", function (e) { if (e.persisted) returned(); });   // from the back/forward cache
+    document.addEventListener("htmx:beforeSend", function (e) {
+      if (e.detail.target === panel && !isBackgroundRefresh(e.detail.requestConfig)) returning = false;
+    });
+    // An answer that changes nothing is never swapped in: the return is over too.
+    document.addEventListener("htmx:afterRequest", function (e) { if (e.detail.target === panel) returning = false; });
+    fromAddress();
+    return { hide: hide };
   }
 
   // ── Farms bulk actions ──────────────────────────────────────────────────
   function initMarketsBulk() {
-    var panel = $("#markets-panel");
-    function cidOf(pick) { return pick.dataset.cid.toLowerCase(); }
+    var panel = $("#markets-panel"); if (!panel) return;
+    var bulk = null, filter = initFarmsFilter(panel, function () { bulk.readRows(); });
     function picksByCid() {
       var byCid = new Map();
-      $$(".bulk-pick", panel).forEach(function (pick) { byCid.set(cidOf(pick), pick); });
+      $$(".bulk-pick", panel).forEach(function (pick) { byCid.set(farmCid(pick), pick); });
       return byCid;
     }
-    initBulk({
+    bulk = initBulk({
       bar: $("#markets-bulk"),
       panel: panel,
       clear: $("#markets-bulk-clear"),
-      keysOf: function (pick) { return [cidOf(pick)]; },
+      keysOf: function (pick) { return [farmCid(pick)]; },
+      beforeRead: filter.hide,
+      offered: function (pick) { return !pick.closest("tbody").hidden; },
       countText: function (cids) {
         var byCid = picksByCid(), markets = cids.length, legs = 0;
         cids.forEach(function (cid) { legs += Number(byCid.get(cid).dataset.legs); });

@@ -58,6 +58,14 @@ anything may change between releases.
   presses what was under it. What the keyboard focuses is never hidden behind the status row or a bar at the bottom,
   and a screen reader reads each figure in a table with its name. Phones load two stylesheets instead of ten. Nothing
   changes at 1024 px and wider.
+- **Search your farms, and "Last call".** The "Tracked markets" row on Farms has a search box: type words from a
+  farm's name (any order, capitals and accents don't matter) or paste a Polymarket link, which finds that market's
+  farm or every farm of that event. The Last call button shows the farms with a leg that has 24 hours or less left or
+  has already expired, paused ones too; its number always counts all your farms. While you search or filter, the list
+  changes only when you type, press a button or come back to the tab, so a refresh never puts another farm under your
+  pointer. Back and Reload keep the search; the menu's Farms link shows everything. Select all now takes only the farms
+  on the screen, and a ticked farm that gets hidden loses its tick, so Pause, Resume, Renew and Remove never act on a
+  farm you can't see.
 - **A watchlist on Find Markets.** Every row has a star beside Open: click it (or press Space or Enter on it) to keep
   the market on your watchlist, click again to take it off. A filled amber star is a watched market; its tooltip says
   "Add to watchlist" or "Remove from watchlist". Above the table, an "All markets | Watchlist N" switch shows either

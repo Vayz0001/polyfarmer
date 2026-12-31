@@ -4,10 +4,6 @@
 {% macro market_facts(row) -%}
 {% if let Some(ms) = row.max_spread %}zone {{ ms }} · {% endif %}{{ row.legs.len() }} leg{% if row.legs.len() != 1 %}s{% endif %}
 {%- endmacro -%}
-<div class="panel-head">
-  <h2>Tracked markets <span class="faint num">{{ rows.len() }}</span></h2>
-  <span class="meta">live · updates as the engine acts</span>
-</div>
 {% if let Some(f) = flash %}<div class="panel-body" style="padding-bottom:0"><div class="alert err"><svg class="i"><use href="#i-warn"/></svg>{{ f }}</div></div>{% endif %}
 {% if rows.is_empty() %}
 <div class="empty">
@@ -18,6 +14,7 @@
 {% else %}
 <div class="tbl-wrap">
 <table class="tbl fixed">
+  <caption class="sr-only">Tracked markets</caption>
   <colgroup>
     <col class="c-mkt"><col class="c-side"><col class="c-status"><col class="c-bid"><col class="c-dmid"><col class="c-score">
     <col class="c-dist"><col class="c-size"><col class="c-depth"><col class="c-exp"><col class="c-act">
@@ -64,7 +61,8 @@
         </div>
       </td>
       {% endif %}
-      <td data-label="Side"><span class="leg-label side-{{ leg.side_class }}" title="{{ leg.side_label }}">{{ leg.side_label }}</span></td>
+      {#- What the filters over the table ask for (app.js "Farms: search and filters"): one element per leg. #}
+      <td data-label="Side" data-marks="{% if leg.last_call %}last-call{% endif %}"><span class="leg-label side-{{ leg.side_class }}" title="{{ leg.side_label }}">{{ leg.side_label }}</span></td>
       <td data-label="Status">{% if let Some(why) = leg.not_earning() %}<span class="pill warn" title="{{ leg.quote_tooltip() }}&#10;{{ why }}">Live · not earning</span>{% else %}<span class="pill {{ leg.status_class }}" title="{{ leg.quote_tooltip() }}">{{ leg.status_label }}</span>{% if leg.expired_paused() %} <span class="tag" title="Paused: it stays paused after Renew until you Resume">paused</span>{% endif %}{% endif %}</td>
       <td data-label="Bid" class="num">{% if let Some(p) = leg.price %}{{ p }}¢{% else %}<span class="faint">—</span>{% endif %}</td>
       <td data-label="Δ mid" class="num"><div class="cell-stack">{% if let Some(d) = leg.dmid %}<span>{{ d }}¢</span>{% else %}<span class="faint">—</span>{% endif %}{% if let Some(m) = leg.mid %}<small>mid {{ m }}¢</small>{% endif %}</div></td>
