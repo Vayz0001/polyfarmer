@@ -3758,11 +3758,12 @@
   // bumped for every preview shown and on close, so a late load, error or
   // copy result from an earlier one is ignored. saved: "pf-share" as last read.
   // openedAt: when the dialog last opened. stamp: when the set was first asked
-  // for. cards: the set, by file name: { img, loaded, ready, png }. ahead: the
-  // card being loaded before anyone asks for it. blank: the <img> without a card.
+  // for. asked: how many cards were asked for. cards: the set, by file name:
+  // { img, loaded, ready, png }. ahead: the card being loaded before anyone
+  // asks for it. blank: the <img> without a card.
   var share = {
     at: 0, saved: "", stamp: 0, openedAt: 0, gen: 0, noteTimer: 0, opener: null, loaded: false, copying: false,
-    cards: {}, keepTimer: 0, ahead: null, blank: null
+    asked: 0, cards: {}, keepTimer: 0, ahead: null, blank: null
   };
   function sharePicks() { return $$("#pf-share [data-share-style]"); }
   function shareFile(pick) { return pick.getAttribute("data-share-style"); }
@@ -3784,7 +3785,8 @@
       img.onload = function () { card.loaded = true; resolve(); };
       img.onerror = function () { if (share.cards[file] === card) delete share.cards[file]; reject(new Error("no card")); };
     });
-    img.src = "/rewards/share/" + file + ".svg?t=" + share.stamp;
+    // n: asked again at the same address, a browser waits on the request just dropped.
+    img.src = "/rewards/share/" + file + ".svg?t=" + share.stamp + "&n=" + (++share.asked);
     return card;
   }
   function shareShow() {
@@ -3818,16 +3820,20 @@
     var now = Date.now(), age = now - share.stamp;
     return age >= 0 && age < SHARE_KEEP_MS && Math.floor(now / DAY_MS) === Math.floor(share.stamp / DAY_MS);
   }
+  // Lets go of a card; one still on its way is stopped.
+  function shareDropCard(file) {
+    var card = share.cards[file]; if (!card) return;
+    if (share.ahead === card) share.ahead = null;
+    card.img.removeAttribute("src");
+    delete share.cards[file];
+  }
   // Stops the cards still on their way and lets go of every PNG; with `all`,
   // of the loaded cards too.
   function shareDrop(all) {
-    share.ahead = null;
     Object.keys(share.cards).forEach(function (file) {
       var card = share.cards[file];
       card.png = null;
-      if (card.loaded && !all) return;
-      card.img.removeAttribute("src");
-      delete share.cards[file];
+      if (all || !card.loaded) shareDropCard(file);
     });
   }
   // On a phone the row scrolls sideways. "nearest" moves it only as far as the
@@ -3835,6 +3841,8 @@
   function shareReveal(inline) { sharePicks()[share.at].scrollIntoView({ block: "nearest", inline: inline }); }
   function sharePick(at) {
     var picks = sharePicks(), inRow = picks.indexOf(document.activeElement) >= 0;
+    // Chosen again while its card isn't in: the request may hang, so ask anew.
+    if (at === share.at && !share.loaded) shareDropCard(shareFile(picks[at]));
     share.at = at;
     setPref("pf-share", shareFile(picks[at]));
     share.saved = pref("pf-share", "");
@@ -3945,7 +3953,8 @@
       share.gen++; share.loaded = false; shareSyncCopy();
       $("#pf-share-img").replaceWith(share.blank);
       shareDrop(false);
-      share.keepTimer = setTimeout(function () { shareDrop(true); }, share.stamp + SHARE_KEEP_MS - Date.now());
+      // At most the minute, also when the clock was set back since.
+      share.keepTimer = setTimeout(function () { shareDrop(true); }, Math.min(SHARE_KEEP_MS, share.stamp + SHARE_KEEP_MS - Date.now()));
       // Back to the Share button that opened it, if a refresh hasn't replaced it.
       if (share.opener && share.opener.isConnected) share.opener.focus();
       share.opener = null;

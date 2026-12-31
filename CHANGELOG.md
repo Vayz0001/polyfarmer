@@ -271,10 +271,10 @@ anything may change between releases.
   over 15 seconds, the drawer says so instead of waiting for good. A save answered after you closed the drawer no
   longer reopens it or replaces what it shows now (the "Changes saved" message still appears), and double-clicking a
   button that opens it no longer closes it again.
-- **Share cards show and copy without the wait.** The Share pop-up loads the other designs once the first is in and keeps
+- **Share cards show without the wait.** The Share pop-up loads the other designs once the first is in and keeps
   them for a minute, so switching between them, or opening it again, is instant; the card on show stays until the next
-  is ready. The copy is prepared as the pointer reaches Copy image, and a slow balance no longer holds a card up (it
-  leaves the APR out). Closing and opening the pop-up quickly no longer leaves it empty.
+  is ready. With a mouse the copy is quicker too: it is prepared as the pointer reaches Copy image. A slow balance no
+  longer holds a card up (it leaves the APR out). Closing and opening the pop-up quickly no longer leaves it empty.
 - **Big screens are used in full.** Every page stopped at 1480 px, so a 1920 px screen showed an empty strip of 228 px and an
   ultrawide 1748 px. From 1536 px wide the pages now fill the window, and the room goes to more columns instead of
   longer lines. The market page shows the order book, trades, holders and the order form beside each other from 1800 px,
