@@ -1375,9 +1375,10 @@
 
   // ── refreshes keep your place ───────────────────────────────────────────
   // Live fragments (the Markets table every 5s, the Overview book every 10s)
-  // are replaced wholesale. Focus survives because every control in them has
-  // a stable id (htmx restores focus by id); the sideways scroll of their
-  // tables is carried across the swap here.
+  // are replaced wholesale, Farms only when it can't go farm by farm (below).
+  // Focus survives because every control in them has a stable id (htmx
+  // restores focus by id); the sideways scroll of their tables is carried
+  // across the swap here.
   var keptScroll = null, lastRefreshHtml = new WeakMap();
   var duplicateOob = null;
   // The Farms table takes long to redraw whole. A refresh with the same farms
@@ -1399,33 +1400,44 @@
     around = around.join(FARM);
     return whole && /^\s*<div class="tbl-wrap"/.test(around) && /<\/table>\s*<\/div>\s*$/.test(around) ? { farms: farms, around: around } : null;
   }
-  // The farms to replace, or null for the whole table.
+  // The farms to replace, each as its element on the page and the new one, or
+  // null for the whole table.
   function changedFarms(panel, html) {
     var last = lastRefreshHtml.get(panel), was = last && readTable(last), now = was && readTable(html);
-    if (!now || now.around !== was.around) return null;
-    var picks = $$("tbody.group .bulk-pick", panel);
-    var same = picks.length === now.farms.length && picks.every(function (pick, i) { return now.farms[i].indexOf(' id="' + pick.id + '"') >= 0; });
-    return same ? now.farms.filter(function (farm, i) { return farm !== was.farms[i]; }) : null;
+    var drawn = $$("tbody.group", panel);
+    if (!now || now.around !== was.around || now.farms.length !== drawn.length) return null;
+    function isChanged(_, i) { return now.farms[i] !== was.farms[i]; }
+    function idOf(farm) { var pick = $(".bulk-pick", farm); return pick && pick.id; }
+    var olds = drawn.filter(isChanged), answer = document.createElement("template");
+    answer.innerHTML = now.farms.filter(isChanged).map(function (farm) { return FARM + farm + FARM_END; }).join("");
+    var news = Array.from(answer.content.childNodes);
+    var fits = news.length === olds.length && news.every(function (farm, i) {
+      return farm.nodeName === "TBODY" && idOf(farm) && idOf(farm) === idOf(olds[i]);
+    });
+    return fits ? olds.map(function (old, i) { return { old: old, now: news[i] }; }) : null;
   }
+  // Set in htmx:beforeSwap, where a full swap is still possible: after a swap
+  // that failed, htmx fills the panel with what it was given for this one.
+  var farmsToSwap = null;
   if (window.htmx) htmx.defineExtension(CHANGED_FARMS, {
-    handleSwap: function (style, panel, answer) {
+    handleSwap: function (style) {
       if (style !== CHANGED_FARMS) return false;
+      var farms = farmsToSwap, open = new Set();
+      farmsToSwap = null;
       // Each farm goes in as the old one was drawn, hidden or with open legs:
-      // htmx puts the focus back next, which lays the page out.
-      return $$("tbody.group", answer).map(function (farm) {
-        var old = document.getElementById($(".bulk-pick", farm).id).closest("tbody");
-        old.replaceWith(farm);
-        farm.hidden = old.hidden;
-        $$(".is-open .leg-more", old).forEach(function (btn) {
-          var now = document.getElementById(btn.id);
-          if (now) showLeg(now, true);
-        });
-        return farm;
+      // htmx puts the focus back next, which lays the page out. An open leg
+      // may be in another farm now.
+      farms.forEach(function (f) { $$(".is-open .leg-more", f.old).forEach(function (btn) { open.add(btn.id); }); });
+      return farms.map(function (f) {
+        f.now.hidden = f.old.hidden;
+        $$("tr .leg-more", f.now).forEach(function (btn) { if (open.has(btn.id)) showLeg(btn, true); });
+        f.old.replaceWith(f.now);
+        return f.now;
       });
     },
   });
   document.addEventListener("htmx:beforeSwap", function (e) {
-    var d = e.detail, t = d.target; keptScroll = null;
+    var d = e.detail, t = d.target; keptScroll = farmsToSwap = null;
     if (!d.shouldSwap || !t) return;
     if (isBackgroundRefresh(d.requestConfig)) {
       // The menu might have opened after the refresh request went out.
@@ -1439,10 +1451,10 @@
         duplicateOob = d.xhr;
         return;
       }
-      var farms = t.getAttribute("hx-ext") === CHANGED_FARMS && changedFarms(t, d.serverResponse);
-      if (farms) {
+      if (t.getAttribute("hx-ext") === CHANGED_FARMS) farmsToSwap = changedFarms(t, d.serverResponse);
+      if (farmsToSwap) {
         d.swapOverride = CHANGED_FARMS;
-        d.serverResponse = farms.map(function (farm) { return FARM + farm + FARM_END; }).join("");
+        d.serverResponse = "";   // read already
         return;
       }
     }
