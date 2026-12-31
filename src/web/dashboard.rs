@@ -42,6 +42,7 @@ use super::rewards::{
 use super::rewards_chart::{self, Chart};
 use super::shell::{balance_read, engine_status, render, shell, EngineStatus, Shell};
 use super::state::WebState;
+use super::whales::{with_whales, Missing, WhaleCheck};
 
 const ACCOUNT_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -210,6 +211,9 @@ pub struct LegRow {
     pub expires_title: String,
     /// 24 hours or less left, or already expired ([`last_call`]).
     pub last_call: bool,
+    /// Whether one other holder is worth more than its Min depth (set by
+    /// `with_whales` for the Farms table; "asking" anywhere else).
+    pub whale: WhaleCheck,
     /// An Expired leg's Renew button, in place of its "expired" text (set by
     /// `with_renew` for the Farms table). `None` for any other leg.
     pub renew: Option<Renew>,
@@ -221,10 +225,13 @@ pub struct LegRow {
     /// `size`, `min_depth` and the auto-pause limit (price units)
     /// unrounded, for Copy for Discord.
     size_usd: Decimal,
-    min_depth_usd: Decimal,
+    pub(super) min_depth_usd: Decimal,
     auto_pause_limit: Option<Decimal>,
     expires_at: DateTime<Utc>,
-    token_id: String,
+    pub(super) token_id: String,
+    pub(super) tick_size: Decimal,
+    /// Best bid and ask of its book. `None`: no book yet, not an empty one.
+    pub(super) top: Option<(Option<Decimal>, Option<Decimal>)>,
     mid_value: Option<Decimal>,
     /// This order's own weight, before the two-sided rule (live legs only).
     raw_weight: Option<Decimal>,
@@ -778,7 +785,7 @@ impl QuoteDetail {
 /// The depth ahead and the depth needed, in the page's money format. Two
 /// different amounts that compact to the same text ("$225.0k" for $224,960
 /// and $225,000) are shown exactly, so the pair never reads as met.
-fn depth_amounts(depth: Decimal, needs: Decimal) -> (String, String) {
+pub(super) fn depth_amounts(depth: Decimal, needs: Decimal) -> (String, String) {
     let (ahead, needed) = (usd(depth), usd(needs));
     // Only compact amounts ($1,000 and up) can collide; below that `usd` already shows cents.
     if ahead == needed && depth != needs && depth.min(needs) >= Decimal::ONE_THOUSAND {
@@ -816,7 +823,7 @@ fn shares_label(c: &MarketConfig, live_price: Option<Decimal>, best_bid: Option<
     Some(format!("{}{shares} shares", if estimated { "~" } else { "" }))
 }
 
-fn leg_row(
+pub(super) fn leg_row(
     c: &MarketConfig,
     slot: usize,
     status: Option<&OrderStatus>,
@@ -901,6 +908,7 @@ fn leg_row(
         expires,
         expires_title: c.expires_at.format("%b %-d, %Y %H:%M UTC").to_string(),
         last_call: last_call(c.expires_at, now),
+        whale: WhaleCheck::Unknown(Missing::Asking),
         renew: None,
         auto_pause: c.max_volatility.map(|v| {
             let limit = checked_cents(v, c.tick_size).map_or_else(|| "—".to_string(), |l| format!("{l}¢"));
@@ -912,6 +920,8 @@ fn leg_row(
         auto_pause_limit: c.max_volatility,
         expires_at: c.expires_at,
         token_id: c.token_id.clone(),
+        tick_size: c.tick_size,
+        top: top.copied(),
         mid_value: mid,
         raw_weight,
         earns: in_zone,
@@ -1348,8 +1358,13 @@ impl MarketsTemplate {
     }
 }
 
+/// The farms as the Farms table shows them.
+async fn farm_rows(state: &WebState) -> Vec<MarketRow> {
+    with_renew(state, with_whales(state, build_rows(state).await)).await
+}
+
 pub async fn markets(State(state): State<WebState>, session: Session) -> Html<String> {
-    let rows = with_renew(&state, build_rows(&state).await).await;
+    let rows = farm_rows(&state).await;
     render(&MarketsTemplate {
         shell: shell(&session, "markets").await,
         has_wallet: state.store.has_wallet(),
@@ -1387,7 +1402,7 @@ pub(super) async fn render_markets_table_partly(state: &WebState, session: &Sess
 }
 
 async fn markets_fragment(state: &WebState, session: &Session, flash: Option<String>) -> Response {
-    let rows = with_renew(state, build_rows(state).await).await;
+    let rows = farm_rows(state).await;
     render(&MarketsTableTemplate { csrf_token: csrf_token(session).await, rows, flash }).into_response()
 }
 
@@ -1472,6 +1487,7 @@ pub async fn markets_table(State(state): State<WebState>, session: Session) -> R
 
 #[cfg(test)]
 mod tests {
+    use super::super::whales::Whale;
     use super::*;
 
     fn fill_html(size: Decimal, usdc_size: Decimal, compact: bool) -> String {
@@ -2615,6 +2631,39 @@ mod tests {
         }
         let plain = OverviewBookTemplate { rows: vec![status_row(None)] }.render().unwrap();
         assert!(plain.contains(&format!("class=\"pill idle\" title=\"{meaning}\">Waiting<")), "{plain}");
+    }
+
+    /// A leg with a whale has the filter's mark beside its own others, and the
+    /// figure under Min depth (with the comparison on hover), on a phone after
+    /// the distance. Any other leg has none of it.
+    #[test]
+    fn a_whale_is_marked_and_priced_only_on_its_own_leg() {
+        let render = |whale: WhaleCheck, last_call: bool| {
+            let mut row = status_row(None);
+            row.legs[0].whale = whale;
+            row.legs[0].last_call = last_call;
+            MarketsTableTemplate { csrf_token: "t".into(), rows: vec![row], flash: None }.render().unwrap()
+        };
+        let whale = Whale { worth: "$122.5k".into(), title: "Biggest \"Yes\" holder".into() };
+        let html = render(WhaleCheck::Yes(whale), true);
+        assert!(html.contains(r#"data-marks="last-call whales">"#), "both marks on one leg: {html}");
+        let cell = |label: &str| {
+            let (_, cell) = html.split_once(&format!("<td data-label=\"{label}\"")).unwrap();
+            cell.split_once("</td>").unwrap().0
+        };
+        let sign = r##"<use href="#i-warn"/></svg><span class="sr-only">Biggest holder: </span>$122.5k</"##;
+        assert!(cell("Min depth").contains(r#"<small class="whale" title="Biggest &#34;Yes&#34; holder">"#), "{html}");
+        assert!(cell("Min depth").contains(sign) && cell("Distance").contains(sign), "{html}");
+        assert!(cell("Distance").contains(r#"<span class="whale phone-only">"#), "{html}");
+        assert!(!cell("Status").contains("whale"), "it would make the row taller: {html}");
+        assert!(!html.contains("<dt>Biggest holder"), "no line in the opened leg that comes and goes: {html}");
+
+        let none = render(WhaleCheck::No, true);
+        assert!(!none.contains("whale"), "{none}");
+        let unknown = render(WhaleCheck::Unknown(Missing::Asking), false);
+        assert!(unknown.contains(r#"data-marks="" data-unsure="whales">"#), "{unknown}");
+        assert!(unknown.contains(r#"<div class="tbl-wrap" data-note="Checking holders…">"#), "{unknown}");
+        assert_eq!(unknown.matches("whale").count(), 1, "only that it isn't known: {unknown}");
     }
 
     #[test]

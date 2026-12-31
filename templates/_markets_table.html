@@ -4,6 +4,10 @@
 {% macro market_facts(row) -%}
 {% if let Some(ms) = row.max_spread %}zone {{ ms }} · {% endif %}{{ row.legs.len() }} leg{% if row.legs.len() != 1 %}s{% endif %}
 {%- endmacro -%}
+{#- The amber sign and figure of a leg's biggest holder. app.css shows .whale only while the Whales filter is on. -#}
+{% macro whale_worth(w) -%}
+<svg class="i" aria-hidden="true"><use href="#i-warn"/></svg><span class="sr-only">Biggest holder: </span>{{ w.worth }}
+{%- endmacro -%}
 {% if let Some(f) = flash %}<div class="panel-body" style="padding-bottom:0"><div class="alert err"><svg class="i"><use href="#i-warn"/></svg>{{ f }}</div></div>{% endif %}
 {% if rows.is_empty() %}
 <div class="empty">
@@ -12,7 +16,8 @@
   <div class="actions"><a class="btn primary" href="/markets/browse"><svg class="i sm"><use href="#i-search"/></svg>Find markets</a></div>
 </div>
 {% else %}
-<div class="tbl-wrap">
+{% let note = crate::web::whales::note(rows) %}
+<div class="tbl-wrap"{% if let Some(note) = note %} data-note="{{ note }}"{% endif %}>
 <table class="tbl fixed">
   <caption class="sr-only">Tracked markets</caption>
   <colgroup>
@@ -62,7 +67,7 @@
       </td>
       {% endif %}
       {#- What the filters over the table ask for (app.js "Farms: search and filters"): one element per leg. #}
-      <td data-label="Side" data-marks="{% if leg.last_call %}last-call{% endif %}"><span class="leg-label side-{{ leg.side_class }}" title="{{ leg.side_label }}">{{ leg.side_label }}</span></td>
+      <td data-label="Side" data-marks="{% if leg.last_call %}last-call{% endif %}{% if leg.whale.whale().is_some() %} whales{% endif %}"{% if leg.whale.is_unknown() %} data-unsure="whales"{% endif %}><span class="leg-label side-{{ leg.side_class }}" title="{{ leg.side_label }}">{{ leg.side_label }}</span></td>
       <td data-label="Status">{% if let Some(why) = leg.not_earning() %}<span class="pill warn" title="{{ leg.quote_tooltip() }}&#10;{{ why }}">Live · not earning</span>{% else %}<span class="pill {{ leg.status_class }}" title="{{ leg.quote_tooltip() }}">{{ leg.status_label }}</span>{% if leg.expired_paused() %} <span class="tag" title="Paused: it stays paused after Renew until you Resume">paused</span>{% endif %}{% endif %}</td>
       <td data-label="Bid" class="num">{% if let Some(p) = leg.price %}{{ p }}¢{% else %}<span class="faint">—</span>{% endif %}</td>
       <td data-label="Δ mid" class="num"><div class="cell-stack">{% if let Some(d) = leg.dmid %}<span>{{ d }}¢</span>{% else %}<span class="faint">—</span>{% endif %}{% if let Some(m) = leg.mid %}<small>mid {{ m }}¢</small>{% endif %}</div></td>
@@ -74,9 +79,9 @@
         {% match leg.scoring %}{% when Some(true) %}<span class="check" title="Polymarket: scoring">✓</span>{% when Some(false) %}<span class="cross" title="Polymarket: not scoring">✗</span>{% when None %}{% endmatch %}
         </span>
       </td>
-      <td data-label="Distance" class="muted">{{ leg.peg }}{% if let Some((v, title)) = leg.auto_pause %} <span class="tag" title="{{ title }}">±{{ v }}</span>{% endif %}{% if row.zone_on %} <span class="tag" title="Reward-zone fallback enabled">zone</span>{% endif %}</td>
+      <td data-label="Distance" class="muted">{{ leg.peg }}{% if let Some(w) = leg.whale.whale() %}<span class="whale phone-only">{% call whale_worth(w) %}{% endcall %}</span>{% endif %}{% if let Some((v, title)) = leg.auto_pause %} <span class="tag" title="{{ title }}">±{{ v }}</span>{% endif %}{% if row.zone_on %} <span class="tag" title="Reward-zone fallback enabled">zone</span>{% endif %}</td>
       <td data-label="Size" class="num"><div class="cell-stack"><span>{{ leg.size }}</span>{% if let Some(s) = leg.shares %}<small>{{ s }}</small>{% endif %}</div></td>
-      <td data-label="Min depth" class="num depth">{{ leg.min_depth }}</td>
+      <td data-label="Min depth" class="num depth">{% if let Some(w) = leg.whale.whale() %}<div class="cell-stack"><span>{{ leg.min_depth }}</span><small class="whale" title="{{ w.title }}">{% call whale_worth(w) %}{% endcall %}</small></div>{% else %}{{ leg.min_depth }}{% endif %}</td>
       <td class="leg-toggle phone-only"><button type="button" class="leg-more" id="leg-{{ leg.id }}-more" aria-expanded="false" aria-controls="leg-{{ leg.id }}-facts" aria-label="More about the {{ leg.side_label }} leg"><svg class="i sm" aria-hidden="true"><use href="#i-chev-down"/></svg></button></td>
       <td class="leg-facts phone-only" id="leg-{{ leg.id }}-facts">
         <dl>

@@ -131,6 +131,9 @@ pub struct Caches {
     /// Polymarket's minimum order size in shares, keyed by token id. Filled
     /// by Start's REST book read and by Edit on a miss.
     pub min_order_size: Arc<TtlCache<Decimal>>,
+    /// The biggest holders of every farm's outcomes, under one key, asked for
+    /// only while the Farms table is drawn (`whales::known_holders`).
+    pub holders: Arc<TtlCache<super::whales::Known>>,
 }
 
 impl Default for Caches {
@@ -148,6 +151,8 @@ impl Default for Caches {
             // An hour after a success, five minutes after a failure (see `LpRank::ttl`).
             lp_rank: Arc::new(TtlCache::new(lp_rank::REFRESH_EVERY).with_ttl_for(LpRank::ttl)),
             min_order_size: Arc::new(TtlCache::new(MIN_ORDER_TTL)),
+            // Each farm carries the time of its own answer: the entry's age is never read.
+            holders: Arc::new(TtlCache::new(super::whales::FRESH_FOR)),
         }
     }
 }

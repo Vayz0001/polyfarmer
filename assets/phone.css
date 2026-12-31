@@ -606,6 +606,8 @@ html:has(#browse-filters[open], #pf-closeout:not([hidden])) { overflow: hidden; 
 .farms-search { order: 1; flex: 1 1 100%; margin-inline: 6px; }
 .farms-search .i { left: 12px; }
 .farms-search .input { width: 100%; height: var(--m-input-h); padding-left: 34px; font-size: var(--m-fs-input); }
+/* Its longest text fits 320 px on one line. */
+#farms-note { top: 21px; right: 2px; bottom: auto; left: 2px; font-size: min(var(--m-fs-xs), 3.2vw); }
 /* Select all: a row above the cards, not a header that follows the scroll. */
 #markets-panel .tbl thead th:has(input) { position: static; display: flex; align-items: center; height: var(--m-touch); padding: 0 0 0 4px; border: 0; background: none; }
 #markets-panel .bulk-heading { gap: 2px; }
@@ -682,6 +684,12 @@ html:has(#browse-filters[open], #pf-closeout:not([hidden])) { overflow: hidden; 
 /* Line two: the distance at the left, the score under the bid, the expiry under the size. */
 #markets-panel td:is([data-label="Distance"], [data-label="Score"], [data-label="Expires"]) { margin-top: -4px; padding-bottom: 12px; font-size: var(--m-fs-xs); }
 #markets-panel td[data-label="Distance"] { grid-area: 3 / 1 / auto / 3; }
+/* The Whales filter's figure: after the distance, or in its place where both
+   don't fit left of the score, whose longest text ("Score 100% ✓") is the
+   padding. The lines stack upwards in one line's height, so the last one that
+   is needed shows. Nothing here sizes the row or its columns. */
+#markets-panel span.whale { display: inline-flex; font: 500 var(--m-fs-xs)/1.5 var(--mono); }
+#farms:has(.chip[data-only="whales"].selected) td[data-label="Distance"]:has(.whale) { grid-column-end: 4; display: flex; flex-wrap: wrap-reverse; align-content: flex-end; column-gap: 8px; height: 1.5em; margin-bottom: 12px; padding: 0 90px 0 0; overflow: hidden; white-space: nowrap; contain: inline-size; }
 #markets-panel td[data-label="Score"] { grid-area: 3 / 2 / auto / 4; justify-self: end; }
 #markets-panel td[data-label="Score"]::before { content: "Score\00a0"; color: var(--muted); font-family: var(--sans); }
 #markets-panel td[data-label="Score"] .score-cell { gap: 4px; }
