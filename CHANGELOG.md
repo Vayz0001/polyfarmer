@@ -7,6 +7,8 @@ anything may change between releases.
 
 ## [Unreleased]
 
+## [0.3.0] - 2027-01-01
+
 ### Added
 
 - **A phone layout, part 1: the shell.** Below 1024 px wide (phones, small tablets, a narrow browser window) the
@@ -19,8 +21,8 @@ anything may change between releases.
   the second tap of a double tap can never confirm it. Buttons, inputs and tabs are at least 44 px high, inputs use
   16 px text (no zoom on focus on iOS), and the layout respects the notch and home-indicator areas. The sign-in,
   setup and launching pages fit a phone too. The pages' own content (tables, the order book, charts) is laid out for
-  phones in the parts that follow; until then a wide table scrolls inside its panel. Nothing changes at 1024 px and
-  wider, and nothing changes in what the dashboard sends to the bot.
+  phones in the parts that follow. Nothing changes at 1024 px and wider, and nothing changes in what the dashboard
+  sends to the bot.
 - **A phone layout, part 2: the Overview.** Below 1024 px a pill in the page heading says how many legs are
   paused, and "Your book" shows each market's name in full with its legs under it. On a phone a leg takes two lines
   (the side with its bid, distance to mid and score, then its status) on fixed columns, so a status change moves
@@ -54,26 +56,26 @@ anything may change between releases.
   alerts per market are five thumb-high boxes under headings that stay in view, and what a save says shows as a toast
   when its panel's top is off screen. Nothing changes at 1024 px and wider, nor in what any form sends.
 - **A phone layout, part 9: every page together.** Below 1024 px, what loads, fails or comes back above the screen no
-  longer moves what you are reading, on every page. The second tap of a double tap that closes a sheet no longer
-  presses what was under it. What the keyboard focuses is never hidden behind the status row or a bar at the bottom,
-  and a screen reader reads each figure in a table with its name. Phones load two stylesheets instead of ten. Nothing
-  changes at 1024 px and wider.
+  longer moves what you are reading, on every page. The second tap of a double tap that closes a sheet doesn't
+  press what was under it. What the keyboard focuses is never hidden behind the status row or a bar at the bottom,
+  and a screen reader reads each figure in a table with its name. Nothing changes at 1024 px and wider.
 - **Search your farms, and "Last call".** The "Tracked markets" row on Farms has a search box: type words from a
   farm's name (any order, capitals and accents don't matter) or paste a Polymarket link, which finds that market's
   farm or every farm of that event. The Last call button shows the farms with a leg that has 24 hours or less left or
   has already expired, paused ones too; its number always counts all your farms. While you search or filter, the list
-  changes only when you type, press a button or come back to the tab, so a refresh never puts another farm under your
-  pointer. Back and Reload keep the search; the menu's Farms link shows everything. Select all now takes only the farms
-  on the screen, and a ticked farm that gets hidden loses its tick, so Pause, Resume, Renew and Remove never act on a
-  farm you can't see. The bulk bar's "Renew expired" is now "Renew": it also takes the selected legs with 24 hours or
-  less left, never makes a farm end earlier, and leaves an open order where it is.
+  changes only when you type, press a button or come back to the tab (an empty one also fills by itself), so a refresh
+  never puts another farm under your pointer. Back and Reload keep the search; the menu's Farms link shows everything.
+  Select all now takes only the farms on the screen, and a ticked farm that gets hidden loses its tick, so Pause,
+  Resume, Renew and Remove never act on a farm you can't see. The bulk bar's "Renew expired" is now "Renew": it also
+  takes the selected legs with 24 hours or less left, never makes a farm end earlier, and leaves an open order where it
+  is.
 - **"Whales": farms where one holder is worth more than your Min depth.** A second button beside Last call on Farms
   shows the farms with a leg whose biggest other holder has more, in dollars at the best bid, than the leg's Min depth.
   While it is on, that amount stands in amber under Min depth (on a phone after the distance, or in its place where
   there is no room for both), and hovering it shows the comparison. Your own wallet and Polymarket's burn wallet don't
   count, and a leg with Min depth off is never listed. The holders come from Polymarket's public data only while the
-  Farms page is open, at most every five minutes; until they are known the button shows "–", never a 0. It only informs:
-  no order, pause, alert or setting changes because of it.
+  Farms page is open, at most every five minutes (a request that failed is tried again after one); until they are known
+  the button shows "–", never a 0. It only informs: no order, pause, alert or setting changes because of it.
 - **A watchlist on Find Markets.** Every row has a star beside Open: click it (or press Space or Enter on it) to keep
   the market on your watchlist, click again to take it off. A filled amber star is a watched market; its tooltip says
   "Add to watchlist" or "Remove from watchlist". Above the table, an "All markets | Watchlist N" switch shows either
@@ -110,33 +112,34 @@ anything may change between releases.
   and an error alert says which setting to change.
 - **A payout calendar on the Rewards page.** Beside the rewards chart, one calendar month (UTC) at a time, in
   Monday-first weeks: each paid day is a tile with the amount (in full; in the short form, "$12.3k", where that would be
-  too small to read, with the full amount in its label) and a small bar. Tiles are green in seven shades scaled to the
-  month, with the least and the most paid in the legend; a day with no payout is an empty "no payout" tile, and a payout
-  of $0 or less a neutral one with its amount. Days not paid yet, or before the first payout, show only their number. It
-  opens on the month of the latest payout. ‹ and › go one month back and forward, from the first payout's month to the
-  latest, and "Latest" comes back from an older one; the arrows stay in place, and months of 4, 5 and 6 weeks take the
-  same height. Above the grid: the month's total ("Paid so far" until it is over), the daily average and the best day,
-  which starts selected. Click a day (or reach it with Tab, the arrow keys and Enter) for the weekday lens under the
-  grid: that day against the daily average, and the last five of that weekday, from earlier months too, with their
-  average. "Month | 30D" beside the title switches to the last 30 days in one grid, the same days and total as the
-  chart's 30D: "Last 30 days · Nov 28 – Dec 27 · UTC" over their total, average and best day, shades scaled to them, the
-  month named on the first day and on every 1st, and no arrows. When the first payout is less than 30 days ago it says
-  how many days there are. "Month" goes back to the latest month, nothing under the calendar moves, and your choice is
-  remembered in this browser. The latest month and the last 30 days redraw when a payout lands and keep the day you
-  picked. It reads the payouts the chart already loads: no extra Polymarket call. A light theme has its own shades with
-  the same contrast.
+  too small to read, or rounded on a phone, with the full amount in its label) and a small bar. Tiles are green in
+  seven shades scaled to the month, with the least and the most paid in the legend; a day with no payout is an empty
+  "no payout" tile, and a payout of $0 or less a neutral one with its amount. Days not paid yet, or before the first
+  payout, show only their number. It opens on the month of the latest payout. ‹ and › go one month back and forward,
+  from the first payout's month to the latest, and "Latest" comes back from an older one; the arrows stay in place, and
+  months of 4, 5 and 6 weeks take the same height. Above the grid: the month's total ("Paid so far" until it is over),
+  the daily average and the best day, which starts selected. Click a day (or reach it with Tab, the arrow keys and
+  Enter) for the weekday lens under the grid: that day against the daily average, and the last five of that weekday,
+  from earlier months too, with their average. "Month | 30D" beside the title switches to the last 30 days in one grid,
+  the same days and total as the chart's 30D: "Last 30 days · Nov 28 – Dec 27 · UTC" over their total, average and best
+  day, shades scaled to them, the month named on the first day and on every 1st, and no arrows. When the first payout
+  is less than 30 days ago it says how many days there are. "Month" goes back to the latest month, nothing under the
+  calendar moves, and your choice is remembered in this browser. The latest month and the last 30 days redraw when a
+  payout lands and keep the day you picked. It reads the payouts the chart already loads: no extra Polymarket call. A
+  light theme has its own shades with the same contrast.
 - **A "Today" range on the rewards chart.** The Rewards page and the Overview card switch between Today | 7D | 30D |
   All (7D still opens first; the range you pick is remembered). Today draws what has accrued since 00:00 UTC from the
-  readings the bot takes once a minute: a green step line ending on the latest reading (Now, provisional), the rest of
-  the day hatched, and a dashed even pace (the 7D daily average spread across the day) with how far ahead or behind it
-  you are (or "on pace"). On the Rewards page "Days back 1–4" compares with earlier days at the same time of day; a day
-  whose readings can't be read stays on the control, unavailable, and the comparison starts on the nearest day that can. A stretch with no readings (the bot was off) is a
-  dotted join, marked "No samples", never a made-up value, and the readout says "no samples" there too. When the bot
-  has taken no reading for over 3 minutes, its last one is named "Last reading" (in the headline too) instead of Now
-  and the time since is a stretch without samples. A reading Polymarket revised down is drawn as it is. If today's readings can't be read
-  (or the file holds no usable record of that day), Today says so instead of showing an empty chart. A wallet that earns before its
-  first payout gets Today too. The Overview card's 30 s poll redraws it when a new reading lands (or once a minute
-  while the readings are stale) and gets nothing otherwise.
+  readings the bot takes once a minute: a green step line ending on the latest reading (Now, provisional), labelled
+  with its amount, the rest of the day hatched, and a dashed even pace (the 7D daily average spread across the day)
+  with how far ahead or behind it you are (or "on pace"). On the Rewards page "Days back 1–4" compares with earlier
+  days at the same time of day; a day whose readings can't be read stays on the control, unavailable, and the
+  comparison starts on the nearest day that can. A stretch with no readings (the bot was off) is a dotted join, marked
+  "No samples", never a made-up value, and the readout says "no samples" there too. When the bot has taken no reading
+  for over 3 minutes, its last one is named "Last reading" (in the headline too) instead of Now and the time since is a
+  stretch without samples. A reading Polymarket revised down is drawn as it is. If today's readings can't be read (or
+  the file holds no usable record of that day), Today says so instead of showing an empty chart. A wallet that earns
+  before its first payout gets Today too. The Overview card's 30 s poll redraws it when a new reading lands (or once a
+  minute while the readings are stale) and gets nothing otherwise.
 - **The bot records "today so far" through the day.** While the engine runs, it reads today's accrued rewards (the
   "Today so far" figure) once a minute, from the moment the engine starts and again right at midnight UTC, and appends
   it to `<data dir>/today_samples.v1/<wallet>/YYYY-MM-DD.jsonl`: one file per wallet and UTC day, kept for 35 days. A
@@ -182,7 +185,7 @@ anything may change between releases.
 - **Rewards page layout: calendar and chart side by side, today's table under them.** The page used to read KPIs, Today
   by market, then the chart. Now the payout calendar and the rewards chart share a row (the calendar narrower) at
   every desktop width from 1024 px, sidebar open or folded, with equal heights; Today, by market follows at full
-  width. Below 1024 px the three stack: calendar, chart, table.
+  width, and from 2200 px stands beside them. Below 1024 px the three stack: table, chart, calendar.
 - **The rank tier shows a tenth of a percent under 10%.** Rank 1,718 of 171,709 now reads "Top 1.1%", not "Top 2%".
   It still rounds up, so it never flatters, drops a ".0" ("Top 3%"), and goes from "Top 0.1%" to "Top 100%". From
   10% up it stays a whole percent ("Top 10%", "Top 37%"), and the top 1,000 still read "Top 1000". On the Rewards
@@ -198,6 +201,8 @@ anything may change between releases.
   "Per day | Running total" (All: "Per week") draws the running total instead: on 7D and 30D from $0 on the first
   day, with the prior periods as running totals too, so you can see whether you are ahead of their pace. Every pick
   is kept in this browser. Hover, drag or tap a chart, or use the arrow keys, Home and End, to read each amount.
+  Labels stay inside the chart and clear of each other: dollar labels from $10,000 up are short and exact ("$12.5k",
+  "$1.25M"), a chart shows as many dates as fit its width, and while a readout is open its amount labels are hidden.
   Days stay UTC earned days; "Show as table" stays. The Overview card's 30 s refresh sends nothing while its chart
   is unchanged.
 - **Positions: resolved positions are grouped and marked Won or Lost; a position with no known cost shows — instead
@@ -298,22 +303,6 @@ anything may change between releases.
   day keeps them; each UTC day starts fresh. No extra Polymarket call. It is the bot's once-a-minute reading that
   keeps them, so pages show them with the engine on or off; only a dashboard run without that reading (the demo
   preview) shows the list as Polymarket gives it.
-- **Today's chart labels its latest reading with the amount.** The label over Now (or over the last reading, once
-  readings stop) showed its time ("16:09"), which the headline already gives, while every other range labels its
-  latest point with the amount. It now shows the amount ("$30.86"), kept inside the chart and clear of the pace's end
-  label at every size, up to amounts like "$1,234,567.89".
-- **The rewards chart's labels stay inside the chart and clear of each other.** When the highest point was the
-  latest (steady growth, say), its amount and Now's were drawn above the chart, over the "Per day | Running total"
-  and "Line | Bars" switches, and could run into each other. The chart now keeps room above its highest point for
-  them. When the two amounts would meet, Now's goes below its dot, or the last point's goes below that point. Dollar
-  labels from $10,000 up are short and exact ("$12.5k", "$1.25M"), and the left margin widens to fit them. The
-  readout wraps its longer lines on phones instead of running out of the chart, and while it is open the chart's
-  amount labels are hidden. Dates under the chart no longer run into each other ("Dec 15Dec 16" on a two-week All):
-  each chart shows as many as fit the narrowest width of its size (a phone, from 520 px wide, and on the Rewards page
-  from 900 px), so a wide Overview card shows all seven days of 7D and a phone fewer.
-  Small dollar labels show every decimal of their gridline ("$0.075", not "$0.08"). On narrow screens, the
-  Rewards page's figures go onto a second line when they don't fit. This applies to the Rewards page and the
-  Overview card.
 - **The sign-in card fits phone screens.** On screens narrower than 428 px the sign-in, welcome and starting card
   stayed 380 px wide, ran off the right edge and the page scrolled sideways; it now shrinks to fit and stays centred.
   On touch screens the card's fields use 16 px text, so iPhones no longer zoom in when one is tapped. Desktop is
@@ -329,8 +318,6 @@ anything may change between releases.
   $100B?" showed as `Will Anthropic \(ANT\) …`, because Discord shows a link's text without removing backslashes. The
   link text now has no backslashes. A title still can't add a link, mention or formatting: square brackets and the
   marks `` * _ ~ ` | \ `` show as lookalikes, and an invisible character breaks up mentions and web addresses.
-- **Farms no longer jumps on a phone while a leg is open.** With a leg opened further up and the focus in the list,
-  every refresh moved the page by the height of the open legs.
 - **Farms no longer stands still for a moment at every refresh.** The whole table was drawn again every five seconds
   when a single number had changed, which held the page up for longer the more farms there were. Now a refresh draws
   only the farms that changed. When a farm is added, removed or moved, and after a button, the whole table is still
@@ -1346,7 +1333,8 @@ The first public beta.
 - The daily reward snapshot file (`data/reward_history.json`) and its `REWARD_HISTORY_FILE` setting; history comes
   from Polymarket's payout records instead. An existing file is simply no longer read.
 
-[Unreleased]: https://github.com/Vayz0001/polyfarmer/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/Vayz0001/polyfarmer/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/Vayz0001/polyfarmer/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/Vayz0001/polyfarmer/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/Vayz0001/polyfarmer/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/Vayz0001/polyfarmer/compare/v0.1.0...v0.1.1

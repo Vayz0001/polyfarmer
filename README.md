@@ -38,8 +38,8 @@ manage everything from a local web dashboard.
 </p>
 
 - **Self-hosted.** One program on your computer or server. Your private key is encrypted on that machine's disk
-  and never leaves it: orders and the sign-in to Polymarket are signed there, and only those signed messages are
-  sent, never the key.
+  and never leaves it: orders, close-outs of resolved positions and the sign-in to Polymarket are signed there, and
+  only those signed messages are sent, never the key.
   The key you paste in Settings goes to that machine, so for a remote server use one of the private ways in
   [Reaching the dashboard remotely](#reaching-the-dashboard-remotely).
 - **Limits on every order.** Each order follows settings you control (below), and is cancelled when that
@@ -47,8 +47,8 @@ manage everything from a local web dashboard.
 - **One dashboard.** Live order book, reward score for each order, positions, today's rewards by market, daily
   payouts and your rank by rewards earned (from PolyRewards). Each market's page also shows its biggest holders
   and latest large trades ($100+ to $100k+), from Polymarket's public data. Optional Discord alerts tell you
-  about fills, pauses and errors. Overview shows the money in orders and recent fills; Rewards shows a 30-day
-  payout chart and the all-time total.
+  about fills, pauses and errors. Overview shows the money in orders and recent fills; Rewards charts your payouts
+  (today so far, 7 days, 30 days or all) and shows the all-time total.
 - **It only buys.** When an order fills, the shares are yours. Polyfarmer never sells or hedges them; you manage
   them on Polymarket.
 
@@ -152,7 +152,7 @@ Pick your system. The first build takes a few minutes; later starts are instant.
 3. Download and run Polyfarmer.
 
    ```bash
-   git clone --branch v0.2.1 https://github.com/Vayz0001/polyfarmer.git
+   git clone --branch v0.3.0 https://github.com/Vayz0001/polyfarmer.git
    cd polyfarmer
    cargo run --release
    ```
@@ -183,7 +183,7 @@ Pick your system. The first build takes a few minutes; later starts are instant.
    [First run](#first-run).
 
    ```bash
-   git clone --branch v0.2.1 https://github.com/Vayz0001/polyfarmer.git
+   git clone --branch v0.3.0 https://github.com/Vayz0001/polyfarmer.git
    cd polyfarmer
    cargo run --release
    ```
@@ -207,7 +207,7 @@ Pick your system. The first build takes a few minutes; later starts are instant.
    [First run](#first-run).
 
    ```powershell
-   git clone --branch v0.2.1 https://github.com/Vayz0001/polyfarmer.git
+   git clone --branch v0.3.0 https://github.com/Vayz0001/polyfarmer.git
    cd polyfarmer
    cargo run --release
    ```
@@ -226,7 +226,7 @@ Pick your system. The first build takes a few minutes; later starts are instant.
 
 </details>
 
-These steps install the latest release (`v0.2.1`), the version that has been released and described in the
+These steps install the latest release (`v0.3.0`), the version that has been released and described in the
 [changelog](CHANGELOG.md). Git may print a note about a "detached HEAD": that is expected on a release.
 
 ### Try it without a wallet
