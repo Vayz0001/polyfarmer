@@ -278,8 +278,10 @@ where
             None => Capped::Unavailable,
         }
     };
-    let (earned, paid, balance) =
-        tokio::join!(settled(SETTLE_WAIT, earned), settled(SETTLE_WAIT, paid), settled(SETTLE_WAIT, balance));
+    // The first look only starts the balance's read, so that it runs while the
+    // card waits for the rewards.
+    let (earned, paid, _) = tokio::join!(settled(SETTLE_WAIT, earned), settled(SETTLE_WAIT, paid), balance());
+    let balance = settled(BALANCE_WAIT, balance).await;
     CardData {
         today: earned,
         paid: paid.map(|p| Paid::from_payouts(&p, today - chrono::Duration::days(1))),
@@ -291,6 +293,11 @@ where
 
 /// How long a card waits at most for a value on its way (see [`settled`]).
 const SETTLE_WAIT: Duration = Duration::from_secs(5);
+
+/// How much longer a card waits at most for the balance alone, once it has the
+/// rewards. Every style can do without the returns it feeds, and a balance that
+/// lands later is there for the next card.
+const BALANCE_WAIT: Duration = Duration::from_millis(300);
 
 /// How often a card waiting for a value looks again.
 const SETTLE_LOOK_EVERY: Duration = Duration::from_millis(100);
@@ -2315,6 +2322,78 @@ mod tests {
         };
         assert_eq!((card.hero.as_str(), card.yesterday.as_str()), (UNKNOWN, UNKNOWN));
     }
+
+    /// One card after hours away, with each read taking as long as given:
+    /// the card and how long it took.
+    async fn card_with_slow_reads(
+        state: &WebState,
+        now: DateTime<Utc>,
+        (earned, paid, balance): (Duration, Duration, Duration),
+    ) -> (Card, Duration) {
+        // The balance's own fetch asks the network. One already on its way
+        // stands in for it, as a key is never fetched twice at once.
+        state.set_wallet_address(Some(WALLET.into()));
+        super::super::shell::seed_slow_balance(state, WALLET, dec!(1000), balance);
+        let today = now.date_naive();
+        let asked = tokio::time::Instant::now();
+        let card = card_reading(
+            state,
+            now,
+            move || async move {
+                tokio::time::sleep(earned).await;
+                Ok::<Entries, eyre::Report>(Arc::new(vec![earning("3.75")]))
+            },
+            move || async move {
+                tokio::time::sleep(paid).await;
+                Ok::<_, eyre::Report>(payouts_landed(today, "4.20"))
+            },
+        )
+        .await;
+        (card, asked.elapsed())
+    }
+
+    const WALLET: &str = "0x00000000000000000000000000000000000000de";
+
+    /// Today's amount and the payouts are what the card is about, so it waits
+    /// for them. The balance only feeds the APR: a slow one is left out, and
+    /// is there for the next card.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_balance_does_not_hold_the_card_but_slow_rewards_do() {
+        const AT_ONCE: Duration = Duration::ZERO;
+        const SLOW: Duration = Duration::from_secs(3);
+        let now = Utc::now();
+
+        for reads in [(SLOW, AT_ONCE, AT_ONCE), (AT_ONCE, SLOW, AT_ONCE)] {
+            let (_env, state) = state_with_old_money(now);
+            let (card, took) = card_with_slow_reads(&state, now, reads).await;
+            assert!(took >= SLOW, "waits for {reads:?}: {took:?}");
+            assert_eq!((card.hero.as_str(), card.yesterday.as_str()), ("3.75", "$4.20"), "{reads:?}");
+            assert!(card.returns.is_some(), "{reads:?}");
+        }
+
+        let (_env, state) = state_with_old_money(now);
+        let (card, took) = card_with_slow_reads(&state, now, (AT_ONCE, AT_ONCE, SLOW)).await;
+        assert!(took <= Duration::from_millis(500), "held by the balance alone: {took:?}");
+        assert_eq!((card.hero.as_str(), card.yesterday.as_str()), ("3.75", "$4.20"));
+        assert!(card.returns.is_none(), "no balance yet, so no APR");
+
+        tokio::time::sleep(SLOW).await;
+        let (card, _) = card_with_slow_reads(&state, now, (AT_ONCE, AT_ONCE, SLOW)).await;
+        assert!(card.returns.is_some(), "the slow balance landed for the next card");
+    }
+
+    /// A balance that lands while the card waits for the rewards anyway is
+    /// on the card, however long after the balance's own wait it lands.
+    #[tokio::test(start_paused = true)]
+    async fn a_balance_that_lands_before_the_rewards_is_on_the_card() {
+        let now = Utc::now();
+        let (_env, state) = state_with_old_money(now);
+        let secs = Duration::from_secs;
+        let (card, took) = card_with_slow_reads(&state, now, (secs(1), secs(3), secs(2))).await;
+        assert!(card.returns.is_some());
+        assert!(took < Duration::from_millis(3500), "{took:?}");
+    }
+
     // ── APR on the capital held ──────────────────────────────────────────────
 
     /// The capital held on days `n` before Dec 2 (0 is Dec 2), as sampled,
