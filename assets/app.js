@@ -3748,8 +3748,8 @@
   // Copy image draws the preview, as loaded, at 2x on a canvas and copies it
   // as a PNG, so what is copied is what is shown. It always opens on the
   // first style: nothing is remembered.
-  var SHARE_STYLES = ["poster", "harvest", "report"];
-  var SHARE_NAMES = ["Poster", "Harvest", "Report"];
+  var SHARE_STYLES = ["poster", "harvest", "report", "reaper", "owl", "horse"];
+  var SHARE_NAMES = ["Poster", "Harvest", "Report", "Reaper", "Owl", "Horse"];
   var SHARE_FAILED = "Couldn't copy here. Right-click the preview to copy or save it.";
   // loaded: the current preview is in. copying: a copy is in flight. gen:
   // bumped for every preview shown and on close, so a late load, error or

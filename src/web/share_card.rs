@@ -1,8 +1,9 @@
 //! Rewards share card: what the bot earned as an image to paste into Discord
-//! or X, like an exchange's PnL card, in three styles.
+//! or X, like an exchange's PnL card, in three styles and
+//! as [`SCENES`]: one layout over different artworks.
 //!
-//! Each style is a self-contained SVG drawn here: the font is inlined as a data
-//! URL and nothing else is referenced, and there is no `foreignObject` (it
+//! Each is a self-contained SVG drawn here: its fonts are inlined as data
+//! URLs and nothing else is referenced, and there is no `foreignObject` (it
 //! taints a canvas in some browsers). The browser shows it in an `<img>` and
 //! draws that image onto a canvas to copy it as a PNG (`assets/app.js`).
 //! Text is fitted here, from the length of what it says, so a long amount
@@ -41,6 +42,9 @@ use super::state::WebState;
 /// Geist, the dashboard's own font, as base64 for the cards' `@font-face`.
 static FONT: LazyLock<String> = LazyLock::new(|| base64(include_bytes!("../../assets/fonts/Geist.woff2")));
 
+/// Geist Mono, for the date on a [`Scene`], as [`FONT`].
+static MONO: LazyLock<String> = LazyLock::new(|| base64(include_bytes!("../../assets/fonts/GeistMono.woff2")));
+
 /// The app's logo mark: the shapes inside `assets/favicon.svg`, drawn on a
 /// 64x64 grid.
 static LOGO: LazyLock<&'static str> = LazyLock::new(|| {
@@ -69,15 +73,67 @@ impl Style {
     }
 }
 
-/// GET /rewards/share/{style}.svg: the card in that style.
+/// A card of [`SceneSvg`]'s layout: what tells it from the others.
+struct Scene {
+    file: &'static str,
+    /// The drawing, everything on the card that isn't text. `currentColor` in
+    /// it is the accent, `url(#aura)` the layout's glow of it.
+    art: &'static str,
+    /// The amount, the tier and the glow.
+    accent: &'static str,
+    /// The background, which the artwork fades into.
+    ground: &'static str,
+}
+
+/// In the dialog's order, after the styles. A new one needs its artwork, a
+/// line here, and its dot and name in the dialog.
+static SCENES: [Scene; 3] = [
+    Scene {
+        file: "reaper.svg",
+        art: include_str!("../../templates/_share_reaper.svg"),
+        accent: "#ffb444",
+        ground: "#0b0907",
+    },
+    Scene {
+        file: "owl.svg",
+        art: include_str!("../../templates/_share_owl.svg"),
+        accent: "#bd91ff",
+        ground: "#090711",
+    },
+    Scene {
+        file: "horse.svg",
+        art: include_str!("../../templates/_share_horse.svg"),
+        accent: "#84d8ff",
+        ground: "#050a10",
+    },
+];
+
+/// What a card's file name asks for.
+enum Look {
+    Style(Style),
+    Scene(&'static Scene),
+}
+
+impl Look {
+    fn from_file(file: &str) -> Option<Look> {
+        let scene = || SCENES.iter().find(|scene| scene.file == file).map(Look::Scene);
+        Style::from_file(file).map(Look::Style).or_else(scene)
+    }
+}
+
+/// GET /rewards/share/{file}: the card in that style or scene.
 pub async fn card(State(state): State<WebState>, Path(file): Path<String>) -> Response {
-    let Some(style) = Style::from_file(&file) else {
+    let Some(look) = Look::from_file(&file) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let wallet = state.wallet_address();
     let (data, held) = tokio::join!(card_data(&state), capital::read(state.store.dir(), wallet.as_deref()));
     let card = Card::with_capital(&data, &held);
-    match render_svg(style, &card) {
+    let svg = match look {
+        Look::Style(style) => render_svg(style, &card),
+        Look::Scene(scene) => scene_svg(scene, &card).render(),
+    };
+    match svg {
         Ok(svg) => {
             ([(header::CONTENT_TYPE, "image/svg+xml"), (header::CACHE_CONTROL, "no-store")], svg).into_response()
         }
@@ -266,7 +322,7 @@ struct RankLine {
     of: String,
 }
 
-/// A card's words and numbers, formatted once for all three styles.
+/// A card's words and numbers, formatted once for every style.
 struct Card {
     /// Today's amount without its "$" ("1,284.90"), or [`UNKNOWN`].
     hero: String,
@@ -1114,6 +1170,124 @@ fn report(c: &Card) -> ReportSvg<'_> {
         tier_box: Px(tier_box),
         bars: lay_bars(&c.bars, 56.0, 740.0, 12.0, 553.0, 112.0, 2.0),
         rows,
+    }
+}
+
+// ── Scenes: the numbers on the left, an artwork on the right ────────────────
+
+#[derive(Template)]
+#[template(path = "share_scene.svg")]
+struct SceneSvg<'a> {
+    c: &'a Card,
+    scene: &'a Scene,
+    font: &'a str,
+    mono: &'a str,
+    logo: &'a str,
+    stamp: String,
+    /// From one sprig to the other, the tier between them.
+    tier_width: Px,
+    /// Where the rank starts: after the sprigs, or in their place.
+    number_x: Px,
+    /// Under 1 for a rank that would reach the artwork.
+    tag_scale: f64,
+    hero_size: Px,
+    hero_x: Px,
+    hero_y: Px,
+    cur_size: Px,
+    cur_rise: Px,
+    cur_gap: Px,
+    facts: Vec<Stat>,
+    fact_size: Px,
+}
+
+/// How wide `text` is in em in Geist's own figures (the scenes don't set
+/// "tnum", and [`text_width`] is for tabular ones), each character followed by
+/// `tracking`. Measured from the font at the weights they use; a character it
+/// doesn't list counts as 0.7, wider than the letters they show.
+fn ems(text: &str, tracking: f64) -> f64 {
+    text.chars()
+        .map(|c| {
+            let advance = match c {
+                '0' => 0.680,
+                '1' => 0.420,
+                '2' | '4' => 0.638,
+                '3' => 0.633,
+                '5' | '$' => 0.651,
+                '6' => 0.611,
+                '7' => 0.535,
+                '8' => 0.637,
+                '9' => 0.614,
+                '.' | ',' => 0.220,
+                ' ' => 0.233,
+                '%' => 0.821,
+                'T' => 0.590,
+                'o' => 0.609,
+                'p' => 0.626,
+                '—' => 0.910,
+                _ => 0.700,
+            };
+            advance + tracking
+        })
+        .sum()
+}
+
+fn scene_svg<'a>(scene: &'a Scene, c: &'a Card) -> SceneSvg<'a> {
+    // The amount ends at x 640, where the artwork starts to show. Its "$" is
+    // set at 76% with a small gap, 0.535 em in all.
+    const TRACKING: f64 = -0.044;
+    let size = if c.hero_known {
+        fit(214.0, 580.0, 0.535 + TRACKING + ems(&c.hero, TRACKING)).floor()
+    } else {
+        c.hero_size(214.0, 580.0)
+    };
+
+    // From x 60 to 740: beside the tag the nearest artwork, the owl's ear,
+    // starts at 760.
+    const TAG_ROOM: f64 = 680.0;
+    let tier_width = c.rank.as_ref().and_then(|r| r.tier.as_ref()).map(|t| 55.0 + (ems(t, 0.0) * 30.0).ceil());
+    let number_x = tier_width.map_or(0.0, |w| w + 27.0);
+    let tag_width = c.rank.as_ref().map_or(0.0, |r| {
+        number_x + ems(&format!("#{}", r.number), 0.0) * 34.0 + 4.0 + ems(&format!(" {}", r.of), 0.0) * 25.0
+    });
+    let tag_scale = if tag_width > TAG_ROOM { (TAG_ROOM / tag_width * 100.0).floor() / 100.0 } else { 1.0 };
+
+    // An unknown APR is left out, and the others spread over the row.
+    let mut facts = vec![("Yesterday", &c.yesterday), ("Last 7 days", &c.last_7), ("Last 30 days", &c.last_30)];
+    if let Some(r) = c.returns.as_ref().filter(|r| r.apr.known()) {
+        facts.push((&r.apr.label, &r.apr.value));
+    }
+    const MIN_GAP: f64 = 20.0;
+    let column = 690.0 / facts.len() as f64;
+    let widest = facts.iter().map(|(_, value)| ems(value, -1.0 / 32.0)).fold(0.0, f64::max);
+    let fact_size = fit(32.0, column - MIN_GAP, widest).floor();
+    let facts = facts
+        .into_iter()
+        .enumerate()
+        .map(|(i, (label, value))| Stat {
+            label: label.to_string(),
+            value: value.clone(),
+            x: Px(60.0 + column * i as f64),
+        })
+        .collect();
+
+    SceneSvg {
+        c,
+        scene,
+        font: &FONT,
+        mono: &MONO,
+        logo: &LOGO,
+        stamp: c.stamp(),
+        tier_width: Px(tier_width.unwrap_or(0.0)),
+        number_x: Px(number_x),
+        tag_scale,
+        hero_size: Px(size),
+        hero_x: Px(60.0 - 0.034 * size),
+        hero_y: Px(307.0 + 0.36 * size),
+        cur_size: Px(0.76 * size),
+        cur_rise: Px(0.1 * size),
+        cur_gap: Px(0.04 * size),
+        facts,
+        fact_size: Px(fact_size),
     }
 }
 
@@ -2298,5 +2472,336 @@ mod tests {
         assert!(text.ends_with(" · 1.00% return on capital"), "{text}");
         let (_, fields) = daily_summary_fields_held(&payouts, dec2, Some(dec!(1000)), &held, None).unwrap();
         assert!(fields.contains(&("Daily return".to_string(), "1.00%".to_string())), "{fields:?}");
+    }
+
+    // ── Scenes ───────────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn each_scene_is_served_uncached_like_the_styles() {
+        let (_env, state) = state();
+        for file in ["reaper.svg", "owl.svg", "horse.svg"] {
+            let (status, ct, cc, svg) = get(&state, file).await;
+            assert_eq!(status, StatusCode::OK, "{file}");
+            assert_eq!((ct.as_deref(), cc.as_deref()), (Some("image/svg+xml"), Some("no-store")), "{file}");
+            assert!(svg.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1200\" height=\"675\""));
+            // No wallet and no engine: unknown, never zero.
+            assert!(svg.contains(">Not ranked yet<") && svg.contains(">—</text>") && !svg.contains("$0.00"), "{file}");
+        }
+        for file in ["Reaper.svg", "reaper", "owl.png", "horse.svg.svg"] {
+            assert_eq!(get(&state, file).await.0, StatusCode::NOT_FOUND, "{file}");
+        }
+    }
+
+    /// What `card` draws over the artwork, the same in every scene.
+    fn scene_text(card: &Card) -> String {
+        let mut texts = SCENES.iter().map(|scene| {
+            let svg = scene_svg(scene, card).render().unwrap();
+            svg.split_once(scene.art).unwrap().1.to_string()
+        });
+        let text = texts.next().unwrap();
+        assert!(texts.all(|other| other == text), "the scenes differ only in artwork and colours");
+        text
+    }
+
+    /// Where a scene puts things for `card`.
+    fn scene_layout(card: &Card) -> SceneSvg<'_> {
+        scene_svg(&SCENES[0], card)
+    }
+
+    /// The numbers on the designs' pictures.
+    fn design_sample() -> Card {
+        Card {
+            hero: "41.87".into(),
+            yesterday: "$36.20".into(),
+            last_7: "$228.64".into(),
+            last_30: "$921.35".into(),
+            rank: Some(RankLine { number: "1,284".into(), tier: Some("Top 1%".into()), of: "of 171,709 LPs".into() }),
+            returns: Some(Returns {
+                day: "0.29%".into(),
+                apr: Apr { value: "131.6%".into(), label: "7-day APR".into() },
+            }),
+            date: "Dec 31, 2026".into(),
+            time: "00:12 UTC".into(),
+            ..Card::new(&sample())
+        }
+    }
+
+    #[test]
+    fn scenes_set_the_sample_as_the_designs_do() {
+        let drawing = scene_text(&design_sample());
+        let fact = |x: &str, label: &str, value: &str| {
+            format!(
+                "<text x=\"{x}\" y=\"475\" font-size=\"22\" font-weight=\"450\" fill=\"#a4a9b2\">{label}</text>\n\
+                 <text x=\"{x}\" y=\"518\" font-size=\"32\" font-weight=\"580\" fill=\"#f7f8fa\" letter-spacing=\"-1\">{value}</text>"
+            )
+        };
+        for want in [
+            "<g transform=\"translate(60 80)\">".to_string(),
+            "<g transform=\"translate(154 0) scale(-1 1)\"".to_string(),
+            "<text x=\"77\" y=\"10\" font-size=\"30\"".to_string(),
+            ">Top 1%</text>".to_string(),
+            "<text x=\"181\" y=\"11\" font-size=\"34\"".to_string(),
+            ">#1,284<tspan dx=\"4\" fill=\"#a4a9b2\" font-size=\"25\" font-weight=\"450\"> of 171,709 LPs</tspan>"
+                .to_string(),
+            "<text x=\"60\" y=\"187\" font-size=\"31\" font-weight=\"480\" fill=\"#d7dbe0\">Earned today</text>"
+                .to_string(),
+            "<text x=\"52.8\" y=\"383.7\" font-size=\"213\"".to_string(),
+            "<tspan font-size=\"161.9\" dy=\"-21.3\">$</tspan><tspan y=\"383.7\" dx=\"8.5\">41.87</tspan>".to_string(),
+            fact("60", "Yesterday", "$36.20"),
+            fact("232.5", "Last 7 days", "$228.64"),
+            fact("405", "Last 30 days", "$921.35"),
+            fact("577.5", "7-day APR", "131.6%"),
+            ">Dec 31, 2026, 00:12 UTC</text>".to_string(),
+        ] {
+            assert!(drawing.contains(&want), "{want} in {drawing}");
+        }
+        assert!(!drawing.contains("0.29%"), "yesterday's return isn't on these cards");
+        for (scene, colours) in
+            SCENES.iter().zip([("#ffb444", "#0b0907"), ("#bd91ff", "#090711"), ("#84d8ff", "#050a10")])
+        {
+            let svg = scene_svg(scene, &design_sample()).render().unwrap();
+            assert!(svg.split_once('>').unwrap().0.contains(&format!("color=\"{}\"", colours.0)), "{}", scene.file);
+            assert!(svg.contains(&format!("<rect width=\"1200\" height=\"675\" fill=\"{}\"/>", colours.1)));
+        }
+    }
+
+    #[test]
+    fn scenes_reference_nothing_outside_themselves() {
+        let empty = CardData { today: None, paid: None, rank: None, balance: None, now: at_0820() };
+        let cards = [sample(), long_values(), empty].map(|d| Card::new(&d));
+        for (scene, card) in SCENES.iter().flat_map(|scene| cards.iter().map(move |card| (scene, card))) {
+            let svg = scene_svg(scene, card).render().unwrap();
+            let (fonts, drawing) = svg.split_once("</style>").unwrap();
+            assert_eq!(fonts.matches("url(data:font/woff2;base64,d09GMg").count(), 2, "Geist and Geist Mono");
+            assert_eq!(fonts.matches("url(").count(), 2);
+            for bad in ["foreignObject", "href", "<image", "<use", "<style", "filter", "blend", "http", "data:"] {
+                assert!(!drawing.contains(bad), "{}: {bad}", scene.file);
+            }
+            let ids: Vec<&str> =
+                drawing.split(" id=\"").skip(1).map(|after| after.split('"').next().unwrap()).collect();
+            let unique: std::collections::HashSet<&str> = ids.iter().copied().collect();
+            assert_eq!(unique.len(), ids.len(), "{}: {ids:?}", scene.file);
+            for after in drawing.split("url(").skip(1) {
+                let id = after.split(')').next().unwrap().strip_prefix('#').unwrap();
+                assert!(unique.contains(id), "{}: {id} isn't on the card", scene.file);
+            }
+        }
+    }
+
+    #[test]
+    fn scenes_escape_every_value() {
+        let raw = |name: &str| format!("<b>{name}&");
+        let card = Card {
+            hero: raw("hero"),
+            yesterday: raw("yesterday"),
+            last_7: raw("week"),
+            last_30: raw("month"),
+            rank: Some(RankLine { number: raw("number"), tier: Some(raw("tier")), of: raw("of") }),
+            returns: Some(Returns { day: raw("day"), apr: Apr { value: raw("apr"), label: raw("label") } }),
+            date: raw("date"),
+            time: raw("time"),
+            ..design_sample()
+        };
+        let drawing = scene_text(&card);
+        for name in ["hero", "yesterday", "week", "month", "number", "tier", "of", "apr", "label", "date", "time"] {
+            assert!(drawing.contains(&format!("&#60;b&#62;{name}&#38;")), "{name} in {drawing}");
+        }
+        assert!(!drawing.contains("<b>"), "{drawing}");
+        let drawing = scene_text(&Card { hero: raw("dash"), hero_known: false, ..design_sample() });
+        assert!(drawing.contains("&#60;b&#62;dash&#38;") && !drawing.contains("<b>"), "{drawing}");
+    }
+
+    /// The width of the number `text` at `size` px, by the larger of the two
+    /// measures.
+    fn widest(text: &str, size: f64, weight: f64) -> f64 {
+        text_width(text, size, weight).max(ems(text, 0.0) * size)
+    }
+
+    /// Where the amount ends, by the card's own figures: [`text_width`] is for
+    /// tabular ones, a tenth wider than the design's "41.87".
+    fn scene_hero_end(card: &Card) -> f64 {
+        let r = scene_layout(card);
+        let chars = card.hero.chars().count() as f64 + 1.0;
+        r.hero_x.0
+            + ems("$", 0.0) * r.cur_size.0
+            + r.cur_gap.0
+            + ems(&card.hero, 0.0) * r.hero_size.0
+            + -0.044 * r.hero_size.0 * chars
+    }
+
+    #[test]
+    fn scenes_keep_long_values_apart() {
+        let long = Card::new(&long_values());
+        assert_eq!((long.hero.as_str(), long.last_7.as_str()), ("12,345,678.90", "$593,684.95"));
+        let largest = Card {
+            last_7: "$691,358.01".into(),
+            last_30: "$12,345,678.90".into(),
+            returns: Some(Returns {
+                day: "109,200.00%".into(),
+                apr: Apr { value: "18,208,286%".into(), label: "7-day APR".into() },
+            }),
+            ..Card::new(&long_values())
+        };
+        let zeros = Card { hero: "20,000,000.00".into(), last_30: "$600,000.00".into(), ..Card::new(&sample()) };
+        let mut sizes = Vec::new();
+        for card in [design_sample(), Card::new(&sample()), zeros, long, largest] {
+            let r = scene_layout(&card);
+            let end = scene_hero_end(&card);
+            assert!(end <= 640.0, "{} ends at {end}", card.hero);
+
+            // Each fact ends clear of the next one, the last of the artwork.
+            let starts = r.facts.iter().map(|f| f.x.0).skip(1).chain([750.0]);
+            for (f, next) in r.facts.iter().zip(starts) {
+                let tracking = -r.fact_size.0 / 32.0 * f.value.chars().count() as f64;
+                let value = widest(&f.value, r.fact_size.0, 580.0) + tracking;
+                assert!(f.x.0 + value + 12.0 <= next, "{} at {}px: {value}", f.value, r.fact_size);
+                assert!(f.x.0 + text_width(&f.label, 22.0, 450.0) + 12.0 <= next, "{}", f.label);
+            }
+
+            let rank = card.rank.as_ref().unwrap();
+            let end = 60.0
+                + r.number_x.0
+                + widest(&format!("#{}", rank.number), 34.0, 590.0)
+                + widest(&format!(" {}", rank.of), 25.0, 450.0);
+            assert!(end <= 740.0 && r.tag_scale == 1.0, "#{} {} ends at {end}", rank.number, rank.of);
+            sizes.push((r.hero_size.0, r.fact_size.0));
+        }
+        assert_eq!(sizes[0], (213.0, 32.0), "the sample as designed");
+        assert!(sizes[2..].iter().all(|(hero, fact)| *hero < 100.0 && *fact < 32.0), "{sizes:?}");
+    }
+
+    #[test]
+    fn a_rank_that_would_reach_the_artwork_shrinks() {
+        let rank = LpRank::Ranked { rank: u64::MAX / 2, total: u64::MAX };
+        let card = Card::new(&CardData { rank: Some(rank), ..sample() });
+        let r = scene_layout(&card);
+        let line = card.rank.as_ref().unwrap();
+        let width = r.number_x.0
+            + widest(&format!("#{}", line.number), 34.0, 590.0)
+            + widest(&format!(" {}", line.of), 25.0, 450.0);
+        assert!(width > 680.0 && width * r.tag_scale <= 680.0, "{width} at {}", r.tag_scale);
+        assert!(scene_text(&card).contains(&format!("translate(60 80) scale({})\">", r.tag_scale)));
+    }
+
+    /// The facts on the card, each with where it starts.
+    fn scene_facts(card: &Card) -> Vec<(String, String, f64)> {
+        scene_layout(card).facts.into_iter().map(|f| (f.label, f.value, f.x.0)).collect()
+    }
+
+    #[test]
+    fn scenes_name_the_aprs_own_window() {
+        let short = paid_ago(&[(3, dec!(1)), (2, dec!(2)), (1, dec!(3)), (0, dec!(4))]);
+        let card = Card::new(&CardData { paid: Some(short), balance: Some(dec!(1000)), ..sample() });
+        assert_eq!(scene_facts(&card)[3], ("4-day APR".to_string(), "91%".to_string(), 577.5));
+        let drawing = scene_text(&card);
+        assert!(drawing.contains(">4-day APR<") && drawing.contains(">91%<") && !drawing.contains("7-day"));
+    }
+
+    #[test]
+    fn scenes_leave_out_an_apr_they_do_not_know() {
+        let none_held = held_ago(&(0..7).map(|ago| (ago, Decimal::ZERO)).collect::<Vec<_>>());
+        let d = CardData { paid: Some(ten_a_day()), balance: Some(dec!(1000)), ..sample() };
+        let unknown = Card::with_capital(&d, &none_held);
+        assert!(unknown.returns.as_ref().is_some_and(|r| !r.apr.known()));
+        let no_balance = Card::new(&CardData { balance: None, ..d });
+        let three =
+            [("Yesterday", "$10.00", 60.0), ("Last 7 days", "$70.00", 290.0), ("Last 30 days", "$70.00", 520.0)]
+                .map(|(label, value, x)| (label.to_string(), value.to_string(), x));
+        for card in [unknown, no_balance] {
+            assert_eq!(scene_facts(&card), three);
+            let drawing = scene_text(&card);
+            for bad in ["APR", UNKNOWN, ">0"] {
+                assert!(!drawing.contains(bad), "{bad} in {drawing}");
+            }
+        }
+    }
+
+    #[test]
+    fn scenes_show_unknown_money_as_a_small_dash() {
+        let known = scene_layout(&Card::new(&sample())).hero_size.0;
+        let card = Card::new(&CardData { today: None, ..sample() });
+        assert!(scene_layout(&card).hero_size.0 < known / 2.0);
+        let drawing = scene_text(&card);
+        assert!(drawing.contains(">—</text>") && !drawing.contains(">$</tspan>"), "{drawing}");
+        assert!(drawing.contains(">$10.92</text>"), "yesterday is still known");
+
+        let drawing = scene_text(&Card::new(&CardData { paid: None, ..sample() }));
+        assert_eq!(drawing.matches(">—</text>").count(), 3, "yesterday, last 7 and last 30 days");
+        assert!(drawing.contains(">12.48</tspan>") && !drawing.contains("$0.00"), "{drawing}");
+
+        let drawing = scene_text(&Card::new(&CardData { today: Some(dec!(0)), ..sample() }));
+        assert!(drawing.contains(">$</tspan>") && drawing.contains(">0.00</tspan>"), "a known zero");
+    }
+
+    #[test]
+    fn scenes_say_why_there_is_no_rank() {
+        let no_rank = [
+            (None, "Not ranked yet"),
+            (Some(LpRank::NotRanked { total: 171_709 }), "Not ranked yet"),
+            (Some(LpRank::Unavailable), "Rank unavailable"),
+        ];
+        for (rank, words) in no_rank {
+            let drawing = scene_text(&Card::new(&CardData { rank: rank.clone(), ..sample() }));
+            assert!(
+                drawing.contains(&format!(
+                    "<text x=\"58\" y=\"91\" font-size=\"32\" font-weight=\"570\" fill=\"#f7f8fa\">{words}</text>"
+                )),
+                "{rank:?}"
+            );
+            for gone in ["LPs", "Top ", "translate(60 80)", ">#"] {
+                assert!(!drawing.contains(gone), "{rank:?}: {gone}");
+            }
+        }
+    }
+
+    /// A field of no one makes no tier: the rank stands alone, no sprigs.
+    #[test]
+    fn scenes_show_a_rank_without_a_tier_bare() {
+        let card = Card::new(&CardData { rank: Some(LpRank::Ranked { rank: 5_000, total: 0 }), ..sample() });
+        let drawing = scene_text(&card);
+        assert!(drawing.contains("<text x=\"0\" y=\"11\"") && drawing.contains(">#5,000<tspan"), "{drawing}");
+        assert!(!drawing.contains("scale(-1 1)") && !drawing.contains("Top "), "{drawing}");
+        let ranked = scene_text(&Card::new(&sample()));
+        assert!(ranked.contains("scale(-1 1)") && ranked.contains(">Top 0.8%</text>") && ranked.contains(">#1,284<"));
+    }
+
+    /// The site's address sits in the foot between the wordmark and the date.
+    #[test]
+    fn scenes_name_the_site_beside_the_wordmark() {
+        for d in [sample(), long_values()] {
+            let card = Card::new(&d);
+            let drawing = scene_text(&card);
+            assert_eq!(drawing.matches("polyfarmer.xyz").count(), 1);
+            assert!(drawing.contains("<text x=\"301\" y=\"614\" font-size=\"23\""), "{drawing}");
+            assert!(118.0 + text_width("Polyfarmer", 31.0, 650.0) - 9.0 + 8.0 < 301.0);
+            // Geist Mono: every character is 0.6 em.
+            let date = 1140.0 - card.stamp().chars().count() as f64 * 0.6 * 19.0;
+            assert!(301.0 + text_width("polyfarmer.xyz", 23.0, 440.0) + 16.0 < date, "{date}");
+        }
+    }
+
+    /// The dialog's names, dots and files are the cards the server draws, in
+    /// one order: a card can't be added to one place only.
+    #[test]
+    fn the_dialog_offers_every_card_the_server_draws() {
+        let js = include_str!("../../assets/app.js");
+        let list = |name: &str| -> Vec<String> {
+            let (_, after) = js.split_once(&format!("var {name} = [")).unwrap();
+            after.split_once(']').unwrap().0.split(", ").map(|s| s.trim_matches('"').to_string()).collect()
+        };
+        let files: Vec<String> = list("SHARE_STYLES").iter().map(|style| format!("{style}.svg")).collect();
+        let (styles, scenes) = files.split_at(STYLES.len());
+        assert_eq!(styles.iter().map(|file| Style::from_file(file)).collect::<Vec<_>>(), STYLES.map(Some));
+        assert_eq!(scenes, SCENES.iter().map(|scene| scene.file).collect::<Vec<_>>());
+
+        let names = list("SHARE_NAMES");
+        assert_eq!(names, ["Poster", "Harvest", "Report", "Reaper", "Owl", "Horse"]);
+        assert_eq!(files, names.iter().map(|name| format!("{}.svg", name.to_lowercase())).collect::<Vec<_>>());
+        let overlay = include_str!("../../templates/_overlays.html");
+        let dots: Vec<&str> = overlay.lines().filter(|line| line.contains("data-share-style=")).collect();
+        assert_eq!(dots.len(), names.len());
+        for (i, (dot, name)) in dots.iter().zip(&names).enumerate() {
+            assert!(dot.contains(&format!("data-share-style=\"{i}\" aria-label=\"{name} style\"")), "{dot}");
+        }
     }
 }
