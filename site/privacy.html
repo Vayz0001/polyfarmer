@@ -30,7 +30,7 @@
   <div class="wrap">
     <span class="eyebrow">Privacy</span>
     <h1>Privacy</h1>
-    <p class="updated">Last updated 6 November 2026</p>
+    <p class="updated">Last updated 31 December 2026</p>
 
     <p class="intro">Short version: this website sets no cookies and runs no analytics, and the Polyfarmer software sends us nothing. The details are below.</p>
 
@@ -47,9 +47,10 @@
     <p>Polyfarmer runs on your own computer or server. There is no account with us and no telemetry, and we never receive your data, your keys or your trades. Your wallet key is stored encrypted on your machine.</p>
     <p>To do its job, the software connects to:</p>
     <ul>
-      <li>Polymarket, to read markets and place and cancel your orders.</li>
-      <li>A Polygon network endpoint, either one you set or a public default, to check which kind of Polymarket wallet you use.</li>
+      <li>Polymarket, to read markets, your positions and your rewards, place and cancel your orders, and close out resolved positions. Your browser loads the market pictures from the address Polymarket gives, which can be an image host such as Amazon S3. That host sees your browser's IP address.</li>
+      <li>Polygon network endpoints, to find your Polymarket wallet and its type, read its balance and check your close-outs: the one you set, if any, and public defaults (publicnode.com, drpc.org and meowrpc.com). They see your wallet address, never your key.</li>
       <li>PolyRewards (polyrewards.fun), to download its public leaderboard and find your rank on your own machine. Your wallet address is never sent to it.</li>
+      <li>Discord, only if you save a webhook, to send your alerts there. They can hold the market, your order's side, price and size, a link to your dashboard and, in the daily summary, your rewards, balance and rank.</li>
     </ul>
     <p>Those services have their own privacy policies.</p>
 
