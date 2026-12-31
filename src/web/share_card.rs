@@ -367,8 +367,8 @@ struct Apr {
 }
 
 impl Apr {
-    /// The APR over `days` days, unknown: shown as [`UNKNOWN`] on a card,
-    /// left out of the daily summary.
+    /// The APR over `days` days, unknown: shown as [`UNKNOWN`] on a card in
+    /// a [`Style`], left out of the [`SCENES`] and the daily summary.
     fn unknown(days: usize) -> Self {
         Apr { value: UNKNOWN.to_string(), label: format!("{days}-day APR") }
     }
@@ -2662,6 +2662,7 @@ mod tests {
             let end = 60.0
                 + r.number_x.0
                 + widest(&format!("#{}", rank.number), 34.0, 590.0)
+                + 4.0
                 + widest(&format!(" {}", rank.of), 25.0, 450.0);
             assert!(end <= 740.0 && r.tag_scale == 1.0, "#{} {} ends at {end}", rank.number, rank.of);
             sizes.push((r.hero_size.0, r.fact_size.0));
@@ -2678,6 +2679,7 @@ mod tests {
         let line = card.rank.as_ref().unwrap();
         let width = r.number_x.0
             + widest(&format!("#{}", line.number), 34.0, 590.0)
+            + 4.0
             + widest(&format!(" {}", line.of), 25.0, 450.0);
         assert!(width > 680.0 && width * r.tag_scale <= 680.0, "{width} at {}", r.tag_scale);
         assert!(scene_text(&card).contains(&format!("translate(60 80) scale({})\">", r.tag_scale)));
@@ -2754,11 +2756,11 @@ mod tests {
         }
     }
 
-    /// A field of no one makes no tier: the rank stands alone, no sprigs.
+    /// Without a tier the rank stands alone, no sprigs.
     #[test]
     fn scenes_show_a_rank_without_a_tier_bare() {
-        let card = Card::new(&CardData { rank: Some(LpRank::Ranked { rank: 5_000, total: 0 }), ..sample() });
-        let drawing = scene_text(&card);
+        let rank = RankLine { number: "5,000".into(), tier: None, of: "of 171,709 LPs".into() };
+        let drawing = scene_text(&Card { rank: Some(rank), ..design_sample() });
         assert!(drawing.contains("<text x=\"0\" y=\"11\"") && drawing.contains(">#5,000<tspan"), "{drawing}");
         assert!(!drawing.contains("scale(-1 1)") && !drawing.contains("Top "), "{drawing}");
         let ranked = scene_text(&Card::new(&sample()));
