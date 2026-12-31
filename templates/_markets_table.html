@@ -89,7 +89,6 @@
           <div><dt>Below midpoint</dt><dd>{% if let Some(d) = leg.dmid %}{{ d }}¢{% else %}—{% endif %}</dd></div>
           <div><dt>Size in shares</dt><dd>{% if let Some(s) = leg.shares %}{{ s }}{% else %}—{% endif %}</dd></div>
           <div><dt>Depth ahead, minimum</dt><dd>{{ leg.min_depth }}</dd></div>
-          {% if let Some(w) = leg.whale.whale() %}<div class="whale"><dt>Biggest holder</dt><dd>{{ w.worth }}</dd></div>{% endif %}
           <div><dt>Reward-zone fallback</dt><dd>{% if row.zone_on %}On{% else %}Off{% endif %}</dd></div>
           <div><dt>Auto-pause</dt><dd>{% if let Some((v, _)) = leg.auto_pause %}±{{ v }}{% else %}Off{% endif %}</dd></div>
           {% match leg.scoring %}{% when Some(true) %}<div><dt>Polymarket</dt><dd>scoring <span class="check">✓</span></dd></div>{% when Some(false) %}<div><dt>Polymarket</dt><dd>not scoring <span class="cross">✗</span></dd></div>{% when None %}{% endmatch %}

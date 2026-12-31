@@ -225,10 +225,13 @@ pub struct LegRow {
     /// `size`, `min_depth` and the auto-pause limit (price units)
     /// unrounded, for Copy for Discord.
     size_usd: Decimal,
-    min_depth_usd: Decimal,
+    pub(super) min_depth_usd: Decimal,
     auto_pause_limit: Option<Decimal>,
     expires_at: DateTime<Utc>,
-    token_id: String,
+    pub(super) token_id: String,
+    pub(super) tick_size: Decimal,
+    /// Best bid and ask of its book. `None`: no book yet, not an empty one.
+    pub(super) top: Option<(Option<Decimal>, Option<Decimal>)>,
     mid_value: Option<Decimal>,
     /// This order's own weight, before the two-sided rule (live legs only).
     raw_weight: Option<Decimal>,
@@ -820,7 +823,7 @@ fn shares_label(c: &MarketConfig, live_price: Option<Decimal>, best_bid: Option<
     Some(format!("{}{shares} shares", if estimated { "~" } else { "" }))
 }
 
-fn leg_row(
+pub(super) fn leg_row(
     c: &MarketConfig,
     slot: usize,
     status: Option<&OrderStatus>,
@@ -917,6 +920,8 @@ fn leg_row(
         auto_pause_limit: c.max_volatility,
         expires_at: c.expires_at,
         token_id: c.token_id.clone(),
+        tick_size: c.tick_size,
+        top: top.copied(),
         mid_value: mid,
         raw_weight,
         earns: in_zone,
@@ -1355,7 +1360,7 @@ impl MarketsTemplate {
 
 /// The farms as the Farms table shows them.
 async fn farm_rows(state: &WebState) -> Vec<MarketRow> {
-    with_whales(state, with_renew(state, build_rows(state).await).await).await
+    with_renew(state, with_whales(state, build_rows(state).await)).await
 }
 
 pub async fn markets(State(state): State<WebState>, session: Session) -> Html<String> {
@@ -2650,7 +2655,7 @@ mod tests {
         assert!(cell("Min depth").contains(r#"<small class="whale" title="Biggest &#34;Yes&#34; holder">"#), "{html}");
         assert!(cell("Min depth").contains(sign) && cell("Status").contains(sign), "{html}");
         assert!(cell("Status").contains(r#"<span class="whale phone-only">"#), "{html}");
-        assert!(html.contains(r#"<div class="whale"><dt>Biggest holder</dt><dd>$122.5k</dd></div>"#), "{html}");
+        assert!(!html.contains("<dt>Biggest holder"), "no line in the opened leg that comes and goes: {html}");
 
         let none = render(WhaleCheck::No, true);
         assert!(!none.contains("whale"), "{none}");

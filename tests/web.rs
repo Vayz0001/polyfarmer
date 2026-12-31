@@ -6482,8 +6482,13 @@ async fn farms_search_row_is_outside_the_refreshed_table() {
 #[tokio::test]
 async fn farms_whales_filter_never_reads_not_known_as_no() {
     let mut legs = [bulk_market(0, true), bulk_market(1, false)].concat();
+    for leg in &mut legs {
+        leg.condition_id = format!("0x{:0>64}", leg.condition_id.trim_start_matches("0x"));
+    }
     legs[1].min_depth_between = rust_decimal::Decimal::ZERO;
-    let (app, pw, ..) = app_with_legs(legs);
+    let (app, pw, _, _, state, _) = app_with_legs(legs);
+    // The lookup is out and unanswered, so none starts and nothing leaves the test.
+    state.caches.holders.get_swr("lookup", std::future::pending::<Result<_, ()>>);
     let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
     let (_, page, _) = get_authed(&app, &cookie, "/markets").await;
     let (_, chip) = page.split_once(r#"data-only="whales""#).expect("the chip");
@@ -6499,6 +6504,7 @@ async fn farms_whales_filter_never_reads_not_known_as_no() {
             assert_eq!(farms_row(html, id).contains(r#"data-unsure="whales""#), unsure, "{id}: Min depth 0 is a no");
             assert!(farms_marks(html, id).is_empty(), "{id}");
         }
+        assert!(html.contains(r#"data-note="Checking holders…""#), "still asking, not a market that can't be");
     }
     let (_, overview, _) = get_authed(&app, &cookie, "/").await;
     assert!(!overview.contains("whale"), "the Overview has none of it");

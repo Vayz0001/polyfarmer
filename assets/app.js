@@ -1515,8 +1515,8 @@
   // While anything filters, the farms shown are a fixed set, so a refresh or
   // an action's answer never moves another farm under the pointer. The set is
   // worked out again only when the user types, presses a chip or Show all, or
-  // comes back to the tab, and while no farm is shown but one not known yet may
-  // fit. The numbers are always the table's own.
+  // comes back to the tab, and while no farm is shown: nothing can move then.
+  // The numbers are always the table's own.
   // reread: has the bulk selection read the table again. It calls hide first,
   // so a farm is hidden and its tick gone in the same task.
   var FARMS_TYPING_MS = 1000;
@@ -1525,10 +1525,7 @@
     var tools = $("#farms-tools"), box = $("#farms-q"), count = $("#farms-count"), none = $("#farms-none");
     var chips = $$("[data-only]", tools);
     var shown = null;        // cids of the farms shown; null: every farm, also one still to come
-    // Why the set is worked out again from the next answer that gets into the
-    // table: "back" on the tab, or "unsure", as no farm is shown but one not
-    // known yet may fit. null: it isn't.
-    var again = null;
+    var returning = false;   // back on the tab, and no answer since is in the table yet
     var click = null;        // the last one on a chip or Show all: { at, x, y }
     var typing = 0;          // the timer of the last key press, while it runs
     var missed = false;      // a refresh was refused meanwhile
@@ -1566,14 +1563,16 @@
         return words.every(function (w) { return name.indexOf(w) >= 0; });
       };
     }
-    function choose() {
-      var text = box.value.trim(), asked = chips.filter(isOn);
-      if (again === "unsure") again = null;
+    // keep: a farm shown now stays while it isn't known whether it still fits.
+    function choose(keep) {
+      var text = box.value.trim(), asked = chips.filter(isOn), was = keep && shown;
       if (!text && !asked.length) { shown = null; return; }
-      var fits = text ? textFits(text) : function () { return true; }, leg = legOf(asked);
-      shown = new Set(farms().filter(function (f) { return fits(f) && (!leg || $(leg, f)); }).map(function (f) { return farmCid(pickOf(f)); }));
-      var open = !shown.size && asked.length > 0 && farms().some(function (f) { return fits(f) && $(maybeOf(asked), f); });
-      if (open && !again) again = "unsure";
+      var fits = text ? textFits(text) : function () { return true; }, leg = legOf(asked), maybe = maybeOf(asked);
+      var rows = farms().filter(fits);
+      shown = new Set(rows.filter(function (f) {
+        return !leg || $(leg, f) || (was && was.has(farmCid(pickOf(f))) && $(maybe, f));
+      }).map(function (f) { return farmCid(pickOf(f)); }));
+      var open = !shown.size && maybe && rows.some(function (f) { return $(maybe, f); });
       say($("#farms-none-text"), open ? "Not every farm is checked yet."
         : asked.length + (text ? 1 : 0) > 1 ? "No farm fits all of this."
         : text ? "No farm matches “" + text + "”." : asked[0].dataset.none);
@@ -1600,11 +1599,11 @@
       if (table) table.hidden = !left;
       say($("#farms-note"), table && table.dataset.note || "");
     }
-    function refilter() {
+    function refilter(keep) {
       var focused = document.activeElement, farm = focused && focused.closest("#markets-panel tbody.group");
-      choose();
+      choose(keep);
       reread();
-      if (farm && farm.hidden) panel.focus({ preventScroll: true });
+      if ((farm && farm.hidden) || (none.hidden && none.contains(focused))) panel.focus({ preventScroll: true });
     }
     // Back and Reload keep the search and the filters, as on Find markets.
     function toAddress() {
@@ -1682,26 +1681,26 @@
     // Back on the tab: from the table as it was left, then once more from the
     // first answer that gets into the table, unless the user acts on a farm
     // before that. Not under an open confirm, which names the farms its action
-    // is about: then from the first one after it. While no farm is shown there
-    // is nothing to act on, and none that comes in moves another.
+    // is about: then from the first one after it.
     function asking() { return !$("#pf-modal").hidden; }
     function returned() {
       if (document.hidden || !shown) return;
-      again = "back";
-      if (!asking()) refilter();
+      returning = true;
+      if (!asking()) refilter(true);
     }
     document.addEventListener("visibilitychange", returned);
     window.addEventListener("pageshow", function (e) { if (e.persisted) returned(); });   // from the back/forward cache
     document.addEventListener("htmx:beforeSend", function (e) {
-      if (e.detail.target === panel && !isBackgroundRefresh(e.detail.requestConfig) && shown && shown.size) again = null;
+      if (e.detail.target === panel && !isBackgroundRefresh(e.detail.requestConfig)) returning = false;
     });
     // After the swap, in its task. One that failed, or that an open menu, sheet
     // or question kept out, is not what the table shows; one that changes
-    // nothing isn't swapped in, but is.
+    // nothing isn't swapped in, but is. An empty list takes every answer.
     document.addEventListener("htmx:afterRequest", function (e) {
-      if (!again || e.detail.target !== panel || asking() || e.detail.xhr.responseText !== lastRefreshHtml.get(panel)) return;
-      again = null;
-      refilter();
+      var back = returning;
+      if (!(back || (shown && !shown.size)) || e.detail.target !== panel || asking() || e.detail.xhr.responseText !== lastRefreshHtml.get(panel)) return;
+      returning = false;
+      refilter(back);
     });
     fromAddress();
     return { hide: hide };

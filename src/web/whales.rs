@@ -16,13 +16,10 @@ use rust_decimal::Decimal;
 use tokio::time::Instant;
 
 use crate::cache::TtlCache;
-use crate::engine::orderbook::TokenBook;
-use crate::engine::ws_manager::AppState;
 use crate::rewards::market_data;
 use crate::rewards::market_flow::{self, TokenHoldings, HOLDER_MARKETS_PER_REQUEST};
-use crate::types::MarketConfig;
 
-use super::dashboard::{depth_amounts, usd, MarketRow};
+use super::dashboard::{depth_amounts, usd, usd_unrounded, LegRow, MarketRow};
 use super::state::WebState;
 
 /// Once an answer is this old, every farm is asked about again.
@@ -106,23 +103,21 @@ const LOOKUP: &str = "lookup";
 
 /// Mark the legs of `rows` that have a whale, for the Farms table, and have
 /// Polymarket asked for the holders that are due. Never waits for an answer.
-pub(super) async fn with_whales(state: &WebState, mut rows: Vec<MarketRow>) -> Vec<MarketRow> {
-    let own = state.wallet_address();
-    let engine = state.engine.read().await;
-    let known = known_holders(&state.caches.holders, farms_to_ask(&engine.configs), |ids| async move {
+pub(super) fn with_whales(state: &WebState, mut rows: Vec<MarketRow>) -> Vec<MarketRow> {
+    let known = known_holders(&state.caches.holders, farms_to_ask(&rows), |ids| async move {
         market_flow::holders_by_token(&ids).await
     });
-    mark(&mut rows, &engine, &known, own.as_deref());
+    mark(&mut rows, &known, state.wallet_address().as_deref());
     rows
 }
 
 /// The farms with a leg that can have a whale, each once.
-fn farms_to_ask(configs: &[MarketConfig]) -> Vec<String> {
+fn farms_to_ask(rows: &[MarketRow]) -> Vec<String> {
     let mut seen = HashSet::new();
-    configs
-        .iter()
-        .filter(|c| c.min_depth_between > Decimal::ZERO && market_flow::valid_condition_id(&c.condition_id))
-        .map(|c| c.condition_id.to_ascii_lowercase())
+    rows.iter()
+        .filter(|r| r.legs.iter().any(|leg| leg.min_depth_usd > Decimal::ZERO))
+        .filter(|r| market_flow::valid_condition_id(&r.condition_id))
+        .map(|r| r.condition_id.to_ascii_lowercase())
         .filter(|cid| seen.insert(cid.clone()))
         .collect()
 }
@@ -160,14 +155,16 @@ where
             .chunks(HOLDER_MARKETS_PER_REQUEST)
             .map(|batch| {
                 let (batch, reply) = (batch.to_vec(), lookup(batch.to_vec()));
-                async move { (batch, reply.await) }
+                async move {
+                    let reply = reply.await;
+                    (batch, reply, Instant::now())
+                }
             })
             .collect();
         let replies: Vec<_> = futures_util::stream::iter(requests).buffer_unordered(IN_FLIGHT).collect().await;
         let mut next: HashMap<String, FarmHolders> =
             farms.iter().filter_map(|cid| Some((cid.clone(), known.get(cid)?.clone()))).collect();
-        let asked = Instant::now();
-        for (batch, reply) in replies {
+        for (batch, reply, asked) in replies {
             let answer = match reply {
                 Ok(held) => Some((Arc::new(held), asked)),
                 Err(e) => {
@@ -188,51 +185,60 @@ where
     known
 }
 
-/// Check every leg of `rows` against its own config and book.
-fn mark(rows: &mut [MarketRow], engine: &AppState, known: &Known, own: Option<&str>) {
-    let configs: HashMap<&str, &MarketConfig> = engine.configs.iter().map(|c| (c.id.as_str(), c)).collect();
-    for leg in rows.iter_mut().flat_map(|r| &mut r.legs) {
-        let Some(c) = configs.get(leg.id.as_str()) else { continue };
-        leg.whale = check(c, engine.books.get(&c.token_id), known, own);
+/// Check every leg of `rows` against the setting and the book it was drawn
+/// with, so a row and its warning are never from two moments.
+fn mark(rows: &mut [MarketRow], known: &Known, own: Option<&str>) {
+    for row in rows {
+        for leg in &mut row.legs {
+            leg.whale = check(&row.condition_id, leg, known, own);
+        }
     }
 }
 
-/// Whether leg `c` has a whale, by its `book` and what is `known` of its
-/// market's holders. `own` is our wallet: what it holds doesn't count.
-fn check(c: &MarketConfig, book: Option<&TokenBook>, known: &Known, own: Option<&str>) -> WhaleCheck {
-    let min_depth = c.min_depth_between;
+/// A wallet's hex digits: ours may be saved without the 0x.
+fn digits(wallet: &str) -> &str {
+    wallet.strip_prefix("0x").or_else(|| wallet.strip_prefix("0X")).unwrap_or(wallet)
+}
+
+/// Whether a leg of market `condition_id` has a whale, by what is `known` of
+/// the market's holders. `own` is our wallet: what it holds doesn't count.
+fn check(condition_id: &str, leg: &LegRow, known: &Known, own: Option<&str>) -> WhaleCheck {
+    let min_depth = leg.min_depth_usd;
     if min_depth <= Decimal::ZERO {
         return WhaleCheck::No;
     }
-    if !market_flow::valid_condition_id(&c.condition_id) {
+    if !market_flow::valid_condition_id(condition_id) {
         return WhaleCheck::Unknown(Missing::Other);
     }
-    let farm = known.get(&c.condition_id.to_ascii_lowercase());
+    let farm = known.get(&condition_id.to_ascii_lowercase());
     let Some(held) = farm.and_then(FarmHolders::shown) else {
         let failed = farm.is_some_and(|f| f.failed);
         return WhaleCheck::Unknown(if failed { Missing::Failed } else { Missing::Asking });
     };
-    let Some(book) = book else { return WhaleCheck::Unknown(Missing::Other) };
+    let Some((best_bid, _)) = leg.top else { return WhaleCheck::Unknown(Missing::Other) };
     let others = held
-        .get(&c.token_id)
+        .get(&leg.token_id)
         .into_iter()
         .flatten()
-        .filter(|h| !own.is_some_and(|own| own.eq_ignore_ascii_case(&h.wallet)));
-    let (Some(bid), Some(shares)) = (book.best_bid, others.map(|h| h.shares).max()) else { return WhaleCheck::No };
+        .filter(|h| !own.is_some_and(|own| digits(own).eq_ignore_ascii_case(digits(&h.wallet))));
+    let (Some(bid), Some(shares)) = (best_bid, others.map(|h| h.shares).max()) else { return WhaleCheck::No };
     // Too large to compute is no answer.
     let Some(worth) = shares.checked_mul(bid) else { return WhaleCheck::Unknown(Missing::Other) };
     if worth <= min_depth {
         return WhaleCheck::No;
     }
     let count = market_data::fmt_shares(shares);
-    let (is_worth, setting) = depth_amounts(worth, min_depth);
+    let (is_worth, setting) = match depth_amounts(worth, min_depth) {
+        (a, b) if a == b => (usd_unrounded(worth, true), usd_unrounded(min_depth, true)),
+        amounts => amounts,
+    };
     WhaleCheck::Yes(Whale {
         worth: usd(worth),
         title: format!(
             "Biggest {} holder: {} shares x {}¢ = {is_worth}. Your Min depth: {setting}.",
-            c.token_label,
+            leg.side_label,
             count.strip_suffix(".00").unwrap_or(&count),
-            market_data::exact_cents(bid, c.tick_size),
+            market_data::exact_cents(bid, leg.tick_size),
         ),
     })
 }
@@ -266,10 +272,12 @@ mod tests {
 
     use rust_decimal_macros::dec;
 
-    use super::super::dashboard::build_rows;
+    use super::super::dashboard::{build_rows, leg_row};
     use super::*;
+    use crate::engine::orderbook::TokenBook;
     use crate::engine::test_support;
     use crate::rewards::market_flow::Holding;
+    use crate::types::MarketConfig;
 
     const OWN: &str = "0x25fF40795E25bB5F2a8DCC26F134EA81E224e0cF";
     const OTHER: &str = "0x1111111111111111111111111111111111111111";
@@ -307,6 +315,12 @@ mod tests {
         Arc::new(HashMap::from([(farm(0), FarmHolders { answer: Some((held, now)), asked: now, failed: false })]))
     }
 
+    /// The check of leg `c`, drawn with this `book`.
+    fn check(c: &MarketConfig, book: Option<&TokenBook>, known: &Known, own: Option<&str>) -> WhaleCheck {
+        let top = book.map(|b| (b.best_bid, b.best_ask));
+        super::check(&c.condition_id, &leg_row(c, 0, None, top.as_ref(), None, &HashMap::new()), known, own)
+    }
+
     fn whale(check: &WhaleCheck) -> &Whale {
         check.whale().unwrap_or_else(|| panic!("no whale: {check:?}"))
     }
@@ -338,12 +352,27 @@ mod tests {
     }
 
     #[test]
-    fn a_min_depth_of_zero_never_has_a_whale() {
+    fn two_amounts_under_1000_dollars_never_read_the_same() {
+        let small = MarketConfig { min_depth_between: dec!(800), ..leg() };
+        let title = |shares| {
+            let known = answered(&[("yes", &[(OTHER, shares)])]);
+            whale(&check(&small, Some(&book(Some(dec!(0.4)))), &known, None)).title.clone()
+        };
+        assert_eq!(
+            title(dec!(2000.01)),
+            "Biggest Yes holder: 2,000.01 shares x 40.0¢ = $800.004. Your Min depth: $800.00."
+        );
+        assert!(title(dec!(2001)).ends_with("= $800.40. Your Min depth: $800.00."), "cents where they tell them apart");
+    }
+
+    #[tokio::test]
+    async fn a_min_depth_of_zero_never_has_a_whale() {
         let off = MarketConfig { min_depth_between: Decimal::ZERO, ..leg() };
         let known = answered(&[("yes", &[(OTHER, dec!(9000000))])]);
         assert_eq!(check(&off, Some(&book(Some(dec!(0.5)))), &known, None), WhaleCheck::No);
         assert_eq!(check(&off, None, &Known::default(), None), WhaleCheck::No, "known without an answer");
-        assert!(farms_to_ask(&[off]).is_empty(), "and nobody is asked");
+        let rows = build_rows(&web_state(&test_support::env(vec![off]))).await;
+        assert!(farms_to_ask(&rows).is_empty(), "and nobody is asked");
     }
 
     #[test]
@@ -358,6 +387,16 @@ mod tests {
         // The biggest one left counts, wherever it stands in the list.
         let known = answered(&[("yes", &[(OWN, dec!(9000000)), ("0x22", dec!(1)), (OTHER, dec!(300000))])]);
         assert_eq!(whale(&check(&leg(), Some(&at), &known, Some(OWN))).worth, "$150.0k");
+    }
+
+    #[test]
+    fn our_own_wallet_is_left_out_however_it_is_spelled() {
+        let at = book(Some(dec!(0.5)));
+        let known = answered(&[("yes", &[(OWN, dec!(9000000))])]);
+        let bare = &OWN[2..];
+        for own in [OWN.into(), bare.into(), bare.to_lowercase(), bare.to_uppercase(), format!("0X{bare}")] {
+            assert_eq!(check(&leg(), Some(&at), &known, Some(&own)), WhaleCheck::No, "{own}");
+        }
     }
 
     #[test]
@@ -383,19 +422,39 @@ mod tests {
             let no = MarketConfig { id: "no".into(), token_id: "no".into(), token_label: "No".into(), ..yes.clone() };
             let e = test_support::env(vec![yes, no]);
             let state = web_state(&e);
+            e.state.write().await.books.insert("yes".into(), book(Some(dec!(0.4))));
+            e.state.write().await.books.insert("no".into(), book(Some(dec!(0.6))));
             let mut rows = build_rows(&state).await;
-            let mut engine = e.state.write().await;
-            engine.books.insert("yes".into(), book(Some(dec!(0.4))));
-            engine.books.insert("no".into(), book(Some(dec!(0.6))));
-            mark(&mut rows, &engine, &known, None);
+            mark(&mut rows, &known, None);
             let [yes, no] = rows[0].legs.as_slice() else { panic!("two legs") };
             assert_eq!(whale(&yes.whale).worth, "$120.0k", "paused {paused}, {hours} h");
             assert!(whale(&no.whale).title.starts_with("Biggest No holder: 250,000 shares x 60"), "{:?}", no.whale);
             assert_eq!(count(&rows), "1", "farms, not legs");
-            engine.books.insert("no".into(), book(Some(dec!(0.4))));
-            mark(&mut rows, &engine, &known, None);
+            e.state.write().await.books.insert("no".into(), book(Some(dec!(0.4))));
+            let mut rows = build_rows(&state).await;
+            mark(&mut rows, &known, None);
             assert_eq!(rows[0].legs[1].whale, WhaleCheck::No, "$100,000 on the No side");
         }
+    }
+
+    /// A setting or price changed while the table is drawn is in the next one.
+    #[tokio::test]
+    async fn a_leg_is_checked_with_the_setting_and_book_it_is_drawn_with() {
+        let e = test_support::env(vec![leg()]);
+        let state = web_state(&e);
+        state.caches.holders.put(KNOWN, answered(&[("yes", &[(OTHER, dec!(300000))])]));
+        e.state.write().await.books.insert("yes".into(), book(Some(dec!(0.4))));
+        let rows = build_rows(&state).await;
+        let mut engine = e.state.write().await;
+        engine.configs[0].min_depth_between = dec!(50000);
+        engine.books.insert("yes".into(), book(Some(dec!(0.6))));
+        drop(engine);
+        let rows = with_whales(&state, rows);
+        assert_eq!(rows[0].legs[0].min_depth, "$110.0k");
+        assert_eq!(
+            whale(&rows[0].legs[0].whale).title,
+            "Biggest Yes holder: 300,000 shares x 40.0¢ = $120.0k. Your Min depth: $110.0k."
+        );
     }
 
     fn web_state(e: &test_support::Env) -> WebState {
@@ -509,6 +568,24 @@ mod tests {
         tokio::time::advance(Duration::from_secs(1)).await;
         let known = api.render(&cache, &farms(0..1)).await;
         assert_eq!(check(&leg(), Some(&at), &known, None), WhaleCheck::Unknown(Missing::Failed), "20:00");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_is_as_old_as_its_own_reply() {
+        let cache = cache();
+        known_holders(&cache, farms(0..40), |ids| async move {
+            if ids.contains(&farm(20)) {
+                tokio::time::sleep(Duration::from_secs(8)).await;
+            }
+            Ok(TokenHoldings::new())
+        });
+        tokio::time::sleep(Duration::from_secs(20 * 60 - 1)).await;
+        let shown_now = || shown(&cache.peek(KNOWN).unwrap().0);
+        assert_eq!(shown_now(), 40, "19:59 after the first reply");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(shown_now(), 20, "20:00: only the batch that came 8 seconds later");
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        assert_eq!(shown_now(), 0);
     }
 
     #[tokio::test(start_paused = true)]
