@@ -6416,6 +6416,77 @@ async fn renew_of_a_paused_expired_leg_keeps_it_paused() {
     assert!(!row.contains("-renew") && !row.contains(">paused<") && row.contains(">6d 23h<"), "{row}");
 }
 
+// ── Farms: search and filters ────────────────────────────────────────────
+
+/// The marks on leg `id`'s row, for the filters over the table (app.js).
+fn farms_marks<'a>(table: &'a str, id: &str) -> Vec<&'a str> {
+    let (_, marks) = farms_row(table, id).split_once(r#"data-marks=""#).expect("the leg's marks");
+    marks.split('"').next().unwrap().split_whitespace().collect()
+}
+
+/// Last call marks a leg with 24 hours or less left, or already expired,
+/// paused or not. Each leg is judged by its own time.
+#[tokio::test]
+async fn farms_marks_each_leg_that_expires_within_a_day() {
+    let left = |span| chrono::Utc::now() + span;
+    let cases = [
+        ("24h00", left(chrono::Duration::hours(24)), true),
+        ("24h01", left(chrono::Duration::hours(24) + chrono::Duration::minutes(1)), false),
+        ("1 min", left(chrono::Duration::minutes(1)), true),
+        ("expired", left(-chrono::Duration::hours(1)), true),
+        ("never", left(chrono::Duration::days(36500)), false),
+    ];
+    for (name, expires_at, marked) in cases {
+        for paused in [false, true] {
+            let mut legs = bulk_market(0, true);
+            legs[0].expires_at = expires_at;
+            legs[0].paused = paused;
+            let (app, pw, ..) = app_with_legs(legs);
+            let cookie = login(&app, &pw).await;
+            let (_, table, _) = get_authed(&app, &cookie, "/markets/table").await;
+            let expected: &[&str] = if marked { &["last-call"] } else { &[] };
+            assert_eq!(farms_marks(&table, "m0-yes"), expected, "{name}, paused: {paused}");
+            assert!(farms_marks(&table, "m0-no").is_empty(), "{name}: the other leg has a week left");
+        }
+    }
+}
+
+/// The row with the search box stands outside what a refresh replaces, so the
+/// box keeps its text, focus and cursor. Its numbers count farms, not legs.
+#[tokio::test]
+async fn farms_search_row_is_outside_the_refreshed_table() {
+    let legs = [bulk_market(0, true), bulk_market(1, false), bulk_market(2, false)].concat();
+    let (app, pw, ..) = app_with_legs(with_expired(legs, &["m0-yes", "m0-no", "m2-yes"]));
+    let cookie = login(&app, &pw).await;
+    let (_, page, _) = get_authed(&app, &cookie, "/markets").await;
+    let (_, table, _) = get_authed(&app, &cookie, "/markets/table").await;
+
+    let panel = tag_at_id(&page, "markets-panel").0;
+    for id in ["farms-count", "farms-tools", "farms-q", "farms-none"] {
+        assert!(tag_at_id(&page, id).0 < panel, "#{id} stands before the panel");
+        assert!(!table.contains(id), "#{id} is not in the table's answer");
+    }
+    assert!(!tag_at_id(&page, "farms-tools").1.contains(" hidden"), "shown with farms");
+    assert!(page.contains(r#"id="farms-count" aria-live="polite">3</span>"#), "every farm");
+    let (_, chip) = page.split_once(r#"data-only="last-call""#).expect("the chip");
+    let chip = chip.split("</button>").next().unwrap();
+    assert!(chip.contains(r#"aria-pressed="false""#) && chip.contains("Last call"), "{chip}");
+    assert!(chip.contains(r#"<span class="num">2</span>"#), "two farms, three legs: {chip}");
+    assert!(!page.contains("updates as the engine acts") && !table.contains("updates as the engine acts"));
+    assert!(table.contains(r#"<caption class="sr-only">Tracked markets</caption>"#), "the table keeps its name");
+}
+
+/// Without farms there is nothing to search: only the empty state shows.
+#[tokio::test]
+async fn farms_without_a_market_shows_no_search_row() {
+    let (app, pw, ..) = app_with_legs(Vec::new());
+    let cookie = login(&app, &pw).await;
+    let (_, page, _) = get_authed(&app, &cookie, "/markets").await;
+    assert!(tag_at_id(&page, "farms-tools").1.contains(" hidden"), "no search and no chip");
+    assert!(tag_at_id(&page, "farms-none").1.contains(" hidden"));
+    assert!(page.contains("No markets yet"));
+}
+
 // ── The bell: alerts that need the owner, newer than a shared "seen" marker ──
 
 use polyfarmer::types::{Alert, AlertKind, AlertLevel};

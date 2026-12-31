@@ -33,9 +33,25 @@
   </fieldset>
 </form>
 
-{# Row actions answer with this panel re-rendered; app.js holds its background
-   refresh back while one is pending ("row actions win over their panel's refresh"). #}
-<section class="panel" id="markets-panel" tabindex="-1" hx-get="/markets/table" hx-trigger="pf:state from:body, every 5s" hx-swap="innerHTML">
-  {% include "_markets_table.html" %}
+<section class="panel" id="farms">
+  {#- Outside #markets-panel, so a refresh never touches the box (its text, focus and cursor). app.js "Farms: search
+      and filters" keeps the numbers live. A chip asks for the legs whose data-marks has its data-only; data-none is
+      what the page says when it finds none. #}
+  <div class="panel-head farms-head">
+    <h2>Tracked markets <span class="faint num" id="farms-count" aria-live="polite">{{ rows.len() }}</span></h2>
+    <div class="farms-tools" id="farms-tools" role="search" aria-label="Your farms"{% if rows.is_empty() %} hidden{% endif %}>
+      <div class="farms-search"><svg class="i sm" aria-hidden="true"><use href="#i-search"/></svg><input class="input" type="search" id="farms-q" maxlength="500" placeholder="Search your farms" aria-label="Search your farms" autocomplete="off" spellcheck="false" /></div>
+      <button type="button" class="chip" data-only="last-call" data-none="Nothing expires in the next 24 hours." aria-pressed="false" title="24 hours or less left, or already expired"><svg class="i" aria-hidden="true"><use href="#i-alarm"/></svg>Last call <span class="num">{{ self.last_call() }}</span></button>
+    </div>
+  </div>
+  <div class="empty" id="farms-none" hidden>
+    <h3 id="farms-none-text"></h3>
+    <div class="actions"><button type="button" class="btn" id="farms-all">Show all</button></div>
+  </div>
+  {# Row actions answer with this panel re-rendered; app.js holds its background
+     refresh back while one is pending ("row actions win over their panel's refresh"). #}
+  <div id="markets-panel" tabindex="-1" hx-get="/markets/table" hx-trigger="pf:state from:body, every 5s" hx-swap="innerHTML">
+    {% include "_markets_table.html" %}
+  </div>
 </section>
 {% endblock %}

@@ -155,6 +155,12 @@ fn until_from(t: DateTime<Utc>, now: DateTime<Utc>) -> String {
     }
 }
 
+/// Whether a leg that expires at `t` is in its last 24 hours or already
+/// expired: the mark behind the Farms page's "Last call".
+fn last_call(t: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    t - now <= chrono::Duration::hours(24)
+}
+
 /// Market slug = last path segment of the stored event URL.
 pub(super) fn slug_of(url: &str) -> String {
     crate::types::market_slug(url)
@@ -202,6 +208,8 @@ pub struct LegRow {
     pub min_depth: String,
     pub expires: String,
     pub expires_title: String,
+    /// 24 hours or less left, or already expired ([`last_call`]).
+    pub last_call: bool,
     /// An Expired leg's Renew button, in place of its "expired" text (set by
     /// `with_renew` for the Farms table). `None` for any other leg.
     pub renew: Option<Renew>,
@@ -892,6 +900,7 @@ fn leg_row(
         min_depth: if c.min_depth_between > dec!(0) { usd(c.min_depth_between) } else { "—".to_string() },
         expires,
         expires_title: c.expires_at.format("%b %-d, %Y %H:%M UTC").to_string(),
+        last_call: last_call(c.expires_at, now),
         renew: None,
         auto_pause: c.max_volatility.map(|v| {
             let limit = checked_cents(v, c.tick_size).map_or_else(|| "—".to_string(), |l| format!("{l}¢"));
@@ -1332,6 +1341,13 @@ struct MarketsTemplate {
     flash: Option<String>,
 }
 
+impl MarketsTemplate {
+    /// How many farms have a leg in its last call, for the filter's button.
+    fn last_call(&self) -> usize {
+        self.rows.iter().filter(|r| r.legs.iter().any(|leg| leg.last_call)).count()
+    }
+}
+
 pub async fn markets(State(state): State<WebState>, session: Session) -> Html<String> {
     let rows = with_renew(&state, build_rows(&state).await).await;
     render(&MarketsTemplate {
@@ -1650,6 +1666,21 @@ mod tests {
             "Auto-pauses if the best bid reaches 8¢"
         );
         assert_eq!(auto_pause_title(dec!(0.05), None, dec!(0.01)), "Auto-pauses if the best bid moves 5¢ either way");
+    }
+
+    #[test]
+    fn last_call_is_24_hours_or_less_and_expired() {
+        let now = Utc::now();
+        for (left, expected) in [
+            (chrono::Duration::hours(24), true),
+            (chrono::Duration::hours(24) + chrono::Duration::seconds(1), false),
+            (chrono::Duration::minutes(1), true),
+            (chrono::Duration::zero(), true),
+            (chrono::Duration::days(-30), true),
+            (chrono::Duration::days(36500), false),
+        ] {
+            assert_eq!(last_call(now + left, now), expected, "{left}");
+        }
     }
 
     #[test]

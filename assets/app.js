@@ -842,9 +842,11 @@
   // leaves the table there when it goes: the rest of a double tap would press
   // an action nobody has read yet. So for this long after that, what is there
   // takes no press a pointer made. One from the keyboard or an accessibility
-  // tool has detail 0 and always counts.
+  // tool has detail 0 and always counts. Its own time decides, on the same clock
+  // as performance.now(): a slow phone can handle it long after it was made.
   var SETTLE_MS = 500;
-  function tapTooSoon(e, shownAt) { return PHONE.matches && e.detail > 0 && performance.now() - shownAt < SETTLE_MS; }
+  function clickTooSoon(e, shownAt) { return e.detail > 0 && e.timeStamp - shownAt < SETTLE_MS; }
+  function tapTooSoon(e, shownAt) { return PHONE.matches && clickTooSoon(e, shownAt); }
   function dropTap(e) { e.preventDefault(); e.stopPropagation(); }
   // A sheet's way out (Cancel, its X, the dimmed page) lies over the tab bar or
   // the page's own buttons. After a tap has closed a sheet, one on the same spot
@@ -861,9 +863,10 @@
     var byPress = how === "press" || (how !== "itself" && sheetGoneAt - lastPress.at < BY_PRESS_MS);
     sheetGoneBy = byPress ? lastPress : null;
   }
+  function sameSpot(e, press) { return Math.hypot(e.clientX - press.x, e.clientY - press.y) < SAME_SPOT_PX; }
   function pressed(x, y) { lastPress = { at: performance.now(), x: x, y: y }; }
   function dropTapAfterSheet(e) {
-    if (tapTooSoon(e, sheetGoneAt) && (!sheetGoneBy || Math.hypot(e.clientX - sheetGoneBy.x, e.clientY - sheetGoneBy.y) < SAME_SPOT_PX)) dropTap(e);
+    if (tapTooSoon(e, sheetGoneAt) && (!sheetGoneBy || sameSpot(e, sheetGoneBy))) dropTap(e);
     else if (e.detail > 0) pressed(e.clientX, e.clientY);
   }
   document.addEventListener("mousedown", dropTapAfterSheet, true);
@@ -1424,8 +1427,10 @@
   //   question(e, keys),   // optional: rewrites e.detail.question on htmx:confirm
   //   isBusy(),            // optional: true while the caller owns the bar (e.g. a run in progress);
   //                        // sync then leaves the bar's visibility and count text alone
+  //   beforeRead(),        // optional: runs before the picks are read (the page's filter hides rows in it)
+  //   offered(pick),       // optional: false for a pick that can't be selected now (its row is hidden)
   // }
-  // -> { keys(), selectAll(), clear(), sync() }
+  // -> { keys(), selectAll(), clear(), sync(), readRows() }
   // A disabled pick is never selectable, doesn't count towards .bulk-all, and keeps the
   // checked state the server rendered.
   // Selected keys survive a re-render of the panel while an enabled pick still stands for them.
@@ -1451,11 +1456,12 @@
       count.textContent = cfg.countText(keys());
     }
     function readRows() {
+      if (cfg.beforeRead) cfg.beforeRead();
       all = $(".bulk-all", panel);
       picks = $$(".bulk-pick", panel);
       selectable.clear();
       picks.forEach(function (pick) {
-        if (!pick.disabled) cfg.keysOf(pick).forEach(function (k) { selectable.add(k); });
+        if (!pick.disabled && (!cfg.offered || cfg.offered(pick))) cfg.keysOf(pick).forEach(function (k) { selectable.add(k); });
       });
       selected.forEach(function (k) { if (!selectable.has(k)) selected.delete(k); });
       sync();
@@ -1497,23 +1503,213 @@
       e.detail.parameters[cfg.param] = keys();
     });
     readRows();
-    return { keys: keys, selectAll: selectAll, clear: clear, sync: sync };
+    return { keys: keys, selectAll: selectAll, clear: clear, sync: sync, readRows: readRows };
+  }
+
+  // ── Farms: search and filters ───────────────────────────────────────────
+  // The row over the table (templates/markets.html). The server marks each leg
+  // by its own clock (data-marks); a chip asks for one mark (data-only), and a
+  // farm fits when one of its legs has every mark asked for. A second filter
+  // is a second mark and a second chip: nothing here names one.
+  // While anything filters, the farms shown are a fixed set, so a refresh or
+  // an action's answer never moves another farm under the pointer. The set is
+  // worked out again only when the user types, presses a chip or Show all, or
+  // comes back to the tab. The numbers are always the table's own.
+  // reread: has the bulk selection read the table again. It calls hide first,
+  // so a farm is hidden and its tick gone in the same task.
+  var FARMS_TYPING_MS = 1000;
+  function farmCid(pick) { return pick.dataset.cid.toLowerCase(); }
+  function initFarmsFilter(panel, reread) {
+    var tools = $("#farms-tools"), box = $("#farms-q"), count = $("#farms-count"), none = $("#farms-none");
+    var chips = $$("[data-only]", tools);
+    var shown = null;        // cids of the farms shown; null: every farm, also one still to come
+    var returning = false;   // back on the tab, and no answer since is in the table yet
+    var click = null;        // the last one on a chip or Show all: { at, x, y }
+    var typing = 0;          // the timer of the last key press, while it runs
+    var missed = false;      // a refresh was refused meanwhile
+    function farms() { return $$("tbody.group", panel); }
+    function pickOf(farm) { return $(".bulk-pick", farm); }
+    function isOn(chip) { return chip.getAttribute("aria-pressed") === "true"; }
+    function press(chip, on) { chip.setAttribute("aria-pressed", String(on)); chip.classList.toggle("selected", on); }
+    // One leg that has the mark of every one of these chips.
+    function legOf(asked) { return asked.map(function (c) { return '[data-marks~="' + c.dataset.only + '"]'; }).join(""); }
+    function say(el, text) { if (el.textContent !== text) el.textContent = text; }
+    function fold(s) { return s.toLowerCase().normalize("NFD").replace(/\p{M}/gu, ""); }
+    function partsOf(link) { return link.pathname.split("/").filter(Boolean); }
+    // A pasted link, read as parse_link in src/rewards/gamma_resolve.rs does:
+    // one to an event or a game asks for every farm with its last part in
+    // their own link, one to a market for the farms whose link ends in it. An
+    // event and one of its markets can share a name. Any other text asks for
+    // the farms with its words in their name.
+    function textFits(text) {
+      var url = webUrl(text), link = url && readBox(text), slug = link && link.slug;
+      if (slug) {
+        var path = partsOf(url);
+        if (path.length > 1 && /^[a-z]{2}(-[a-z]{2})?$/i.test(path[0])) path.shift();   // a language
+        var whole = path[0] === "event" ? path.length === 2 : /^e?sports$/.test(path[0]) && path.length > 2;
+        return function (farm) {
+          var own = partsOf($("a.ext", farm)).slice(1);   // the first is the route, not a name
+          return whole ? own.indexOf(slug) >= 0 : own[own.length - 1] === slug;
+        };
+      }
+      var words = fold(text).split(/\s+/);
+      return function (farm) {
+        var name = fold(pickOf(farm).dataset.label);
+        return words.every(function (w) { return name.indexOf(w) >= 0; });
+      };
+    }
+    function choose() {
+      var text = box.value.trim(), asked = chips.filter(isOn);
+      if (!text && !asked.length) { shown = null; return; }
+      var fits = text ? textFits(text) : function () { return true; }, leg = legOf(asked);
+      shown = new Set(farms().filter(function (f) { return fits(f) && (!leg || $(leg, f)); }).map(function (f) { return farmCid(pickOf(f)); }));
+      say($("#farms-none-text"), asked.length + (text ? 1 : 0) > 1 ? "No farm fits all of this."
+        : text ? "No farm matches “" + text + "”." : asked[0].dataset.none);
+    }
+    function hide() {
+      var all = farms(), left = 0;
+      if (shown) {
+        // A farm that was removed leaves the set: added again, it is a new one.
+        var here = new Set(all.map(function (f) { return farmCid(pickOf(f)); }));
+        shown.forEach(function (cid) { if (!here.has(cid)) shown.delete(cid); });
+      }
+      all.forEach(function (f) {
+        f.hidden = !!shown && !shown.has(farmCid(pickOf(f)));
+        if (!f.hidden) left++;
+      });
+      tools.hidden = !all.length;
+      say(count, shown && all.length ? left + " of " + all.length : String(all.length));
+      chips.forEach(function (c) {
+        var leg = legOf([c]);
+        say($(".num", c), String(all.filter(function (f) { return $(leg, f); }).length));
+      });
+      none.hidden = left > 0 || !all.length;
+      var table = $(".tbl-wrap", panel);
+      if (table) table.hidden = !left;
+    }
+    function refilter() {
+      var focused = document.activeElement, farm = focused && focused.closest("#markets-panel tbody.group");
+      choose();
+      reread();
+      if (farm && farm.hidden) panel.focus({ preventScroll: true });
+    }
+    // Back and Reload keep the search and the filters, as on Find markets.
+    function toAddress() {
+      var url = new URL(location.href), text = box.value.trim();
+      url.searchParams.delete("q");
+      url.searchParams.delete("only");
+      if (text) url.searchParams.set("q", text);
+      chips.filter(isOn).forEach(function (c) { url.searchParams.append("only", c.dataset.only); });
+      // A browser lets a page do this only so often, and some then throw. The
+      // list matters more, and the next change writes the whole address again.
+      try { browseSetUrl(url.pathname + url.search + url.hash); } catch (_) {}
+    }
+    // A key is never filtered by, shown or put in the address, nor is part of
+    // one: no farm's name or link has this many hex digits in a row.
+    function hasKey(text) { return looksSecret(text) || /[0-9a-f]{32}/i.test(text); }
+    function refuse() { box.value = ""; toast(SECRET_NOTE, "", "caution", 6000); }
+    function dropSecret() { if (hasKey(box.value)) refuse(); }
+    function fromAddress() {
+      var asked = new URLSearchParams(location.search), only = asked.getAll("only");
+      // Text typed before this script was there counts for more.
+      if (!box.value) box.value = asked.get("q") || "";
+      dropSecret();
+      chips.forEach(function (c) { press(c, only.indexOf(c.dataset.only) >= 0); });
+      toAddress();   // without what it can't use
+      choose();
+    }
+    function changed() { toAddress(); refilter(); }
+    // No refresh starts while somebody types: it would redraw the whole table
+    // between two keys. The one held back runs right after.
+    function typed() {
+      clearTimeout(typing);
+      typing = setTimeout(function () {
+        typing = 0;
+        if (!missed) return;
+        missed = false;
+        htmx.ajax("GET", panel.getAttribute("hx-get"), { source: panel }).catch(function () {});
+      }, FARMS_TYPING_MS);
+    }
+    document.addEventListener("htmx:beforeRequest", function (e) {
+      if (!typing || e.detail.target !== panel || !isBackgroundRefresh(e.detail.requestConfig)) return;
+      missed = true;
+      e.preventDefault();
+    });
+    // Pasted or dropped in: looked at whole, before maxlength cuts a key short.
+    box.addEventListener("beforeinput", function (e) {
+      if (!e.data || !hasKey(e.data)) return;
+      e.preventDefault();
+      refuse();
+      changed();
+    });
+    box.addEventListener("input", function () { typed(); dropSecret(); changed(); });
+    box.addEventListener("keydown", function (e) {
+      typed();
+      if (e.key !== "Escape" || e.isComposing) return;
+      e.preventDefault();   // some browsers empty a search box on Esc themselves
+      if (!box.value) { box.blur(); return; }
+      box.value = "";
+      changed();
+    });
+    // Such a click changes what is under the pointer, at any width: the bulk
+    // bar goes or the page gets short and it moves up, or the farms come back.
+    // One on the same spot is then the rest of a double click, unless it is in
+    // the row of the chips and the box.
+    document.addEventListener("click", function (e) {
+      if (click && clickTooSoon(e, click.at) && !tools.contains(e.target) && sameSpot(e, click)) dropTap(e);
+    }, true);
+    function clicked(e) { click = e.detail > 0 ? { at: performance.now(), x: e.clientX, y: e.clientY } : null; }
+    chips.forEach(function (c) { c.addEventListener("click", function (e) { clicked(e); press(c, !isOn(c)); changed(); }); });
+    $("#farms-all").addEventListener("click", function (e) {
+      clicked(e);
+      box.value = "";
+      chips.forEach(function (c) { press(c, false); });
+      changed();
+      panel.focus({ preventScroll: true });   // the button is gone
+    });
+    // Back on the tab: from the table as it was left, then once more from the
+    // first answer that gets into the table, unless the user acts on a farm
+    // before that. Not under an open confirm, which names the farms its action
+    // is about: then from the first one after it.
+    function asking() { return !$("#pf-modal").hidden; }
+    function returned() {
+      if (document.hidden || !shown) return;
+      returning = true;
+      if (!asking()) refilter();
+    }
+    document.addEventListener("visibilitychange", returned);
+    window.addEventListener("pageshow", function (e) { if (e.persisted) returned(); });   // from the back/forward cache
+    document.addEventListener("htmx:beforeSend", function (e) {
+      if (e.detail.target === panel && !isBackgroundRefresh(e.detail.requestConfig)) returning = false;
+    });
+    // After the swap, in its task. One that failed, or that an open menu, sheet
+    // or question kept out, is not what the table shows; one that changes
+    // nothing isn't swapped in, but is.
+    document.addEventListener("htmx:afterRequest", function (e) {
+      if (!returning || e.detail.target !== panel || asking() || e.detail.xhr.responseText !== lastRefreshHtml.get(panel)) return;
+      returning = false;
+      refilter();
+    });
+    fromAddress();
+    return { hide: hide };
   }
 
   // ── Farms bulk actions ──────────────────────────────────────────────────
   function initMarketsBulk() {
-    var panel = $("#markets-panel");
-    function cidOf(pick) { return pick.dataset.cid.toLowerCase(); }
+    var panel = $("#markets-panel"); if (!panel) return;
+    var bulk = null, filter = initFarmsFilter(panel, function () { bulk.readRows(); });
     function picksByCid() {
       var byCid = new Map();
-      $$(".bulk-pick", panel).forEach(function (pick) { byCid.set(cidOf(pick), pick); });
+      $$(".bulk-pick", panel).forEach(function (pick) { byCid.set(farmCid(pick), pick); });
       return byCid;
     }
-    initBulk({
+    bulk = initBulk({
       bar: $("#markets-bulk"),
       panel: panel,
       clear: $("#markets-bulk-clear"),
-      keysOf: function (pick) { return [cidOf(pick)]; },
+      keysOf: function (pick) { return [farmCid(pick)]; },
+      beforeRead: filter.hide,
+      offered: function (pick) { return !pick.closest("tbody").hidden; },
       countText: function (cids) {
         var byCid = picksByCid(), markets = cids.length, legs = 0;
         cids.forEach(function (cid) { legs += Number(byCid.get(cid).dataset.legs); });

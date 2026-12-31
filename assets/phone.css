@@ -590,8 +590,22 @@ html:has(#browse-filters[open], #pf-closeout:not([hidden])) { overflow: hidden; 
 #markets-panel td[data-label]:not([data-label="Score"])::before { content: attr(data-label) " "; position: absolute; clip-path: inset(50%); }
 
 /* ── The list: the panel's frame goes, each market gets its own ───────────── */
-#markets-panel:has(.tbl) { border: 0; border-radius: 0; background: none; }
-#markets-panel:has(.tbl) > .panel-head { min-height: var(--m-touch); padding: 0 2px; border-bottom: 0; }
+#farms:has(.tbl) { border: 0; border-radius: 0; background: none; }
+/* On a refresh the focus goes back into the new table while its open legs are
+   still closed and every farm shows; scroll anchoring would then move the page
+   as the legs open again and the filter hides farms. */
+#farms { overflow-anchor: none; }
+#farms:has(.tbl) > .farms-head { min-height: var(--m-touch); padding: 0 2px 6px; border-bottom: 0; }
+/* The head: the title, the filters under it, then the search across the row. */
+.farms-head { justify-content: flex-start; gap: 0; }
+.farms-head h2 { flex: 1 1 100%; min-height: 34px; }
+.farms-tools { flex: 1 1 100%; flex-wrap: wrap; gap: 4px 0; margin-inline: -6px; }
+.farms-tools .chip { height: var(--m-touch); border-radius: 22px; }
+.farms-tools .chip .i { width: 16px; height: 16px; }
+.farms-tools .chip:focus-visible { outline-offset: -5px; }
+.farms-search { order: 1; flex: 1 1 100%; margin-inline: 6px; }
+.farms-search .i { left: 12px; }
+.farms-search .input { width: 100%; height: var(--m-input-h); padding-left: 34px; font-size: var(--m-fs-input); }
 /* Select all: a row above the cards, not a header that follows the scroll. */
 #markets-panel .tbl thead th:has(input) { position: static; display: flex; align-items: center; height: var(--m-touch); padding: 0 0 0 4px; border: 0; background: none; }
 #markets-panel .bulk-heading { gap: 2px; }
@@ -671,7 +685,7 @@ html:has(#browse-filters[open], #pf-closeout:not([hidden])) { overflow: hidden; 
 #markets-panel td[data-label="Score"] { grid-area: 3 / 2 / auto / 4; justify-self: end; }
 #markets-panel td[data-label="Score"]::before { content: "Score\00a0"; color: var(--muted); font-family: var(--sans); }
 #markets-panel td[data-label="Score"] .score-cell { gap: 4px; }
-#markets-panel td[data-label="Expires"] { grid-area: 3 / 4; justify-self: end; }
+#markets-panel td[data-label="Expires"] { grid-area: 3 / 4; justify-self: end; padding-left: 12px; }
 #markets-panel tr:not(.is-open) :is(td.leg-facts, td.actions-col, td[data-label="Expires"]:has(.btn)) { display: none; }
 
 /* Open: the actions first, right under the two lines, so that nothing which

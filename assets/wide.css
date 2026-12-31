@@ -138,7 +138,7 @@
     /* The line between the two markets stands after the left one's buttons, never before
        them: its Pause and Remove must not look like the right one's. */
     .actions-col { box-shadow: none; }
-    tbody:nth-of-type(odd) .actions-col { box-shadow: inset -1px 0 var(--line-2); }
+    tbody:nth-child(odd of tbody:not([hidden])) .actions-col { box-shadow: inset -1px 0 var(--line-2); }
     tbody:not(:last-child) { border-bottom: 1px solid var(--line-2); }
     tbody tr { display: contents; }
     tbody tr:first-child td { border-top: 0; }
