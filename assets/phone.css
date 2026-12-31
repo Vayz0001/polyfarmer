@@ -602,6 +602,7 @@ html:has(#browse-filters[open], #pf-closeout:not([hidden])) { overflow: hidden; 
 .farms-search { order: 1; flex: 1 1 100%; margin-inline: 6px; }
 .farms-search .i { left: 12px; }
 .farms-search .input { width: 100%; height: var(--m-input-h); padding-left: 34px; font-size: var(--m-fs-input); }
+#farms-note { padding: 2px 2px 8px; border-bottom: 0; }
 /* Select all: a row above the cards, not a header that follows the scroll. */
 #markets-panel .tbl thead th:has(input) { position: static; display: flex; align-items: center; height: var(--m-touch); padding: 0 0 0 4px; border: 0; background: none; }
 #markets-panel .bulk-heading { gap: 2px; }
@@ -666,6 +667,8 @@ html:has(#browse-filters[open], #pf-closeout:not([hidden])) { overflow: hidden; 
 #markets-panel .tbl tbody tr + tr { border-top: 1px solid var(--line); }
 #markets-panel td[data-label="Side"] { grid-area: 2 / 1; min-width: 0; padding-right: 10px; overflow: hidden; }
 #markets-panel td[data-label="Status"] { grid-area: 2 / 2; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; overflow-wrap: normal; }
+/* The Whales filter's figure: beside the status, or under it where the row is too narrow. */
+#markets-panel span.whale { display: inline-flex; font: 500 var(--m-fs-xs)/1.2 var(--mono); }
 #markets-panel td[data-label="Bid"] { grid-area: 2 / 3; padding-left: 10px; overflow-wrap: normal; white-space: nowrap; text-align: right; color: var(--fg); font-size: var(--m-fs-body); font-weight: 600; }
 #markets-panel td[data-label="Size"] { grid-area: 2 / 4; padding-left: 14px; overflow-wrap: normal; white-space: nowrap; text-align: right; }
 #markets-panel td[data-label="Size"] small, #markets-panel td:is([data-label="Δ mid"], [data-label="Min depth"]), #markets-panel td[data-label="Distance"] .tag { display: none; }

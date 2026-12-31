@@ -8,6 +8,7 @@
 //! escapes them too), and a wallet is only linked when it is a well-formed
 //! address.
 
+use std::collections::HashMap;
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -29,6 +30,11 @@ const NO_TOKEN_BURN_ADDRESS: &str = "0xa5ef39c3d3e10d0b270233af41cac69796b12966"
 
 /// Holders shown per outcome.
 pub const HOLDERS_PER_OUTCOME: u32 = 10;
+/// Markets [`holders_by_token`] asks about in one request: the API's limit.
+pub const HOLDER_MARKETS_PER_REQUEST: usize = 20;
+/// Rows it asks for per outcome: the biggest one is wanted, and the burn
+/// wallet and the owner's own may stand above it.
+const BIGGEST_PER_OUTCOME: u32 = 5;
 /// Trades shown per filter.
 pub const TRADES_SHOWN: u32 = 10;
 /// The trade-size filters offered on the market page, in dollars.
@@ -60,6 +66,18 @@ pub struct OutcomeHolders {
     pub outcome_index: usize,
     pub holders: Vec<Holder>,
 }
+
+/// Who holds how much of a token.
+#[derive(Clone, PartialEq)]
+pub struct Holding {
+    /// Lower-case `0x…` address.
+    pub wallet: String,
+    pub shares: Decimal,
+}
+
+/// The biggest holders of each token of some markets, by token id. A token
+/// nobody holds is not in it.
+pub type TokenHoldings = HashMap<String, Vec<Holding>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
@@ -126,6 +144,19 @@ struct TradePagination {
 #[derive(Deserialize)]
 struct RawTokenHolders {
     #[serde(default = "Vec::new")]
+    holders: Vec<RawHolder>,
+}
+
+/// A reply about several markets. Nothing here has a default: a reply without
+/// its lists is an error, not "nobody holds these".
+#[derive(Deserialize)]
+struct RawHoldings {
+    data: Vec<RawTokenHoldings>,
+}
+
+#[derive(Deserialize)]
+struct RawTokenHoldings {
+    token_id: String,
     holders: Vec<RawHolder>,
 }
 
@@ -243,6 +274,31 @@ fn holders_from(page: Page<RawTokenHolders>) -> Vec<OutcomeHolders> {
         out.push(OutcomeHolders { outcome_index: index, holders });
     }
     out.sort_by_key(|o| o.outcome_index);
+    out
+}
+
+/// The biggest holders of both outcomes of each of `condition_ids` (at most
+/// [`HOLDER_MARKETS_PER_REQUEST`]), in one request.
+pub async fn holders_by_token(condition_ids: &[String]) -> Result<TokenHoldings> {
+    if condition_ids.is_empty() || condition_ids.len() > HOLDER_MARKETS_PER_REQUEST {
+        return Err(eyre!("can't ask about {} markets at once", condition_ids.len()));
+    }
+    if !condition_ids.iter().all(|c| valid_condition_id(c)) {
+        return Err(eyre!("not a market id"));
+    }
+    let query = [("condition", condition_ids.join(",")), ("limit", BIGGEST_PER_OUTCOME.to_string())];
+    Ok(holdings_from(get_json("holders", &query).await?))
+}
+
+fn holdings_from(reply: RawHoldings) -> TokenHoldings {
+    let mut out = TokenHoldings::new();
+    for token in reply.data {
+        let holdings = token.holders.into_iter().filter(|h| h.amount > Decimal::ZERO).filter_map(|h| {
+            let wallet = clean_wallet(&h.proxy_wallet);
+            (!wallet.is_empty() && wallet != NO_TOKEN_BURN_ADDRESS).then_some(Holding { wallet, shares: h.amount })
+        });
+        out.entry(token.token_id).or_default().extend(holdings);
+    }
     out
 }
 
@@ -560,6 +616,50 @@ mod tests {
         assert_eq!(out[0].outcome_index, 1);
         let names: Vec<_> = out[0].holders.iter().map(|h| h.name.as_str()).collect();
         assert_eq!(names, ["First", "Second"]);
+    }
+
+    #[test]
+    fn holdings_of_several_markets_stay_apart_by_token() {
+        // Shape as returned by GET /v2/holders for two markets (trimmed), Dec 2026.
+        let body = r#"{"data":[
+            {"token_id":"11","holders":[
+                {"proxy_wallet":"0xa5Ef39C3d3E10D0b270233aF41cAc69796B12966","amount":9000000,"outcome_index":0},
+                {"proxy_wallet":"0x1111111111111111111111111111111111111111","amount":465922.5,"outcome_index":0},
+                {"proxy_wallet":"not-an-address","amount":7000000,"outcome_index":0}]},
+            {"token_id":"21","holders":[
+                {"proxy_wallet":"0x25fF40795E25bB5F2a8DCC26F134EA81E224e0cF","amount":42,"outcome_index":0},
+                {"proxy_wallet":"0x2222222222222222222222222222222222222222","amount":0,"outcome_index":0}]},
+            {"token_id":"12","holders":[
+                {"proxy_wallet":"0x3333333333333333333333333333333333333333","amount":7,"outcome_index":1}]}
+        ],"pagination":{"has_more":true}}"#;
+        let held = holdings_from(serde_json::from_str(body).unwrap());
+        let of = |token: &str| -> Vec<(&str, Decimal)> {
+            held.get(token).unwrap().iter().map(|h| (h.wallet.as_str(), h.shares)).collect()
+        };
+        assert_eq!(
+            of("11"),
+            [("0x1111111111111111111111111111111111111111", dec!(465922.5))],
+            "no burn wallet, no junk"
+        );
+        assert_eq!(of("21"), [(ME, dec!(42))], "the second market keeps its own list; a zero balance is no holder");
+        assert_eq!(of("12"), [("0x3333333333333333333333333333333333333333", dec!(7))]);
+        assert!(!held.contains_key("22"), "a token that isn't listed has no holder");
+    }
+
+    #[test]
+    fn a_reply_without_its_lists_is_an_error_not_no_holders() {
+        for body in [r#"{}"#, r#"{"error":"busy"}"#, r#"{"data":null}"#, r#"{"data":[{"token_id":"11"}]}"#] {
+            assert!(serde_json::from_str::<RawHoldings>(body).is_err(), "{body}");
+        }
+        assert!(holdings_from(serde_json::from_str(r#"{"data":[]}"#).unwrap()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn holders_are_never_asked_for_too_many_markets_or_a_bad_id() {
+        let id = |n: usize| format!("0x{n:064x}");
+        for ids in [Vec::new(), (0..21).map(id).collect(), vec![id(1), "0xb001".to_string()]] {
+            assert!(holders_by_token(&ids).await.is_err(), "{}", ids.len());
+        }
     }
 
     #[test]

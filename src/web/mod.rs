@@ -35,6 +35,7 @@ pub mod today_samples;
 pub mod watchlist;
 mod watchlist_star;
 mod watchlist_view;
+mod whales;
 
 pub use markets::prewarm_browse;
 pub use notify::spawn_daily_summary;

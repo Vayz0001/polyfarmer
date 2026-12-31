@@ -328,6 +328,14 @@ select.input { padding-right: 28px; appearance: none; background-image: url("dat
 .farms-search .i { position: absolute; left: 9px; color: var(--faint); pointer-events: none; }
 .farms-search .input { width: 260px; height: 28px; padding-left: 28px; }
 #farms-none-text { overflow-wrap: anywhere; }
+/* What the Whales filter says: only while it is on. */
+.farms-tools .chip[data-only="whales"]:not(.selected) .i { color: var(--warn); }
+#farms:not(:has(.chip[data-only="whales"].selected)) .whale, #farms-note:empty { display: none; }
+#farms-note { margin: 0; padding: 9px 14px; border-bottom: 1px solid var(--line); }
+#farms:not(:has(.chip[data-only="whales"].selected)) td.depth .cell-stack { display: contents; }
+#markets-panel :is(small, span).whale { align-items: center; justify-content: flex-end; gap: 2px; color: var(--warn); white-space: nowrap; }
+#markets-panel small.whale { display: flex; }
+.whale .i { width: 11px; height: 11px; }
 /* The close-out poller's note (paused, another wallet, an unreadable record) sits between the bar and the panel. */
 #closeout-status .alert { margin-bottom: 12px; }
 .bulk-heading { display: flex; align-items: center; gap: 6px; }

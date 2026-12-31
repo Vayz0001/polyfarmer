@@ -1507,7 +1507,8 @@
   // The row over the table (templates/markets.html). The server marks each leg
   // by its own clock (data-marks); a chip asks for one mark (data-only), and a
   // farm fits when one of its legs has every mark asked for. A second filter
-  // is a second mark and a second chip: nothing here names one.
+  // is a second mark and a second chip: nothing here names one. A mark the
+  // server doesn't know yet is in data-unsure, and never counts as a no.
   // While anything filters, the farms shown are a fixed set, so a refresh or
   // an action's answer never moves another farm under the pointer. The set is
   // worked out again only when the user types, presses a chip or Show all, or
@@ -1523,12 +1524,16 @@
     var returning = false;   // back on the tab, whose own refresh is still on its way
     var typing = 0;          // the timer of the last key press, while it runs
     var missed = false;      // a refresh was refused meanwhile
+    var waiting = false;     // nothing shown, but a farm not known yet may still fit
     function farms() { return $$("tbody.group", panel); }
     function pickOf(farm) { return $(".bulk-pick", farm); }
     function isOn(chip) { return chip.getAttribute("aria-pressed") === "true"; }
     function press(chip, on) { chip.setAttribute("aria-pressed", String(on)); chip.classList.toggle("selected", on); }
     // One leg that has the mark of every one of these chips.
     function legOf(asked) { return asked.map(function (c) { return '[data-marks~="' + c.dataset.only + '"]'; }).join(""); }
+    function unsureOf(c) { return '[data-unsure~="' + c.dataset.only + '"]'; }
+    // One leg that has, or may still turn out to have, every one of these marks.
+    function maybeOf(asked) { return asked.map(function (c) { return ":is(" + legOf([c]) + "," + unsureOf(c) + ")"; }).join(""); }
     function say(el, text) { if (el.textContent !== text) el.textContent = text; }
     function fold(s) { return s.toLowerCase().normalize("NFD").replace(/\p{M}/gu, ""); }
     // A pasted market or event link asks for the farms with its last part in
@@ -1549,15 +1554,18 @@
     }
     function choose() {
       var text = box.value.trim(), asked = chips.filter(isOn);
+      waiting = false;
       if (!text && !asked.length) { shown = null; return; }
       var fits = text ? textFits(text) : function () { return true; }, leg = legOf(asked);
       shown = new Set(farms().filter(function (f) { return fits(f) && (!leg || $(leg, f)); }).map(function (f) { return farmCid(pickOf(f)); }));
+      waiting = !shown.size && asked.length > 0 && farms().some(function (f) { return fits(f) && $(maybeOf(asked), f); });
       // Text that looks like a key is not repeated on the page.
-      say($("#farms-none-text"), asked.length + (text ? 1 : 0) > 1 || looksSecret(text) ? "No farm fits all of this."
+      say($("#farms-none-text"), waiting ? "Not every farm is checked yet." : asked.length + (text ? 1 : 0) > 1 || looksSecret(text) ? "No farm fits all of this."
         : text ? "No farm matches “" + text + "”." : asked[0].dataset.none);
     }
     function hide() {
-      if (returning) { returning = false; choose(); }
+      // With no farm shown, one that turns out to fit moves nothing under the pointer.
+      if (returning || waiting) { returning = false; choose(); }
       var all = farms(), left = 0;
       all.forEach(function (f) {
         f.hidden = !!shown && !shown.has(farmCid(pickOf(f)));
@@ -1566,12 +1574,13 @@
       tools.hidden = !all.length;
       say(count, shown && all.length ? left + " of " + all.length : String(all.length));
       chips.forEach(function (c) {
-        var leg = legOf([c]);
-        say($(".num", c), String(all.filter(function (f) { return $(leg, f); }).length));
+        var leg = legOf([c]), n = all.filter(function (f) { return $(leg, f); }).length;
+        say($(".num", c), n || !$(unsureOf(c), panel) ? String(n) : "–");
       });
       none.hidden = left > 0 || !all.length;
       var table = $(".tbl-wrap", panel);
       if (table) table.hidden = !left;
+      say($("#farms-note"), table && table.dataset.note || "");
     }
     function refilter() {
       var focused = document.activeElement, farm = focused && focused.closest("#markets-panel tbody.group");

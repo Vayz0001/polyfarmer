@@ -6476,6 +6476,34 @@ async fn farms_search_row_is_outside_the_refreshed_table() {
     assert!(table.contains(r#"<caption class="sr-only">Tracked markets</caption>"#), "the table keeps its name");
 }
 
+/// The Whales filter has a button of its own beside Last call, and a leg whose
+/// holders or book aren't known says so instead of "no": on the page, after a
+/// refresh and in the answer of an action.
+#[tokio::test]
+async fn farms_whales_filter_never_reads_not_known_as_no() {
+    let mut legs = [bulk_market(0, true), bulk_market(1, false)].concat();
+    legs[1].min_depth_between = rust_decimal::Decimal::ZERO;
+    let (app, pw, ..) = app_with_legs(legs);
+    let (cookie, csrf) = authed_with_csrf(&app, &pw).await;
+    let (_, page, _) = get_authed(&app, &cookie, "/markets").await;
+    let (_, chip) = page.split_once(r#"data-only="whales""#).expect("the chip");
+    let (chip, after) = chip.split_once("</button>").unwrap();
+    assert!(chip.contains(r##"href="#i-warn""##) && chip.contains(r#"Whales <span class="num">–</span>"#), "{chip}");
+    assert!(chip.contains(r#"title="Farms where one holder is worth more than your Min depth""#), "{chip}");
+    assert!(after.contains(r#"data-only="last-call""#), "left of Last call");
+
+    let (_, table, _) = get_authed(&app, &cookie, "/markets/table").await;
+    let (answer, _) = post_as(&app, &cookie, "/markets/m1-yes/pause", format!("csrf={csrf}")).await;
+    for html in [&page, &table, &answer] {
+        for (id, unsure) in [("m0-yes", true), ("m0-no", false), ("m1-yes", true)] {
+            assert_eq!(farms_row(html, id).contains(r#"data-unsure="whales""#), unsure, "{id}: Min depth 0 is a no");
+            assert!(farms_marks(html, id).is_empty(), "{id}");
+        }
+    }
+    let (_, overview, _) = get_authed(&app, &cookie, "/").await;
+    assert!(!overview.contains("whale"), "the Overview has none of it");
+}
+
 /// Without farms there is nothing to search: only the empty state shows.
 #[tokio::test]
 async fn farms_without_a_market_shows_no_search_row() {
