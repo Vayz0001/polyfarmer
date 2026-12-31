@@ -6323,7 +6323,7 @@ async fn farms_bulk_bar_offers_renew() {
     let (_, page, _) = get_authed(&app, &cookie, "/markets").await;
     let bar = page.split(r#"id="markets-bulk-controls""#).nth(1).expect("bulk bar");
     let bar = bar.split("</fieldset>").next().unwrap();
-    let button = bar.split("<button").find(|b| b.contains(r#"{"action":"renew"}"#)).expect("Renew expired");
+    let button = bar.split("<button").find(|b| b.contains(r#"{"action":"renew"}"#)).expect("Renew");
     assert!(button.contains(">Renew</button>") && !button.contains("hx-confirm"), "{button}");
 }
 
@@ -6368,7 +6368,7 @@ async fn bulk_renew_counts_the_renewed_legs_that_stay_paused() {
 
     let (_, page, _) = get_authed(&app, &cookie, "/markets").await;
     let bar = page.split(r#"id="markets-bulk-controls""#).nth(1).expect("bulk bar");
-    let button = bar.split("<button").find(|b| b.contains(r#"{"action":"renew"}"#)).expect("Renew expired");
+    let button = bar.split("<button").find(|b| b.contains(r#"{"action":"renew"}"#)).expect("Renew");
     assert!(button.contains("paused ones stay paused") && !button.contains("then farms again"), "{button}");
 }
 
@@ -6430,10 +6430,12 @@ async fn bulk_renew_never_shortens_a_leg() {
 
     let before = chrono::Utc::now();
     let reply = post_bulk(&app, &cookie, bulk_body(&csrf, "renew", &["0xb000", "0xb001"]), true).await;
+    let after = chrono::Utc::now();
     assert_eq!(reply.toast(), notice("Renewed 1 leg; 1 didn't need it yet and was left as it is."));
     let s = engine.read().await;
     assert_eq!(leg_of(&s, "m0-yes").expires_at, longer);
-    assert!(leg_of(&s, "m1-yes").expires_at >= before + chrono::Duration::hours(12), "5 hours left: renewed");
+    let (renewed, span) = (leg_of(&s, "m1-yes").expires_at, chrono::Duration::hours(12));
+    assert!(renewed >= before + span && renewed <= after + span, "5 hours left: 12 hours from now, not {renewed}");
     assert_eq!(saves_of(&saves), 1, "one save");
 }
 

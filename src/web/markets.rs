@@ -7748,7 +7748,7 @@ mod tests {
         use chrono::{Duration, Utc};
         use rust_decimal_macros::dec;
 
-        use super::super::{commit_edit, renew_expired, EditValues, Renewal};
+        use super::super::{commit_edit, last_call_until, renew_expired, EditValues, Renewal};
         use crate::engine::orderbook::TokenBook;
         use crate::engine::quoter::QuoteAction;
         use crate::engine::test_support::{leg, TOKEN};
@@ -7853,6 +7853,22 @@ mod tests {
                 [("a", Renewal::Renewed { paused: false }), ("b", Renewal::NotExpired), ("c", Renewal::NotExpired)];
             assert_eq!(got, Ok(expected.map(|(id, r)| (id.to_string(), r)).to_vec()));
             assert_eq!([0, 1, 2].map(|i| s.configs[i].expires_at), [until, until, ends[2]]);
+        }
+
+        /// The bulk Renew's limit to the second: exactly 24 hours left is
+        /// due, a second more is not.
+        #[test]
+        fn a_leg_with_exactly_24_hours_left_is_due_and_a_second_more_is_not() {
+            let now = Utc::now();
+            let ends = [now + Duration::hours(24), now + Duration::hours(24) + Duration::seconds(1)];
+            let legs = ["a", "b"].iter().zip(ends).map(|(id, t)| MarketConfig { expires_at: t, ..expired(id) });
+            let mut s = engine_with(legs.collect());
+            let until = now + Duration::days(3);
+            let got = renew_expired(&mut s, &["a".into(), "b".into()], until, last_call_until(now));
+            let _ = std::fs::remove_file(&s.markets_file);
+            let expected = [("a", Renewal::Renewed { paused: false }), ("b", Renewal::NotExpired)];
+            assert_eq!(got, Ok(expected.map(|(id, r)| (id.to_string(), r)).to_vec()));
+            assert_eq!([0, 1].map(|i| s.configs[i].expires_at), [until, ends[1]]);
         }
 
         /// A failed save undoes every renewal: the legs stay expired.
@@ -9996,6 +10012,7 @@ mod tests {
         use crate::engine::alerts::Alerter;
         use crate::engine::orderbook::TokenBook;
         use crate::engine::quoter::QuoteAction;
+        use crate::engine::runner;
         use crate::engine::test_support::{alerts, assert_paused_for_fill, env, leg, Env, Fake};
         use crate::engine::ws_manager::{AppState, PlacedOrder};
         use crate::notify::{GlobalToggles, MarketToggles, Notifications, NotifySettings};
@@ -10146,6 +10163,54 @@ mod tests {
                 matches!(held, OrderStatus::Live { order_id, price } if order_id == "o-0" && *price == dec!(0.4));
             assert!(same, "the same order: {held:?}");
             assert!(api.cancelled.lock().unwrap().is_empty() && api.placed.lock().unwrap().is_empty());
+        }
+
+        /// Legs renewed before they expired are each told of their next
+        /// expiry exactly once by the engine's own passes: one farming (told
+        /// as its order is taken down), one waiting with no order.
+        #[tokio::test]
+        async fn a_leg_renewed_before_it_expired_is_told_of_its_next_expiry_once() {
+            let (e, web, _) = farming(2).await;
+            {
+                let mut s = e.state.write().await;
+                s.order_status.insert("m1".into(), OrderStatus::Idle);
+                for i in 0..2 {
+                    s.configs[i].expires_at = chrono::Utc::now() + chrono::Duration::hours(5);
+                    let mut book = TokenBook { best_bid: Some(dec!(0.42)), ..TokenBook::default() };
+                    book.bids.insert(dec!(0.42), dec!(2000));
+                    s.books.insert((1000 + i).to_string(), book);
+                }
+            }
+            let api = Fake::new(dec!(0.01), dec!(0.01));
+            let (told, _) = run(&e, &web, &api, BulkAction::Renew, 2).await;
+            assert_eq!(told, Told::Done("Renewed 2 legs.".into()));
+
+            // Eight days go by: every time on the legs is eight days older.
+            for c in &mut e.state.write().await.configs {
+                let gone_by = chrono::Duration::days(8);
+                c.expires_at -= gone_by;
+                c.expiry_told = c.expiry_told.map(|t| t - gone_by);
+            }
+            for _ in 0..3 {
+                let decided = {
+                    let mut s = e.state.write().await;
+                    crate::engine::pairing::decide(&mut s, |_| true, tokio::time::Instant::now())
+                };
+                runner::execute(decided, &api, &e.state, &e.alerter, &Arc::new(Notify::new())).await;
+                let idle = async {
+                    while held(&e).await != (2, 0, 0) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(5), idle).await.expect("the expired leg's order is cancelled");
+                runner::tell_waiting_expiries(&e.state, &e.alerter).await;
+            }
+            assert_eq!(*api.cancelled.lock().unwrap(), ["o-0"], "the farming leg's order");
+            let lines = activity(&e.dir.join("alerts.json"));
+            let mut expiries: Vec<_> =
+                lines.iter().filter(|a| a.kind == AlertKind::Expired).filter_map(|a| a.market.as_deref()).collect();
+            expiries.sort_unstable();
+            assert_eq!(expiries, [cid(0), cid(1)], "one each: {lines:?}");
         }
 
         /// A bulk Pause or Delete whose save fails once its cancels went out
