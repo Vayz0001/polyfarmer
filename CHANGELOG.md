@@ -167,6 +167,10 @@ anything may change between releases.
   you close out, encrypted like `wallet.enc`. Polymarket's relayer needs that key. Revoke it at
   polymarket.com/settings?tab=builder. `data/closeout.json` records the latest close-out, so a restart can finish it.
   `data/closeout.lock` is empty; it only keeps two runs from working at once.
+- **Three more share cards: Reaper, Owl and Horse.** A farmer under a straw hat in amber, a night owl in violet and a
+  plough horse in ice blue, each on black. They show today so far, yesterday, the last 7 and 30 days, the APR when it
+  is known, and your PolyRewards rank with its tier between two sprigs. They come after Poster, Harvest and Report in
+  the Share pop-up, which still opens on Poster.
 
 ### Changed
 

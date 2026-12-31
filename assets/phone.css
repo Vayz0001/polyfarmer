@@ -439,8 +439,12 @@ html:has(#browse-filters[open], #pf-closeout:not([hidden])) { overflow: hidden; 
   .drawer-foot > .btn.ghost { order: 0; flex: none; }
   .drawer-foot .btn-row { flex: 1 1 auto; }
   .drawer-foot .btn-row .btn, .notify-drawer-foot .btn { height: var(--m-touch); }
-  /* The share dialog has no height to spare for a wrapped footer: one row, the note between. */
+}
+/* The share dialog has no height to spare there for a wrapped footer: one row,
+   the note between, where narrower dots leave it the width for two lines. */
+@media (orientation: landscape) and (max-height: 480px) and (min-width: 560px) {
   .share-foot { flex-wrap: nowrap; }
+  .share-dot { width: 28px; }
   .share-foot .btn.primary { flex: none; height: var(--m-touch); }
   .share-note { order: 0; flex: 1 1 0; }
 }

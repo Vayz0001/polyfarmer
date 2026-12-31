@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="675" viewBox="0 0 1200 675" role="img" aria-label="Polyfarmer rewards card" font-family="Geist,sans-serif" color="{{ scene.accent }}">
+<style>@font-face{font-family:Geist;src:url(data:font/woff2;base64,{{ font|safe }}) format("woff2");font-weight:100 900}@font-face{font-family:GeistMono;src:url(data:font/woff2;base64,{{ mono|safe }}) format("woff2");font-weight:100 900}</style>
+<defs>
+<radialGradient id="aura"><stop offset="0" stop-color="currentColor"/><stop offset="0.22" stop-color="currentColor" stop-opacity="0.48"/><stop offset="0.55" stop-color="currentColor" stop-opacity="0.13"/><stop offset="1" stop-color="currentColor" stop-opacity="0"/></radialGradient>
+<linearGradient id="fade" gradientUnits="userSpaceOnUse" x1="639" y1="0" x2="855" y2="0"><stop offset="0" stop-color="{{ scene.ground }}"/><stop offset="1" stop-color="{{ scene.ground }}" stop-opacity="0"/></linearGradient>
+<linearGradient id="base" gradientUnits="userSpaceOnUse" x1="0" y1="334" x2="0" y2="644"><stop offset="0" stop-color="{{ scene.ground }}" stop-opacity="0"/><stop offset="0.6" stop-color="{{ scene.ground }}" stop-opacity="0.72"/><stop offset="1" stop-color="{{ scene.ground }}"/></linearGradient>
+</defs>
+<rect width="1200" height="675" fill="{{ scene.ground }}"/>
+{{ scene.art|safe }}
+<rect width="1200" height="675" fill="url(#fade)"/>
+<rect width="1200" height="675" fill="url(#base)"/>
+{% if let Some(r) = c.rank -%}
+<g transform="translate(60 80){% if tag_scale < 1.0 %} scale({{ tag_scale }}){% endif %}">
+{% if let Some(t) = r.tier -%}
+{% for mirrored in [false, true] -%}
+<g{% if mirrored %} transform="translate({{ tier_width }} 0) scale(-1 1)"{% endif %} fill="currentColor"><path d="M20 20Q-4 7 6-20Q-3 5 20 18Z"/><g transform="translate(4 -13) rotate(8)"><path d="M0 0Q-7-2-6-11Q0-8 0 0M0 0Q0-8 6-11Q7-3 0 0"/></g><g transform="translate(4.6 -5.7) rotate(-9.7)"><path d="M0 0Q-7-2-6-11Q0-8 0 0M0 0Q0-8 6-11Q7-3 0 0"/></g><g transform="translate(6.5 1.5) rotate(-27.5)"><path d="M0 0Q-7-2-6-11Q0-8 0 0M0 0Q0-8 6-11Q7-3 0 0"/></g><g transform="translate(9.6 8.8) rotate(-45.2)"><path d="M0 0Q-7-2-6-11Q0-8 0 0M0 0Q0-8 6-11Q7-3 0 0"/></g><g transform="translate(14 16) rotate(-63)"><path d="M0 0Q-7-2-6-11Q0-8 0 0M0 0Q0-8 6-11Q7-3 0 0"/></g></g>
+{% endfor -%}
+<text x="{{ Px(tier_width.0 / 2.0) }}" y="10" font-size="30" font-weight="640" fill="currentColor" text-anchor="middle">{{ t }}</text>
+{% endif -%}
+<text x="{{ number_x }}" y="11" font-size="34" font-weight="590" fill="#f7f8fa">#{{ r.number }}<tspan dx="4" fill="#a4a9b2" font-size="25" font-weight="450"> {{ r.of }}</tspan></text>
+</g>
+{%- else -%}
+<text x="58" y="91" font-size="32" font-weight="570" fill="#f7f8fa">{{ c.no_rank }}</text>
+{%- endif %}
+<text x="60" y="187" font-size="31" font-weight="480" fill="#d7dbe0">Earned today</text>
+{% if c.hero_known -%}
+<text x="{{ hero_x }}" y="{{ hero_y }}" font-size="{{ hero_size }}" font-weight="565" fill="currentColor" letter-spacing="-.044em"><tspan font-size="{{ cur_size }}" dy="-{{ cur_rise }}">$</tspan><tspan y="{{ hero_y }}" dx="{{ cur_gap }}">{{ c.hero }}</tspan></text>
+{%- else -%}
+<text x="{{ hero_x }}" y="{{ hero_y }}" font-size="{{ hero_size }}" font-weight="565" fill="currentColor">{{ c.hero }}</text>
+{%- endif %}
+{% for f in facts -%}
+<text x="{{ f.x }}" y="475" font-size="22" font-weight="450" fill="#a4a9b2">{{ f.label }}</text>
+<text x="{{ f.x }}" y="518" font-size="{{ fact_size }}" font-weight="580" fill="#f7f8fa" letter-spacing="{{ Px(fact_size.0 / -32.0) }}">{{ f.value }}</text>
+{% endfor -%}
+<g transform="translate(58 581) scale(.75)">{{ logo|safe }}</g>
+<text x="118" y="616" font-size="31" font-weight="650" fill="#f7f8fa" letter-spacing="-.9">Polyfarmer</text>
+<text x="301" y="614" font-size="23" font-weight="440" fill="#a4a9b2">polyfarmer.xyz</text>
+<text x="1140" y="613" font-size="19" font-weight="430" fill="#a4a9b2" text-anchor="end" font-family="GeistMono,monospace">{{ stamp }}</text>
+</svg>
