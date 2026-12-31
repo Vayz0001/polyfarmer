@@ -842,9 +842,10 @@
   // leaves the table there when it goes: the rest of a double tap would press
   // an action nobody has read yet. So for this long after that, what is there
   // takes no press a pointer made. One from the keyboard or an accessibility
-  // tool has detail 0 and always counts.
+  // tool has detail 0 and always counts. Its own time decides, on the same clock
+  // as performance.now(): a slow phone can handle it long after it was made.
   var SETTLE_MS = 500;
-  function clickTooSoon(e, shownAt) { return e.detail > 0 && performance.now() - shownAt < SETTLE_MS; }
+  function clickTooSoon(e, shownAt) { return e.detail > 0 && e.timeStamp - shownAt < SETTLE_MS; }
   function tapTooSoon(e, shownAt) { return PHONE.matches && clickTooSoon(e, shownAt); }
   function dropTap(e) { e.preventDefault(); e.stopPropagation(); }
   // A sheet's way out (Cancel, its X, the dimmed page) lies over the tab bar or
@@ -1528,7 +1529,7 @@
     // table: "back" on the tab, or "unsure", as no farm is shown but one not
     // known yet may fit. null: it isn't.
     var again = null;
-    var click = null;        // the last one on a chip or Show all: { at, x, y, on }
+    var click = null;        // the last one on a chip or Show all: { at, x, y }
     var typing = 0;          // the timer of the last key press, while it runs
     var missed = false;      // a refresh was refused meanwhile
     function farms() { return $$("tbody.group", panel); }
@@ -1555,7 +1556,7 @@
         if (path.length > 1 && /^[a-z]{2}(-[a-z]{2})?$/i.test(path[0])) path.shift();   // a language
         var whole = path[0] === "event" ? path.length === 2 : /^e?sports$/.test(path[0]) && path.length > 2;
         return function (farm) {
-          var own = partsOf($("a.ext", farm));
+          var own = partsOf($("a.ext", farm)).slice(1);   // the first is the route, not a name
           return whole ? own.indexOf(slug) >= 0 : own[own.length - 1] === slug;
         };
       }
@@ -1588,7 +1589,6 @@
         f.hidden = !!shown && !shown.has(farmCid(pickOf(f)));
         if (!f.hidden) left++;
       });
-      $("#farms").classList.toggle("is-filtered", !!shown);
       tools.hidden = !all.length;
       say(count, shown && all.length ? left + " of " + all.length : String(all.length));
       chips.forEach(function (c) {
@@ -1617,13 +1617,11 @@
       // list matters more, and the next change writes the whole address again.
       try { browseSetUrl(url.pathname + url.search + url.hash); } catch (_) {}
     }
-    // A key is never filtered by, shown or put in the address.
-    function sayRefused() { toast(SECRET_NOTE, "", "caution", 6000); }
-    function dropSecret() {
-      if (!looksSecret(box.value)) return;
-      box.value = "";
-      sayRefused();
-    }
+    // A key is never filtered by, shown or put in the address, nor is part of
+    // one: no farm's name or link has this many hex digits in a row.
+    function hasKey(text) { return looksSecret(text) || /[0-9a-f]{32}/i.test(text); }
+    function refuse() { box.value = ""; toast(SECRET_NOTE, "", "caution", 6000); }
+    function dropSecret() { if (hasKey(box.value)) refuse(); }
     function fromAddress() {
       var asked = new URLSearchParams(location.search), only = asked.getAll("only");
       // Text typed before this script was there counts for more.
@@ -1652,9 +1650,10 @@
     });
     // Pasted or dropped in: looked at whole, before maxlength cuts a key short.
     box.addEventListener("beforeinput", function (e) {
-      if (!e.data || !looksSecret(e.data)) return;
+      if (!e.data || !hasKey(e.data)) return;
       e.preventDefault();
-      sayRefused();
+      refuse();
+      changed();
     });
     box.addEventListener("input", function () { typed(); dropSecret(); changed(); });
     box.addEventListener("keydown", function (e) {
@@ -1667,11 +1666,11 @@
     });
     // Such a click changes what is under the pointer, at any width: the bulk
     // bar goes and the page moves up, or the farms come back. One on the same
-    // spot is then the rest of a double click, unless it is still on that chip.
+    // spot of the table is then the rest of a double click.
     document.addEventListener("click", function (e) {
-      if (click && clickTooSoon(e, click.at) && !click.on.contains(e.target) && sameSpot(e, click)) dropTap(e);
+      if (click && clickTooSoon(e, click.at) && panel.contains(e.target) && sameSpot(e, click)) dropTap(e);
     }, true);
-    function clicked(e) { click = e.detail > 0 ? { at: performance.now(), x: e.clientX, y: e.clientY, on: e.currentTarget } : null; }
+    function clicked(e) { click = e.detail > 0 ? { at: performance.now(), x: e.clientX, y: e.clientY } : null; }
     chips.forEach(function (c) { c.addEventListener("click", function (e) { clicked(e); press(c, !isOn(c)); changed(); }); });
     $("#farms-all").addEventListener("click", function (e) {
       clicked(e);

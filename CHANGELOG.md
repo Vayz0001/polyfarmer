@@ -315,6 +315,8 @@ anything may change between releases.
   $100B?" showed as `Will Anthropic \(ANT\) …`, because Discord shows a link's text without removing backslashes. The
   link text now has no backslashes. A title still can't add a link, mention or formatting: square brackets and the
   marks `` * _ ~ ` | \ `` show as lookalikes, and an invisible character breaks up mentions and web addresses.
+- **Farms no longer jumps on a phone while a leg is open.** With a leg opened further up and the focus in the list,
+  every refresh moved the page by the height of the open legs.
 
 ## [0.2.1] - 2026-12-12
 
