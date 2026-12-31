@@ -40,7 +40,7 @@
   <div class="panel-head farms-head">
     <h2>Tracked markets <span class="faint num" id="farms-count" aria-live="polite">{{ rows.len() }}</span></h2>
     <div class="farms-tools" id="farms-tools" role="search" aria-label="Your farms"{% if rows.is_empty() %} hidden{% endif %}>
-      <div class="farms-search"><svg class="i sm" aria-hidden="true"><use href="#i-search"/></svg><input class="input" type="search" id="farms-q" placeholder="Search your farms" aria-label="Search your farms" autocomplete="off" spellcheck="false" /></div>
+      <div class="farms-search"><svg class="i sm" aria-hidden="true"><use href="#i-search"/></svg><input class="input" type="search" id="farms-q" maxlength="500" placeholder="Search your farms" aria-label="Search your farms" autocomplete="off" spellcheck="false" /></div>
       <button type="button" class="chip" data-only="last-call" data-none="Nothing expires in the next 24 hours." aria-pressed="false" title="24 hours or less left, or already expired"><svg class="i" aria-hidden="true"><use href="#i-alarm"/></svg>Last call <span class="num">{{ self.last_call() }}</span></button>
     </div>
   </div>

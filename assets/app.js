@@ -844,7 +844,8 @@
   // takes no press a pointer made. One from the keyboard or an accessibility
   // tool has detail 0 and always counts.
   var SETTLE_MS = 500;
-  function tapTooSoon(e, shownAt) { return PHONE.matches && e.detail > 0 && performance.now() - shownAt < SETTLE_MS; }
+  function clickTooSoon(e, shownAt) { return e.detail > 0 && performance.now() - shownAt < SETTLE_MS; }
+  function tapTooSoon(e, shownAt) { return PHONE.matches && clickTooSoon(e, shownAt); }
   function dropTap(e) { e.preventDefault(); e.stopPropagation(); }
   // A sheet's way out (Cancel, its X, the dimmed page) lies over the tab bar or
   // the page's own buttons. After a tap has closed a sheet, one on the same spot
@@ -861,9 +862,10 @@
     var byPress = how === "press" || (how !== "itself" && sheetGoneAt - lastPress.at < BY_PRESS_MS);
     sheetGoneBy = byPress ? lastPress : null;
   }
+  function sameSpot(e, press) { return Math.hypot(e.clientX - press.x, e.clientY - press.y) < SAME_SPOT_PX; }
   function pressed(x, y) { lastPress = { at: performance.now(), x: x, y: y }; }
   function dropTapAfterSheet(e) {
-    if (tapTooSoon(e, sheetGoneAt) && (!sheetGoneBy || Math.hypot(e.clientX - sheetGoneBy.x, e.clientY - sheetGoneBy.y) < SAME_SPOT_PX)) dropTap(e);
+    if (tapTooSoon(e, sheetGoneAt) && (!sheetGoneBy || sameSpot(e, sheetGoneBy))) dropTap(e);
     else if (e.detail > 0) pressed(e.clientX, e.clientY);
   }
   document.addEventListener("mousedown", dropTapAfterSheet, true);
@@ -1520,7 +1522,8 @@
     var tools = $("#farms-tools"), box = $("#farms-q"), count = $("#farms-count"), none = $("#farms-none");
     var chips = $$("[data-only]", tools);
     var shown = null;        // cids of the farms shown; null: every farm, also one still to come
-    var returning = false;   // back on the tab, whose own refresh is still on its way
+    var returning = false;   // back on the tab, and no answer since is in the table yet
+    var click = null;        // the last one on a chip or Show all: { at, x, y, on }
     var typing = 0;          // the timer of the last key press, while it runs
     var missed = false;      // a refresh was refused meanwhile
     function farms() { return $$("tbody.group", panel); }
@@ -1531,14 +1534,21 @@
     function legOf(asked) { return asked.map(function (c) { return '[data-marks~="' + c.dataset.only + '"]'; }).join(""); }
     function say(el, text) { if (el.textContent !== text) el.textContent = text; }
     function fold(s) { return s.toLowerCase().normalize("NFD").replace(/\p{M}/gu, ""); }
-    // A pasted market or event link asks for the farms with its last part in
-    // their own link; any other text for the farms with its words in their name.
+    function partsOf(link) { return link.pathname.split("/").filter(Boolean); }
+    // A pasted link, read as parse_link in src/rewards/gamma_resolve.rs does:
+    // one to an event or a game asks for every farm with its last part in
+    // their own link, one to a market for the farms whose link ends in it. An
+    // event and one of its markets can share a name. Any other text asks for
+    // the farms with its words in their name.
     function textFits(text) {
-      var link = webUrl(text) && readBox(text), slug = link && link.slug;
+      var url = webUrl(text), link = url && readBox(text), slug = link && link.slug;
       if (slug) {
+        var path = partsOf(url);
+        if (path.length > 1 && /^[a-z]{2}(-[a-z]{2})?$/i.test(path[0])) path.shift();   // a language
+        var whole = path[0] === "event" ? path.length === 2 : /^e?sports$/.test(path[0]) && path.length > 2;
         return function (farm) {
-          // "event" is how every link starts, not a name.
-          return $("a.ext", farm).pathname.split("/").some(function (part) { return part === slug && part !== "event"; });
+          var own = partsOf($("a.ext", farm));
+          return whole ? own.indexOf(slug) >= 0 : own[own.length - 1] === slug;
         };
       }
       var words = fold(text).split(/\s+/);
@@ -1552,17 +1562,21 @@
       if (!text && !asked.length) { shown = null; return; }
       var fits = text ? textFits(text) : function () { return true; }, leg = legOf(asked);
       shown = new Set(farms().filter(function (f) { return fits(f) && (!leg || $(leg, f)); }).map(function (f) { return farmCid(pickOf(f)); }));
-      // Text that looks like a key is not repeated on the page.
-      say($("#farms-none-text"), asked.length + (text ? 1 : 0) > 1 || looksSecret(text) ? "No farm fits all of this."
+      say($("#farms-none-text"), asked.length + (text ? 1 : 0) > 1 ? "No farm fits all of this."
         : text ? "No farm matches “" + text + "”." : asked[0].dataset.none);
     }
     function hide() {
-      if (returning) { returning = false; choose(); }
       var all = farms(), left = 0;
+      if (shown) {
+        // A farm that was removed leaves the set: added again, it is a new one.
+        var here = new Set(all.map(function (f) { return farmCid(pickOf(f)); }));
+        shown.forEach(function (cid) { if (!here.has(cid)) shown.delete(cid); });
+      }
       all.forEach(function (f) {
         f.hidden = !!shown && !shown.has(farmCid(pickOf(f)));
         if (!f.hidden) left++;
       });
+      $("#farms").classList.toggle("is-filtered", !!shown);
       tools.hidden = !all.length;
       say(count, shown && all.length ? left + " of " + all.length : String(all.length));
       chips.forEach(function (c) {
@@ -1584,15 +1598,24 @@
       var url = new URL(location.href), text = box.value.trim();
       url.searchParams.delete("q");
       url.searchParams.delete("only");
-      if (text && !looksSecret(text)) url.searchParams.set("q", text);
+      if (text) url.searchParams.set("q", text);
       chips.filter(isOn).forEach(function (c) { url.searchParams.append("only", c.dataset.only); });
       // A browser lets a page do this only so often, and some then throw. The
       // list matters more, and the next change writes the whole address again.
       try { browseSetUrl(url.pathname + url.search + url.hash); } catch (_) {}
     }
+    // A key is never filtered by, shown or put in the address.
+    function sayRefused() { toast(SECRET_NOTE, "", "caution", 6000); }
+    function dropSecret() {
+      if (!looksSecret(box.value)) return;
+      box.value = "";
+      sayRefused();
+    }
     function fromAddress() {
-      var asked = new URLSearchParams(location.search), text = asked.get("q") || "", only = asked.getAll("only");
-      box.value = looksSecret(text) ? "" : text;
+      var asked = new URLSearchParams(location.search), only = asked.getAll("only");
+      // Text typed before this script was there counts for more.
+      if (!box.value) box.value = asked.get("q") || "";
+      dropSecret();
       chips.forEach(function (c) { press(c, only.indexOf(c.dataset.only) >= 0); });
       toAddress();   // without what it can't use
       choose();
@@ -1614,7 +1637,13 @@
       missed = true;
       e.preventDefault();
     });
-    box.addEventListener("input", function () { typed(); changed(); });
+    // Pasted or dropped in: looked at whole, before maxlength cuts a key short.
+    box.addEventListener("beforeinput", function (e) {
+      if (!e.data || !looksSecret(e.data)) return;
+      e.preventDefault();
+      sayRefused();
+    });
+    box.addEventListener("input", function () { typed(); dropSecret(); changed(); });
     box.addEventListener("keydown", function (e) {
       typed();
       if (e.key !== "Escape" || e.isComposing) return;
@@ -1623,28 +1652,44 @@
       box.value = "";
       changed();
     });
-    chips.forEach(function (c) { c.addEventListener("click", function () { press(c, !isOn(c)); changed(); }); });
-    $("#farms-all").addEventListener("click", function () {
+    // Such a click changes what is under the pointer, at any width: the bulk
+    // bar goes and the page moves up, or the farms come back. One on the same
+    // spot is then the rest of a double click, unless it is still on that chip.
+    document.addEventListener("click", function (e) {
+      if (click && clickTooSoon(e, click.at) && !click.on.contains(e.target) && sameSpot(e, click)) dropTap(e);
+    }, true);
+    function clicked(e) { click = e.detail > 0 ? { at: performance.now(), x: e.clientX, y: e.clientY, on: e.currentTarget } : null; }
+    chips.forEach(function (c) { c.addEventListener("click", function (e) { clicked(e); press(c, !isOn(c)); changed(); }); });
+    $("#farms-all").addEventListener("click", function (e) {
+      clicked(e);
       box.value = "";
       chips.forEach(function (c) { press(c, false); });
       changed();
       panel.focus({ preventScroll: true });   // the button is gone
     });
     // Back on the tab: from the table as it was left, then once more from the
-    // refresh the return asks for, unless the user acts on a farm before that.
-    // Not under an open confirm: it names the farms its action is about.
+    // first answer that gets into the table, unless the user acts on a farm
+    // before that. Not under an open confirm, which names the farms its action
+    // is about: then from the first one after it.
+    function asking() { return !$("#pf-modal").hidden; }
     function returned() {
-      if (document.hidden || !shown || !$("#pf-modal").hidden) return;
-      refilter();
+      if (document.hidden || !shown) return;
       returning = true;
+      if (!asking()) refilter();
     }
     document.addEventListener("visibilitychange", returned);
     window.addEventListener("pageshow", function (e) { if (e.persisted) returned(); });   // from the back/forward cache
     document.addEventListener("htmx:beforeSend", function (e) {
       if (e.detail.target === panel && !isBackgroundRefresh(e.detail.requestConfig)) returning = false;
     });
-    // An answer that changes nothing is never swapped in: the return is over too.
-    document.addEventListener("htmx:afterRequest", function (e) { if (e.detail.target === panel) returning = false; });
+    // After the swap, in its task. One that failed, or that an open menu, sheet
+    // or question kept out, is not what the table shows; one that changes
+    // nothing isn't swapped in, but is.
+    document.addEventListener("htmx:afterRequest", function (e) {
+      if (!returning || e.detail.target !== panel || asking() || e.detail.xhr.responseText !== lastRefreshHtml.get(panel)) return;
+      returning = false;
+      refilter();
+    });
     fromAddress();
     return { hide: hide };
   }
