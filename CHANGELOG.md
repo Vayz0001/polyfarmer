@@ -71,7 +71,7 @@ anything may change between releases.
   While it is on, that amount stands in amber under Min depth (on a phone right of the status, and in the opened leg),
   and hovering it shows the comparison. Your own wallet and Polymarket's burn wallet don't count, and a leg with Min
   depth off is never listed. The holders come from Polymarket's public data only while the Farms page is open, at most
-  every ten minutes; until they are known the button shows "–", never a 0. It only informs: no order, pause, alert or
+  every five minutes; until they are known the button shows "–", never a 0. It only informs: no order, pause, alert or
   setting changes because of it.
 - **A watchlist on Find Markets.** Every row has a star beside Open: click it (or press Space or Enter on it) to keep
   the market on your watchlist, click again to take it off. A filled amber star is a watched market; its tooltip says

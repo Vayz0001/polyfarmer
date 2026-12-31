@@ -26,9 +26,9 @@ use super::dashboard::{depth_amounts, usd, MarketRow};
 use super::state::WebState;
 
 /// Once an answer is this old, every farm is asked about again.
-pub(super) const FRESH_FOR: Duration = Duration::from_secs(10 * 60);
+pub(super) const FRESH_FOR: Duration = Duration::from_secs(5 * 60);
 /// An answer this old no longer stands for the holders now.
-const SHOWN_FOR: Duration = Duration::from_secs(40 * 60);
+const SHOWN_FOR: Duration = Duration::from_secs(20 * 60);
 /// A farm whose request failed isn't asked about again sooner than this.
 const RETRY_AFTER: Duration = Duration::from_secs(60);
 /// Requests of one job at a time.
@@ -449,16 +449,16 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn farms_are_asked_for_20_at_a_time_and_again_after_10_minutes() {
+    async fn farms_are_asked_for_20_at_a_time_and_again_after_5_minutes() {
         let (cache, api) = (cache(), Api::default());
         assert_eq!(shown(&api.render(&cache, &farms(0..45)).await), 0, "the first render waits for nothing");
         let asked = api.take_asked();
         assert_eq!(asked.iter().map(Vec::len).collect::<Vec<_>>(), [20, 20, 5]);
         assert_eq!(asked.concat(), farms(0..45), "each farm once");
 
-        tokio::time::advance(FRESH_FOR - Duration::from_secs(1)).await;
+        tokio::time::advance(Duration::from_secs(5 * 60 - 1)).await;
         assert_eq!(shown(&api.render(&cache, &farms(0..45)).await), 45);
-        assert!(api.take_asked().is_empty(), "nothing before 10 minutes");
+        assert!(api.take_asked().is_empty(), "nothing before 5 minutes");
         // A new farm is asked about at once, on its own.
         api.render(&cache, &farms(0..46)).await;
         assert_eq!(api.take_asked(), [farms(45..46)]);
@@ -496,19 +496,19 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn an_answer_is_shown_for_40_minutes() {
+    async fn an_answer_is_shown_for_20_minutes() {
         let (cache, api) = (cache(), Api::default());
         api.render(&cache, &farms(0..1)).await;
         api.failing.lock().unwrap().push(farm(0));
-        tokio::time::advance(FRESH_FOR).await;
+        tokio::time::advance(Duration::from_secs(5 * 60)).await;
         api.render(&cache, &farms(0..1)).await;
-        tokio::time::advance(SHOWN_FOR - FRESH_FOR - Duration::from_secs(1)).await;
+        tokio::time::advance(Duration::from_secs(15 * 60 - 1)).await;
         let at = book(Some(dec!(0.5)));
         let known = api.render(&cache, &farms(0..1)).await;
-        assert_eq!(check(&leg(), Some(&at), &known, None), WhaleCheck::No, "39:59, through failed requests");
+        assert_eq!(check(&leg(), Some(&at), &known, None), WhaleCheck::No, "19:59, through failed requests");
         tokio::time::advance(Duration::from_secs(1)).await;
         let known = api.render(&cache, &farms(0..1)).await;
-        assert_eq!(check(&leg(), Some(&at), &known, None), WhaleCheck::Unknown(Missing::Failed), "40:00");
+        assert_eq!(check(&leg(), Some(&at), &known, None), WhaleCheck::Unknown(Missing::Failed), "20:00");
     }
 
     #[tokio::test(start_paused = true)]
