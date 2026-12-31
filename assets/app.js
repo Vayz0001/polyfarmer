@@ -1652,10 +1652,11 @@
       changed();
     });
     // Such a click changes what is under the pointer, at any width: the bulk
-    // bar goes and the page moves up, or the farms come back. One on the same
-    // spot of the table is then the rest of a double click.
+    // bar goes or the page gets short and it moves up, or the farms come back.
+    // One on the same spot is then the rest of a double click, unless it is in
+    // the row of the chips and the box.
     document.addEventListener("click", function (e) {
-      if (click && clickTooSoon(e, click.at) && panel.contains(e.target) && sameSpot(e, click)) dropTap(e);
+      if (click && clickTooSoon(e, click.at) && !tools.contains(e.target) && sameSpot(e, click)) dropTap(e);
     }, true);
     function clicked(e) { click = e.detail > 0 ? { at: performance.now(), x: e.clientX, y: e.clientY } : null; }
     chips.forEach(function (c) { c.addEventListener("click", function (e) { clicked(e); press(c, !isOn(c)); changed(); }); });
