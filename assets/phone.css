@@ -591,9 +591,10 @@ html:has(#browse-filters[open], #pf-closeout:not([hidden])) { overflow: hidden; 
 
 /* ── The list: the panel's frame goes, each market gets its own ───────────── */
 #farms:has(.tbl) { border: 0; border-radius: 0; background: none; }
-/* On a refresh the focus goes back into the new table while all its farms still
-   show; scroll anchoring would then move the page as the filter hides them. */
-#farms.is-filtered { overflow-anchor: none; }
+/* On a refresh the focus goes back into the new table while its open legs are
+   still closed and every farm shows; scroll anchoring would then move the page
+   as the legs open again and the filter hides farms. */
+#farms { overflow-anchor: none; }
 #farms:has(.tbl) > .farms-head { min-height: var(--m-touch); padding: 0 2px 6px; border-bottom: 0; }
 /* The head: the title, the filters under it, then the search across the row. */
 .farms-head { justify-content: flex-start; gap: 0; }
