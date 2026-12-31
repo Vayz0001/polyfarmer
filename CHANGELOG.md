@@ -148,28 +148,33 @@ anything may change between releases.
   share-card figures show its latest value instead of asking Polymarket themselves, however many pages are open. Until
   its first reading they show "—" for a moment, and a value over 4 minutes old shows as "—" everywhere. The chart's
   Today range draws these readings.
-- **Close out resolved positions from the Positions tab, gasless.** Tick resolved rows (or "Select all resolved"),
-  then "Close out". A dialog shows what each one pays, checked on-chain, and the total. Nothing is sent until you
-  confirm. The bot then redeems them through Polymarket's relayer in batches of at most 15, so Polymarket pays the gas.
-  Winning positions pay pUSD into the wallet, and losing ones pay $0 and leave your list. While it runs, the rows say
-  "Closing…". When it ends, a toast says how many closed and how much came in, and any row that wasn't closed stays
-  with the reason. For now this works for Deposit Wallets, Polymarket's Gnosis Safes and Polymarket's Proxy wallets
-  (email/Magic accounts), and for Polymarket's current (V2) positions only. A Safe must be the one Polymarket made for
-  the bot's key: Safe 1.3.0, that key its only owner, no guard; the dialog checks each of these, and the bot checks
-  them again before every batch. A Safe batch counts as closed only when its own transaction shows the Safe running
-  it. A Proxy wallet must be the one Polymarket made for the bot's key, with Polymarket's own wallet code. Its batches
-  go through Polymarket's relay hub. Before every batch the bot checks that the relay hub would accept it exactly as
-  signed. A Proxy batch counts as closed, or failed, only from a transaction that asks the relay hub to run the
-  batch's calls for the bot's key at the batch's nonce, signed with that key; it counts as closed when that
-  transaction also shows the relay hub running it and the batch's positions leaving the wallet. A signed Safe or Proxy
-  batch that never settled can still run. Until the Safe (or the relay hub) has moved past it, the dialog says
+- **Close out resolved positions from the Positions tab, gasless.** Tick resolved rows (or "Select all resolved"), then
+  "Close out". A dialog shows what each one pays, checked on-chain, and the total. Nothing is submitted until you
+  confirm. For a Proxy wallet, the dialog's check already signs the first batch and has a Polygon endpoint test it in a
+  read-only call. Once you confirm, the bot redeems the positions through Polymarket's relayer in batches of at most
+  15, so Polymarket pays the gas. Winning positions pay pUSD into the wallet, and losing ones pay $0 and leave your
+  list. While it runs, the rows say "Closing…". When it ends, a toast says how many closed and how much came in, and
+  any row that wasn't closed stays with the reason. For now this works for Deposit Wallets, Polymarket's Gnosis Safes
+  and Polymarket's Proxy wallets (email/Magic accounts), and for Polymarket's current (V2) positions only. A Safe must
+  be the one Polymarket made for the bot's key: Safe 1.3.0, that key its only owner, no guard; the dialog checks each
+  of these, and the bot checks them again before every batch. A Safe batch counts as closed only when its own
+  transaction shows the Safe running it. A Proxy wallet must be the one Polymarket made for the bot's key, with
+  Polymarket's own wallet code. Its batches go through Polymarket's relay hub. Before every batch the bot checks that
+  the relay hub would accept it exactly as signed. A Proxy batch counts as closed only from a transaction that asks the
+  relay hub to run the batch's calls for the bot's key at the batch's nonce, signed with that key, and that shows the
+  relay hub running it and the batch's positions leaving the wallet. It counts as failed when such a transaction shows
+  that it failed, when the relayer refuses it or reports it failed, or when a check before sending fails. A signed Safe
+  or Proxy batch that never settled can still run. Until the Safe (or the relay hub) has moved past it, the dialog says
   "Earlier close-out" and won't start another. Other rows show why they can't be picked. With a plain key (no
   Polymarket wallet), the page says so in place of the checkboxes, and the dialog says "Can't close out with this
   wallet" with the reason.
 - **New files in the data folder.** `data/builder.enc` holds the Polymarket builder key the bot creates the first time
-  you close out, encrypted like `wallet.enc`. Polymarket's relayer needs that key. Revoke it at
-  polymarket.com/settings?tab=builder. `data/closeout.json` records the latest close-out, so a restart can finish it.
-  `data/closeout.lock` is empty; it only keeps two runs from working at once.
+  you close out, encrypted like `wallet.enc`. Polymarket's relayer needs that key. If you no longer close out from the
+  bot, you can revoke it at polymarket.com/settings?tab=builder. After revoking it, also delete `data/builder.enc`
+  before the next close-out, which then creates a new key; with the file still there, the bot keeps using the revoked
+  key and the close-out fails. Do both only when no close-out is running or unfinished. `data/closeout.json` records
+  the latest close-out, so a restart can finish it. `data/closeout.lock` is empty; it only keeps two runs from working
+  at once.
 - **Three more share cards: Reaper, Owl and Horse.** A farmer under a straw hat in amber, a night owl in violet and a
   plough horse in ice blue, each on black. They show today so far, yesterday, the last 7 and 30 days, the APR when it
   is known, and your PolyRewards rank with its tier between two sprigs. They come after Poster, Harvest and Report in
@@ -297,10 +302,10 @@ anything may change between releases.
   (no order on the book) when it expired never got the "Expired" alert, in Activity or on Discord, although Farms
   showed it expired. It now does, saying "No order was resting". A leg with an order is cancelled and told at the
   second it expires, not up to 30 s later. Each expiry is told once: a restart stays quiet for an expiry already told,
-  and tells once one that passed while the bot was off. Extending a leg tells its new expiry again. `markets.json`
-  records which expiry was told (`expiry_told`) on legs that have one. On the first start of this version, legs that
-  had already expired are recorded as told without an alert, and `data/expiry_told.v1` is written so that happens only
-  once.
+  and tells once one that passed while the bot was off. A paused leg's expiry is told only once you resume it, if it is
+  still expired. Extending a leg tells its new expiry again. `markets.json` records which expiry was told
+  (`expiry_told`) on legs that have one. On the first start of this version, legs that had already expired are recorded
+  as told without an alert, and `data/expiry_told.v1` is written so that happens only once.
 - **"Today so far" no longer drops a market that leaves the rewards program during the day.** Polymarket lists only
   markets that offer rewards right now, so when one you farmed left the program its row vanished and today's total
   fell by what it had earned, though Polymarket still pays it. The bot now remembers each market's last row of the
