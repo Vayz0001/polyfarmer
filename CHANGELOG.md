@@ -172,7 +172,8 @@ anything may change between releases.
   you close out, encrypted like `wallet.enc`. Polymarket's relayer needs that key. If you no longer close out from the
   bot, you can revoke it at polymarket.com/settings?tab=builder. After revoking it, also delete `data/builder.enc`
   before the next close-out, which then creates a new key; with the file still there, the bot keeps using the revoked
-  key and the close-out fails. Do both only when no close-out is running or unfinished. `data/closeout.json` records
+  key and the close-out fails. On a Safe or Proxy wallet that failed close-out then blocks later ones until the wallet
+  has run another transaction. Do both only when no close-out is running or unfinished. `data/closeout.json` records
   the latest close-out, so a restart can finish it. `data/closeout.lock` is empty; it only keeps two runs from working
   at once.
 - **Three more share cards: Reaper, Owl and Horse.** A farmer under a straw hat in amber, a night owl in violet and a
