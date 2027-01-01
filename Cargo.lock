@@ -2276,6 +2276,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hmac"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f"
+dependencies = [
+ "digest 0.11.3",
+]
+
+[[package]]
 name = "http"
 version = "1.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3252,7 +3261,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "hex",
- "hmac",
+ "hmac 0.13.0",
  "libc",
  "mime_guess",
  "polymarket_client_sdk_v2",
@@ -3291,7 +3300,7 @@ dependencies = [
  "chrono",
  "dashmap",
  "futures",
- "hmac",
+ "hmac 0.12.1",
  "phf",
  "rand 0.10.3",
  "reqwest 0.13.4",
@@ -3744,7 +3753,7 @@ version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8dd2a808d456c4a54e300a23e9f5a67e122c3024119acbfd73e3bf664491cb2"
 dependencies = [
- "hmac",
+ "hmac 0.12.1",
  "subtle",
 ]
 
