@@ -15,11 +15,11 @@
 <meta name="twitter:card" content="summary_large_image">
 <meta property="og:url" content="https://polyfarmer.xyz/">
 <meta property="og:site_name" content="Polyfarmer">
-<meta property="og:image" content="https://polyfarmer.xyz/assets/img/og-v0.2.1.png">
+<meta property="og:image" content="https://polyfarmer.xyz/assets/img/og-v0.3.0.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta property="og:image:alt" content="Polyfarmer: Farm Polymarket rewards on your own machine. An open-source bot that keeps your Polymarket bids in the reward zone.">
-<meta name="twitter:image" content="https://polyfarmer.xyz/assets/img/og-v0.2.1.png">
+<meta name="twitter:image" content="https://polyfarmer.xyz/assets/img/og-v0.3.0.png">
 <meta name="twitter:image:alt" content="Polyfarmer: Farm Polymarket rewards on your own machine. An open-source bot that keeps your Polymarket bids in the reward zone.">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
@@ -55,7 +55,7 @@
 <section class="hero">
   <canvas class="field" data-field="hero" aria-hidden="true"></canvas>
   <div class="wrap">
-    <a class="badge rise d0" href="https://github.com/Vayz0001/polyfarmer/releases/tag/v0.2.1" rel="noopener"><span class="tag">v0.2.1</span>New beta release is out</a>
+    <a class="badge rise d0" href="https://github.com/Vayz0001/polyfarmer/releases/tag/v0.3.0" rel="noopener"><span class="tag">v0.3.0</span>New beta release is out</a>
     <h1 aria-label="Farm Polymarket rewards on your own machine.">
       <span class="line" aria-hidden="true"><span>Farm Polymarket</span></span>
       <span class="line" aria-hidden="true"><span>rewards on your</span></span>
@@ -282,8 +282,8 @@
     </div>
     <div class="split">
       <ul class="checks settle">
-        <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg><div><b>Encrypted at rest.</b> Your key only signs your own orders.</div></li>
-        <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6l-8-3Z"/></svg><div><b>Locked-down dashboard.</b> Password, short sessions, strict CSP.</div></li>
+        <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg><div><b>Encrypted at rest.</b> Your key only signs your orders, your close-outs and the sign-in to Polymarket.</div></li>
+        <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6l-8-3Z"/></svg><div><b>Locked-down dashboard.</b> Password, sign-out after 24 hours idle, strict CSP.</div></li>
         <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg><div><b>Private remote access.</b> Tailscale or SSH, never the open internet.</div></li>
         <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M16 18l6-6-6-6M8 6l-6 6 6 6"/></svg><div><b>Open and checked.</b> Tests and audits on every change. <a href="https://github.com/Vayz0001/polyfarmer/blob/main/SECURITY.md" rel="noopener">Security policy</a></div></li>
       </ul>
@@ -324,7 +324,7 @@
 <pre id="pre-linux">sudo apt update &amp;&amp; sudo apt install -y build-essential cmake pkg-config libssl-dev git curl
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 . "$HOME/.cargo/env"
-git clone --branch v0.2.1 https://github.com/Vayz0001/polyfarmer.git
+git clone --branch v0.3.0 https://github.com/Vayz0001/polyfarmer.git
 cd polyfarmer
 cargo run --release</pre>
         </div>
@@ -339,7 +339,7 @@ cargo run --release</pre>
           <div class="label"><span>Step 2 · once that installer finishes, in Terminal</span><button class="copy" type="button" data-copy="pre-macos-2" aria-label="Copy commands" title="Copy"><svg class="i-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></svg><svg class="i-done" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></button></div>
 <pre id="pre-macos-2">curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 . "$HOME/.cargo/env"
-git clone --branch v0.2.1 https://github.com/Vayz0001/polyfarmer.git
+git clone --branch v0.3.0 https://github.com/Vayz0001/polyfarmer.git
 cd polyfarmer
 cargo run --release</pre>
         </div>
@@ -354,7 +354,7 @@ winget install --id Microsoft.VisualStudio.2022.BuildTools -e --override "--pass
         </div>
         <div class="code">
           <div class="label"><span>Step 2 · close PowerShell, open a new one, then</span><button class="copy" type="button" data-copy="pre-windows-2" aria-label="Copy commands" title="Copy"><svg class="i-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></svg><svg class="i-done" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></button></div>
-<pre id="pre-windows-2">git clone --branch v0.2.1 https://github.com/Vayz0001/polyfarmer.git
+<pre id="pre-windows-2">git clone --branch v0.3.0 https://github.com/Vayz0001/polyfarmer.git
 cd polyfarmer
 cargo run --release</pre>
         </div>

@@ -38,8 +38,8 @@ manage everything from a local web dashboard.
 </p>
 
 - **Self-hosted.** One program on your computer or server. Your private key is encrypted on that machine's disk
-  and never leaves it: orders and the sign-in to Polymarket are signed there, and only those signed messages are
-  sent, never the key.
+  and never leaves it: orders, close-outs of resolved positions and the sign-in to Polymarket are signed there, and
+  only those signed messages are sent, never the key.
   The key you paste in Settings goes to that machine, so for a remote server use one of the private ways in
   [Reaching the dashboard remotely](#reaching-the-dashboard-remotely).
 - **Limits on every order.** Each order follows settings you control (below), and is cancelled when that
@@ -47,10 +47,10 @@ manage everything from a local web dashboard.
 - **One dashboard.** Live order book, reward score for each order, positions, today's rewards by market, daily
   payouts and your rank by rewards earned (from PolyRewards). Each market's page also shows its biggest holders
   and latest large trades ($100+ to $100k+), from Polymarket's public data. Optional Discord alerts tell you
-  about fills, pauses and errors. Overview shows the money in orders and recent fills; Rewards shows a 30-day
-  payout chart and the all-time total.
-- **It only buys.** When an order fills, the shares are yours. Polyfarmer never sells or hedges them; you manage
-  them on Polymarket.
+  about fills, pauses and errors. Overview shows the money in orders and recent fills; Rewards charts your payouts
+  (today so far, 7 days, 30 days or all) and shows the all-time total.
+- **It only buys.** When an order fills, the shares are yours. Polyfarmer never sells or hedges them:
+  you sell on Polymarket or, with a Polymarket wallet, close out in the dashboard once the market has resolved.
 
 ### Protection for every order
 
@@ -100,9 +100,10 @@ refreshed for 15 minutes, the fallback is skipped.
 
 The short version, since this program holds a wallet key:
 
-- The wallet key is encrypted with ChaCha20-Poly1305. The encryption key (`data/master.key`) sits **next
-  to** the encrypted wallet so the bot can restart unattended. That means anyone who can read your whole
-  `data` folder can decrypt the wallet. Protect the machine and its backups, and use a dedicated wallet.
+- The wallet key is encrypted with ChaCha20-Poly1305, and so is the Polymarket builder key the bot creates at
+  your first close-out (`data/builder.enc`). The encryption key (`data/master.key`) sits **next to** them so
+  the bot can restart unattended. That means anyone who can read your whole `data` folder can decrypt both.
+  Protect the machine and its backups, and use a dedicated wallet.
 - Passwords are stored as argon2 hashes, and sessions expire after 24 hours idle or 7 days in total. Failed
   logins are throttled. Each address is locked out after 5 failures, for longer each time (30 seconds, then
   60, up to 15 minutes); a reverse proxy on another host counts as one address. Connections over loopback
@@ -152,7 +153,7 @@ Pick your system. The first build takes a few minutes; later starts are instant.
 3. Download and run Polyfarmer.
 
    ```bash
-   git clone --branch v0.2.1 https://github.com/Vayz0001/polyfarmer.git
+   git clone --branch v0.3.0 https://github.com/Vayz0001/polyfarmer.git
    cd polyfarmer
    cargo run --release
    ```
@@ -183,7 +184,7 @@ Pick your system. The first build takes a few minutes; later starts are instant.
    [First run](#first-run).
 
    ```bash
-   git clone --branch v0.2.1 https://github.com/Vayz0001/polyfarmer.git
+   git clone --branch v0.3.0 https://github.com/Vayz0001/polyfarmer.git
    cd polyfarmer
    cargo run --release
    ```
@@ -207,7 +208,7 @@ Pick your system. The first build takes a few minutes; later starts are instant.
    [First run](#first-run).
 
    ```powershell
-   git clone --branch v0.2.1 https://github.com/Vayz0001/polyfarmer.git
+   git clone --branch v0.3.0 https://github.com/Vayz0001/polyfarmer.git
    cd polyfarmer
    cargo run --release
    ```
@@ -226,7 +227,7 @@ Pick your system. The first build takes a few minutes; later starts are instant.
 
 </details>
 
-These steps install the latest release (`v0.2.1`), the version that has been released and described in the
+These steps install the latest release (`v0.3.0`), the version that has been released and described in the
 [changelog](CHANGELOG.md). Git may print a note about a "detached HEAD": that is expected on a release.
 
 ### Try it without a wallet
@@ -289,8 +290,9 @@ sudo systemctl restart polyfarmer
    wallet address is detected from the chain.
 3. Go to **Find Markets**, pick a market that pays rewards, and start with a **small size**.
 
-Your state lives in the `data` folder: the encrypted wallet, your password hash and your market settings.
-Back it up like a wallet. It is excluded from Git.
+Your state lives in the `data` folder: the encrypted wallet, the encrypted builder key (`builder.enc`, once
+you have closed out a position), your password hash and your market settings. Back it up like a wallet. It is
+excluded from Git.
 
 ## Running on a server
 
@@ -427,8 +429,10 @@ Debian and Ubuntu).
 <details>
 <summary><b>An order filled. What now?</b></summary>
 
-When a resting bid fills, you own that position. Polyfarmer does not sell or hedge it for you; you see it
-under **Positions** and manage it on Polymarket.
+When a resting bid fills, you own that position and see it under **Positions**. Polyfarmer does not sell or
+hedge it: sell it on Polymarket or, once the market has resolved, close it out from **Positions**. That works
+with a Polymarket Deposit Wallet, Gnosis Safe or Proxy wallet, not with a plain wallet (EOA), and only for
+current (V2) positions.
 </details>
 
 ## Project status

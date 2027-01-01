@@ -58,10 +58,10 @@ Also in scope: a vulnerable or malicious dependency that is actually reachable i
 
 These are known and documented limits, not vulnerabilities:
 
-- **Anyone who can read your whole `data/` folder can decrypt the wallet.** The encryption key
-  (`data/master.key`) sits beside the encrypted wallet so the bot can restart unattended. Protect
-  the machine and its backups, and use a dedicated wallet. Reports that start from "I have read
-  access to `data/`" fall here.
+- **Anyone who can read your whole `data/` folder can decrypt the wallet and the Polymarket builder
+  key (`data/builder.enc`).** The encryption key (`data/master.key`) sits beside them so the bot can
+  restart unattended. Protect the machine and its backups, and use a dedicated wallet. Reports that
+  start from "I have read access to `data/`" fall here.
 - **Exposing the dashboard directly to the public internet.** It is built to listen on loopback and
   be reached through Tailscale, an SSH tunnel or an HTTPS reverse proxy. Do not use Tailscale Funnel
   or bind it to `0.0.0.0` on a public address.
